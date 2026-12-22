@@ -27,6 +27,19 @@ The table follows the left sidebar from top to bottom. Chinese labels are includ
 5. **Apply your changes.** Studio starts with draft editing by default. Choose **Apply changes** (应用改动) or press **Ctrl+S** to write to the current file. **Live sync** (实时同步) applies across layouts. Studio remembers that switch and the last mode after restart. Examples and backup previews never write back automatically.
 6. **Check the result.** A saved file, a layout accepted by Steam and input received by a game are separate outcomes. Check the active layout in Steam and test the binding in the intended application. If the game receives duplicate inputs, review [controller access](#controller-access).
 
+### Reading the sync status
+
+Steam layout sync connects Studio to the Steam editor. Enabling it creates a remote debugging marker in the Steam folder and takes effect after restarting Steam. Live sync controls automatic saves. Selecting a layout in the top-left menu still requests a layout switch when automatic saves are off.
+
+| Status | What to do |
+| --- | --- |
+| Pending (待保存 / 待同步) | Apply the draft manually or wait for an automatic save. |
+| Waiting for output (等待输出) | Start global output and wait for Steam to detect the virtual controller. |
+| Selected (已选中布局) | Steam selected the layout. Activation is still unconfirmed. |
+| Applied (已应用) | Test the binding in the intended game. |
+| Unconfirmed (未确认 · 重试) | Check the game, controller and layout, then click the message to retry. |
+| Paused (同步已暂停) | Read the reason at the bottom. If the game closed or both copies changed, save the draft separately before reselecting the layout. |
+
 ### Action sets
 
 Use the **Action set** (操作集) menu to create, rename, duplicate or clear a set, or copy another set into it. For a temporary switch, choose a destination in **Switch action set**. Studio pairs a start-press command in the source set with a release command on the same button in the destination set. The gear beside the menu opens global options for switching sets when a game shows or hides its cursor.
@@ -37,7 +50,7 @@ Right-click a set name to delete it. Confirm the displayed name. Studio removes 
 
 Click a key once to add a press and a release. Drag blocks to reorder them, double-click to edit and insert delays between events. Different keys can overlap. Each press must precede its matching release. The simple editor lets you add up to three parallel sequences. This limit applies only to the simple editor.
 
-Studio calculates the start and end delays from the blocks. Each delay can be edited from 0 to 1,000 ms. The preview shows the sequence timing. Steam also takes account of when you release the physical button, so the result can vary with how long you hold it.
+Parallel sequences start together and accumulate delays independently. The start delay is the elapsed time before a press. The end delay is the duration between that press and its release. Each delay can be edited from 0 to 1,000 ms. The preview shows the sequence timing. Steam also takes account of when you release the physical button, so the result can vary with how long you hold it.
 
 ## Requirements
 
@@ -107,6 +120,14 @@ After verification, Studio moves the original file under its original name to `N
 - **Analog movement.** Selecting a direction alone changes nothing. **Assigning the first direction command switches that stick to Steam's D-pad behavior in the current action set and stops analog movement.** To keep analog movement, leave those directions unbound. Undo with **Ctrl+Z** or change the stick behavior in Steam's advanced layout.
 - **Behavior and touchpads.** Select a stick sector or the PlayStation touchpad, then use **Behavior** (行为) at the top of the right panel. Switch sticks or touchpad regions to configure clicks, touches, directions and scrolling. Existing whole-pad layouts retain whole-pad input. For **Create mode shift** (创建模式切换), choose the button to hold and the alternate behavior. A new virtual menu attaches to the current input. Add, bind or remove its items in Simple layout.
 - **Gyro.** The right-grip icon turns blue when Studio detects a physical gyro, even if its mapping is off. In PS and NS views, a gray icon still opens the editor. In Xbox view the icon appears only when a physical sensor is available. The **Gyro** (陀螺仪) toolbar button also opens the settings.
+
+### Behavior settings and calibration
+
+Choose Basic or Advanced settings for the selected stick or touchpad behavior. Flick Stick includes angle calibration and dead zones. Selecting an action set in the editor only changes the view. Trigger the switch on the controller before testing it.
+
+Supported gyro modes allow multiple activation buttons. Choose whether to enable or disable the gyro while held, or toggle it on a press.
+
+For Mouse Region, select **Show calibration guides** (显示校正线). The green dot marks the center and the pale blue overlay shows the movement range. Adjust the position and size, then select **Hide calibration guides** (关闭校正线). Zero width restricts movement to the vertical axis. Zero height restricts it to the horizontal axis.
 
 ## Offline installation
 
