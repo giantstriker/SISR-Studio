@@ -33,6 +33,11 @@ func (d *KBMDevices) Unlock() {
 }
 
 func CreateViiperDevice(ctx context.Context, c *cmd.SISRContext, gpID sdl.GamepadID, dev *input.Device) {
+	// The caller holds the device lock on the SDL thread.
+	if !dev.CheckOutputSource() || dev.SteamVirtualGamepad.ID() != gpID {
+		return
+	}
+	real, mapped, generation := dev.RealGamepad, dev.SteamVirtualGamepad, dev.SourceGeneration()
 	if !c.ViiperBridge.Ready() {
 		return
 	}
@@ -47,13 +52,8 @@ func CreateViiperDevice(ctx context.Context, c *cmd.SISRContext, gpID sdl.Gamepa
 			if vd == nil {
 				break
 			}
-			ignoreNextCount := 1
-			if vd.Info().Type != "xbox360" {
-				ignoreNextCount = 2
-			}
-			c.DeviceStore.IgnoreNextDevice(ignoreNextCount)
 			dev.Lock()
-			if dev.SteamVirtualGamepad == nil || dev.SteamVirtualGamepad.ID() != gpID {
+			if !dev.AcceptsAttach(real, mapped, generation) || ctx.Err() != nil {
 				dev.Unlock()
 				_ = vd.Close()
 				break

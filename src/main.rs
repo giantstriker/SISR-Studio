@@ -44,8 +44,10 @@ fn dialog_title(action: &str) -> Vec<u16> {
 
 fn choose() -> Option<PathBuf> {
     let mut path = [0u16; 32768];
-    let filter: Vec<_> = "Steam Input (*.vdf)\0*.vdf\0\0".encode_utf16().collect();
-    let title = dialog_title("打开手柄映射");
+    let filter: Vec<_> = "Steam 手柄布局文件 (*.vdf)\0*.vdf\0\0"
+        .encode_utf16()
+        .collect();
+    let title = dialog_title("打开手柄布局");
     let mut dialog = OPENFILENAMEW::default();
     dialog.lStructSize = std::mem::size_of_val(&dialog) as u32;
     dialog.lpstrTitle = title.as_ptr();
@@ -161,7 +163,7 @@ impl Editor {
         w.set_input_name("".into());
         w.set_trigger_index(0);
         w.set_selected(-1);
-        w.set_selection("先选左侧指令，再选择输出键".into());
+        w.set_selection("请选择要编辑的指令，再选择输出按键".into());
     }
     fn apply(&mut self, w: &Studio, set: usize, next: Result<Profile, String>, msg: &str) {
         match next {
@@ -271,12 +273,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let first = initial.as_deref().map(Editor::load);
     let mut editor = match first {
         Some(Ok(e)) => {
-            w.set_status("已读取本地布局 · 更改仅在内存中生效，另存不会改动 Steam 原件".into());
+            w.set_status("已打开本地布局。更改暂未保存，另存副本不会修改原文件。".into());
             e
         }
         _ => {
             let text = include_str!("../examples/demo.vdf").to_string();
-            w.set_status("示例布局 · 使用“打开 VDF”选择本地 Steam 手柄配置".into());
+            w.set_status("当前为示例布局。请选择「打开本地布局文件」载入 Steam 手柄布局。".into());
             Editor {
                 profile: Profile::parse(text.clone())?,
                 file: "示例 · PS4".into(),
@@ -293,7 +295,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if editor.path.is_none() && args.first().is_none_or(|s| s != "--smoke") {
         if let Ok(template) = catalog::template(1) {
             editor = template;
-            w.set_status("暂无自定义映射 · 可创建 Steam 默认布局".into())
+            w.set_status("暂无自定义布局，可根据 Steam 模板创建布局".into())
         }
     }
     editor.draw(&w, 0);
@@ -405,11 +407,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(sync::Change::No) => {}
                 Ok(sync::Change::Read) => {
                     ed.draw(&w, w.get_set_index() as usize);
-                    w.set_status("已读取外部修改".into())
+                    w.set_status("已加载其他应用对布局的更改".into())
                 }
                 Ok(sync::Change::Written) => {
                     w.set_dirty(false);
-                    w.set_status("VDF 已写入 · 等待 Steam 确认".into());
+                    w.set_status("布局已保存，正在等待 Steam 确认".into());
                     if let Some(p) = &ed.path {
                         sync_handle.borrow_mut().send(&w, p, ed.version);
                     }
@@ -424,21 +426,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     bind!(on_sync_toggle, |ui, ed| {
         if ui.get_syncing() {
             ui.set_syncing(false);
-            ui.set_status("已停止写入源文件".into());
+            ui.set_status("实时同步已关闭，后续更改需手动保存".into());
             return;
         }
         let Some(path) = ed.path.as_ref() else {
-            ui.set_status("示例布局不能同步，请先打开文件".into());
+            ui.set_status("示例布局无法同步，请先打开布局文件".into());
             return;
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         let msg: Vec<_> = format!(
-            "开启后，当前及后续修改会自动写入 {}。首次写入前会备份原件。确认开启？\0",
+            "是否开启实时同步？当前及后续更改将自动保存至 {}。首次保存前将备份原文件。\0",
             path.display()
         )
         .encode_utf16()
         .collect();
-        let ttl = dialog_title("启用文件同步");
+        let ttl = dialog_title("开启实时同步");
         if unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),
@@ -450,7 +452,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             ui.set_syncing(true);
 
-            ui.set_status("文件同步已开启".into())
+            ui.set_status("实时同步已开启".into())
         }
     });
     let game_timer = slint::Timer::default();
@@ -485,11 +487,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         } else {
-                            w.set_status("游戏已变化，保留未保存的草稿".into())
+                            w.set_status("当前游戏已切换，尚未保存的更改已保留".into())
                         }
                     }
                     w.set_game(if game == 0 {
-                        "Steam 空闲".into()
+                        slint::SharedString::default()
                     } else {
                         catalog::title(&game.to_string()).into()
                     });
@@ -538,7 +540,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             folders.borrow().get(j as usize),
         ) {
             (Some((_, src)), Some((_, dst))) => catalog::duplicate(src, dst),
-            _ => Err("请先右键选择配置，并指定目标游戏".into()),
+            _ => Err("请先复制布局，再选择目标游戏".into()),
         };
         if result.is_ok() {
             let weak = ui.as_weak();
@@ -556,7 +558,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pick_sync = live.clone();
     bind!(on_pick, |ui, ed, i| {
         if ed.saved != ed.profile.text {
-            ui.set_status("请先另存或撤销当前修改".into());
+            ui.set_status("请先另存副本或撤销当前更改".into());
             return;
         }
         if let Some((_, p)) = files.borrow().get(i as usize) {
@@ -609,7 +611,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 4 => {
                     return desktop::launch(Path::new("steam://settings/controller"))
-                        .map(|_| "已打开手柄设置".into());
+                        .map(|_| "已打开 Steam 控制器设置".into());
                 }
                 6 | 7 => {
                     return desktop::launch(&engine::verified(if i == 6 {
@@ -639,7 +641,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     w.invoke_switch_tab(0);
     bind!(on_open_file, |ui, ed| {
         if ed.saved != ed.profile.text {
-            ui.set_status("有未保存编辑，请先另存副本或撤销".into());
+            ui.set_status("当前布局有未保存的更改，请先另存副本或撤销".into());
             return;
         }
         if let Some(p) = choose() {
@@ -655,7 +657,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             _ => 0,
                         });
                     }
-                    ui.set_status("已打开布局 · 原文件保持不变".into())
+                    ui.set_status("已打开布局，原文件未更改".into())
                 }
                 Err(e) => ui.set_status(e.into()),
             }
@@ -684,7 +686,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &ui,
             if op == 1 { ed.profile.sets.len() } else { idx },
             next,
-            "已更新操作集草稿",
+            "已更新当前操作集",
         );
     });
     bind!(on_cursor, |ui, ed, kind, idx| {
@@ -718,7 +720,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     bind!(on_choose_trigger, |ui, ed, i| {
         let name = ui.get_input_name();
         if name.is_empty() {
-            ui.set_status("请先点选手柄按键".into());
+            ui.set_status("请先选择手柄按键".into());
             return;
         }
         let label = edit::LABELS[i as usize];
@@ -745,7 +747,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &ui,
             set,
             ed.profile.pair(set, i as usize, &ui.get_input_name()),
-            "已添加按下切换和抬起返回",
+            "已设置按住切换操作集，松开后返回原操作集",
         );
     });
     let draft = Rc::new(RefCell::new(timeline::Timeline::default()));
@@ -753,7 +755,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let timeline_ref = draft.clone();
     bind!(on_macro_action, |ui, ed, op, value| {
         match macros.borrow_mut().action(&ui, op, value, &ed.profile) {
-            Ok(Some(next)) => ed.apply(&ui, ui.get_set_index() as usize, Ok(next), "宏已写入草稿"),
+            Ok(Some(next)) => ed.apply(
+                &ui,
+                ui.get_set_index() as usize,
+                Ok(next),
+                "宏已添加至当前布局",
+            ),
             Ok(None) => {}
             Err(e) => ui.set_status(e.into()),
         }
@@ -846,7 +853,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-            let question: Vec<_> = "尚未另存当前编辑。确定放弃更改并关闭？\0"
+            let question: Vec<_> = "当前布局有未保存的更改。是否放弃更改并关闭？\0"
                 .encode_utf16()
                 .collect();
             let title = dialog_title("");

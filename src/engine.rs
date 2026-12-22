@@ -1,14 +1,14 @@
 use crate::ui::Studio;
 use libloading::Library;
 use std::{
-    ffi::{CString, c_char, c_void},
+    ffi::{CStr, CString, c_char, c_void},
     fs,
     path::PathBuf,
     sync::OnceLock,
     thread::{self, JoinHandle},
 };
 const SDL: &str = "8B2FA39BB73EB72431AFE9DD3599D1E36CCB95973CDB9DBBA8450464CC6DA9D1";
-const CORE: &str = "8A6FFE20E4BFBE7EB7DAAF6D94B57C927CE17BEC97741744DC321F66276B6872";
+const CORE: &str = "46CEFD1D44DA981DEAE525EEA22CCA729CF7A5120DE16ED29DA470B802F1E0EC";
 const MODES: [&str; 3] = ["xbox360", "dualshock4", "ns2pro"];
 #[link(name = "crypt32")]
 unsafe extern "system" {
@@ -70,10 +70,32 @@ pub fn library(file: &str) -> Result<&'static Library, String> {
         .map(|l| &*Box::leak(Box::new(l)))
         .map_err(|e| e.to_string())
 }
+// Called synchronously on the relay's SDL thread. Never unwind into the Go runtime.
+pub(crate) unsafe extern "C" fn verify_controller(path: *const c_char) -> i32 {
+    if path.is_null() {
+        return 0;
+    }
+    std::panic::catch_unwind(|| {
+        // The relay owns this NUL-terminated string for the duration of this call.
+        unsafe { CStr::from_ptr(path) }
+            .to_str()
+            .is_ok_and(crate::hid::verified_source)
+    })
+    .unwrap_or(false) as i32
+}
+#[test]
+fn source_callback_rejects_invalid_paths() {
+    unsafe {
+        assert_eq!(verify_controller(std::ptr::null()), 0);
+        assert_eq!(verify_controller(c"keyboard".as_ptr()), 0);
+        assert_eq!(verify_controller(c"\xff".as_ptr()), 0);
+    }
+}
 type Invoke = unsafe extern "C" fn(*const c_char) -> i32;
 struct Api {
-    run: Invoke,
+    run: unsafe extern "C" fn(*const c_char, Invoke) -> i32,
     stop: unsafe extern "C" fn(),
+    active: unsafe extern "C" fn() -> i32,
     switch: Invoke,
     snapshot: unsafe extern "C" fn(*mut u8, i32) -> i32,
 }
@@ -82,11 +104,14 @@ fn load() -> Result<&'static Api, String> {
     API.get_or_init(|| {
         library("Engine/SDL3.dll")?;
         let lib = library("Engine/sisrcore.dll")?;
-        // Signatures match the c-shared exports in upstream/SISR.
+        // Signatures match the shared-library exports in the Studio overlay.
         unsafe {
             Ok(Api {
-                run: *lib.get(b"SisrRun").map_err(|e| e.to_string())?,
+                run: *lib
+                    .get(b"SisrRunWithSourceCheck")
+                    .map_err(|e| e.to_string())?,
                 stop: *lib.get(b"SisrStop").map_err(|e| e.to_string())?,
+                active: *lib.get(b"SisrOutputActive").map_err(|e| e.to_string())?,
                 switch: *lib.get(b"SisrSwitchOutput").map_err(|e| e.to_string())?,
                 snapshot: *lib.get(b"SisrSnapshot").map_err(|e| e.to_string())?,
             })
@@ -101,6 +126,13 @@ pub fn probe() -> Result<(), String> {
     verified("Engine/StudioPads.dll")?;
     let mut b = [0; 8192];
     let api = load()?;
+    if unsafe {
+        (api.active)() != 0
+            || (api.switch)(c"keyboard".as_ptr()) != -1
+            || (api.switch)(c"mouse".as_ptr()) != -1
+    } {
+        return Err("手柄输出限制检查失败".into());
+    }
     if unsafe { (api.snapshot)(b.as_mut_ptr(), 8192) } > 8192 {
         return Err("状态数据异常".into());
     }
@@ -127,11 +159,11 @@ impl Token {
         unsafe {
             let h = CreateEventW(std::ptr::null_mut(), 1, 0, name.as_ptr());
             if h.is_null() {
-                return Err("无法锁定输出设备".into());
+                return Err("暂时无法使用手柄输出".into());
             }
             let token = Self(h);
             if GetLastError() == 183 {
-                return Err("另一个 Studio 正在使用输出".into());
+                return Err("另一个应用窗口正在使用手柄输出，请先停止该窗口的输出".into());
             }
             Ok(token)
         }
@@ -167,13 +199,13 @@ impl Engine {
             return Ok(());
         }
         if w.get_game_mode() {
-            return Err("游戏模式不启动虚拟输出".into());
+            return Err("游戏模式使用 Steam 原生映射。如需虚拟手柄输出，请切换至全局模式。".into());
         }
         if !["SteamAppId", "SteamGameId"]
             .iter()
             .any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()))
         {
-            return Err("请从 Steam 启动 Rust 版后开启输出".into());
+            return Err("请先通过 Steam 启动本应用，再开启手柄输出。".into());
         }
         let token = Token::take()?;
         if std::net::TcpStream::connect_timeout(
@@ -182,7 +214,7 @@ impl Engine {
         )
         .is_ok()
         {
-            return Err("输出端口已占用，请检查旧版".into());
+            return Err("手柄输出端口已被占用，请关闭其他正在提供手柄输出的程序后重试。".into());
         }
         let api = load()?;
         let mode = MODES[w.get_mode() as usize];
@@ -201,9 +233,11 @@ impl Engine {
         ]);
         let json = CString::new(args.to_string()).map_err(|e| e.to_string())?;
         self.token = Some(token);
-        self.run = Some(thread::spawn(move || unsafe { (api.run)(json.as_ptr()) }));
+        self.run = Some(thread::spawn(move || unsafe {
+            (api.run)(json.as_ptr(), verify_controller)
+        }));
         w.set_running(true);
-        w.set_status("引擎已启动，等待设备".into());
+        w.set_status("正在等待可验证的实体手柄和对应的 Steam 映射".into());
         Ok(())
     }
     pub fn mode(&mut self, w: &Studio, i: i32) -> Result<(), String> {
@@ -225,6 +259,17 @@ impl Engine {
         Ok(())
     }
     pub fn tick(&mut self, w: &Studio) {
+        if self.run.is_some() {
+            let active = !self.stopping && load().is_ok_and(|api| unsafe { (api.active)() == 1 });
+            if active != w.get_output_active() {
+                w.set_output_active(active);
+                if active {
+                    w.set_status("已连接实体手柄，正在转发 Steam 映射".into());
+                } else if !self.stopping && self.switch.is_none() {
+                    w.set_status("已暂停输出，正在等待可验证的实体手柄和对应的 Steam 映射".into());
+                }
+            }
+        }
         if self.stopping {
             if let Ok(api) = load() {
                 unsafe { (api.stop)() }
@@ -233,11 +278,16 @@ impl Engine {
         if self.switch.as_ref().is_some_and(|(_, t)| t.is_finished()) {
             let (i, t) = self.switch.take().unwrap();
             let result = t.join().unwrap_or(-99);
-            if result == 1 {
+            if result == 0 {
+                w.set_mode(i);
+                w.set_status("已选择手柄类型，正在等待可验证的实体手柄和对应的 Steam 映射".into())
+            } else if result == 1 {
                 w.set_mode(i);
                 w.set_status("虚拟手柄切换成功".into())
             } else {
-                w.set_status(format!("设备未就绪或切换失败（{result}）").into())
+                w.set_status(
+                    format!("未能切换虚拟手柄，请检查设备连接后重试（错误代码 {result}）").into(),
+                )
             }
         }
         if self.run.as_ref().is_some_and(|t| t.is_finished()) {
@@ -245,7 +295,8 @@ impl Engine {
             self.token = None;
             self.stopping = false;
             w.set_running(false);
-            w.set_status(format!("输出已停止（{code}）").into())
+            w.set_output_active(false);
+            w.set_status(format!("手柄输出已停止（状态码 {code}）").into())
         }
     }
 }

@@ -59,7 +59,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 fn handle(h: H) -> Res<Handle> {
     if h.is_null() {
-        Err("Steam 布局接口未连接".into())
+        Err("尚未连接 Steam 布局编辑器".into())
     } else {
         Ok(Handle(h))
     }
@@ -77,7 +77,7 @@ fn request(c: &Handle, path: &str, ws: bool) -> Res<Handle> {
         ))?;
         let policy = 0u32;
         if WinHttpSetOption(r.0, 88, (&policy as *const u32).cast(), 4) == 0 {
-            return Err("无法限制为本机连接".into());
+            return Err("无法确认连接仅限本机，已停止同步".into());
         }
         if ws && WinHttpSetOption(r.0, 114, null(), 0) == 0 {
             return Err("无法连接 Steam".into());
@@ -85,7 +85,7 @@ fn request(c: &Handle, path: &str, ws: bool) -> Res<Handle> {
         if WinHttpSendRequest(r.0, null(), 0, null(), 0, 0, 0) == 0
             || WinHttpReceiveResponse(r.0, null()) == 0
         {
-            return Err("Steam 控制器界面未就绪".into());
+            return Err("Steam 控制器设置尚未就绪，请稍后重试".into());
         }
         Ok(r)
     }
@@ -93,7 +93,7 @@ fn request(c: &Handle, path: &str, ws: bool) -> Res<Handle> {
 fn bridge(app: u32, file: Option<&Path>, label: Option<i32>) -> Res<Value> {
     let dir = catalog::steam().ok_or("Steam 未找到")?;
     if !dir.join(".cef-enable-remote-debugging").is_file() || app == 0 {
-        return Err("未启用 Steam 布局接口".into());
+        return Err("请在「组件管理」中启用 Steam 布局同步，并重启 Steam".into());
     }
     let choice = if let Some(mode) = label {
         json!({"rename":mode})
@@ -111,7 +111,7 @@ fn bridge(app: u32, file: Option<&Path>, label: Option<i32>) -> Res<Value> {
                 .is_some_and(|e| e.eq_ignore_ascii_case("vdf"))
             || !path.is_file()
         {
-            return Err("仅应用当前 Steam 目录内的对应布局".into());
+            return Err("请选择当前 Steam 账号下与目标游戏或应用对应的布局".into());
         }
         let stem = path
             .file_stem()
@@ -147,7 +147,7 @@ fn bridge(app: u32, file: Option<&Path>, label: Option<i32>) -> Res<Value> {
             if WinHttpReadData(r.0, buf.as_mut_ptr(), buf.len() as u32, &mut n) == 0
                 || data.len() > 1024 * 1024
             {
-                return Err("Steam 界面列表不可用".into());
+                return Err("无法读取 Steam 窗口信息".into());
             }
             if n == 0 {
                 break;
@@ -165,7 +165,7 @@ fn bridge(app: u32, file: Option<&Path>, label: Option<i32>) -> Res<Value> {
                             .is_some_and(|s| s.starts_with("https://steamloopback.host/"))
                 })
             })
-            .ok_or("Steam SharedJSContext 尚未就绪")?;
+            .ok_or("Steam 布局编辑器尚未就绪，请稍后重试")?;
         let id = target["id"]
             .as_str()
             .filter(|s| {
@@ -173,7 +173,7 @@ fn bridge(app: u32, file: Option<&Path>, label: Option<i32>) -> Res<Value> {
                     && s.len() < 90
                     && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
             })
-            .ok_or("Steam 界面 ID 无效")?;
+            .ok_or("无法识别 Steam 布局编辑器窗口")?;
         let upgrade = request(&conn, &format!("/devtools/page/{id}"), true)?;
         let ws = handle(WinHttpWebSocketCompleteUpgrade(upgrade.0, 0))?;
         let code = include_str!("steam_input.js");
@@ -195,14 +195,15 @@ fn bridge(app: u32, file: Option<&Path>, label: Option<i32>) -> Res<Value> {
             if ty == 3 {
                 continue;
             }
-            let answer: Value = serde_json::from_slice(&data).map_err(|_| "Steam 返回值无效")?;
+            let answer: Value =
+                serde_json::from_slice(&data).map_err(|_| "无法读取 Steam 的响应")?;
             data.clear();
             if answer["id"] != 1 {
                 continue;
             }
             let v = &answer["result"]["result"]["value"];
             if !v.is_object() {
-                return Err("Steam 布局接口无法使用".into());
+                return Err("暂时无法同步 Steam 布局，请稍后重试".into());
             }
             return Ok(v.clone());
         }
@@ -219,7 +220,7 @@ pub fn app(game: bool) -> Option<u32> {
 }
 pub fn probe() -> String {
     match app(false)
-        .ok_or("没有 Studio 入口".into())
+        .ok_or("未在 Steam 库中找到「SteamInput Studio」快捷方式".into())
         .and_then(|id| bridge(id, None, None))
     {
         Ok(v) => format!(
@@ -258,7 +259,7 @@ impl Sync {
         {
             self.pending = Some((app, p.to_owned(), version))
         } else {
-            u.set_status("已在本地保存 · 布局与当前 Steam 目标不一致，未请求应用".into());
+            u.set_status("已保存到本地。此布局不属于当前游戏或应用，未同步至 Steam。".into());
         }
     }
     pub fn tick(&mut self, u: &Studio, ed: &mut crate::Editor) {
@@ -275,8 +276,8 @@ impl Sync {
                 }
                 let msg = match r {
                     Ok(v) if v["applied"] == true => "Steam 已接受布局更新".into(),
-                    Ok(v) if v["connected"] != true => "布局已保存 · 等待实体手柄连接".into(),
-                    Ok(_) => "已保存 · Steam 未接受此次更新".into(),
+                    Ok(v) if v["connected"] != true => "布局已保存，正在等待实体手柄连接".into(),
+                    Ok(_) => "布局已保存到本地，Steam 未接受此次更新".into(),
                     Err(e) => format!("已保存 · {e}"),
                 };
                 u.set_status(msg.into())
@@ -323,7 +324,7 @@ impl Sync {
                                 *ed = next;
                                 ed.draw(u, 0);
                                 u.set_syncing(false);
-                                u.set_status("已跟随 Steam 切换配置 · 新文件需单独开启写入".into())
+                                u.set_status("已切换至 Steam 当前布局。如需自动保存，请为此布局开启实时同步。".into())
                             }
                         }
                         self.previous = url;

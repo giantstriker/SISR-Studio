@@ -87,14 +87,18 @@ fn physical(parents: &[String]) -> bool {
     false
 }
 fn gamepad(ids: &str) -> bool {
-    let list = ids.split('\0').collect::<Vec<_>>();
-    if let Some(usage) = list.iter().find(|s| s.starts_with("HID_DEVICE_UP:")) {
-        return matches!(
-            *usage,
-            "HID_DEVICE_UP:0001_U:0004" | "HID_DEVICE_UP:0001_U:0005"
-        );
+    let mut recognized = false;
+    for item in ids.split('\0') {
+        match item {
+            "HID_DEVICE_UP:0001_U:0004"
+            | "HID_DEVICE_UP:0001_U:0005"
+            | "HID_DEVICE_SYSTEM_GAME" => recognized = true,
+            "HID_DEVICE_SYSTEM_KEYBOARD" | "HID_DEVICE_SYSTEM_MOUSE" => return false,
+            other if other.starts_with("HID_DEVICE_UP:") => return false,
+            _ => {}
+        }
     }
-    list.contains(&"HID_DEVICE_SYSTEM_GAME")
+    recognized
 }
 fn inspect(id: &str) -> Option<Vec<String>> {
     // CM reports registry lengths in bytes and device IDs in UTF-16 code units.
@@ -133,7 +137,7 @@ fn inspect(id: &str) -> Option<Vec<String>> {
         physical(&parents).then_some(parents)
     }
 }
-pub fn pads() -> Vec<(String, String)> {
+fn interfaces(id: *const u16) -> Vec<String> {
     unsafe {
         let mut g = Guid {
             a: 0,
@@ -143,31 +147,85 @@ pub fn pads() -> Vec<(String, String)> {
         };
         HidD_GetHidGuid(&mut g);
         let mut n = 0;
-        if CM_Get_Device_Interface_List_SizeW(&mut n, &g, std::ptr::null(), 0) != 0 || n > 4000000 {
+        if CM_Get_Device_Interface_List_SizeW(&mut n, &g, id, 0) != 0 || n > 4000000 {
             return vec![];
         }
         let mut buf = vec![0u16; n as usize];
-        if CM_Get_Device_Interface_ListW(&g, std::ptr::null(), buf.as_mut_ptr(), n, 0) != 0 {
+        if CM_Get_Device_Interface_ListW(&g, id, buf.as_mut_ptr(), n, 0) != 0 {
             return vec![];
         }
         buf.split(|v| *v == 0)
-            .filter_map(|s| {
-                let path = String::from_utf16_lossy(s);
-                let id = path
-                    .strip_prefix(r"\\?\")?
-                    .split("#{")
-                    .next()?
-                    .replace('#', "\\")
-                    .to_ascii_uppercase();
-                if !id.starts_with("HID\\") {
-                    return None;
-                }
-                inspect(&id)?;
-                Some((id, path))
-            })
+            .filter(|s| !s.is_empty())
+            .map(String::from_utf16_lossy)
             .collect()
     }
 }
+fn interface_id(path: &str) -> Option<String> {
+    let (id, _) = path.strip_prefix(r"\\?\")?.split_once("#{")?;
+    let id = id.replace('#', "\\").to_ascii_uppercase();
+    id.starts_with("HID\\").then_some(id)
+}
+pub fn pads() -> Vec<(String, String)> {
+    interfaces(std::ptr::null())
+        .into_iter()
+        .filter_map(|path| {
+            let id = interface_id(&path)?;
+            inspect(&id)?;
+            Some((id, path))
+        })
+        .collect()
+}
+
+// Match the exact interface (including the collection on composite USB devices).
+// Never authorize a path merely because a different physical controller is present.
+pub fn verified_source(path: &str) -> bool {
+    let Some(id) = interface_id(path) else {
+        return false;
+    };
+    let filter = wide(&id);
+    interfaces(filter.as_ptr())
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(path))
+        && inspect(&id).is_some()
+}
+
+#[test]
+fn reject_keyboard_mouse_and_unknown_sources() {
+    let pad = "HID_DEVICE_UP:0001_U:0005";
+    for extra in [
+        "HID_DEVICE_SYSTEM_KEYBOARD",
+        "HID_DEVICE_SYSTEM_MOUSE",
+        "HID_DEVICE_UP:0001_U:0006",
+        "HID_DEVICE_UP:0001_U:0002",
+    ] {
+        assert!(!gamepad(&format!("{pad}\0{extra}")));
+        assert!(!gamepad(&format!("{extra}\0{pad}")));
+    }
+    assert!(gamepad("HID_DEVICE_UP:0001_U:0004"));
+    assert!(!gamepad(""));
+    assert!(physical(&["BTHENUM\\DEV_01".into(), "PCI\\A".into()]));
+    for bus in ["SWD\\USB", "ROOT\\VIGEMBUS", "USB\\VIRTUAL", "USBIP\\DEV"] {
+        assert!(!physical(&[
+            "USB\\VID_01".into(),
+            bus.into(),
+            "PCI\\A".into()
+        ]));
+    }
+    for path in [
+        "",
+        "XInput",
+        "PS4 Controller",
+        r"\\?\HID#MADEUP#ABC#{bad}",
+        r"\\?\ROOT#HID#ABC#{bad}",
+    ] {
+        assert!(!verified_source(path));
+    }
+    assert_eq!(
+        interface_id(r"\\?\hid#vid_1234&col02#a#{guid}").as_deref(),
+        Some(r"HID\VID_1234&COL02\A")
+    );
+}
+
 fn nt(p: &Path) -> Result<String, String> {
     let path = p.canonicalize().map_err(|e| e.to_string())?;
     let path = path
@@ -175,11 +233,11 @@ fn nt(p: &Path) -> Result<String, String> {
         .ok_or("程序路径无效")?
         .trim_start_matches(r"\\?\");
     if path.as_bytes().get(1) != Some(&b':') {
-        return Err("程序需要在本地磁盘上".into());
+        return Err("请将应用安装或解压到本地磁盘".into());
     }
     let mut buf = [0u16; 1024];
     if unsafe { QueryDosDeviceW(wide(&path[..2]).as_ptr(), buf.as_mut_ptr(), 1024) } == 0 {
-        return Err("无法转换程序路径".into());
+        return Err("无法识别应用所在路径".into());
     }
     let device = unwide(&buf);
     if !device.starts_with(r"\Device\") {
@@ -245,7 +303,7 @@ fn read(f: &fs::File) -> Result<Value, String> {
 fn write(f: &fs::File, v: &Value) -> Result<(), String> {
     let active = v["active"].as_bool().ok_or("缺少开关状态")?;
     if v["inverse"] != false {
-        return Err("不更改反向白名单".into());
+        return Err("HidHide 使用反向访问规则，已保留原有设置".into());
     }
     if !active {
         ioctl(f, 2053, &[0], &mut [])?;
@@ -264,7 +322,7 @@ fn write(f: &fs::File, v: &Value) -> Result<(), String> {
         ioctl(f, 2053, &[1], &mut [])?;
     }
     if &read(f)? != v {
-        return Err("HidHide 设置回读不一致".into());
+        return Err("未能确认 HidHide 设置是否已生效".into());
     }
     Ok(())
 }
@@ -302,7 +360,7 @@ impl Access {
         if let Some((before, after)) = &self.lease {
             let f = driver()?;
             if &read(&f)? != after {
-                return Err("HidHide 已被其他应用修改，保留外部设置和恢复记录".into());
+                return Err("其他应用已更改 HidHide 设置，已保留当前设置和恢复记录".into());
             }
             write(&f, before)?;
             self.lease = None;
@@ -312,13 +370,13 @@ impl Access {
     }
     pub fn enable(&mut self) -> Result<String, String> {
         if self.lease.is_some() {
-            return Ok("实体手柄访问已生效".into());
+            return Ok("实体手柄访问限制已生效".into());
         }
         let mut ids = pads().into_iter().map(|(id, _)| id).collect::<Vec<_>>();
         ids.sort();
         ids.dedup();
         if ids.is_empty() {
-            return Err("没有检测到实体手柄，未改动任何设备".into());
+            return Err("未检测到实体手柄，设备设置未更改".into());
         }
         let steam = crate::catalog::steam()
             .ok_or("未找到 Steam")?
@@ -334,7 +392,9 @@ impl Access {
                 })
             })
         {
-            return Err("已有其他设备规则或反向白名单，已保留原状".into());
+            return Err(
+                "HidHide 已设置其他设备规则或反向访问权限。为避免冲突，已保留原有设置。".into(),
+            );
         }
         let after =
             json!({"active":true,"inverse":false,"pads":ids,"apps":[nt(&steam)?,nt(&studio)?]});
@@ -350,7 +410,7 @@ impl Access {
                 )?;
                 file.sync_all()
             })
-            .map_err(|e| format!("无法建立会话恢复记录 · {e}"))?;
+            .map_err(|e| format!("无法备份当前手柄访问设置 · {e}"))?;
         if let Err(e) = write(&f, &after) {
             if write(&f, &before).is_ok() {
                 let _ = fs::remove_file(path);
@@ -358,7 +418,7 @@ impl Access {
             return Err(e);
         }
         self.lease = Some((before, after));
-        Ok("已限定实体手柄供 Steam 与 Studio 读取，退出时恢复".into())
+        Ok("仅 Steam 和本应用可访问实体手柄。正常退出后将恢复原有权限。".into())
     }
 }
 impl Drop for Access {

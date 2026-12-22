@@ -41,6 +41,7 @@ export component Studio inherits Window {
     in property <string> device;
     in property <int> mode:1;
     in property <bool> running;
+    in property <bool> output-active;
     in-out property <string> input-name;
     in-out property <int> trigger-index;
     callback choose-trigger(int);

@@ -12,6 +12,10 @@
 - **Choose the active layout** in game mode or use the Studio shortcut for global output. Output options include Xbox, PlayStation and Switch profiles.
 - **Inspect and protect your work** with physical-input highlights, VDF backups, undo and redo, and conflict checks when Steam also edits a file.
 
+## Input policy
+
+Global output requires a verified physical gamepad interface and a matching Steam Input connection. Keyboard capture in the editor selects a keyboard output for a controller button. It cannot drive a virtual controller. The relay stops forwarding when it loses the physical device or its Steam pairing. Anonymous XInput devices and ambiguous pairings may be rejected. This policy only governs this application and cannot attest to a device's firmware or control other software.
+
 ## Getting started
 
 This repository distributes source code. Follow the [Windows build guide](docs/BUILD.md) to create a local build. Run `releases/rust/SteamInputStudio.exe` with its adjacent runtime folders. You can open [the demo profile](examples/demo.vdf) to try the editor without editing a live Steam layout.

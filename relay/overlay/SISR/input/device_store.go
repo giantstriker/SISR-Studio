@@ -13,29 +13,25 @@ type DeviceStore interface {
 	OpenGamePad(id sdl.GamepadID) (*Device, error)
 	CloseGamePad(id sdl.GamepadID) error
 	DeviceForID(id sdl.GamepadID) (*Device, bool)
-	IgnoreNextDevice(num int)
 	Empty() bool
 	Devices() []*Device
 }
 
 type deviceStore struct {
-	ignoreUntil     time.Time
 	devices         map[sdl.GamepadID]*Device
 	deviceIdxOrder  []sdl.GamepadID
-	ignoreNext      int
-	noSteamMode     bool
+	checkSource     func(string) bool
 	gyroPassthrough bool
 
 	mtx sync.Mutex
 }
 
-func NewDeviceStore(noSteamMode bool, gyroPassthrough bool) (DeviceStore, func(), error) {
+func NewDeviceStore(check func(string) bool, gyroPassthrough bool) (DeviceStore, func(), error) {
 
 	opener := &deviceStore{
 		devices:         make(map[sdl.GamepadID]*Device),
 		deviceIdxOrder:  make([]sdl.GamepadID, 0),
-		ignoreNext:      0,
-		noSteamMode:     noSteamMode,
+		checkSource:     check,
 		gyroPassthrough: gyroPassthrough,
 	}
 	return opener, opener.quit, nil
@@ -60,105 +56,29 @@ func (ds *deviceStore) OpenGamePad(id sdl.GamepadID) (*Device, error) {
 		}
 	}()
 	steamHandle := gp.GetSteamHandle()
-	// Steam can replace its XInput slot while a new USB output is attaching.
-	// An unpaired physical device still needs its Steam half in that interval.
-	if time.Now().After(ds.ignoreUntil) {
-		ds.ignoreNext = 0
+	if !eligible(gp) {
+		gp.Close()
+		return nil, nil
 	}
-	if ds.ignoreNext > 0 {
-		unpaired := false
-		for _, existing := range ds.devices {
-			if existing.RealGamepad != nil && existing.SteamVirtualGamepad == nil {
-				unpaired = true
-				break
-			}
-		}
-		slog.Info("Controller arrival during output change", "id", id, "name", gp.Name(), "hasSteamHandle", steamHandle != 0, "unpaired", unpaired)
-		if steamHandle == 0 || !unpaired {
-			ds.ignoreNext--
-			gp.Close()
-			return nil, nil
-		}
-	}
-	serial := gp.Serial()
-	path := gp.Path()
-	gpType := gp.Type()
-	realType := gp.RealType()
-
-	slog.Debug("Opened Gamepad",
-		"id", id,
-		"name", gp.Name(),
-		"steamHandle", steamHandle,
-		"serial", serial,
-		"path", path,
-		"type", gpType.Name(),
-		"realType", realType.Name(),
-	)
-
-	if ds.noSteamMode {
-		dev = &Device{
-			RealGamepad:         gp,
-			SteamVirtualGamepad: gp,
-		}
-
+	now := time.Now()
+	source := sourceBinding{path: gp.Path(), model: model(gp), check: ds.checkSource}
+	if source.model.valid() && source.physical(now) {
+		dev = &Device{RealGamepad: gp, source: source}
 		if ds.gyroPassthrough {
 			enableSensors(gp, id)
 		}
-
-		ds.devices[id] = dev
-		return dev, nil
+	} else if steamHandle != 0 {
+		dev = ds.candidate(source.model, steamHandle)
 	}
-
+	if dev == nil {
+		gp.Close()
+		return nil, nil
+	}
 	if steamHandle != 0 {
-		if len(ds.deviceIdxOrder) == 0 {
-			// xbox controllers on windows are not detected twice
-			// Hid-Path + (Steam Virtual via XInput), but only via XInput
-			// Thus, we assign both real and steam virtual pad from the same sdl gamepad
-			slog.Warn("First opened gamepad has non-zero Steam handle; likely xbox controller")
-			dev = &Device{
-				RealGamepad: gp,
-			}
-		} else {
-			var ok bool
-			for _, devID := range slices.Backward(ds.deviceIdxOrder) {
-				lastDevice, exists := ds.devices[devID]
-				if !exists || lastDevice == nil {
-					continue
-				}
-				if lastDevice.RealGamepad != nil && lastDevice.SteamVirtualGamepad == nil {
-					dev = lastDevice
-					ok = true
-					break
-				}
-			}
-			if !ok || dev == nil {
-				slog.Debug("Likekely xbox controller")
-				dev = &Device{
-					RealGamepad: gp,
-				}
-			}
-		}
 		dev.Lock()
-		defer dev.Unlock()
-
-		if dev.SteamVirtualGamepad != nil {
-			gp.Close()
-			return nil, ErrVirtualAlreadyAssigned
-		}
+		dev.source.handle = steamHandle
 		dev.SteamVirtualGamepad = gp
-		slog.Info("Found Steam Virtual Gamepad",
-			"id", id,
-			"name", gp.Name(),
-			"steamhandle", steamHandle,
-			"paired with", dev.RealGamepad.ID(),
-			"paired with name", dev.RealGamepad.Name(),
-		)
-	} else {
-		dev = &Device{RealGamepad: gp}
-		slog.Debug("Opened real gamepad", "id", id, "name", gp.Name())
-		if ds.gyroPassthrough {
-			enableSensors(gp, id)
-		}
+		dev.Unlock()
 	}
 	ds.devices[id] = dev
 
@@ -215,8 +135,8 @@ func (ds *deviceStore) CloseGamePad(id sdl.GamepadID) error {
 	if idx := slices.Index(ds.deviceIdxOrder, id); idx >= 0 {
 		ds.deviceIdxOrder = slices.Delete(ds.deviceIdxOrder, idx, idx+1)
 	}
-	if dev.SteamVirtualGamepad == nil && dev.ViiperDevice != nil {
-		// The physical half can outlive Steam's mapping. Never retain a pressed output.
+	if (dev.RealGamepad == nil || dev.SteamVirtualGamepad == nil) && dev.ViiperDevice != nil {
+		// Neither half of a disconnected pair can keep an output alive.
 		if err := dev.ViiperDevice.Close(); err != nil {
 			slog.Warn("Closing disconnected output", "error", err)
 		}
@@ -235,20 +155,6 @@ func (ds *deviceStore) DeviceForID(id sdl.GamepadID) (*Device, bool) {
 
 	dev, ok := ds.devices[id]
 	return dev, ok
-}
-
-func (ds *deviceStore) IgnoreNextDevice(num int) {
-	ds.mtx.Lock()
-	defer ds.mtx.Unlock()
-
-	// Windows may coalesce multiple arrivals. Never consume future physical reconnects.
-	now := time.Now()
-	if now.After(ds.ignoreUntil) {
-		ds.ignoreNext = 0
-	}
-	ds.ignoreUntil = now.Add(1500 * time.Millisecond)
-	ds.ignoreNext += num
-	slog.Debug("Updated ignore-next-device counter", "added", num, "total", ds.ignoreNext)
 }
 
 func (ds *deviceStore) Devices() []*Device {

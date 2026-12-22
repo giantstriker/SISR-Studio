@@ -27,7 +27,7 @@ func gpUpdate(c *cmd.SISRContext) func(ctx context.Context, ev *sdl.GamepadDevic
 		dev.Lock()
 		defer dev.Unlock()
 
-		if dev.SteamVirtualGamepad == nil {
+		if !dev.CheckOutputSource() {
 			return nil
 		}
 

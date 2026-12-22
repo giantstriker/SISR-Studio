@@ -5,6 +5,10 @@ package main
 
 /*
 #include <stdlib.h>
+typedef int (*studio_source_check)(const char*);
+static inline int verify_source(studio_source_check check, const char* path) {
+    return check(path);
+}
 */
 import "C"
 
@@ -22,6 +26,7 @@ import (
 	"github.com/Alia5/SISR/cli"
 	sisrcmd "github.com/Alia5/SISR/cli/cmd/sisr"
 	"github.com/Alia5/SISR/helper"
+	"github.com/Alia5/SISR/input"
 	"github.com/Alia5/SISR/logging"
 	"github.com/Alia5/SISR/meta"
 )
@@ -31,11 +36,14 @@ var (
 	cancel context.CancelFunc
 )
 
-// SisrRun runs SISR on the calling thread until it exits or SisrStop is called.
+// SisrRunWithSourceCheck requires a live verifier from the Rust host.
 // args is a UTF-8 JSON array of SISR command-line arguments. Returns 0 on success.
 //
-//export SisrRun
-func SisrRun(args *C.char) C.int {
+//export SisrRunWithSourceCheck
+func SisrRunWithSourceCheck(args *C.char, check C.studio_source_check) C.int {
+	if args == nil || check == nil {
+		return 2
+	}
 	var argv []string
 	if err := json.Unmarshal([]byte(C.GoString(args)), &argv); err != nil {
 		fmt.Fprintln(os.Stderr, "sisrcore: invalid argument list:", err)
@@ -56,7 +64,14 @@ func SisrRun(args *C.char) C.int {
 		mu.Unlock()
 		stop()
 	}()
-	sisrcmd.BaseContext = ctx
+	sisrcmd.BaseContext = input.WithSourceCheck(ctx, func(path string) bool {
+		if ctx.Err() != nil || path == "" {
+			return false
+		}
+		p := C.CString(path)
+		defer C.free(unsafe.Pointer(p))
+		return C.verify_source(check, p) == 1
+	})
 
 	var c cli.CLI
 	parser, err := kong.New(&c,
@@ -101,7 +116,7 @@ func SisrRun(args *C.char) C.int {
 	return 0
 }
 
-// SisrStop asks a running SisrRun to shut down (same as SISR's quit).
+// SisrStop asks a running relay to shut down (same as SISR's quit).
 //
 //export SisrStop
 func SisrStop() {
@@ -110,6 +125,14 @@ func SisrStop() {
 	if cancel != nil {
 		cancel()
 	}
+}
+
+//export SisrOutputActive
+func SisrOutputActive() C.int {
+	if sisrcmd.OutputActive() {
+		return 1
+	}
+	return 0
 }
 
 //export SisrSwitchOutput

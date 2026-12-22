@@ -19,7 +19,8 @@ type Device struct {
 	SteamVirtualGamepad *sdl.Gamepad
 	ViiperDevice        *viiperdevice.Device
 
-	mtx sync.Mutex
+	source sourceBinding
+	mtx    sync.Mutex
 }
 
 func (d *Device) Lock() {
@@ -41,7 +42,7 @@ func (d *Device) Gamepad(id sdl.GamepadID) (gp *sdl.Gamepad, isVirtual bool, err
 }
 
 func (d *Device) Close() {
-	// XInput and no-Steam paths can share one SDL handle.
+	// A verified HID endpoint can itself provide the Steam handle.
 	if d.RealGamepad == d.SteamVirtualGamepad {
 		d.SteamVirtualGamepad = nil
 	}

@@ -510,13 +510,15 @@ impl Timeline {
                         }
                         for k in self.steps.get(i).ok_or("按键块无效")?.key_ids() {
                             if !held.insert(k) {
-                                return Err("同一按键需先抬起再按下".into());
+                                return Err("请先松开该按键，再重新按下".into());
                             }
                         }
                         down.insert(i, t);
                     }
                     Event::Up(i) => {
-                        let start = down.remove(&i).ok_or("抬起不能在按下之前")?;
+                        let start = down
+                            .remove(&i)
+                            .ok_or("同一按键的按下动作必须在抬起动作之前")?;
                         for k in self.steps[i].key_ids() {
                             held.remove(&k);
                         }
@@ -561,11 +563,11 @@ impl Timeline {
             .iter()
             .any(|l| matches!(l.last(), Some(Event::Delay(_))))
         {
-            return Err("末尾延迟后没有动作".into());
+            return Err("最后一个延迟后没有按键动作，请添加动作或移除延迟".into());
         }
         for (i, start, duration) in self.times()? {
             if start > 1000 || duration > 1000 {
-                return Err("开始延迟或持续时间超过原版 1000 ms 范围".into());
+                return Err("开始延迟或按住时长超过 1000 毫秒，请缩短相应延迟".into());
             }
             let step = &self.steps[i];
             let raw = step.raw.clone().unwrap_or_else(|| {
@@ -742,7 +744,7 @@ impl Timeline {
             }
             4 => {
                 if self.lanes.len() >= 3 {
-                    return Err("简易布局最多三条序列".into());
+                    return Err("简易布局最多可新建 3 条宏序列".into());
                 }
                 self.lanes.push(vec![]);
                 self.line = self.lanes.len() - 1;

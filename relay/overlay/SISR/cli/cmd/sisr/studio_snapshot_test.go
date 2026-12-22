@@ -1,18 +1,39 @@
 package sisr
 
 import (
+	"context"
 	"encoding/json"
 	"github.com/Alia5/SISR/cmd"
+	"github.com/Alia5/SISR/config"
 	"github.com/Alia5/SISR/input"
 	"testing"
 	"time"
 )
 
+func TestStudioRefusesAlternateInputModes(t *testing.T) {
+	previous := BaseContext
+	defer func() { BaseContext = previous }()
+	BaseContext = input.WithSourceCheck(context.Background(), func(string) bool { return true })
+	for _, noSteam := range []bool{true, false} {
+		var s SISR
+		s.NoSteam = noSteam
+		s.KeyboardMouseEmulation = !noSteam
+		if err := s.Run(config.Global{}); err == nil || err.Error() != "Studio requires Steam and verified gamepad input" {
+			t.Fatal("input mode guard failed", err)
+		}
+	}
+	for _, mode := range []string{"keyboard", "mouse", "test", "dualsense"} {
+		if SwitchOutput(mode) != -1 {
+			t.Fatal("unexpected output mode accepted", mode)
+		}
+	}
+}
+
 func TestStudioSnapshot(t *testing.T) {
 	studioState.Store(nil)
 	requested.Store(false)
 	defer func() { studioState.Store(nil); requested.Store(false) }()
-	store, closeStore, err := input.NewDeviceStore(false, false)
+	store, closeStore, err := input.NewDeviceStore(nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

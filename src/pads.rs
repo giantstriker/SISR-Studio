@@ -10,6 +10,7 @@ pub struct Pads {
     button: unsafe extern "C" fn(Pad, i32) -> bool,
     axis: unsafe extern "C" fn(Pad, i32) -> i16,
     serial: unsafe extern "C" fn(Pad) -> *const c_char,
+    path: unsafe extern "C" fn(Pad) -> *const c_char,
     name: unsafe extern "C" fn(Pad) -> *const c_char,
     free: unsafe extern "C" fn(Pad),
     quit: unsafe extern "C" fn(u32),
@@ -44,6 +45,7 @@ impl Pads {
                 axis: sym!("GetGamepadAxis"),
                 name: sym!("GetGamepadName"),
                 serial: sym!("GetGamepadSerial"),
+                path: sym!("GetGamepadPath"),
                 free: sym!("free"),
                 quit: sym!("QuitSubSystem"),
                 devices: vec![],
@@ -68,8 +70,14 @@ impl Pads {
             }
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
+        // Exercise the production verifier in read-only diagnostics without starting output.
+        let verified = self
+            .devices
+            .iter()
+            .filter(|(_, p)| unsafe { crate::engine::verify_controller((self.path)(*p)) == 1 })
+            .count();
         format!(
-            "SDL devices={} raw PS4 fresh={raw}/50 directions seen={active:?}",
+            "SDL devices={} verified physical={verified} raw PS4 fresh={raw}/50 directions seen={active:?}",
             self.devices.len()
         )
     }
@@ -189,12 +197,14 @@ pub const NAMES: [&str; stick::COUNT] = [
 fn studio_device(serial: &str) -> bool {
     matches!(
         serial.trim().to_ascii_lowercase().as_str(),
-        "020bf619a500" | "viiperns2pro"
+        "020bf619a500" | "1111020bf619a500" | "viiperns2pro" | "296013f"
     )
 }
 #[test]
 fn studio_serial() {
     assert!(studio_device("VIIPERNS2PRO"));
+    assert!(studio_device("1111020BF619A500"));
+    assert!(studio_device("296013F"));
     assert!(!studio_device(""));
     assert!(!studio_device("02abcdef0000"))
 }

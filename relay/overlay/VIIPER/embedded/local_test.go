@@ -24,6 +24,11 @@ func TestLocalSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, kind := range []string{"keyboard", "mouse", "unknown", "dualsense"} {
+		if _, err := client.DeviceAddCtx(ctx, bus.BusID, kind, nil); err == nil {
+			t.Fatalf("unexpected output allowed: %s", kind)
+		}
+	}
 	other, err := client.BusCreateCtx(ctx, 0)
 	if err != nil {
 		t.Fatal(err)

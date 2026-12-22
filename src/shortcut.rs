@@ -70,7 +70,7 @@ fn slot(s: &[u8]) -> Res<Slot> {
     let mut pos = 0;
     scan(s, &mut pos, 0, &mut items)?;
     if items.len() != 1 || items[0].app == 0 || pos != s.len() {
-        return Err("需要唯一的 SteamInput Studio 快捷方式".into());
+        return Err("请检查 Steam 库，确保其中只有一个名为「SteamInput Studio」的快捷方式".into());
     }
     Ok(items.pop().unwrap())
 }
@@ -96,7 +96,7 @@ fn update(s: &[u8], exe: &Path) -> Res<(u32, Vec<u8>)> {
     }
     let check = slot(&next)?;
     if check.app != info.app {
-        return Err("入口编号校验失败".into());
+        return Err("Steam 快捷方式编号校验失败".into());
     }
     Ok((info.app, next))
 }
@@ -116,7 +116,7 @@ pub fn verify() -> Res<String> {
     let s = fs::read(path().ok_or("Steam 未登录")?).map_err(|e| e.to_string())?;
     let (id, buf) = update(&s, &std::env::current_exe().map_err(|e| e.to_string())?)?;
     Ok(format!(
-        "入口编号保持不变 {} · 预览变更 {} · 未写入",
+        "快捷方式编号 {} 保持不变 · 是否需要更新 {} · 尚未保存",
         slot(&buf)?.app == id,
         buf != s
     ))
@@ -166,12 +166,12 @@ fn running() -> bool {
 }
 fn install(file: &Path, exe: &Path, id: u32) -> Res<()> {
     if file.is_symlink() || running() {
-        return Err("Steam 仍在运行，未更改入口".into());
+        return Err("Steam 仍在运行，快捷方式未更改".into());
     }
     let before = fs::read(file).map_err(|e| e.to_string())?;
     let (check, next) = update(&before, exe)?;
     if id != check {
-        return Err("Steam 入口已经变化".into());
+        return Err("Steam 快捷方式已更改，请重新尝试".into());
     }
     if before == next {
         return Ok(());
@@ -200,7 +200,7 @@ fn install(file: &Path, exe: &Path, id: u32) -> Res<()> {
     write(&temp, &next)?;
     if running() || fs::read(file).map_err(|e| e.to_string())? != before {
         let _ = fs::remove_file(temp);
-        return Err("检测到外部修改，已取消".into());
+        return Err("其他应用已修改快捷方式，本次操作已取消".into());
     }
     fs::rename(temp, file).map_err(|e| e.to_string())
 }
@@ -209,7 +209,8 @@ pub fn start(u: &Studio) -> Res<()> {
         return Err("请先保存更改并停止当前输出".into());
     }
     let file = path().ok_or("请先登录 Steam")?;
-    let source = fs::read(&file).map_err(|_| "找不到已添加到 Steam 的 Studio 入口")?;
+    let source = fs::read(&file)
+        .map_err(|_| "无法读取 Steam 快捷方式，请确认已在库中添加「SteamInput Studio」")?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let (id, after) = update(&source, &exe)?;
     let uri = PathBuf::from(format!(
@@ -222,16 +223,16 @@ pub fn start(u: &Studio) -> Res<()> {
         return Ok(());
     }
     if catalog::active() != 0 {
-        return Err("当前 Steam 有应用运行，暂不切换入口".into());
+        return Err("请先关闭通过 Steam 启动的游戏和应用，再更新快捷方式。".into());
     }
     if !desktop::ask(
-        "把 Steam 库中已有的 Studio 入口指向本程序，并从 Steam 启动？将正常重启一次 Steam，备份快捷方式，保留原程序、入口编号及游戏布局。",
+        "是否更新 Steam 库中「SteamInput Studio」的快捷方式，让它启动本应用？\n\nSteam 将重启一次。本应用会先备份快捷方式，并保留原程序、快捷方式编号和游戏布局。",
     ) {
         return Ok(());
     }
     let steam = catalog::steam().ok_or("未检测到 Steam")?.join("steam.exe");
     desktop::launch_with(&steam, Some("-shutdown"))?;
-    u.set_status("等待 Steam 正常退出，随后将自动更新入口…".into());
+    u.set_status("正在等待 Steam 退出，随后将自动更新快捷方式…".into());
     let weak = u.as_weak();
     let t = Instant::now();
     fn check(
@@ -246,7 +247,7 @@ pub fn start(u: &Studio) -> Res<()> {
         let Some(u) = w.upgrade() else { return };
         if running() {
             if t.elapsed() > Duration::from_secs(55) {
-                u.set_status("Steam 未完全退出，未修改入口".into());
+                u.set_status("Steam 尚未完全退出，快捷方式未更改".into());
                 u.set_busy(false);
                 return;
             }
@@ -258,7 +259,7 @@ pub fn start(u: &Studio) -> Res<()> {
         u.set_busy(false);
         match install(&file, &exe, id).and_then(|_| desktop::launch(&uri)) {
             Ok(()) => {
-                u.set_status("入口已更新".into());
+                u.set_status("Steam 快捷方式已更新".into());
                 if !u.get_dirty() {
                     let _ = u.hide();
                 }

@@ -20,12 +20,14 @@ impl Editor {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("vdf"))
         {
-            return Err("只支持 VDF 文件".into());
+            return Err("请选择 Steam 手柄布局文件（.vdf）".into());
         }
         let disk = fs::read_to_string(path).map_err(|e| e.to_string())?;
         if disk != self.base {
             if self.profile.text != self.base && self.profile.text != disk {
-                return Err("磁盘布局和草稿同时变化，已停止同步。请另存后重新打开".into());
+                return Err(
+                    "布局文件和当前草稿均有更改，已暂停同步。请先另存副本，再重新打开布局。".into(),
+                );
             }
             *self = Editor::load(path)?;
             return Ok(Change::Read);
@@ -38,7 +40,7 @@ impl Editor {
             .file_type()
             .is_symlink()
         {
-            return Err("无法同步链接文件".into());
+            return Err("无法同步链接文件，请直接打开原布局文件".into());
         }
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -56,7 +58,7 @@ impl Editor {
                 return Err("临时文件校验失败".to_string());
             }
             if fs::read_to_string(path).map_err(|e| e.to_string())? != disk {
-                return Err("写入前检测到外部变化".to_string());
+                return Err("布局文件已被其他应用修改，已取消本次保存".to_string());
             }
             fs::rename(&tmp, path).map_err(|e| e.to_string())
         })();

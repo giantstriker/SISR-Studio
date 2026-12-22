@@ -345,29 +345,23 @@ impl Desk {
         px -= 55;
         let ready = self.flags.iter().all(|b| *b);
         for (s, ok, act) in [
+            (if ready { "组件就绪" } else { "待配置" }, ready, "nav:4"),
             (
-                if ready {
-                    "环境就绪"
-                } else {
-                    "环境缺失"
-                },
-                ready,
-                "nav:4",
-            ),
-            (
-                if running {
-                    "输出运行中"
+                if u.get_output_active() {
+                    "正在输出"
+                } else if running {
+                    "等待手柄"
                 } else {
                     "输出已停止"
                 },
-                running,
+                u.get_output_active(),
                 "output",
             ),
             (
                 if self.flags.first() == Some(&true) {
-                    "Steam 就绪"
+                    "Steam 已安装"
                 } else {
-                    "Steam 未找到"
+                    "未找到 Steam"
                 },
                 self.flags.first() == Some(&true),
                 "refresh",
@@ -391,11 +385,11 @@ impl Desk {
         f.tile(15, 167, 159, 1, EDGE);
         f.text(16, 173, 165, 23, "系统与维护", 11, DIM);
         for (i, (name, icon, y)) in [
-            ("映射", "\u{e7fc}", 79),
-            ("屏蔽", "\u{ea18}", 117),
-            ("备份", "\u{e74e}", 198),
-            ("设置", "\u{e713}", 236),
-            ("安装", "\u{e896}", 274),
+            ("按键映射", "\u{e7fc}", 79),
+            ("手柄访问", "\u{ea18}", 117),
+            ("配置备份", "\u{e74e}", 198),
+            ("应用设置", "\u{e713}", 236),
+            ("组件管理", "\u{e896}", 274),
         ]
         .iter()
         .enumerate()
@@ -433,9 +427,9 @@ impl Desk {
             139,
             17,
             if online {
-                "SDL3 实时连接中"
+                "手柄已连接"
             } else {
-                "SDL3 实时监测"
+                "正在检测手柄"
             },
             11,
             MUTED,
@@ -469,7 +463,7 @@ impl Desk {
         let game = u.get_game_mode();
         let locating = game && (u.get_game() == "Steam" || u.get_game().is_empty());
         let name = if locating {
-            "正在查找映射入口".into()
+            "正在检测游戏".into()
         } else if game {
             u.get_game()
         } else {
@@ -501,7 +495,7 @@ impl Desk {
             xx - 30,
             16,
             if locating {
-                "未锁定目标".to_owned()
+                "等待游戏启动".to_owned()
             } else {
                 format!(
                     "{} · {}",
@@ -569,7 +563,7 @@ impl Desk {
                 85,
                 28,
                 if u.get_syncing() {
-                    "文件同步中"
+                    "同步已开启"
                 } else if u.get_dirty() {
                     "待保存"
                 } else {
@@ -907,7 +901,7 @@ impl Desk {
                 .sum::<i32>())
         .min(408);
         let device = if u.get_device().is_empty() {
-            "未启动".into()
+            "等待手柄连接".into()
         } else {
             u.get_device()
         };
@@ -938,7 +932,7 @@ impl Desk {
             f.h - 65,
             304,
             36,
-            "点击手柄或指令卡改键  ·  Ctrl+S 应用",
+            "选择手柄按键或指令即可编辑  ·  Ctrl+S 保存",
             11,
             MUTED,
         )
@@ -971,7 +965,7 @@ impl Desk {
                     .describe_group(u.get_set_index() as usize, &input)
                     .is_some_and(|a| a.1 == "dpad")
             {
-                "绑定方向会将该摇杆从模拟输出切换为方向键，保留中键。".to_owned()
+                "绑定方向后，摇杆将改为方向键，按下摇杆的功能不变。".to_owned()
             } else {
                 format!("{set}  ·  {}", group_label(&input))
             },
@@ -1000,7 +994,7 @@ impl Desk {
                 339,
                 380,
                 23,
-                "传感器直通（PS / NS，下次启动输出时生效）",
+                "转发传感器数据（PS / NS，下次启动输出时生效）",
                 12,
                 DIM,
             )
@@ -1048,7 +1042,7 @@ impl Desk {
                 215,
                 403,
                 28,
-                format!("设置组合键修饰键  ·  {}   ▼", CHORD[self.modifier].1),
+                format!("组合键修饰键  ·  {}   ▼", CHORD[self.modifier].1),
                 "chord",
                 KEY,
             );
@@ -1133,7 +1127,7 @@ impl Desk {
                 if self.listen {
                     "请按下键盘按键…"
                 } else {
-                    "按键盘录入"
+                    "从键盘录入"
                 },
                 "listen",
             ),
@@ -1184,9 +1178,9 @@ impl Desk {
             406,
             22,
             if u.get_syncing() {
-                "选择后自动同步至 Steam，Ctrl+Z 撤销。"
+                "更改将自动同步至 Steam。按 Ctrl+Z 撤销。"
             } else {
-                "按 Ctrl+S 应用，Ctrl+Z 撤销。"
+                "按 Ctrl+S 保存，按 Ctrl+Z 撤销。"
             },
             11,
             MUTED,
@@ -1369,7 +1363,7 @@ impl Desk {
             if online {
                 device.split("  ·  ").last().unwrap_or(&device)
             } else {
-                "未启动"
+                "等待手柄连接"
             },
             11,
             INK,
@@ -1380,7 +1374,7 @@ impl Desk {
             189,
             19,
             format!(
-                "外观：{} · 手动指定",
+                "手柄外观 · {}",
                 ["Xbox", "PlayStation", "Switch"][mode as usize]
             ),
             11,
@@ -1400,14 +1394,21 @@ impl Desk {
             177,
             21,
             if locked {
-                format!("锁定：{game}")
+                format!(
+                    "{} · {game}",
+                    if u.get_game_mode() {
+                        "当前游戏"
+                    } else {
+                        "全局映射"
+                    }
+                )
             } else {
-                "等待激活目标".into()
+                "等待游戏启动".into()
             },
             11,
             DIM,
         );
-        f.btn(200, h - 67, 187, 28, "    强制重载布局", "reload", KEY)
+        f.btn(200, h - 67, 187, 28, "    重新加载布局", "reload", KEY)
             .font = 12;
         f.icon(245, h - 67, 21, 28, "\u{e72c}", "reload", INK).font = 12;
         let scrollbar = |f: &mut Frame, from: i32, view: i32, content: i32, offset: i32| {
@@ -1446,7 +1447,15 @@ impl Desk {
             } else {
                 "点击「应用改动」同步至 Steam。"
             };
-            f.text(423,128,width-193,21,format!("在 Steam Input VDF 中管理操作集与子层。子层继承父级绑定，可覆盖特定按键。{sync}"),12,DIM);
+            f.text(
+                423,
+                128,
+                width - 193,
+                21,
+                format!("操作集层沿用所属操作集的映射，也可单独修改部分按键。{sync}"),
+                12,
+                DIM,
+            );
             f.btn(right - 180, 116, 97, 28, "＋ 添加操作集", "newset", BLUE)
                 .font = 12;
             f.btn(
@@ -1454,7 +1463,7 @@ impl Desk {
                 116,
                 72,
                 28,
-                "＋ 添加层",
+                "＋ 新建层",
                 format!("addlayer:{current}"),
                 KEY,
             )
@@ -1506,7 +1515,7 @@ impl Desk {
                         width - 236,
                         19,
                         format!(
-                            "操作集 #{} · {} 个活跃组 · 已绑定 {}/{} 个输入",
+                            "操作集 {} · {} 个按键组 · 已绑定 {}/{} 个按键",
                             set.id,
                             groups.len(),
                             bound.len(),
@@ -1563,16 +1572,8 @@ impl Desk {
                 && y + 118 <= h - 29
             {
                 f.boxy(423, y, width, 118, SURF);
-                f.text(
-                    440,
-                    y + 10,
-                    247,
-                    23,
-                    "光标可见性自动切换 (CURSOR AUTO-SWITCH)",
-                    11,
-                    DIM,
-                )
-                .bold = true;
+                f.text(440, y + 10, 247, 23, "根据光标状态自动切换操作集", 11, DIM)
+                    .bold = true;
                 f.text(
                     688,
                     y + 10,
@@ -1794,7 +1795,7 @@ impl Desk {
                 y + 74,
                 width - 58,
                 24,
-                "传感器直通（PS / NS，下次启动输出时生效）",
+                "转发传感器数据（PS / NS，下次启动输出时生效）",
                 12,
                 DIM,
             )
@@ -2011,16 +2012,19 @@ impl Desk {
                     55,
                     w - 260,
                     28,
-                    "自动管理实体手柄 · 仅 Steam 和 Studio 可读取",
+                    "仅允许 Steam 和本应用访问实体手柄",
                     13,
                     WHITE,
                 )
                 .action = "shield".into();
                 f.text(209, 90, 540, 32, "实体手柄访问", 19, WHITE);
-                f.text(209,122,w-240,24,"全局和游戏模式均生效。虚拟手柄保持可见。关闭自动管理或正常退出时恢复原有规则。",12,DIM);
+                f.text(209,122,w-240,24,"此设置适用于全局模式和游戏模式。其他应用仍可使用虚拟手柄。关闭此选项或正常退出后，将恢复原有权限。",12,DIM);
                 f.text(209, 153, w - 240, 28, u.get_device(), 13, WHITE);
                 f.text(209, 186, w - 240, 28, &self.settings.shield_msg, 12, CYAN);
-                f.btn(209, 224, 168, 28, "打开 HidHide 配置器", "manage:1", KEY);
+                f.btn(209, 224, 168, 28, "打开 HidHide 设置", "manage:1", KEY);
+                f.text(209, 278, w - 240, 32, "虚拟手柄输入限制", 19, WHITE);
+                f.text(209, 312, w - 240, 24, "全局模式仅转发与实体手柄匹配的 Steam 映射。无法验证输入来源时，应用会停止转发。", 12, DIM);
+                f.text(209, 338, w - 240, 24, "键盘可用于编辑布局或设置手柄按键的输出，无法直接控制虚拟手柄。此限制始终生效。", 12, DIM);
             }
             2 => {
                 f.text(209, 58, 350, 31, "配置备份", 20, WHITE).bold = true;
@@ -2032,7 +2036,7 @@ impl Desk {
                 f.boxy(209, 117, 368, mid - 117, SURF);
                 f.boxy(209, 117, 368, 50, ROW);
                 f.text(224, 123, 201, 24, "游戏配置清单", 11, DIM).bold = true;
-                f.btn(472, 128, 89, 28, "返回实时映射", "nav:0", KEY).font = 12;
+                f.btn(472, 128, 89, 28, "返回按键映射", "nav:0", KEY).font = 12;
                 for (i, name) in u
                     .get_folders()
                     .iter()
@@ -2060,7 +2064,7 @@ impl Desk {
                 }
                 f.boxy(209, mid + 12, 368, h - mid - 57, SURF);
                 f.boxy(209, mid + 12, 368, 34, ROW);
-                f.text(224, mid + 12, 300, 34, "存档快照（按时间倒序）", 11, DIM)
+                f.text(224, mid + 12, 300, 34, "备份快照（最新优先）", 11, DIM)
                     .bold = true;
                 if self.snapshots.is_empty() {
                     f.text(
@@ -2068,7 +2072,7 @@ impl Desk {
                         mid + 60,
                         345,
                         19,
-                        "还没有快照。点击右上角「立即备份全部配置」，把 Steam 里",
+                        "暂无备份快照。单击右上角的「立即备份全部配置」，",
                         11,
                         MUTED,
                     );
@@ -2077,7 +2081,7 @@ impl Desk {
                         mid + 78,
                         345,
                         19,
-                        "当前的控制器布局打包存一份。",
+                        "即可备份当前的 Steam 手柄布局。",
                         11,
                         MUTED,
                     );
@@ -2110,16 +2114,16 @@ impl Desk {
                 f.boxy(589, 117, w - 610, h - 162, SURF);
                 f.boxy(589, 117, w - 610, 59, ROW);
                 let title = if self.snap >= 0 {
-                    "存档快照".into()
+                    "备份快照".into()
                 } else {
                     u.get_folders()
                         .row_data(self.folder as usize)
-                        .unwrap_or("未选择快照".into())
+                        .unwrap_or("请选择游戏或快照".into())
                 };
                 f.text(606, 125, w - 835, 30, &title, 14, WHITE).bold = true;
                 for (j, (s, id, ww)) in [
-                    ("还原整份快照", "restore", 107),
-                    ("删除快照", "delsnap", 78),
+                    ("还原全部布局", "restore", 107),
+                    ("归档快照", "delsnap", 78),
                 ]
                 .iter()
                 .enumerate()
@@ -2189,28 +2193,28 @@ impl Desk {
                     );
                     a.align = 0;
                 }
-                f.text(604,h-78,w-650,29,if self.snap>=0{"单击打开快照副本，右键可单独还原。还原前会备份现有布局。"}else{"右键映射文件复制，再右键左侧游戏粘贴。重名时自动另存副本。还原快照会覆盖原文件。"},11,MUTED);
+                f.text(604,h-78,w-650,29,if self.snap>=0{"单击查看副本，右键单击可单独还原。还原前将备份现有布局。"}else{"右键单击布局文件进行复制，再右键单击目标游戏进行粘贴。重名文件将另存为副本。"},11,MUTED);
             }
             3 => {
                 let x = (w + 189 - 960) / 2;
                 let x = x.max(209);
                 let width = (w - x - 20).min(960);
-                f.text(x, 58, 370, 30, "设置", 20, WHITE).bold = true;
+                f.text(x, 58, 370, 30, "应用设置", 20, WHITE).bold = true;
                 f.text(
                     x,
                     87,
                     width - 132,
                     22,
-                    "路径与写盘策略。所有配置保存在程序目录的 Data/settings.json",
+                    "设置 Steam 安装位置、备份目录和保存选项。",
                     12,
                     DIM,
                 );
                 f.btn(x + width - 90, 68, 90, 30, "保存设置", "saveprefs", BLUE);
                 f.tile(189, 119, w - 189, 1, EDGE);
                 for (y, title) in [
-                    (130, "STEAM 与路径"),
+                    (130, "Steam 安装位置"),
                     (242, "备份与快照"),
-                    (399, "写盘与安全行为"),
+                    (399, "保存选项"),
                 ] {
                     f.text(x, y, width, 25, title, 11, DIM).bold = true;
                 }
@@ -2225,7 +2229,7 @@ impl Desk {
                     (
                         270,
                         "备份目录",
-                        "所有布局快照与 meta.json 保存位置".into(),
+                        "存放布局快照和备份清单的文件夹".into(),
                         folder.display().to_string(),
                         "backupdir",
                     ),
@@ -2257,7 +2261,7 @@ impl Desk {
                     358,
                     250,
                     20,
-                    "超出保留上限的快照移入 Archive 目录",
+                    "超出数量的旧快照将移至 Archive 文件夹",
                     11,
                     DIM,
                 );
@@ -2273,45 +2277,46 @@ impl Desk {
                 f.btn(x + 550, 346, 62, 22, format!("{n}  份"), "retention", ROW)
                     .font = 12;
                 f.boxy(x, 427, width, 56, SURF);
-                f.text(x + 17, 434, 264, 21, "写盘前二次确认", 13, WHITE);
+                f.text(x + 17, 434, 264, 21, "保存布局前确认", 13, WHITE);
                 f.text(
                     x + 17,
                     456,
                     width - 88,
                     20,
-                    "修改 Steam 控制器布局 VDF 前弹出确认框（强烈建议保留）",
+                    "手动保存至 Steam 原布局文件前，询问是否继续",
                     11,
                     DIM,
                 );
                 f.toggle(x + width - 57, 445, self.settings.confirm, "confirm");
             }
             _ => {
-                f.text(209, 58, 430, 32, "安装必需组件", 20, WHITE).bold = true;
+                f.text(209, 58, 430, 32, "组件管理", 20, WHITE).bold = true;
                 f.text(
                     209,
                     89,
                     550,
                     18,
-                    "开启手柄输出前，请安装下方标为必需的组件。",
+                    "根据需要安装驱动或启用布局同步功能。",
                     12,
                     DIM,
                 );
                 f.btn(w - 318, 69, 78, 28, "重新检测", "refresh", KEY);
-                f.btn(w - 230, 69, 103, 28, "一键重装全部", "installall", KEY);
+                f.btn(w - 230, 69, 103, 28, "重新安装驱动", "installall", KEY);
                 let n = self.flags.iter().filter(|b| **b).count();
                 let ok = n == self.flags.len();
+                let drivers_ready = self.flags[2] && self.flags[3];
                 f.btn(
                     w - 117,
                     69,
                     96,
                     28,
-                    if ok {
-                        "已全部就绪"
+                    if drivers_ready {
+                        "驱动已就绪"
                     } else {
-                        "一键安装"
+                        "安装缺失驱动"
                     },
-                    if ok { "" } else { "install" },
-                    if ok { ROW } else { BLUE },
+                    if drivers_ready { "" } else { "install" },
+                    if drivers_ready { ROW } else { BLUE },
                 );
                 f.boxy(209, 119, w - 230, 40, SURF);
                 f.tile(210, 120, 4, 38, if ok { GREEN } else { 0xd4894a });
@@ -2321,9 +2326,9 @@ impl Desk {
                     w - 386,
                     40,
                     if ok {
-                        "✓    环境完整，所有必需组件都已就绪，可以正常启动输出。"
+                        "所有组件均已就绪。"
                     } else {
-                        "部分组件尚未就绪，请查看检测详情。"
+                        "部分组件尚未就绪，请查看下方说明。"
                     },
                     12,
                     WHITE,
@@ -2331,43 +2336,43 @@ impl Desk {
                 f.text(w - 109, 119, 80, 40, format!("{n} / 5 就绪"), 11, GREEN);
                 f.boxy(209, 173, w - 230, h - 382, SURF);
                 f.boxy(209, 173, w - 230, 34, ROW);
-                f.text(226, 173, 235, 34, "依赖组件与说明", 11, DIM);
+                f.text(226, 173, 235, 34, "组件及用途", 11, DIM);
                 f.text(w - 219, 173, 90, 34, "状态", 11, DIM);
                 f.text(w - 60, 173, 38, 34, "操作", 11, DIM);
                 let rh = ((h - 416) / 5).min(70);
                 for (i, (a, b, c, btn, id)) in [
                     (
                         "Steam 客户端",
-                        "SISR 通过 Steam Input 取得输入",
+                        "通过 Steam Input 读取手柄映射",
                         self.settings.steam.as_str(),
                         "打开 Steam 目录",
                         "steamfolder",
                     ),
                     (
-                        "内置手柄引擎",
-                        "手柄检测、映射和输出",
-                        "SISR / VIIPER / SDL3",
+                        "手柄映射组件",
+                        "检测手柄并输出映射后的按键信号",
+                        "随本应用提供，无需单独安装",
                         "检查内置文件",
                         "refresh",
                     ),
                     (
-                        "USBIP 驱动（usbip-win2）",
-                        "VIIPER 依赖的 USB-IP 主机控制器",
-                        "usbip2",
+                        "USB/IP 虚拟手柄驱动",
+                        "让 Windows 识别本应用创建的虚拟手柄",
+                        "用于全局模式下的虚拟手柄输出",
                         "离线安装",
                         "manage:6",
                     ),
                     (
                         "HidHide 驱动",
-                        "屏蔽物理手柄，只让虚拟手柄可见",
-                        "HidHide",
+                        "限制其他应用访问实体手柄，避免重复输入",
+                        "可在「手柄访问」中设置",
                         "离线安装",
                         "manage:7",
                     ),
                     (
-                        "Steam CEF 调试标记",
-                        "用于 Steam 布局同步",
-                        ".cef-enable-remote-debugging",
+                        "Steam 布局同步",
+                        "通过 Steam 远程调试功能同步手柄布局",
+                        "启用后需重启 Steam",
                         if self.flags[4] { "已就绪" } else { "启用" },
                         "cef",
                     ),
@@ -2379,8 +2384,7 @@ impl Desk {
                     let ready = self.flags[i];
                     f.tile(210, y + rh - 1, w - 232, 1, EDGE);
                     f.dot(226, y + rh / 2, if ready { GREEN } else { 0xf19645 });
-                    f.text(246, y + 6, w - 560, 21, format!("{a}   ·  必需"), 13, INK)
-                        .bold = true;
+                    f.text(246, y + 6, w - 560, 21, *a, 13, INK).bold = true;
                     f.text(246, y + 26, w - 550, 17, b, 12, DIM);
                     if rh > 61 {
                         f.text(246, y + 44, w - 550, 17, c, 11, MUTED);
@@ -2473,7 +2477,7 @@ impl Desk {
             y + 82,
             960,
             21,
-            "拖动色块调整顺序，双击更换按键。各序列同时开始，各自累计延迟。",
+            "拖动按键或延迟块可调整顺序，双击可编辑。各序列同时开始，延迟分别计算。",
             12,
             DIM,
         );
@@ -2576,14 +2580,14 @@ impl Desk {
             y + 423,
             204,
             31,
-            "点一次生成 ↓ ↑，不同键可交叉拖动。",
+            "选择按键即可添加按下和抬起动作。",
             12,
             CYAN,
         );
         for (i, (s, id)) in [
-            ("按释放顺序错开按下", "ma:12"),
+            ("按抬起顺序依次按下", "ma:12"),
             ("＋ 同时按键", "simul"),
-            ("移除末个同时按键", "ma:13"),
+            ("移除最后一个按键", "ma:13"),
             ("删除空序列", "ma:11"),
         ]
         .iter()
@@ -2612,7 +2616,7 @@ impl Desk {
             f.text(x + dx, y + 456, ww, 22, title, 11, CYAN);
             self.palette(f, u, x + dx, y + 481, ww, tab, true, "");
         }
-        f.text(x+15,y+636,982,23,"开始延迟取按下位置，结束延迟取该键两块之间的时长，各限 1000 ms。预览按瞬时轻触估算，实际抬起受实体键按住时长影响。",11,DIM);
+        f.text(x+15,y+636,982,23,"开始延迟从序列起点算到按下，结束延迟按该键的按住时长计算，每项最多 1000 毫秒。预览按轻触估算，实际释放时间取决于实体按键的按住时长。",11,DIM);
         let status = u.get_status();
         f.text(
             x + 15,
@@ -2620,7 +2624,7 @@ impl Desk {
             764,
             28,
             if status.ends_with("份配置 · 点击打开") || status.is_empty() {
-                "保存后可以从原按键再次编辑".into()
+                "保存后，选择原按键即可再次编辑宏。".into()
             } else {
                 status
             },
@@ -2668,11 +2672,19 @@ impl Desk {
                 216,
                 488,
                 19,
-                "点击右上角的「＋ 新建径向菜单」「＋ 新建触摸菜单」或「＋ 新建快捷栏」即可开始。",
+                "请在右上角选择要创建的菜单类型。",
                 12,
                 DIM,
             );
-            f.text(438, 233, 467, 20, "可将其绑定到摇杆或触控板。", 12, DIM);
+            f.text(
+                438,
+                233,
+                467,
+                20,
+                "创建后可将菜单绑定到摇杆或触控板。",
+                12,
+                DIM,
+            );
             return;
         }
         let capacity = ((f.h - 207) / 40).max(1) as usize;
@@ -2779,7 +2791,7 @@ impl Desk {
         }
         f.tile(x + 1, y + 90, 938, 54, SURF);
         let filter = if self.filter.is_empty() {
-            "搜索按键或指令（如 空格、Space、Shift、滚轮、截图、LB）…"
+            "搜索按键或指令，例如空格、Shift、滚轮或截图…"
         } else {
             &self.filter
         };
@@ -2804,7 +2816,7 @@ impl Desk {
                 if self.listen {
                     "按下任意键…"
                 } else {
-                    "●  按下任意键盘按键捕获"
+                    "●  从键盘录入"
                 },
                 "listen",
                 KEY,
@@ -2924,7 +2936,7 @@ impl Desk {
             y + 592,
             490,
             40,
-            "单击普通指令即刻应用  ·  带参数指令请在下方参数区确认  ·  Esc 关闭",
+            "选择指令后立即应用。如需设置参数，请在提示中确认。按 Esc 关闭。",
             11,
             DIM,
         )
@@ -3029,7 +3041,7 @@ impl Desk {
                 });
                 f.tile(x + 2, y + top + 35, width - 10, 1, EDGE);
             }
-            f.text(x + 264, y + 110, 73, 35, "打开选择器 ›", 11, MUTED)
+            f.text(x + 264, y + 110, 73, 35, "选择指令 ›", 11, MUTED)
                 .align = 2;
             f.text(x + 15, y + 150, 52, 42, "重命名", 12, DIM);
             if self.edit.is_empty() {
@@ -3096,7 +3108,7 @@ impl Desk {
                         "hold_repeats" => "按住按键时按固定间隔连续触发",
                         "toggle" => "按一次保持按下，再按一次释放",
                         "cycle" => "每次按下依次触发下一条额外指令",
-                        "interruptable" => "允许其他激活器打断当前指令触发",
+                        "interruptable" => "允许其他触发方式中断当前指令",
                         _ => "未按下时保持输出，按下时释放",
                     };
                     f.text(x + 15, yy + 24, 270, 18, help, 11, MUTED);
@@ -3115,8 +3127,8 @@ impl Desk {
             }
             yy += 36;
             for (label, key) in [
-                ("启动延迟 (delay_start)", "delay_start"),
-                ("结束延迟 (delay_end)", "delay_end"),
+                ("开始延迟", "delay_start"),
+                ("结束延迟", "delay_end"),
                 ("重复间隔", "repeat_rate"),
                 ("长按时间", "long_press_time"),
                 ("双击时间", "double_tap_time"),
@@ -3551,7 +3563,7 @@ impl Desk {
                     y + 52,
                     516,
                     21,
-                    "游戏打开背包或菜单时可能显示光标。可让 Steam 随光标显示或隐藏自动切换操作集。此设置对",
+                    "游戏显示或隐藏鼠标光标时，Steam 可自动切换操作集。",
                     12,
                     INK,
                 );
@@ -3560,7 +3572,7 @@ impl Desk {
                     y + 69,
                     513,
                     21,
-                    "当前布局的所有操作集生效。",
+                    "此设置适用于当前布局的所有操作集。",
                     12,
                     INK,
                 );
@@ -3607,7 +3619,7 @@ impl Desk {
                     "files" => {
                         width = 411;
                         add("在 Steam 中选择布局…", "native");
-                        add("打开本地 VDF…", "open");
+                        add("打开本地布局文件…", "open");
                         add("创建默认手柄映射…", "create");
                         for (i, s) in u.get_catalog().iter().enumerate() {
                             if !u.get_game_mode() && !s.starts_with("SteamInput Studio") {
@@ -3619,13 +3631,13 @@ impl Desk {
                     }
                     "more" => {
                         for (s, id) in [
-                            ("打开 VDF…", "open"),
+                            ("打开本地布局文件…", "open"),
                             ("另存副本", "save"),
                             ("应用改动   Ctrl+S", "apply"),
                             ("在 Steam 中编辑", "native"),
                             ("恢复上次保存的布局", "revert"),
                             ("控制器设置", "manage:4"),
-                            ("通过 Steam 启动 Rust 版…", "register"),
+                            ("通过 Steam 启动本应用…", "register"),
                         ] {
                             add(s, id);
                         }
@@ -3679,7 +3691,7 @@ impl Desk {
                         if kind == "pair" {
                             width = 405;
                             if u.get_sets().row_count() < 2 {
-                                add("请先在顶部新建操作集", "newset")
+                                add("请先新建操作集", "newset")
                             } else {
                                 add("取消按住切换", "unpair");
                             }
@@ -3742,7 +3754,7 @@ impl Desk {
                         }
                     }
                     "onefile" => {
-                        add("还原这一份配置", "restoreone");
+                        add("仅还原此布局", "restoreone");
                     }
                     "copy" => {
                         add("复制配置", "copyfile");
@@ -4144,6 +4156,28 @@ fn key_rows(t: i32, mode: i32) -> Vec<Vec<(String, usize, i32)>> {
         })
         .collect()
 }
+// Keyboard capture is an editor shortcut for selecting a keyboard output.
+fn captured_key(mode: i32, text: &str) -> Option<usize> {
+    all_choices(mode).iter().position(|(label, cmd)| {
+        cmd.strip_prefix("key_press ")
+            .is_some_and(|key| key.eq_ignore_ascii_case(text) || label.eq_ignore_ascii_case(text))
+    })
+}
+#[test]
+fn keyboard_capture_never_selects_controller_or_mouse() {
+    for mode in 0..3 {
+        let choices = all_choices(mode);
+        for text in ["A", "B", "X", "Y", "SPACE", "ENTER"] {
+            let index = captured_key(mode, text).unwrap();
+            assert!(choices[index].1.starts_with("key_press "));
+        }
+        for (label, _) in &choices {
+            if let Some(index) = captured_key(mode, label) {
+                assert!(choices[index].1.starts_with("key_press "));
+            }
+        }
+    }
+}
 fn all_choices(mode: i32) -> Vec<(String, String)> {
     let mut out = vec![];
     for (t, s) in BANK.iter().enumerate() {
@@ -4245,7 +4279,7 @@ impl Preferences {
             keep: j["Retention"].as_i64().unwrap_or(30).clamp(1, 100) as i32,
             confirm: j["Confirm"].as_bool().unwrap_or(true),
             shield: false,
-            shield_msg: "可在 HidHide 配置工具中检查手柄及应用列表".into(),
+            shield_msg: "可在 HidHide 设置中查看实体手柄和允许访问的应用。".into(),
             ..Default::default()
         }
     }
@@ -4312,7 +4346,7 @@ fn apply_change(
     let mut e = state.borrow_mut();
     let next = make(&e.profile)?;
     if next.text != e.profile.text {
-        e.apply(u, i, Ok(next), "已修改布局 · 可撤销");
+        e.apply(u, i, Ok(next), "布局已修改，可撤销");
     }
     Ok(())
 }
@@ -4331,7 +4365,7 @@ impl Desk {
             steam.join(".cef-enable-remote-debugging").exists(),
         ];
         self.settings.log = format!(
-            "环境检测完成，已就绪 {} 项",
+            "检测完成，已有 {} 项就绪",
             self.flags.iter().filter(|b| **b).count()
         );
     }
@@ -4573,9 +4607,9 @@ impl Desk {
                 self.live.borrow_mut().follow();
                 u.set_status(
                     if e.path.is_none() {
-                        "当前没有可用配置 · 请创建或选择布局"
+                        "暂无可用布局，请新建或选择布局"
                     } else {
-                        "已切换到对应的映射配置"
+                        "已切换至当前模式的布局"
                     }
                     .into(),
                 );
@@ -4592,7 +4626,7 @@ impl Desk {
                 let mut e = state.borrow_mut();
                 *e = doc;
                 e.draw(u, 0);
-                u.set_status("已基于 Steam 手柄模板创建映射".into());
+                u.set_status("已根据 Steam 手柄模板创建布局".into());
             }
             "undo" => {
                 if !u.get_timeline() && !state.borrow().history.is_empty() {
@@ -4624,10 +4658,13 @@ impl Desk {
                 } else {
                     let mut e = state.borrow_mut();
                     if !self.settings.confirm
-                        || ask(&format!("将改动保存到 {}？首次写入前会自动备份。", e.file))
+                        || ask(&format!(
+                            "是否将更改保存到 {}？首次保存前将自动备份原文件。",
+                            e.file
+                        ))
                     {
                         e.sync(true, &self.settings.backup().join("session"))?;
-                        u.set_status("已保存并校验源文件".into());
+                        u.set_status("布局已保存并验证".into());
                         if let Some(p) = &e.path {
                             self.live.borrow_mut().send(u, p, e.version)
                         }
@@ -4637,7 +4674,8 @@ impl Desk {
             }
             "reload" | "revert" => {
                 let mut e = state.borrow_mut();
-                if !u.get_dirty() || ask("重新读取布局并放弃未保存的更改？") {
+                if !u.get_dirty() || ask("是否重新加载布局？尚未保存的更改将丢失。")
+                {
                     if let Some(path) = e.path.as_ref() {
                         *e = Editor::load(path)?
                     } else {
@@ -4654,10 +4692,11 @@ impl Desk {
                 let app = if u.get_game_mode() {
                     catalog::active().to_string()
                 } else {
-                    crate::desktop::shortcut_id().ok_or("未找到 Studio 的 Steam 入口")?
+                    crate::desktop::shortcut_id()
+                        .ok_or("未在 Steam 库中找到「SteamInput Studio」快捷方式")?
                 };
                 if app == "0" {
-                    return Err("尚未检测到运行的 Steam 游戏".into());
+                    return Err("请先启动需要配置的 Steam 游戏".into());
                 }
                 launch(Path::new(&format!("steam://controllerconfig/{app}")))?;
             }
@@ -4854,7 +4893,7 @@ impl Desk {
                 e.draw(u, e.profile.sets.len() - 1);
                 self.tab = 0;
                 self.scroll = 0;
-                u.set_status("正在编辑独立操作集层".into())
+                u.set_status("正在编辑操作集层".into())
             }
             "set" | "setmenu" => {
                 if !v.is_empty() {
@@ -4885,12 +4924,12 @@ impl Desk {
                 )
             }
             "clearset" => {
-                if ask("清空当前操作集全部按键映射？") {
+                if ask("是否清空当前操作集的所有按键映射？") {
                     apply_change(u, state, i, |p| p.clear_set(i))?
                 }
             }
             "copyfrom" => {
-                if ask("将所选操作集的配置复制到当前操作集？") {
+                if ask("是否将所选操作集的映射复制到当前操作集？") {
                     apply_change(u, state, i, |p| p.copy_into(i, j))?
                 }
             }
@@ -4903,7 +4942,7 @@ impl Desk {
                 self.bound = false
             }
             "delset" => {
-                if ask("确认删除该操作集？") {
+                if ask("是否删除此操作集？") {
                     if !v.is_empty() {
                         u.invoke_change_set(n);
                     }
@@ -4919,7 +4958,7 @@ impl Desk {
                 menu = k.into()
             }
             "groupvalue" => {
-                let (mode, _) = advanced::MODES.get(j).ok_or("无此模式")?;
+                let (mode, _) = advanced::MODES.get(j).ok_or("不支持所选模式")?;
                 apply_change(u, state, i, |p| {
                     p.write_setting(i, row, &self.group, "mode", mode)
                 })?
@@ -5056,7 +5095,7 @@ impl Desk {
                 menu = "picker".into()
             }
             "vmdel" | "vmadd" | "vmremove" | "vmup" | "vmdown" | "vmto" => {
-                if k != "vmdel" || ask("删除此菜单及相关绑定？") {
+                if k != "vmdel" || ask("是否删除此菜单及其所有绑定？") {
                     apply_change(u, state, i, |p| {
                         p.virtual_edit(i, self.selected_menu, j, k, v)
                     })?;
@@ -5097,13 +5136,13 @@ impl Desk {
                     e.draw(u, 0);
                     u.set_syncing(false);
                     u.set_page(0);
-                    u.set_status("已打开快照副本，可另存".into())
+                    u.set_status("已打开备份副本，可另存为新布局".into())
                 }
             }
             "copyfile" => {
                 if let Some(j) = self.copied {
                     u.set_copy_index(j as i32);
-                    u.set_status("已复制，右键单击目标游戏粘贴".into())
+                    u.set_status("已复制布局。请右键单击目标游戏并选择「粘贴到此游戏」。".into())
                 }
             }
             "pastefile" => {
@@ -5143,7 +5182,8 @@ impl Desk {
             }
             "delsnap" => {
                 if let Some(p) = self.snapshots.get(self.snap as usize) {
-                    if ask("将快照移到存档目录？") {
+                    if ask("是否归档此快照？文件将移至备份目录下的 Archive 文件夹。")
+                    {
                         let dest = self.settings.backup().join("Archive");
                         fs::create_dir_all(&dest)
                             .and_then(|_| fs::rename(p, dest.join(p.file_name().unwrap())))
@@ -5156,16 +5196,16 @@ impl Desk {
                 if !self.snapshot_files.is_empty()
                     && self.snap >= 0
                     && ask(if k == "restoreone" {
-                        "备份当前配置，再还原此文件？"
+                        "是否还原此布局？还原前将备份当前配置。"
                     } else {
-                        "备份当前配置，并使用选中快照还原同名文件？"
+                        "是否还原所选快照？还原前将备份当前配置，随后覆盖同名布局文件。"
                     })
                 {
                     if u.get_dirty() {
                         return Err("请先保存当前配置".into());
                     }
                     let snap = self.snapshots.get(self.snap as usize).ok_or("快照已改变")?;
-                    let dest = catalog::apps().ok_or("找不到当前账号")?;
+                    let dest = catalog::apps().ok_or("无法识别当前 Steam 账号")?;
                     let meta = fs::read_to_string(snap.join("meta.json"))
                         .ok()
                         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
@@ -5227,7 +5267,7 @@ impl Desk {
                 if let Some(path) = browse() {
                     if v == "steamdir" {
                         if !Path::new(&path).join("steam.exe").is_file() {
-                            return Err("找不到 Steam.exe".into());
+                            return Err("未找到 Steam 客户端".into());
                         }
                         self.settings.steam = path
                     } else {
@@ -5254,7 +5294,10 @@ impl Desk {
             "steamfolder" => open(Path::new(&self.settings.steam))?,
             "clearlog" => self.settings.log.clear(),
             "cef" => {
-                if !self.flags[4] && ask("在 Steam 目录创建 CEF 远程调试标记？重启 Steam 后生效。")
+                if !self.flags[4]
+                    && ask(
+                        "是否为布局同步启用 Steam 远程调试？本应用将在 Steam 目录中创建调试标记文件。重启 Steam 后生效。",
+                    )
                 {
                     let dir = catalog::steam().ok_or("没有找到 Steam")?;
                     fs::File::create_new(dir.join(".cef-enable-remote-debugging"))
@@ -5276,7 +5319,7 @@ impl Desk {
                     self.settings.shield = false;
                     self.settings.shield_msg = hid::report()
                 } else if ask(
-                    "在本次运行期间，仅允许 Steam 和 Studio 访问已连接的实体手柄？正常退出时恢复原规则。",
+                    "是否仅允许 Steam 和本应用访问当前连接的实体手柄？其他应用仍可使用虚拟手柄。正常退出后将恢复原有权限。",
                 ) {
                     match self.access.enable() {
                         Ok(s) => {
@@ -5304,9 +5347,11 @@ impl Desk {
                 };
                 match cmd {
                     "controller_action MOUSE_POSITION" | "controller_action mouse_delta" => {
-                        let (a, b) = value.split_once(',').ok_or("使用逗号分隔 X 和 Y")?;
-                        let x = a.trim().parse::<i32>().map_err(|_| "请输入有效 X")?;
-                        let y = b.trim().parse::<i32>().map_err(|_| "请输入有效 Y")?;
+                        let (a, b) = value
+                            .split_once(',')
+                            .ok_or("请用英文逗号分隔 X 和 Y 坐标")?;
+                        let x = a.trim().parse::<i32>().map_err(|_| "请输入有效的 X 坐标")?;
+                        let y = b.trim().parse::<i32>().map_err(|_| "请输入有效的 Y 坐标")?;
                         u.set_entry("".into());
                         self.assign(u, state, "鼠标移动", &format!("{cmd} {x} {y}"))?
                     }
@@ -5379,13 +5424,13 @@ impl Desk {
                     "retention" => self.settings.keep = num()?.clamp(1, 100),
                     "steamdir" => {
                         if !Path::new(value).join("steam.exe").is_file() {
-                            return Err("该路径没有 Steam.exe".into());
+                            return Err("所选目录中未找到 Steam.exe".into());
                         }
                         self.settings.steam = value.into()
                     }
                     "backupdir" => {
                         if !Path::new(value).is_absolute() {
-                            return Err("请输入绝对路径".into());
+                            return Err("请输入完整的文件夹路径".into());
                         }
                         self.settings.dir = value.into()
                     }
@@ -5440,6 +5485,7 @@ fn signature(u: &Studio) -> String {
         (
             u.get_dirty(),
             u.get_running(),
+            u.get_output_active(),
             u.get_syncing(),
             u.get_game_mode(),
             u.get_rows().row_count()
@@ -5612,9 +5658,7 @@ pub fn wire(
             _ => s.as_str(),
         }
         .to_ascii_uppercase();
-        if let Some(n) = all_choices(u.get_mode()).iter().position(|(label, cmd)| {
-            cmd == &format!("key_press {text}") || label.eq_ignore_ascii_case(&text)
-        }) {
+        if let Some(n) = captured_key(u.get_mode(), &text) {
             u.invoke_operate(format!("key:{n}").into(), 0)
         }
         true

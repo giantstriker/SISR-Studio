@@ -6,6 +6,7 @@ import (
 	"github.com/Alia5/SISR/event/handler"
 	"github.com/Alia5/SISR/input"
 	"log/slog"
+	"sync/atomic"
 	"time"
 )
 
@@ -17,10 +18,13 @@ type modeRequest struct {
 }
 
 var requests = make(chan modeRequest)
+var outputActive atomic.Bool
+
+func OutputActive() bool { return outputActive.Load() }
 
 func SwitchOutput(mode string) int {
 	switch mode {
-	case "ns2pro", "dualshock4", "dualsense", "dualsenseedge", "xbox360":
+	case "ns2pro", "dualshock4", "xbox360":
 	default:
 		return -1
 	}
@@ -65,12 +69,15 @@ func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 		}
 	}
 	mode := c.Config.DefaultControllerType
-	if o.owner != nil && o.owner.RealGamepad == nil && o.owner.SteamVirtualGamepad == nil {
+	if o.owner != nil && o.owner.RealGamepad == nil {
 		o.owner = nil
 	}
 	if o.owner == nil {
 		for _, d := range c.DeviceStore.Devices() {
-			if d.SteamVirtualGamepad == nil {
+			d.Lock()
+			valid := d.CheckOutputSource()
+			d.Unlock()
+			if !valid {
 				continue
 			}
 			if o.owner == nil || d.SteamVirtualGamepad.ID() < o.owner.SteamVirtualGamepad.ID() {
@@ -79,10 +86,11 @@ func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 		}
 	}
 	o.pair.Poll(c.DeviceStore, o.owner, now)
-	ready := false
+	ready, hasSource := false, false
 	if d := o.owner; d != nil {
 		d.Lock()
-		if gp := d.SteamVirtualGamepad; gp != nil {
+		hasSource = d.CheckOutputSource()
+		if gp := d.SteamVirtualGamepad; hasSource {
 			if v := d.ViiperDevice; v != nil {
 				if !v.IsClosed() && v.Info().Type == mode {
 					ready = true
@@ -99,11 +107,12 @@ func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 		}
 		d.Unlock()
 	}
+	outputActive.Store(ready)
 	if req := o.pending; req != nil {
 		if ready {
 			req.result <- 1
 		} else if now.After(req.deadline) {
-			if o.owner == nil || o.owner.SteamVirtualGamepad == nil {
+			if !hasSource {
 				req.result <- 0
 			} else {
 				req.result <- -4

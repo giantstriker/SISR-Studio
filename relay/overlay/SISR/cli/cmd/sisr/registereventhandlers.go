@@ -35,6 +35,17 @@ func registerEventHandlers(r event.Router, c *cmd.SISRContext, window *sdl.Windo
 	event.RegisterHandler(r, handler.WindowResize(c, wv))
 	event.RegisterHandler(r, handler.GamepadAdded(c))
 	event.RegisterHandler(r, handler.GamepadRemoved(c))
+	event.RegisterHandler(r, handler.Operation[*sdl.GamepadDeviceEvent]{
+		Event: sdl.EventTypeGamepadSteamHandleUpdated,
+		Handler: handler.HandleFunc(func(_ context.Context, ev *sdl.GamepadDeviceEvent) error {
+			if d, ok := c.DeviceStore.DeviceForID(sdl.GamepadID(ev.Which)); ok {
+				d.Lock()
+				defer d.Unlock()
+				d.CheckOutputSource()
+			}
+			return nil
+		}),
+	})
 	if webview.HasUI {
 		event.RegisterHandler(r, handler.ToggleUIKeyboardDown(c))
 		event.RegisterHandler(r, handler.ToggleUIKeyboardUp())
@@ -47,7 +58,4 @@ func registerEventHandlers(r event.Router, c *cmd.SISRContext, window *sdl.Windo
 	event.RegisterHandler(r, touchpadupdated.TouchpadMotion(c))
 	event.RegisterHandler(r, touchpadupdated.TouchpadUp(c))
 
-	if c.Config.KeyboardMouseEmulation {
-		registerKBMForwardHandlers(r, c, window)
-	}
 }

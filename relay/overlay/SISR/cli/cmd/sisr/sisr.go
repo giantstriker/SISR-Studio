@@ -41,6 +41,10 @@ type SISR struct {
 }
 
 func (s *SISR) Run(cfg config.Global) error {
+	defer outputActive.Store(false)
+	if s.NoSteam || s.KeyboardMouseEmulation || input.SourceCheck(BaseContext) == nil {
+		return fmt.Errorf("Studio requires Steam and verified gamepad input")
+	}
 	ctx, stop := signal.NotifyContext(
 		BaseContext,
 		os.Interrupt, syscall.SIGTERM,
@@ -110,7 +114,7 @@ func (s *SISR) Run(cfg config.Global) error {
 
 	bindingEnforcer := steaminputbindings.NewEnforcer(s.NoSteam)
 	eventRouter := event.NewRouter()
-	deviceStore, deviceStoreClose, err := input.NewDeviceStore(s.NoSteam, s.GyroPassthrough)
+	deviceStore, deviceStoreClose, err := input.NewDeviceStore(input.SourceCheck(ctx), s.GyroPassthrough)
 	if err != nil {
 		slog.Error("Failed to initialite DeviceStore", "error", err)
 	}
