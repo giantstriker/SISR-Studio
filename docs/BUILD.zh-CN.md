@@ -82,4 +82,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\relay\build-engine.ps1
 python relay/test-rumble.py --probe
 ```
 
-第一步额外生成 `.build/rust-ui/go/studio-rumble-probe.exe`，不会启动探针或将它放入发布包。第二步会临时接入三种虚拟手柄，每次只接入一种，按顺序检查强弱马达事件、停转及设备释放。该测试验证 Windows 到 VIIPER 的反馈链路，不能单独确认实体马达是否振动。
+第一步额外生成 `.build/rust-ui/go/studio-rumble-probe.exe`，不会启动探针或将它放入发布包。第二步会临时接入 Switch 2 Pro、DualShock 4、DualSense、DualSense Edge 和 Xbox 360 五种虚拟手柄，每次只接入一种，按顺序检查强弱马达事件、停转及设备释放，并检查两种 DualSense 型号的左右扳机指令。该测试验证 Windows 到 VIIPER 的反馈链路，不能单独确认实体马达是否振动。

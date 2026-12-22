@@ -74,4 +74,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\relay\build-engine.ps1
 python relay/test-rumble.py --probe
 ```
 
-The probe temporarily attaches one virtual controller at a time. It checks strong and weak motor commands, stop events and device removal for NS, PS and Xbox. It tests the Windows-to-VIIPER path. Physical motor response requires a separate test with a connected controller.
+The probe temporarily attaches one virtual controller at a time. It checks strong and weak motor commands, stop events and device removal for Switch 2 Pro, DualShock 4, DualSense, DualSense Edge and Xbox 360. The two DualSense models also receive left and right trigger commands. It tests the Windows-to-VIIPER path. Physical motor response requires a separate test with a connected controller.
