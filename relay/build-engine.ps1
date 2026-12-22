@@ -33,7 +33,8 @@ try {
         if ($LASTEXITCODE) { throw 'Missing upstream source' }
         $dir = Join-Path $stage $module
         [IO.Directory]::CreateDirectory($dir) | Out-Null
-        git archive --format=tar "--output=$target\$module.tar" $id
+        # cgo derives export names from source bytes. Ignore the checkout CRLF policy.
+        git -c core.autocrlf=false archive --format=tar "--output=$target\$module.tar" $id
         if ($LASTEXITCODE) { throw "Cannot export $module" }
         tar.exe -xf "$target\$module.tar" -C $dir
         if ($LASTEXITCODE) { throw "Cannot extract $module" }
@@ -66,7 +67,8 @@ try {
     Set-Location "$stage\SISR"
     go test @opts -count=1 ./input ./input/viiperdevice ./cli/cmd/sisr
     if ($LASTEXITCODE) { throw 'Output tests failed' }
-    $flags = '-s -w -X github.com/Alia5/SISR/meta.Version=v0.6.2 -X github.com/Alia5/SISR/meta.Commit=1bf4c6f -X github.com/Alia5/VIIPER/internal/codegen/common.Version=v0.9.0'
+    # Local build IDs depend on the compiler path. Retain the explicit source revision instead.
+    $flags = '-s -w -buildid= -X github.com/Alia5/SISR/meta.Version=v0.6.2 -X github.com/Alia5/SISR/meta.Commit=1bf4c6f -X github.com/Alia5/VIIPER/internal/codegen/common.Version=v0.9.0'
     go build @opts -buildmode=c-shared -trimpath -ldflags $flags -o "$target\sisrcore.dll" ./cmd/sisrcore
     if ($LASTEXITCODE) { throw 'Engine build failed' }
     $hash = (Get-FileHash -LiteralPath "$target\sisrcore.dll" -Algorithm SHA256).Hash
