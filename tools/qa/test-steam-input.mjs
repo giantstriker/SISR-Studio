@@ -1,0 +1,527 @@
+// No Steam process, external traffic, or input events. Exercise the actual bridge source.
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+const code = readFileSync(new URL('../../src/steam_input.js', import.meta.url), 'utf8');
+const choice = { stem: '中文', local:'autosave://D:/Steam/42/中文.vdf', cloud:'usercloud://42/中文' };
+const device = {strSerialNumber:'Real', nControllerIndex:3, eControllerType:34};
+
+function setup({previous, response, readback, physical = true, editor, typeName, enabled, selected=true,
+                controllerList, recent, selectionType=1} = {}) {
+    const writes = [];
+    const reads = [];
+    const controllers = controllerList ?? ['020bf619a500', '1111020BF619A500', '296013F', 'viiperns2pro', '45e-28e-9e782ab']
+        .map((strSerialNumber,index)=>({strSerialNumber,nControllerIndex:index+4}));
+    if (!controllerList && physical) controllers.push(device);
+    const window = {
+        SteamUIStore: {MostRecentlyActiveControllerIndex:recent},
+        controllerConfiguratorStore: editor,
+        ControllerStore: {
+            GetControllers: () => controllers,
+            GetControllerTypeString: typeName,
+            GetControllerTypeStringByIndex: () => typeName ? 'PS4 手柄' : 'controller_ps4',
+        },
+        SteamClient: {Input: {
+            GetConfigForAppAndController(app, pad) {
+                reads.push([app,pad]);
+                assert.equal(app,42);
+                if (!controllerList) assert.equal(pad,3);
+                if (!writes.length) {
+                    if (previous instanceof Error) throw previous;
+                    return typeof previous === 'function' ? previous() : previous;
+                }
+                return {URL:readback ? readback() : writes[0][2],bSelected:selected,bConfigurationEnabled:enabled,eSelectionType:selectionType};
+            },
+            SetSelectedConfigForApp(...args) { writes.push(args); return response; }
+        }}
+    };
+    return {window, reads, writes, bridge:runInNewContext('(' + code + ')',{window, setTimeout:cb=>cb()})};
+}
+
+test('missing entry can be created for a physical controller', async () => {
+    for (const previous of [null, new Error('no association')]) {
+        const {writes,bridge}=setup({previous});
+        const result=await bridge(42,choice);
+        assert.equal(result.verified,true);
+        assert.deepEqual(writes,[[42,3,choice.cloud,true,0]]);
+    }
+});
+test('wait for the current layout, preserving selection scope', async () => {
+    let n=0;
+    const {bridge,writes}=setup({previous:{eSelectionType:1},readback:()=> ++n<3 ? 'default://42' : encodeURI(choice.cloud+'.vdf')});
+    assert.equal((await bridge(42,choice)).verified,true);
+    assert.equal(n,3);
+    assert.deepEqual(writes,[[42,3,choice.cloud,true,1]]);
+});
+test('controller and device autosaves, including Windows path separators',async()=>{
+    for(const [stem,scope] of [['real',1],['controller_ps4',0]]) {
+        const local='autosave://D:/Steam/42/'+stem+'.vdf';
+        const {bridge,writes}=setup({readback:()=>local.replaceAll('/','\\')});
+        assert.equal((await bridge(42,{...choice,stem,local})).verified,true);
+        assert.deepEqual(writes,[[42,3,local,true,scope]]);
+    }
+});
+test('acknowledgement with the wrong game, file, or no URL is not success',async()=>{
+    for (const value of ['usercloud://21/中文', 'usercloud://42/中文2',null]) {
+        const {bridge}=setup({response:true,readback:()=>value});
+        assert.equal((await bridge(42,choice)).applied,false);
+    }
+});
+test('explicit rejection is reported',async()=>{
+    assert.equal((await setup({response:false}).bridge(42,choice)).rejected,true);
+});
+test('virtual-only or read-only paths never apply a layout',async()=>{
+    const missing=setup({physical:false});
+    assert.equal((await missing.bridge(42,choice)).connected,false);
+    assert.equal(missing.writes.length,0);
+    const reader=setup({previous:{URL:choice.cloud}});
+    assert.equal((await reader.bridge(42,null)).url,choice.cloud);
+    assert.equal(reader.writes.length,0);
+});
+
+// The Rust bridge sends null for a game and 0/1/2 for Xbox/PS/NS output.
+// Give a physical pad the same VID/PID as the target and make it most recent.
+const virtualPads = [
+    {unVendorID:0x045e, unProductID:0x028e, strSerialNumber:'45E-28E-9E782AB', nControllerIndex:7},
+    {unVendorID:0x054c, unProductID:0x09cc, strSerialNumber:'020bf619a500', nControllerIndex:5},
+    {unVendorID:0x057e, unProductID:0x2069, strSerialNumber:'VIIPERNS2PRO', nControllerIndex:9},
+];
+test('global reads, selection and verification stay on the requested virtual controller',async()=>{
+    for (const [mode,pad] of virtualPads.entries()) {
+        const physical={...pad,...device};
+        const other=virtualPads[(mode+1)%3];
+        const aliases=[['296013F'],['1111020BF619A500'],[]];
+        for (const serial of [pad.strSerialNumber,...aliases[mode]]) {
+            const target={...pad,strSerialNumber:serial};
+            const {bridge,reads,writes}=setup({
+                controllerList:[physical,other,target], enabled:true, recent:physical.nControllerIndex,
+                previous:{URL:choice.cloud},
+            });
+            assert.equal((await bridge(42,null,mode)).url,choice.cloud);
+            assert.deepEqual(reads,[[42,target.nControllerIndex]],'global read for '+serial);
+            assert.deepEqual(writes,[]);
+            const result=await bridge(42,choice,mode);
+            assert.equal(result.verified,true);
+            assert.equal(result.index,target.nControllerIndex);
+            assert.deepEqual(writes,[[42,target.nControllerIndex,choice.cloud,true,1]],'global write for '+serial);
+            assert.ok(reads.length>=3 && reads.every(([app,i])=>app===42 && i===target.nControllerIndex));
+        }
+    }
+});
+test('global mode never falls back to a physical, mismatched, remote or ambiguous device',async()=>{
+    for (const [mode,pad] of virtualPads.entries()) {
+        const physical={...pad,...device};
+        const label=['Studio Virtual Xbox','Studio Virtual PS4','Studio Virtual NS'][mode];
+        for (const [reason,candidates] of Object.entries({
+            missing:[],
+            wrongMode:[virtualPads[(mode+1)%3]],
+            wrongVendor:[{...pad,unVendorID:0}],
+            wrongProduct:[{...pad,unProductID:0}],
+            remote:[{...pad,bRemoteDevice:true}],
+            nameOnly:[{...pad,strName:label,strSerialNumber:'unknown'}],
+            duplicate:[pad,{...pad,nControllerIndex:11}],
+        })) {
+            const {bridge,reads,writes}=setup({controllerList:[physical,...candidates], recent:3});
+            for (const layout of [null,choice]) {
+                const result=await bridge(42,layout,mode);
+                assert.equal(result.connected,false,label+' '+reason);
+                assert.equal(result.virtualMissing,true,label+' '+reason);
+            }
+            assert.deepEqual(reads,[]);
+            assert.deepEqual(writes,[]);
+        }
+    }
+});
+test('replacing the virtual pad during an initial read discards the URL and prevents a write',async()=>{
+    const pad=virtualPads[1];
+    for (const replacement of [
+        {...pad,strSerialNumber:'Real'},             // a physical pad reuses the same slot
+        {...pad,strSerialNumber:'1111020BF619A500'}, // a different valid serial reuses the slot
+        {...pad,nControllerIndex:11},                // the same serial moves to a new slot
+    ]) {
+        for (const layout of [null,choice]) {
+            const controllerList=[device,pad];
+            const {bridge,reads,writes}=setup({controllerList,previous:async()=>{
+                await Promise.resolve();
+                controllerList[1]=replacement;
+                return {URL:choice.cloud};
+            }});
+            const result=await bridge(42,layout,1);
+            assert.equal(result.virtualMissing,true);
+            assert.equal(result.connected,false);
+            assert.equal(result.url,undefined);
+            assert.deepEqual(reads,[[42,pad.nControllerIndex]]);
+            assert.deepEqual(writes,[]);
+        }
+    }
+});
+test('a matching URL from a reused virtual slot cannot confirm the earlier write',async()=>{
+    const pad=virtualPads[2];
+    const controllerList=[device,pad];
+    const {bridge,reads,writes}=setup({controllerList,readback:()=>{
+        controllerList[1]={...pad,strSerialNumber:'Real'};
+        return choice.cloud;
+    }});
+    const result=await bridge(42,choice,2);
+    assert.equal(result.virtualMissing,true);
+    assert.notEqual(result.verified,true);
+    assert.notEqual(result.applied,true);
+    assert.deepEqual(writes,[[42,pad.nControllerIndex,choice.cloud,true,1]]);
+    assert.deepEqual(reads,[[42,pad.nControllerIndex],[42,pad.nControllerIndex]]);
+});
+test('game mode with explicit null target ignores a recently active virtual pad',async()=>{
+    const {bridge,reads,writes}=setup({controllerList:[...virtualPads,device],recent:7});
+    assert.equal((await bridge(42,choice,null)).verified,true);
+    assert.deepEqual(writes,[[42,device.nControllerIndex,choice.cloud,true,0]]);
+    assert.ok(reads.length>=2 && reads.every(([,i])=>i===device.nControllerIndex));
+});
+test('localized controller labels do not turn native autosaves into cloud layouts',async()=>{
+    const typeName = type => {
+        assert.equal(type,34);
+        return 'controller_ps4';
+    };
+    const {bridge,writes}=setup({typeName,previous:{eSelectionType:1}});
+    const local='autosave://D:/Steam/42/controller_ps4.vdf';
+    assert.equal((await bridge(42,{...choice,stem:'controller_ps4',local})).verified,true);
+    assert.deepEqual(writes,[[42,3,local,true,0]]);
+});
+
+function editing(props={}) {
+    return {
+        EditingConfigurationAppId:42,
+        EditingConfigurationControllerIndex:3,
+        ClearSelectedConfigCache() { assert.fail('must not stop all controllers'); },
+        ReloadEditingConfiguration() { assert.fail('unexpected reload'); },
+        ...props,
+    };
+}
+const behaviors={...choice,modes:[[0,3,7,false],[0,3,1,true],[4,11,4,false]]};
+test('reloading the same URL checks stick, mode shift and touchpad in their own sets',async()=>{
+    let reloads=0, polls=0;
+    const editor=editing({
+        EditingConfiguration:{sets:[]},
+        ReloadEditingConfiguration() { ++reloads; },
+    });
+    Object.defineProperty(editor,'IsUpdatingEditingConfiguration',{get(){
+        if (!reloads) return false;
+        if (++polls < 3) return true;
+        this.EditingConfiguration={sets:[
+            {key:'',source_bindings:[{key:3,active_group:{mode:7,mode_shift_source_group:{mode:1}}}]},
+            {key:'4',source_bindings:[{key:11,active_group:{mode:4}}]},
+        ]};
+        return false;
+    }});
+    const {bridge}=setup({editor,previous:{URL:choice.cloud}});
+    const result=await bridge(42,behaviors);
+    assert.equal(result.checked,3);
+    assert.equal(result.verified,true);
+    assert.equal(reloads,1);
+});
+test('disabled sources are accepted as empty or disabled, never as a live binding',async()=>{
+    for(const mode of [undefined,0,20,6]){
+        const editor=editing({
+            EditingConfigurationAppId:'42',
+            ReloadEditingConfiguration(){},
+            EditingConfiguration:{sets:[{key:'0',source_bindings:[
+                {key:12,active_group: mode == null ? undefined : {mode}},
+            ]}]},
+        });
+        const {bridge}=setup({editor});
+        const result=await bridge(42,{...choice,modes:[[0,12,20,false]]});
+        assert.equal(result.applied,mode !== 6);
+    }
+});
+test('unchanged URL does not prove an edited behavior was applied',async()=>{
+    for (const [mode,shift,touch] of [[6,1,4],[7,9,4],[7,1,15]]) {
+        const editor=editing({
+            ReloadEditingConfiguration(){},
+            EditingConfiguration:{sets:[
+                {key:'0',source_bindings:[{key:3,active_group:{mode,mode_shift_source_group:{mode:shift}}}]},
+                {key:'4',source_bindings:[{key:11,active_group:{mode:touch}}]},
+            ]},
+        });
+        const {bridge}=setup({editor,previous:{URL:choice.cloud}});
+        const result=await bridge(42,behaviors);
+        assert.equal(result.modeMismatch,true);
+        assert.equal(result.applied,false);
+    }
+});
+test('other games, other devices and switching away during selection never trigger an editor reload',async()=>{
+    for(const props of [{EditingConfigurationAppId:1},{EditingConfigurationControllerIndex:2},{}]){
+        const editor=editing(props);
+        const {bridge}=setup({editor,readback:()=>{
+            if (!Object.keys(props).length) editor.EditingConfigurationAppId=12;
+            return choice.cloud;
+        }});
+        assert.equal((await bridge(42,behaviors)).verified,true);
+    }
+});
+test('busy editors, previews and unsaved changes are preserved',async()=>{
+    for(const props of [{BIsPreviewing:true},{IsUpdatingEditingConfiguration:true},
+        {m_nEditNumber:2,m_nLastSavedEditNumber:1}]){
+        const {bridge,writes}=setup({editor:editing(props)});
+        assert.equal((await bridge(42,choice)).editorBusy,true);
+        assert.equal(writes.length,0);
+    }
+});
+test('disabled Steam Input and editor reload failures are reported',async()=>{
+    assert.equal((await setup({enabled:false}).bridge(42,choice)).disabled,true);
+    for(const props of [{BEditingConfigurationLoadFailed:true,ReloadEditingConfiguration(){}},
+        {ReloadEditingConfiguration(){throw Error('editor unavailable');}}]){
+        assert.equal((await setup({editor:editing(props)}).bridge(42,choice)).reloadFailed,true);
+    }
+});
+
+// Keep the per-game preference independent of the selected layout. The setter
+// can acknowledge a request before the details store observes the new value.
+function setupGameInput(prior, {confirmAfter=1, ...options}={}) {
+    const mock=setup(options);
+    const state={eEnableThirdPartyControllerConfiguration:prior};
+    const settings=[], lookups=[];
+    let pending;
+    mock.window.appDetailsStore={
+        GetAppDetails(app) {
+            lookups.push(app);
+            if (pending && pending.app===app && ++pending.polls>=confirmAfter) {
+                state.eEnableThirdPartyControllerConfiguration=pending.value;
+                pending=undefined;
+            }
+            return state;
+        }
+    };
+    mock.window.SteamClient.Apps={
+        SetThirdPartyControllerConfiguration(app,value) {
+            settings.push([app,value]);
+            pending={app,value,polls:0};
+            return true;
+        }
+    };
+    return {...mock,state,settings,lookups};
+}
+
+test('game mode enables Steam Input only for the requested game and waits for preference 2',async()=>{
+    for (const prior of [0,1,2]) {
+        const {bridge,settings,lookups,state,reads,writes}=setupGameInput(prior,{confirmAfter:3,previous:{bConfigurationEnabled:true}});
+        assert.equal((await bridge(42,{gameInput:true},null)).ok,true);
+        assert.equal(state.eEnableThirdPartyControllerConfiguration,2);
+        assert.deepEqual(settings,prior===2 ? [] : [[42,2]]);
+        assert.ok(lookups.length>=(prior===2 ? 1 : 4) && lookups.every(app=>app===42));
+        assert.deepEqual([reads,writes],[[[42,3]],[]]);
+    }
+});
+
+test('an acknowledged game preference change is insufficient without a confirmed enabled readback',async()=>{
+    for (const readback of [0,undefined]) {
+        const {bridge,window,settings,reads,writes}=setupGameInput(1,{confirmAfter:Infinity});
+        const get=window.appDetailsStore.GetAppDetails;
+        window.appDetailsStore.GetAppDetails=app=>{
+            const state=get(app);
+            if (settings.length) state.eEnableThirdPartyControllerConfiguration=readback;
+            return state;
+        };
+        assert.equal((await bridge(42,{gameInput:true},null)).ok,false);
+        assert.deepEqual(settings,[[42,2]]);
+        assert.deepEqual([reads,writes],[[],[]]);
+    }
+});
+
+test('game layout writes require both preference 2 and a strictly enabled controller',async()=>{
+    const guarded={...choice,requireGameInput:true};
+    for (const [prior,previous] of [
+        [0,{bConfigurationEnabled:true}], [1,{bConfigurationEnabled:true}],
+        [undefined,{bConfigurationEnabled:true}], [2,{bConfigurationEnabled:false}],
+        [2,{bConfigurationEnabled:1}], [2,{}], [2,null], [2,new Error('unavailable')],
+    ]) {
+        const {bridge,settings,writes}=setupGameInput(prior,{previous,enabled:true});
+        assert.equal((await bridge(42,guarded,null)).disabled,true);
+        assert.deepEqual(settings,[]);
+        assert.deepEqual(writes,[]);
+    }
+    const {bridge,settings,writes}=setupGameInput(2,{previous:{bConfigurationEnabled:true},enabled:true});
+    assert.equal((await bridge(42,guarded,null)).verified,true);
+    assert.deepEqual(settings,[]);
+    assert.deepEqual(writes,[[42,3,choice.cloud,true,0]]);
+});
+
+test('a prior enable result cannot authorize a later write after an external change',async()=>{
+    const {bridge,state,settings,writes}=setupGameInput(1,{
+        previous:{bConfigurationEnabled:true},enabled:true,
+    });
+    assert.equal((await bridge(42,{gameInput:true},null)).ok,true);
+    state.eEnableThirdPartyControllerConfiguration=0;
+    assert.equal((await bridge(42,{...choice,requireGameInput:true},null)).disabled,true);
+    assert.deepEqual(settings,[[42,2]]);
+    assert.deepEqual(writes,[]);
+});
+
+test('game input subscriptions ignore other apps and unregister after success or timeout',async()=>{
+    for (const callbackApp of [42,43]) {
+        const {bridge,window,lookups,writes}=setupGameInput(2,{previous:{bConfigurationEnabled:true}});
+        let deliver,closed=0;
+        window.SteamClient.Apps={
+            RegisterForAppDetails(app,callback) {
+                assert.equal(app,42);
+                deliver=callback;
+                deliver({unAppID:42,eEnableThirdPartyControllerConfiguration:1});
+                return {unregister(){ ++closed; }};
+            },
+            SetThirdPartyControllerConfiguration(app,value) {
+                assert.deepEqual([app,value],[42,2]);
+                deliver({unAppID:callbackApp,eEnableThirdPartyControllerConfiguration:2});
+            },
+        };
+        assert.equal((await bridge(42,{gameInput:true},null)).ok,callbackApp===42);
+        assert.equal(closed,1);
+        assert.deepEqual([lookups,writes],[[],[]]);
+    }
+});
+
+test('game input never changes the desktop, a shortcut or a global virtual target',async()=>{
+    for (const [app,target] of [[0,null],[769,null],[241100,null],[2970255736,null],[42,0]]) {
+        const {bridge,settings,writes,reads}=setupGameInput(1);
+        assert.equal((await bridge(app,{gameInput:true},target)).ok,false);
+        assert.equal((await bridge(app,{...choice,requireGameInput:true},target)).disabled,true);
+        assert.deepEqual([settings,writes,reads],[[],[],[]]);
+    }
+});
+
+test('game selection is not verified if the controller is disabled during readback',async()=>{
+    for (const enabled of [false,undefined]) {
+        const {bridge,writes}=setupGameInput(2,{previous:{bConfigurationEnabled:true},enabled});
+        const result=await bridge(42,{...choice,requireGameInput:true},null);
+        assert.equal(result.disabled,true);
+        assert.notEqual(result.verified,true);
+        assert.deepEqual(writes,[[42,3,choice.cloud,true,0]]);
+    }
+});
+
+test('pause and resume retain the original per-app preference and reject an external change',async()=>{
+    const state={eEnableThirdPartyControllerConfiguration:1};
+    const writes=[];
+    const window={ControllerStore:{},SteamClient:{Input:{},Apps:{
+        SetThirdPartyControllerConfiguration(app,value){
+            writes.push([app,value]);state.eEnableThirdPartyControllerConfiguration=value;
+        }
+    }},appDetailsStore:{GetAppDetails:()=>state}};
+    const invoke=runInNewContext('('+code+')',{window,setTimeout:cb=>cb()});
+    const prior=(await invoke(42,{gate:'read'})).prior;
+    assert.equal(prior,1);
+    assert.equal((await invoke(42,{gate:'set',value:0,expected:prior})).ok,true);
+    assert.equal((await invoke(42,{gate:'set',value:prior,expected:0})).ok,true);
+    state.eEnableThirdPartyControllerConfiguration=2;
+    assert.equal((await invoke(42,{gate:'set',value:prior,expected:0})).ok,false);
+    assert.deepEqual(writes,[[42,0],[42,1]]);
+});
+
+test('path match without positive selection is insufficient',async()=>{
+    for(const selected of [false,null]){
+        const {bridge}=setup({selected});
+        assert.equal((await bridge(42,choice)).verified,false);
+    }
+});
+
+test('native editor opens for the pinned game or Studio without selecting or saving a VDF', async () => {
+    const virtual={unVendorID:0x054c,unProductID:0x09cc,strSerialNumber:'020bf619a500',nControllerIndex:7};
+    for (const [app,mode,index] of [[518030,null,3],[2970255736,1,7]]) {
+        const calls=[];
+        const editor={EnsureEditingConfiguration:(a,i)=>calls.push(['ensure',a,i])};
+        const {window,reads,writes,bridge}=setup({controllerList:[device,virtual],editor});
+        window.SteamClient.Apps={ShowControllerConfigurator:a=>calls.push(['show',a])};
+        const result=await bridge(app,{openEditor:true},mode);
+        assert.ok(result.requested && result.targeted);
+        assert.deepEqual(calls,[['ensure',app,index],['show',app]]);
+        assert.deepEqual([reads,writes],[[],[]]);
+    }
+});
+
+test('native editor protects unfinished Steam edits and reports unavailable UI',async()=>{
+    const {window,bridge}=setup({editor:{m_nEditNumber:3,m_nLastSavedEditNumber:2}});
+    assert.equal((await bridge(42,{openEditor:true})).requested,false);
+    window.SteamClient.Apps={ShowControllerConfigurator:()=>assert.fail('must not replace draft')};
+    assert.equal((await bridge(42,{openEditor:true})).editorBusy,true);
+});
+
+test('no matching output opens app settings without assigning the physical pad',async()=>{
+    const {window,bridge}=setup({controllerList:[device],editor:{EnsureEditingConfiguration:()=>assert.fail()}});
+    const calls=[];
+    window.SteamClient.Apps={ShowControllerConfigurator:a=>calls.push(a)};
+    const result=await bridge(42,{openEditor:true},1);
+    assert.ok(result.requested && !result.targeted);
+    assert.deepEqual(calls,[42]);
+});
+
+test('enabled override still requires the physical device, never the virtual or remote pad',async()=>{
+    const virtual={nControllerIndex:0,strSerialNumber:'02-0b-f6-19-a5-00'};
+    const remote={nControllerIndex:1,bRemoteDevice:true};
+    const pads=[virtual,remote,device];
+    let enabled=false;
+    const {bridge,reads,settings,writes,window}=setupGameInput(2,{
+        controllerList:pads,recent:0,previous:()=>({bConfigurationEnabled:enabled})
+    });
+    const set=window.SteamClient.Apps.SetThirdPartyControllerConfiguration;
+    window.SteamClient.Apps.SetThirdPartyControllerConfiguration=(app,v)=>{
+        enabled=v===2;
+        return set(app,v);
+    };
+    const result=await bridge(42,{gameInput:true});
+    assert.equal(result.index,3);
+    assert.deepEqual(settings,[[42,1],[42,2]]);
+    assert.ok(reads.every(([,pad])=>pad===3));
+    pads[2]={...device,strSerialNumber:'replacement'};
+    assert.equal((await bridge(42,{...choice,requireGameInput:true,physical:result.physical})).disabled,true);
+    pads.pop();
+    assert.equal((await bridge(42,{gameInput:true})).connected,false);
+    assert.deepEqual(writes,[]);
+});
+
+test('no successful gate for a still-disabled physical pad', async()=>{
+    const {bridge,writes}=setupGameInput(2,{previous:{bConfigurationEnabled:false}});
+    assert.equal((await bridge(42,{gameInput:true})).ok,false);
+    assert.deepEqual(writes,[]);
+});
+
+test('global changes refresh only the pinned virtual cache and require native UI agreement',async()=>{
+    const pad=virtualPads[1];
+    for(const stale of [true,false]){
+        const map=new Map([[42,'old'],[78,'other']]);
+        const editor={m_mapCurrentSelectedConfigs:new Map([[pad.nControllerIndex,map],[3,new Map([[42,'real']])]]),
+            async GetActiveConfigForApp(app,index){
+                assert.equal(index,pad.nControllerIndex);
+                assert.ok(!map.has(app));
+                return {URL:stale?'old':choice.cloud,bSelected:true,bConfigurationEnabled:true,eSelectionType:1};
+            }};
+        const {bridge}=setup({controllerList:[device,pad],editor,enabled:true});
+        assert.equal((await bridge(42,choice,1)).verified,!stale);
+        assert.equal(map.get(78),'other');
+        assert.equal(editor.m_mapCurrentSelectedConfigs.get(3).get(42),'real');
+    }
+    const {bridge}=setup({controllerList:[pad],enabled:true,selectionType:0});
+    assert.equal((await bridge(42,choice,1)).verified,false);
+});
+
+test('virtual names use verified serial aliases, preserve physical and custom names, and require readback',async()=>{
+    const labels=['Studio Virtual Xbox','Studio Virtual PS4','Studio Virtual NS'];
+    for (const [mode,pad] of virtualPads.entries()) {
+        const alias=['296013F','02-0B-F6-19-A5-00','VIIPER-NS2PRO-00'][mode];
+        for (const strSerialNumber of [alias,pad.strSerialNumber]) {
+            const v={...pad,strSerialNumber,strName:['Xbox 360 Controller','PS4 手柄','Nintendo Switch 2 Pro Controller'][mode]};
+            const real={...v,strSerialNumber:'physical',nControllerIndex:1};
+            const list=[v,real];
+            const {bridge,window}=setup({controllerList:list});
+            const calls=[];
+            window.SteamClient.Input.SetControllerName=(i,name)=>calls.push([i,name]);
+            assert.equal((await bridge(42,{rename:mode})).renamed,false);
+            if (mode===0) {assert.equal(calls.length,0); list.pop();}
+            else assert.deepEqual(calls,[[v.nControllerIndex,labels[mode]]]);
+            window.SteamClient.Input.SetControllerName=(i,name)=>{assert.equal(i,v.nControllerIndex);v.strName=name;};
+            assert.equal((await bridge(42,{rename:mode})).renamed,true);
+            assert.equal(v.strName,labels[mode]);
+            v.strName='Custom';
+            assert.equal((await bridge(42,{rename:mode})).custom,true);
+            assert.equal(v.strName,'Custom');
+            assert.notEqual(real.strName,labels[mode]);
+        }
+    }
+});

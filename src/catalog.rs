@@ -1,4 +1,19 @@
+pub mod removal;
+pub mod startup;
+mod batch;
+mod family_name;
+pub use family_name::visible_for_mode;
+pub use output::archive_confirmed;
+pub use output::save_family;
+mod output;
+pub use output::for_output;
+mod named;
+mod running;
+pub mod snapshot;
 use crate::Editor;
+pub use named::create_named;
+pub(crate) use running::still_selected;
+pub use running::{game_lock, running_games, select_game, selected_game};
 use std::{
     collections::HashMap,
     fs,
@@ -140,10 +155,10 @@ pub fn title(id: &str) -> String {
     title_in(id, &steam().map(libraries).unwrap_or_default())
 }
 fn title_in(id: &str, roots: &[PathBuf]) -> String {
-    if id.eq_ignore_ascii_case("steaminput studio") {
-        return "SteamInput Studio".into();
+    if crate::shortcut::studio_title(id) {
+        return crate::PRODUCT_NAME.into();
     }
-    if id.parse::<u32>().is_ok() {
+    if let Ok(app) = id.parse::<u32>() {
         for path in roots {
             if let Some(n) =
                 fs::read_to_string(path.join(format!("steamapps/appmanifest_{id}.acf")))
@@ -152,6 +167,9 @@ fn title_in(id: &str, roots: &[PathBuf]) -> String {
             {
                 return n;
             }
+        }
+        if let Some(n) = running::registry_name(app) {
+            return n;
         }
     }
     id.to_owned()
@@ -179,9 +197,13 @@ fn mapped(path: &Path) -> Result<Editor, String> {
         return Err("无效的映射文件".into());
     }
     let doc = Editor::load(path)?;
+    require_mapping(&doc.profile)?;
+    Ok(doc)
+}
+fn require_mapping(profile: &crate::profile::Profile) -> Result<(), String> {
     // The simple editor has no button rows for some stick/gyro-only layouts.
-    if doc.profile.sets.iter().all(|s| s.rows.is_empty()) {
-        let root = crate::vdf::read(&doc.profile.text)?;
+    if profile.sets.iter().all(|s| s.rows.is_empty()) {
+        let root = crate::vdf::read(&profile.text)?;
         if !root.all("group").any(|g| !g.children.is_empty())
             && !root.all("preset").any(|p| {
                 p.all("group_source_bindings")
@@ -191,9 +213,10 @@ fn mapped(path: &Path) -> Result<Editor, String> {
             return Err("没有可用的映射".into());
         }
     }
-    Ok(doc)
+    Ok(())
 }
 
+#[cfg(test)]
 const STUDIO: &str = "steaminput studio";
 struct Folder {
     rank: u8,
@@ -206,8 +229,9 @@ struct Folder {
 // catalogue so games with identical titles cannot share each other's files.
 fn folders(
     root: &Path,
-    game: Option<String>,
+    games: &[u32],
     studio_id: Option<String>,
+    current_studio: &str,
     resolve: impl Fn(&str) -> String,
 ) -> Vec<Folder> {
     let mut ids: Vec<_> = children(root)
@@ -215,22 +239,23 @@ fn folders(
         .filter(|p| p.is_dir())
         .filter_map(|p| p.file_name()?.to_str().map(str::to_owned))
         .collect();
-    if !ids
-        .iter()
-        .any(|id| id.eq_ignore_ascii_case(STUDIO) || Some(id) == studio_id.as_ref())
-    {
-        ids.push(STUDIO.into());
+    if !ids.iter().any(|id| id.eq_ignore_ascii_case(current_studio)) {
+        ids.push(current_studio.into());
     }
-    if let Some(id) = &game {
-        if !ids.contains(id) {
-            ids.push(id.clone());
+    for id in games.iter().copied().filter_map(game_id) {
+        if !ids.contains(&id) {
+            ids.push(id);
         }
     }
     let mut rows = vec![];
     let mut counts = HashMap::new();
     for id in ids {
-        let studio = id.eq_ignore_ascii_case(STUDIO) || Some(&id) == studio_id.as_ref();
-        let running = Some(&id) == game.as_ref();
+        let studio = id.eq_ignore_ascii_case(current_studio);
+        // Only list, select and back up the current shortcut's directory.
+        if !studio && (crate::shortcut::studio_title(&id) || Some(&id) == studio_id.as_ref()) {
+            continue;
+        }
+        let running = id.parse::<u32>().is_ok_and(|game| games.contains(&game));
         let path = root.join(&id);
         if is_link(&path) {
             continue;
@@ -244,7 +269,7 @@ fn folders(
         }
         files.sort_by_cached_key(|p| p.to_string_lossy().to_lowercase());
         let name = if studio {
-            "SteamInput Studio".into()
+            crate::PRODUCT_NAME.into()
         } else {
             resolve(&id)
         };
@@ -275,17 +300,31 @@ fn folders(
 }
 fn live_folders(root: &Path) -> Vec<Folder> {
     let libraries = steam().map(libraries).unwrap_or_default();
+    let identity = crate::shortcut::identity();
     folders(
         root,
-        game_id(active()),
-        crate::shortcut::id().map(|i| i.to_string()),
+        &running::ids(),
+        identity.as_ref().map(|(id, _)| id.to_string()),
+        identity
+            .as_ref()
+            .map_or(crate::shortcut::DEFAULT_FOLDER, |(_, title)| title),
         |id| title_in(id, &libraries),
     )
 }
-pub fn scan() -> Vec<(String, PathBuf)> {
-    let Some(root) = apps() else { return vec![] };
+type Entries = Vec<(String, PathBuf)>;
+
+// Both panels refer to the same names and indices, even if Steam updates
+// a file while the UI refreshes. Validate each VDF only once per refresh.
+pub fn inventory() -> (Entries, Entries) {
+    let Some(root) = apps() else {
+        return Default::default();
+    };
+    inventory_rows(live_folders(&root))
+}
+fn inventory_rows(rows: Vec<Folder>) -> (Entries, Entries) {
+    let mut destinations = Vec::with_capacity(rows.len());
     let mut files = vec![];
-    for row in live_folders(&root) {
+    for row in rows {
         for path in row.files {
             files.push((
                 format!(
@@ -296,20 +335,23 @@ pub fn scan() -> Vec<(String, PathBuf)> {
                 path,
             ));
         }
+        destinations.push((row.name, row.path));
     }
-    files
+    (destinations, files)
 }
 pub fn backup() -> Result<String, String> {
-    let dest = crate::desktop::backup_dir().join(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .to_string(),
-    );
+    let base = crate::desktop::backup_dir();
     let root = apps().ok_or("Steam 账号不可用")?;
+    let files: Vec<_> = live_folders(&root)
+        .into_iter()
+        .flat_map(|row| row.files)
+        .collect();
+    if files.is_empty() {
+        return Ok("没有可备份的布局".into());
+    }
+    let (dest, created_ms) = snapshot::reserve(&base)?;
     let mut n = 0;
-    for file in live_folders(&root).into_iter().flat_map(|row| row.files) {
+    for file in files {
         let doc = mapped(&file)?;
         let dir = dest.join(file.parent().unwrap().file_name().unwrap());
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -322,43 +364,27 @@ pub fn backup() -> Result<String, String> {
         }
         n += 1;
     }
-    Ok(if n == 0 {
-        "没有可备份的布局".into()
-    } else {
-        let meta = serde_json::json!({"format":1,"files":n,"source":"SteamInputStudio-Rust","account":root.parent().and_then(|p|p.file_name()?.to_str())});
-        fs::write(dest.join("meta.json"), meta.to_string()).map_err(|e| e.to_string())?;
-        let base = dest.parent().ok_or("备份路径错误")?;
-        let keep = crate::desktop::prefs()["Retention"]
-            .as_u64()
-            .unwrap_or(30)
-            .clamp(1, 100) as usize;
-        let mut dirs = children(base)
-            .into_iter()
-            .filter(|p| {
-                p.is_dir()
-                    && p.file_name()
-                        .is_some_and(|v| v.to_string_lossy().parse::<u128>().is_ok())
-                    && fs::read_to_string(p.join("meta.json"))
-                        .ok()
-                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                        .is_some_and(|m| {
-                            m["source"] == "SteamInputStudio-Rust"
-                                && m["account"] == meta["account"]
-                        })
-            })
-            .collect::<Vec<_>>();
-        dirs.sort();
-        for p in dirs.into_iter().rev().skip(keep) {
-            let archive = base.join("Archive");
-            let out = archive.join(p.file_name().unwrap());
-            if !out.exists() {
-                fs::create_dir_all(&archive)
-                    .and_then(|_| fs::rename(&p, out))
-                    .map_err(|e| e.to_string())?;
-            }
+    let account = root
+        .parent()
+        .and_then(|p| p.file_name()?.to_str())
+        .ok_or("无法确认账号")?;
+    let meta = serde_json::json!({"format":1,"files":n,"source":crate::PRODUCT_NAME,"account":account,"created_ms":created_ms});
+    fs::write(dest.join("meta.json"), meta.to_string()).map_err(|e| e.to_string())?;
+    let keep = crate::desktop::prefs()["Retention"]
+        .as_u64()
+        .unwrap_or(30)
+        .clamp(1, 100) as usize;
+    for snap in snapshot::list(&base, Some(account)).into_iter().skip(keep) {
+        let p = snap.dir;
+        let archive = base.join("Archive");
+        let out = archive.join(p.file_name().unwrap());
+        if !out.exists() {
+            fs::create_dir_all(&archive)
+                .and_then(|_| fs::rename(&p, out))
+                .map_err(|e| e.to_string())?;
         }
-        format!("已备份 {n} 份布局 · {}", dest.display())
-    })
+    }
+    Ok(format!("已备份 {n} 份布局 · {}", dest.display()))
 }
 #[test]
 fn name() {
@@ -366,14 +392,6 @@ fn name() {
         "\u{feff}// \"name\" \"误匹配\"\nAppState { nested { name other } \"name\" \"测试 1\" }";
     assert_eq!(manifest_name(acf).as_deref(), Some("测试 1"));
 }
-pub fn destinations() -> Vec<(String, PathBuf)> {
-    let Some(root) = apps() else { return vec![] };
-    live_folders(&root)
-        .into_iter()
-        .map(|row| (row.name, row.path))
-        .collect()
-}
-
 // Replace URL tokens only. Walking backwards leaves every earlier byte span
 // valid, including repeated keys, comments, the BOM and unrecognised fields.
 fn retarget(text: &str, out: &Path, source_stem: &str) -> Result<String, String> {
@@ -469,14 +487,81 @@ fn publish_new(path: &Path, text: &str) -> Result<bool, String> {
     result
 }
 
-pub fn duplicate(src: &Path, dest: &Path) -> Result<String, String> {
-    let root = apps().ok_or("Steam 账号不可用")?;
-    duplicate_in(&root, src, dest)
+// A paste into an inactive game must not switch the running game's layout.
+// Consume the newest choice only when that exact account and folder is opened.
+thread_local! {
+    static PASTED: std::cell::RefCell<HashMap<PathBuf, PathBuf>> = Default::default();
 }
-fn duplicate_in(root: &Path, src: &Path, dest: &Path) -> Result<String, String> {
+
+pub fn remember_paste(path: &Path) {
+    if let Some(dir) = path.parent() {
+        PASTED.with_borrow_mut(|m| { m.insert(dir.to_owned(), path.to_owned()); });
+    }
+}
+
+pub fn take_paste(game: bool) -> Option<PathBuf> {
+    let dir = target(game)?;
+    PASTED.with_borrow_mut(|m| m.remove(&dir)).filter(|p| mapped(p).is_ok())
+}
+
+pub fn paste_layout(src: &Path, dest: &Path, mode: i32) -> Result<Editor, String> {
+    let root = apps().ok_or("Steam 账号不可用")?;
+    paste_family(&root, src, dest, mode, || apps().as_ref() == Some(&root))
+}
+
+fn paste_family(root: &Path, src: &Path, dest: &Path, mode: i32, current: impl Fn() -> bool) -> Result<Editor, String> {
+    let from = src.parent().ok_or("源目录无效")?;
+    if from.parent() != Some(root) || dest.parent() != Some(root)
+        || from.as_os_str().eq_ignore_ascii_case(dest.as_os_str())
+        || [root, from, src, dest].into_iter().any(is_link) || !current() {
+        return Err("复制来源或目标已改变，请重新选择".into());
+    }
+    let doc = mapped(src)?;
+    let stem = src.file_stem().and_then(|s| s.to_str()).ok_or("文件名无效")?;
+    let base = family_name::base(stem);
+    for n in 1..=1000 {
+        let name = if n == 1 { base.to_owned() } else { format!("{base} ({n})") };
+        let mut paths = vec![dest.join(format!("{name}.vdf"))];
+        for i in 0..3 { paths.push(output::path_for(dest, &name, i)?); }
+        if paths.iter().any(|p| p.try_exists().unwrap_or(true)) { continue; }
+        let selected = output::path_for(dest, &name, mode)?;
+        let text = retarget(&doc.base, &selected, stem)?;
+        return output::create(dest, &name, &text, mode, current).map(|(doc, _)| doc);
+    }
+    Err("目标目录中的副本过多".into())
+}
+
+#[test]
+fn paste_allocates_a_complete_fresh_family_for_studio_and_games() {
+    let root = std::env::temp_dir().join(format!("studio-paste-{}", std::process::id()));
+    let src = root.join("100/训练__PS4.vdf");
+    for dest in [root.join(STUDIO), root.join("730")] {
+    fs::create_dir_all(src.parent().unwrap()).unwrap();
+    fs::create_dir_all(&dest).unwrap();
+    fs::write(&src, include_str!("../examples/demo.vdf")).unwrap();
+    let old = dest.join("训练__Xbox.vdf");
+    fs::write(&old, "keep").unwrap();
+    fs::write(dest.join("训练 (2).vdf"), "keep").unwrap();
+    for mode in 0..3 {
+        let doc = paste_family(&root, &src, &dest, mode, || true).unwrap();
+        let base = format!("训练 ({})", mode + 3);
+        assert_eq!(doc.path.unwrap(), output::path_for(&dest, &base, mode).unwrap());
+        for (i, (_, kind)) in output::TYPES.iter().enumerate() {
+            let path = output::path_for(&dest, &base, i as i32).unwrap();
+            let file = mapped(&path).unwrap();
+            assert_eq!(crate::vdf::read(&file.base).unwrap().text("controller_type"), *kind);
+        }
+    }
+    assert_eq!(fs::read_to_string(old).unwrap(), "keep");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+// Explicit layout selection can reuse an identical previously imported layout.
+// A normal paste always makes a fresh copy.
+fn copy_into(root: &Path, src: &Path, dest: &Path, reuse: bool) -> Result<(PathBuf, bool), String> {
     let from = src.parent().ok_or("源目录无效")?;
     if dest.parent() != Some(root)
-        || from.parent() != Some(root)
         || from
             .to_string_lossy()
             .eq_ignore_ascii_case(&dest.to_string_lossy())
@@ -498,12 +583,12 @@ fn duplicate_in(root: &Path, src: &Path, dest: &Path) -> Result<String, String> 
         } else {
             dest.join(format!("{stem}_copy{n}.vdf"))
         };
-        if path.try_exists().map_err(|e| e.to_string())? {
-            continue;
-        }
         let text = retarget(&doc.profile.text, &path, stem)?;
-        if publish_new(&path, &text)? {
-            return Ok(format!("已复制到 {}", path.display()));
+        if !path.try_exists().map_err(|e| e.to_string())? && publish_new(&path, &text)? {
+            return Ok((path, true));
+        }
+        if reuse && !is_link(&path) && fs::read_to_string(&path).ok().as_ref() == Some(&text) {
+            return Ok((path, false));
         }
     }
     Err("目标目录中的副本过多".into())
@@ -512,17 +597,72 @@ fn duplicate_in(root: &Path, src: &Path, dest: &Path) -> Result<String, String> 
 pub fn target(game: bool) -> Option<PathBuf> {
     let dir = apps()?;
     if game {
-        Some(dir.join(game_id(active())?))
+        let id = game_lock()?;
+        still_selected(id).then(|| dir.join(id.to_string()))
     } else {
-        Some(dir.join(STUDIO))
+        Some(dir.join(crate::shortcut::layout_folder()))
     }
 }
+pub fn is_current_layout(path: &Path, game: bool) -> bool {
+    let Some(dir) = target(game) else {
+        return false;
+    };
+    path.parent()
+        .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(dir.as_os_str()))
+        && path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("vdf"))
+        && path.is_file()
+        && !is_link(path)
+        && !is_link(&dir)
+        && dir.parent().is_some_and(|p| !is_link(p))
+}
+pub fn select_layout(src: &Path, game: bool, imported: bool) -> Result<(Editor, bool), String> {
+    let dest = target(game).ok_or(if game {
+        "请先启动需要映射的 Steam 游戏"
+    } else {
+        "请先登录 Steam"
+    })?;
+    select_into(src, &dest, imported)
+}
+fn select_into(src: &Path, dest: &Path, imported: bool) -> Result<(Editor, bool), String> {
+    let root = dest.parent().ok_or("找不到配置目录")?;
+    let from = src.parent().ok_or("源目录无效")?;
+    if (!imported && from.parent() != Some(root)) || is_link(root) || is_link(from) {
+        return Err("Steam 账号或布局目录已改变".into());
+    }
+    if from.as_os_str().eq_ignore_ascii_case(dest.as_os_str()) {
+        return Ok((mapped(src)?, false));
+    }
+    let (path, created) = copy_into(root, src, dest, true)?;
+    Ok((mapped(&path)?, created))
+}
+
 pub fn preferred(game: bool) -> Option<PathBuf> {
-    let dir = target(game)?;
-    children(&dir)
+    preferred_in(&target(game)?)
+}
+fn preferred_in(dir: &Path) -> Option<PathBuf> {
+    // On Windows DirEntry has the modification time from directory enumeration.
+    // Walk newest first, falling through only when the candidate isn't a layout.
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.extension()?.eq_ignore_ascii_case("vdf") {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            (meta.is_file() && meta.file_attributes() & 0x400 == 0)
+                .then(|| (meta.modified().ok(), path))
+        })
+        .collect();
+    files.sort_by_key(|(time, _)| *time);
+    files
         .into_iter()
-        .filter(|path| mapped(path).is_ok())
-        .max_by_key(|path| path.metadata().and_then(|m| m.modified()).ok())
+        .rev()
+        .map(|(_, path)| path)
+        .find(|path| mapped(path).is_ok())
 }
 pub fn template(mode: i32) -> Result<Editor, String> {
     let kind = match mode {
@@ -539,25 +679,6 @@ pub fn template(mode: i32) -> Result<Editor, String> {
     doc.path = None;
     Ok(doc)
 }
-pub fn create(game: bool, mode: i32) -> Result<Editor, String> {
-    let dir = target(game).ok_or("请先启动需要映射的游戏")?;
-    if is_link(&dir) {
-        return Err("目标为链接，停止写入".into());
-    }
-    let doc = template(mode)?;
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let out = dir.join(&doc.file);
-    let stem = out
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or("文件名无效")?;
-    let text = retarget(&doc.profile.text, &out, stem)?;
-    if !publish_new(&out, &text)? {
-        return Err("未覆盖已有布局".into());
-    }
-    Editor::load(&out)
-}
-
 pub struct RestorePlan {
     source: crate::profile::Profile,
     original: Option<Editor>,
@@ -674,9 +795,9 @@ fn cross_game_copy_preserves_bytes_and_retargets_each_copy() {
     fs::write(&src, &original).unwrap();
     fs::write(&first, "保留原文件").unwrap();
     fs::write(&second, "保留已有副本").unwrap();
-    assert!(duplicate_in(&root, &src, &from).is_err());
-    assert!(duplicate_in(&root, &src, &dest.join("nested")).is_err());
-    duplicate_in(&root, &src, &dest).unwrap();
+    assert!(copy_into(&root, &src, &from, false).is_err());
+    assert!(copy_into(&root, &src, &dest.join("nested"), false).is_err());
+    copy_into(&root, &src, &dest, false).unwrap();
     let expected = original
         .replace(
             r#""id" "usercloud://100/中文""#,
@@ -708,6 +829,34 @@ fn cross_game_copy_preserves_bytes_and_retargets_each_copy() {
 }
 
 #[test]
+fn preferred_skips_newer_invalid_files() {
+    use std::time::{Duration, SystemTime};
+    let dir = std::env::temp_dir().join(format!(
+        "studio-preferred-{}-{}",
+        std::process::id(),
+        crate::version()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let data = include_str!("../templates/gamepad.vdf");
+    let now = SystemTime::now();
+    for (age, name, text) in [
+        (60, "old.vdf", data),
+        (30, "best.VDF", data),
+        (20, "empty.vdf", ""),
+        (10, "broken.vdf", "controller_mappings {"),
+        (0, "new.txt", data),
+    ] {
+        let mut file = fs::File::create_new(dir.join(name)).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        file.set_modified(now - Duration::from_secs(age)).unwrap();
+    }
+    assert_eq!(preferred_in(&dir), Some(dir.join("best.VDF")));
+    fs::remove_file(dir.join("best.VDF")).unwrap();
+    assert_eq!(preferred_in(&dir), Some(dir.join("old.vdf")));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn catalog_keeps_analog_layouts_and_disambiguates_games() {
     let root = std::env::temp_dir().join(format!("studio-folders-test-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
@@ -721,14 +870,26 @@ fn catalog_keeps_analog_layouts_and_disambiguates_games() {
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("layout.VDF"), data).unwrap();
     }
-    let rows = folders(&root, game_id(20), None, |_| "同名".into());
+    let rows = folders(&root, &[20], None, STUDIO, |_| "同名".into());
     assert_eq!(rows.len(), 4);
     assert_eq!(rows[0].path, root.join(STUDIO));
     assert_eq!(rows[1].path, root.join("20"));
     assert!(rows[0].files.is_empty() && rows[1].files.is_empty());
     assert_ne!(rows[2].name, rows[3].name);
     assert_eq!(rows[2].files.len() + rows[3].files.len(), 2);
-    assert!(duplicate_in(&root, &root.join("11/layout.VDF"), &root.join("20")).is_err());
+    let (dest, files) = inventory_rows(rows);
+    assert_eq!((dest.len(), files.len()), (4, 2));
+    for ((folder, dir), (label, path)) in dest[2..].iter().zip(files) {
+        assert_eq!(label, format!("{folder}   /   layout.VDF"));
+        assert_eq!(path, dir.join("layout.VDF"));
+    }
+    let games = folders(&root, &[20, 11], None, STUDIO, |id| id.to_owned());
+    assert_eq!(
+        games.iter().map(|r| r.rank).collect::<Vec<_>>(),
+        [0, 1, 1, 2, 2]
+    );
+    assert!(games[1..3].iter().all(|r| r.files.is_empty()));
+    assert!(paste_family(&root, &root.join("11/layout.VDF"), &root.join("20"), 0, || true).is_err());
     assert!(!root.join("20").exists());
     assert!(game_id(0).is_none() && game_id(241100).is_none() && game_id(u32::MAX).is_none());
     for id in ["10", "11", "12", "工具"] {

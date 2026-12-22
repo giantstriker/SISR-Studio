@@ -1,10 +1,18 @@
-//! Windows controller interfaces and reversible per-session HidHide settings.
-use serde_json::{Value, json};
+//! Physical HID interfaces for raw input, plus optional GamepadHidHide v2 leases.
+mod compat;
+mod devices;
+mod output;
+mod preferences;
+mod session;
+mod touch;
+pub(crate) use output::OutputPreview;
+pub use preferences::Remembered;
+pub use session::{Access, Status};
+pub(crate) use touch::Touch;
+
 use std::{
-    ffi::c_void,
     fs,
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
-    path::{Path, PathBuf},
+    os::windows::fs::OpenOptionsExt,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -46,20 +54,6 @@ unsafe extern "system" {
         f: u32,
     ) -> u32;
 }
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn QueryDosDeviceW(name: *const u16, out: *mut u16, n: u32) -> u32;
-    fn DeviceIoControl(
-        h: *mut c_void,
-        code: u32,
-        i: *const u8,
-        n: u32,
-        out: *mut u8,
-        len: u32,
-        got: *mut u32,
-        ov: *mut c_void,
-    ) -> i32;
-}
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -71,9 +65,9 @@ fn physical(parents: &[String]) -> bool {
     for p in parents {
         if p.starts_with("ROOT\\")
             || p.starts_with("SWD\\")
-            || p.contains("VIGEM")
-            || p.contains("USBIP")
-            || p.contains("VIRTUAL")
+            || ["VIGEM", "USBIP", "VIRTUAL", "VHCI", "VJOY"]
+                .iter()
+                .any(|&tag| p.contains(tag))
         {
             return false;
         }
@@ -101,6 +95,11 @@ fn gamepad(ids: &str) -> bool {
     recognized
 }
 fn inspect(id: &str) -> Option<Vec<String>> {
+    let (parents, usbip) = ancestry(id)?;
+    (!usbip && physical(&parents)).then_some(parents)
+}
+
+fn ancestry(id: &str) -> Option<(Vec<String>, bool)> {
     // CM reports registry lengths in bytes and device IDs in UTF-16 code units.
     unsafe {
         let mut node = 0;
@@ -123,6 +122,7 @@ fn inspect(id: &str) -> Option<Vec<String>> {
             return None;
         }
         let mut parents = vec![];
+        let mut usbip = false;
         for _ in 0..24 {
             let mut next = 0;
             if CM_Get_Parent(&mut next, node, 0) != 0 {
@@ -132,9 +132,29 @@ fn inspect(id: &str) -> Option<Vec<String>> {
             if CM_Get_Device_IDW(node, b.as_mut_ptr(), b.len() as u32, 0) != 0 {
                 return None;
             }
-            parents.push(unwide(&b).to_ascii_uppercase());
+            let parent = unwide(&b).to_ascii_uppercase();
+            // On Windows the virtual host itself is named ROOT\USB\0000.
+            // Its hardware ID (not its instance path) identifies the USB/IP bus.
+            if parent.starts_with("ROOT\\USB\\") {
+                len = (b.len() * 2) as u32;
+                if CM_Get_DevNode_Registry_PropertyW(
+                    node,
+                    2,
+                    std::ptr::null_mut(),
+                    b.as_mut_ptr(),
+                    &mut len,
+                    0,
+                ) == 0
+                {
+                    let ids = String::from_utf16_lossy(b.get(..len as usize / 2)?);
+                    usbip |= ids
+                        .split('\0')
+                        .any(|s| s.eq_ignore_ascii_case(r"ROOT\USBIP_WIN2\UDE"));
+                }
+            }
+            parents.push(parent);
         }
-        physical(&parents).then_some(parents)
+        Some((parents, usbip))
     }
 }
 fn interfaces(id: *const u16) -> Vec<String> {
@@ -189,6 +209,65 @@ pub fn verified_source(path: &str) -> bool {
         && inspect(&id).is_some()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Physical,
+    UsbIp(i32),
+    Unknown,
+}
+fn origin(id: &str, parents: &[String], usbip: bool) -> Origin {
+    if !usbip {
+        return if physical(parents) {
+            Origin::Physical
+        } else {
+            Origin::Unknown
+        };
+    }
+    match devices::product_id(id) {
+        Some((0x045e, 0x028e)) => Origin::UsbIp(0),
+        Some((0x054c, 0x09cc)) => Origin::UsbIp(1),
+        Some((0x057e, 0x2069)) => Origin::UsbIp(2),
+        _ => Origin::Unknown,
+    }
+}
+
+pub(crate) fn preview_origin(path: &str) -> Origin {
+    let Some(id) = interface_id(path) else {
+        return Origin::Unknown;
+    };
+    if !interfaces(wide(&id).as_ptr())
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(path))
+    {
+        return Origin::Unknown;
+    }
+    ancestry(&id).map_or(Origin::Unknown, |(parents, usbip)| {
+        origin(&id, &parents, usbip)
+    })
+}
+
+#[test]
+fn same_model_needs_an_identified_bus_for_output() {
+    let ps = r"HID\VID_054C&PID_09CC\ABC";
+    let real = [r"USB\VID_054C&PID_09CC\A".into(), r"PCI\VEN_8086".into()];
+    let root = [r"USB\VID_054C&PID_09CC\B".into(), r"ROOT\USB\0000".into()];
+    assert_eq!(origin(ps, &real, false), Origin::Physical);
+    assert_eq!(origin(ps, &root, false), Origin::Unknown);
+    assert_eq!(origin(ps, &root, true), Origin::UsbIp(1));
+    assert_eq!(
+        origin(r"HID\VID_054C&PID_09CC0\B", &root, true),
+        Origin::Unknown
+    );
+    assert_eq!(
+        origin(r"HID\VID_057E&PID_2069\B", &root, true),
+        Origin::UsbIp(2)
+    );
+    assert_eq!(
+        origin(r"HID\VID_045E&PID_028E&IG_00\B", &root, true),
+        Origin::UsbIp(0)
+    );
+}
+
 #[test]
 fn reject_keyboard_mouse_and_unknown_sources() {
     let pad = "HID_DEVICE_UP:0001_U:0005";
@@ -204,7 +283,14 @@ fn reject_keyboard_mouse_and_unknown_sources() {
     assert!(gamepad("HID_DEVICE_UP:0001_U:0004"));
     assert!(!gamepad(""));
     assert!(physical(&["BTHENUM\\DEV_01".into(), "PCI\\A".into()]));
-    for bus in ["SWD\\USB", "ROOT\\VIGEMBUS", "USB\\VIRTUAL", "USBIP\\DEV"] {
+    for bus in [
+        "SWD\\USB",
+        "ROOT\\VIGEMBUS",
+        "USB\\VIRTUAL",
+        "USBIP\\DEV",
+        "USB\\VHCI",
+        "USB\\VJOY",
+    ] {
         assert!(!physical(&[
             "USB\\VID_01".into(),
             bus.into(),
@@ -226,217 +312,37 @@ fn reject_keyboard_mouse_and_unknown_sources() {
     );
 }
 
-fn nt(p: &Path) -> Result<String, String> {
-    let path = p.canonicalize().map_err(|e| e.to_string())?;
-    let path = path
-        .to_str()
-        .ok_or("程序路径无效")?
-        .trim_start_matches(r"\\?\");
-    if path.as_bytes().get(1) != Some(&b':') {
-        return Err("请将应用安装或解压到本地磁盘".into());
-    }
-    let mut buf = [0u16; 1024];
-    if unsafe { QueryDosDeviceW(wide(&path[..2]).as_ptr(), buf.as_mut_ptr(), 1024) } == 0 {
-        return Err("无法识别应用所在路径".into());
-    }
-    let device = unwide(&buf);
-    if !device.starts_with(r"\Device\") {
-        return Err("程序设备路径无效".into());
-    }
-    Ok(format!("{}{}", device, &path[2..]))
-}
-fn ioctl(f: &fs::File, op: u32, data: &[u8], out: &mut [u8]) -> Result<usize, String> {
-    let mut n = 0;
-    let code = (32769 << 16) | (1 << 14) | (op << 2);
-    let ok = unsafe {
-        DeviceIoControl(
-            f.as_raw_handle(),
-            code,
-            if data.is_empty() {
-                std::ptr::null()
-            } else {
-                data.as_ptr()
-            },
-            data.len() as u32,
-            if out.is_empty() {
-                std::ptr::null_mut()
-            } else {
-                out.as_mut_ptr()
-            },
-            out.len() as u32,
-            &mut n,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        return Err(format!("HidHide · {}", std::io::Error::last_os_error()));
-    }
-    Ok(n as usize)
-}
-fn list(f: &fs::File, n: u32) -> Result<Vec<String>, String> {
-    let needed = ioctl(f, n, &[], &mut [])?;
-    if needed > 2000000 || needed % 2 != 0 {
-        return Err("驱动列表大小异常".into());
-    }
-    if needed == 0 {
-        return Ok(vec![]);
-    }
-    let mut bytes = vec![0; needed];
-    ioctl(f, n, &[], &mut bytes)?;
-    let values = bytes
-        .chunks_exact(2)
-        .map(|x| u16::from_le_bytes([x[0], x[1]]))
-        .collect::<Vec<_>>();
-    let s = String::from_utf16(&values).map_err(|_| "驱动列表编码错误")?;
-    Ok(s.split('\0')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect())
-}
-fn read(f: &fs::File) -> Result<Value, String> {
-    let mut a = [0];
-    let mut inv = [0];
-    ioctl(f, 2052, &[], &mut a)?;
-    ioctl(f, 2054, &[], &mut inv)?;
-    Ok(json!({"active":a[0]!=0,"inverse":inv[0]!=0,"pads":list(f,2050)?,"apps":list(f,2048)?}))
-}
-fn write(f: &fs::File, v: &Value) -> Result<(), String> {
-    let active = v["active"].as_bool().ok_or("缺少开关状态")?;
-    if v["inverse"] != false {
-        return Err("HidHide 使用反向访问规则，已保留原有设置".into());
-    }
-    if !active {
-        ioctl(f, 2053, &[0], &mut [])?;
-    }
-    for (key, n) in [("apps", 2049), ("pads", 2051)] {
-        let mut bytes = Vec::new();
-        for item in v[key].as_array().ok_or("列表格式错误")? {
-            for c in wide(item.as_str().ok_or("路径类型错误")?) {
-                bytes.extend(c.to_le_bytes())
-            }
-        }
-        bytes.extend([0, 0]);
-        ioctl(f, n, &bytes, &mut [])?;
-    }
-    if active {
-        ioctl(f, 2053, &[1], &mut [])?;
-    }
-    if &read(f)? != v {
-        return Err("未能确认 HidHide 设置是否已生效".into());
-    }
-    Ok(())
-}
-fn driver() -> Result<fs::File, String> {
-    fs::OpenOptions::new()
-        .read(true)
-        .share_mode(7)
-        .open(r"\\.\HidHide")
-        .map_err(|e| e.to_string())
-}
 pub fn report() -> String {
-    match driver().and_then(|f| read(&f)) {
-        Ok(v) => format!(
-            "HidHide {} · 已连接实体手柄 {} 个 · 现有设备规则 {} 条",
-            if v["active"] == true {
-                "已启用"
-            } else {
-                "未启用"
-            },
-            pads().len(),
-            v["pads"].as_array().map_or(0, Vec::len)
-        ),
-        Err(e) => format!("HidHide 不可用 · {e}"),
-    }
+    let status = Status::capture(&mut Access::default());
+    let driver = match status.current {
+        Ok(()) => "控制口可用".to_string(),
+        Err(e) => format!("只读 · {e}"),
+    };
+    format!(
+        "{} · {driver} · 已连接实体手柄 {} 个",
+        if status.compat {
+            "HidHide 兼容模式"
+        } else {
+            "Gamepad HidHide v2"
+        },
+        status.devices.len()
+    )
 }
-#[derive(Default)]
-pub struct Access {
-    lease: Option<(Value, Value)>,
-}
-impl Access {
-    fn journal() -> PathBuf {
-        crate::root().join("Data/hidhide-session.json")
-    }
-    pub fn restore(&mut self) -> Result<(), String> {
-        if let Some((before, after)) = &self.lease {
-            let f = driver()?;
-            if &read(&f)? != after {
-                return Err("其他应用已更改 HidHide 设置，已保留当前设置和恢复记录".into());
-            }
-            write(&f, before)?;
-            self.lease = None;
-            let _ = fs::remove_file(Self::journal());
-        }
-        Ok(())
-    }
-    pub fn enable(&mut self) -> Result<String, String> {
-        if self.lease.is_some() {
-            return Ok("实体手柄访问限制已生效".into());
-        }
-        let mut ids = pads().into_iter().map(|(id, _)| id).collect::<Vec<_>>();
-        ids.sort();
-        ids.dedup();
-        if ids.is_empty() {
-            return Err("未检测到实体手柄，设备设置未更改".into());
-        }
-        let steam = crate::catalog::steam()
-            .ok_or("未找到 Steam")?
-            .join("steam.exe");
-        let studio = std::env::current_exe().map_err(|e| e.to_string())?;
-        let f = driver()?;
-        let before = read(&f)?;
-        if before["inverse"] != false
-            || before["pads"].as_array().is_none_or(|v| {
-                v.iter().any(|x| {
-                    !ids.iter()
-                        .any(|id| id.eq_ignore_ascii_case(x.as_str().unwrap_or("")))
-                })
-            })
-        {
-            return Err(
-                "HidHide 已设置其他设备规则或反向访问权限。为避免冲突，已保留原有设置。".into(),
-            );
-        }
-        let after =
-            json!({"active":true,"inverse":false,"pads":ids,"apps":[nt(&steam)?,nt(&studio)?]});
-        let path = Self::journal();
-        fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-        use std::io::Write;
-        fs::File::create_new(&path)
-            .and_then(|mut file| {
-                file.write_all(
-                    json!({"before":before,"after":after})
-                        .to_string()
-                        .as_bytes(),
-                )?;
-                file.sync_all()
-            })
-            .map_err(|e| format!("无法备份当前手柄访问设置 · {e}"))?;
-        if let Err(e) = write(&f, &after) {
-            if write(&f, &before).is_ok() {
-                let _ = fs::remove_file(path);
-            }
-            return Err(e);
-        }
-        self.lease = Some((before, after));
-        Ok("仅 Steam 和本应用可访问实体手柄。正常退出后将恢复原有权限。".into())
-    }
-}
-impl Drop for Access {
-    fn drop(&mut self) {
-        let _ = self.restore();
-    }
-}
+
+type PadSample = (crate::stick::State, crate::stick::Axes);
 #[cfg(test)]
 fn decode(b: &[u8]) -> Option<crate::stick::State> {
-    decode_sample(b, &[false; crate::stick::COUNT])
+    decode_sample(b, &[false; crate::stick::COUNT]).map(|(buttons, _)| buttons)
 }
-fn decode_sample(b: &[u8], old: &crate::stick::State) -> Option<crate::stick::State> {
+fn decode_sample(b: &[u8], old: &crate::stick::State) -> Option<PadSample> {
     let k = match b.first()? {
         1 => 5,
         0x11 => 7,
         _ => return None,
     };
-    let r = b.get(k..k + 3)?;
+    Some(decode_controls(b.get(k - 4..k)?, b.get(k..k + 3)?, old))
+}
+fn decode_controls(sticks: &[u8], r: &[u8], old: &crate::stick::State) -> PadSample {
     let mut bits = [false; crate::stick::COUNT];
     for (n, idx) in [2, 0, 1, 3, 9, 10, 15, 16, 4, 6, 7, 8, 5, 17]
         .into_iter()
@@ -458,10 +364,138 @@ fn decode_sample(b: &[u8], old: &crate::stick::State) -> Option<crate::stick::St
             bits[dirs[(hat / 2 + 1) % 4]] = true
         }
     }
-    crate::stick::preview(crate::stick::from_bytes(&b[k - 4..k]), old, &mut bits);
-    Some(bits)
+    let axes = crate::stick::from_bytes(sticks);
+    crate::stick::preview(axes, old, &mut bits);
+    (bits, axes)
 }
-type Sample = Arc<Mutex<Option<(Instant, crate::stick::State)>>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sony {
+    Ps4,
+    Ps5,
+}
+impl Sony {
+    fn model(id: &str) -> Option<Self> {
+        match devices::product_id(id) {
+            Some((0x054c, 0x09cc | 0x05c4)) => Some(Self::Ps4),
+            Some((0x054c, 0x0ce6 | 0x0df2)) => Some(Self::Ps5),
+            _ => None,
+        }
+    }
+
+    fn read(self, bytes: &[u8], old: &crate::stick::State) -> Option<(PadSample, Option<Touch>)> {
+        // SDL distinguishes a basic Bluetooth packet (sometimes padded out
+        // to 78 bytes) from a full USB or enhanced Bluetooth report. Basic
+        // reports still contain the mechanical click, but no touch points.
+        let start = match (self, bytes.first()?, bytes.len()) {
+            (_, 1, 10 | 78) => return Some((decode_sample(bytes, old)?, None)),
+            (Self::Ps4, 1, 64 | 128) if bytes[31] & 4 == 0 => 1,
+            (Self::Ps5, 1, 64 | 128) => 1,
+            (Self::Ps4, 0x11, 78..) if bytes[1] & 0x80 != 0 && valid_bt(bytes) => 3,
+            (Self::Ps5, 0x31, 78..) if valid_bt(bytes) => 2,
+            _ => return None,
+        };
+        let body = &bytes[start..];
+        let (buttons, contacts) = match self {
+            Self::Ps4 => (4, 34),
+            Self::Ps5 => (7, 32),
+        };
+        let mut sample = decode_controls(&body[..4], &body[buttons..buttons + 3], old);
+        // DualSense trigger axes precede the buttons. DualShock 4 sends
+        // them after the buttons. Preserve both digital and analog presses.
+        let triggers = if self == Self::Ps5 { 4 } else { 7 };
+        sample.0[15] |= body[triggers] >= 32;
+        sample.0[16] |= body[triggers + 1] >= 32;
+        let records = body[contacts..contacts + 8].try_into().ok()?;
+        let touch = Touch::decode(records, self == Self::Ps5, sample.0[17]);
+        Some((sample, Some(touch)))
+    }
+}
+
+fn valid_bt(bytes: &[u8]) -> bool {
+    bytes.len() >= 78 && bytes[74..78] == ds4_input_crc(&bytes[..74]).to_le_bytes()
+}
+
+// SDL_hidapi_ps4.c: a Bluetooth state report includes the HIDP header in
+// the checksum, but the header is not part of the bytes delivered by HID.
+fn ds4_input_crc(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for byte in std::iter::once(0xa1).chain(bytes.iter().copied()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+
+fn ds4_sensor_frame(bytes: &[u8]) -> Option<(u16, [u8; 6])> {
+    // PS4StatePacket_t starts at byte 1 for USB or byte 3 for enhanced BT.
+    // A 10-byte basic report has buttons, but no sensor data. USB receivers
+    // can keep sending full-size reports after the controller disconnects.
+    let body = match (bytes.first()?, bytes.len()) {
+        (1, 64 | 128) if bytes[31] & 4 == 0 => &bytes[1..],
+        (0x11, 78..) if bytes[1] & 0x80 != 0 && valid_bt(bytes) => &bytes[3..],
+        _ => return None,
+    };
+    let accel = &body[18..24];
+    if accel == [0; 6] || accel == [0xff; 6] {
+        return None;
+    }
+    let stamp = u16::from_le_bytes([body[9], body[10]]);
+    Some((stamp, body[12..18].try_into().ok()?))
+}
+
+#[derive(Default)]
+struct GyroReports {
+    last: Option<(Instant, u16, [u8; 6])>,
+    confirmed: bool,
+}
+
+impl GyroReports {
+    fn observe(&mut self, bytes: &[u8], now: Instant) -> bool {
+        let Some((stamp, axes)) = ds4_sensor_frame(bytes) else {
+            *self = Self::default();
+            return false;
+        };
+        // Require two fresh reports with distinct sensor ticks AND changing
+        // gyro samples. A zero-filled gyro next to a working accelerometer is
+        // insufficient. Once proven, a stationary pad can legitimately read 0.
+        if let Some((when, prior, old)) = self.last {
+            if now.duration_since(when).as_millis() >= 500 {
+                self.confirmed = false;
+            } else if stamp == prior {
+                return self.confirmed;
+            } else {
+                self.confirmed |= axes != old;
+            }
+        }
+        self.last = Some((now, stamp, axes));
+        self.confirmed
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RawSample {
+    pub model: Sony,
+    pub buttons: crate::stick::State,
+    pub sticks: crate::stick::Axes,
+    pub gyro: bool,
+    pub touch: Option<Touch>,
+}
+impl RawSample {
+    fn merge(&mut self, other: Self) {
+        self.gyro |= other.gyro;
+        crate::stick::strongest(&mut self.sticks, other.sticks);
+        for (current, button) in self.buttons.iter_mut().zip(other.buttons) {
+            *current |= button;
+        }
+        if let Some(touch) = other.touch {
+            self.touch.get_or_insert_default().consider(touch);
+        }
+    }
+}
+type Sample = Arc<Mutex<Option<(Instant, RawSample)>>>;
 #[derive(Default)]
 pub struct Preview {
     readers: Vec<(String, Sample, std::thread::JoinHandle<()>)>,
@@ -470,12 +504,10 @@ impl Preview {
     pub fn scan(&mut self) {
         self.readers.retain(|(_, _, t)| !t.is_finished());
         for (id, path) in pads() {
-            if !id.contains("054C")
-                || !["PID_09CC", "PID_05C4", "PID&09CC", "PID&05C4"]
-                    .iter()
-                    .any(|s| id.contains(s))
-                || self.readers.iter().any(|r| r.0 == id)
-            {
+            let Some(model) = Sony::model(&id) else {
+                continue;
+            };
+            if self.readers.iter().any(|r| r.0 == id) {
                 continue;
             }
             let sample = Sample::default();
@@ -488,15 +520,27 @@ impl Preview {
                 };
                 let mut b = [0u8; 256];
                 let mut prior = [false; crate::stick::COUNT];
+                let mut reports = GyroReports::default();
                 while let Ok(n) = file.read(&mut b) {
                     if n == 0 {
                         break;
                     }
                     let Some(state) = sink.upgrade() else { break };
-                    if let Some(d) = decode_sample(&b[..n], &prior) {
-                        prior = d;
+                    if let Some(((buttons, sticks), touch)) = model.read(&b[..n], &prior) {
+                        prior = buttons;
+                        let now = Instant::now();
+                        let gyro = model == Sony::Ps4 && reports.observe(&b[..n], now);
                         if let Ok(mut s) = state.lock() {
-                            *s = Some((Instant::now(), d));
+                            *s = Some((
+                                now,
+                                RawSample {
+                                    model,
+                                    buttons,
+                                    sticks,
+                                    gyro,
+                                    touch,
+                                },
+                            ));
                         }
                     }
                 }
@@ -504,23 +548,155 @@ impl Preview {
             self.readers.push((id, sample, t))
         }
     }
-    pub fn state(&self) -> Option<crate::stick::State> {
-        let mut bits = [false; crate::stick::COUNT];
-        let mut found = false;
-        for (_, s, _) in &self.readers {
-            if let Ok(guard) = s.lock() {
-                if let Some((t, sample)) = *guard {
-                    if t.elapsed().as_millis() < 500 {
-                        found = true;
-                        for n in 0..crate::stick::COUNT {
-                            bits[n] |= sample[n]
-                        }
-                    }
+    pub fn state(&self) -> Option<RawSample> {
+        let mut result: Option<RawSample> = None;
+        for (_, s, reader) in &self.readers {
+            // A disconnected reader must not leave the previous position on screen
+            // until the next scan or the stale-sample timeout.
+            if reader.is_finished() {
+                continue;
+            }
+            if let Ok(guard) = s.lock()
+                && let Some((t, sample)) = *guard
+                && t.elapsed().as_millis() < 500
+            {
+                if let Some(prev) = &mut result {
+                    prev.merge(sample);
+                } else {
+                    result = Some(sample);
                 }
             }
         }
-        found.then_some(bits)
+        result
     }
+}
+#[test]
+fn gyro_model_requires_hardware_fields() {
+    assert_eq!(
+        Sony::model(r"HID\VID_054C&PID_05C4&MI_00\ABC"),
+        Some(Sony::Ps4)
+    );
+    assert_eq!(
+        Sony::model(r"HID\{UUID}_VID&0002054C_PID&09CC\ABC"),
+        Some(Sony::Ps4)
+    );
+    assert_eq!(
+        Sony::model(r"HID\VID_054C&PID_0CE6&MI_03\ABC"),
+        Some(Sony::Ps5)
+    );
+    assert_eq!(
+        Sony::model(r"HID\{UUID}_VID&0002054C_PID&0DF2\ABC"),
+        Some(Sony::Ps5)
+    );
+    assert_eq!(Sony::model(r"HID\VID_0010&PID_05C4\054C"), None);
+    assert_eq!(Sony::model(r"HID\VID_054C&PID_09CC0\ABC"), None);
+}
+
+#[test]
+fn sony_touch_usb_and_bluetooth_decode_the_same_control_and_finger_positions() {
+    for (model, id, start, buttons, points, y) in [
+        (Sony::Ps4, 1, 1usize, 4, 34, 460u16),
+        (Sony::Ps4, 0x11, 3, 4, 34, 460),
+        (Sony::Ps5, 1, 1, 7, 32, 535),
+        (Sony::Ps5, 0x31, 2, 7, 32, 535),
+    ] {
+        let old = [false; crate::stick::COUNT];
+        let mut report = vec![0u8; if id == 1 { 64 } else { 78 }];
+        report[0] = id;
+        if id == 0x11 {
+            report[1] = 0x80;
+        }
+        report[start..start + 4].fill(128);
+        report[start + buttons] = 0x28;
+        let pos = start + points;
+        report[pos..pos + 8].copy_from_slice(&[
+            0x80,
+            0,
+            0,
+            0,
+            2,
+            0xc0,
+            (y as u8) << 4 | 3,
+            (y >> 4) as u8,
+        ]);
+        for click in [false, true] {
+            report[start + buttons + 2] = if click { 2 } else { 0 };
+            if id != 1 {
+                let crc = ds4_input_crc(&report[..74]);
+                report[74..78].copy_from_slice(&crc.to_le_bytes());
+            }
+            let ((keys, sticks), touch) = model.read(&report, &old).unwrap();
+            assert!(keys[0]);
+            assert_eq!(keys[17], click);
+            assert_eq!(sticks, [0; 4]);
+            let touch = touch.unwrap();
+            assert_eq!(touch.fingers, [Some((0.5, 0.5)), None]);
+            assert_eq!(touch.halves(), [false, true]);
+            assert_eq!(touch.click, click);
+        }
+        assert!(model.read(&report[..9], &old).is_none());
+        if id != 1 {
+            report[pos + 4] ^= 0x80;
+            assert!(model.read(&report, &old).is_none());
+        }
+    }
+}
+
+#[test]
+fn basic_reports_have_a_click_only_and_disconnected_receivers_have_no_sample() {
+    let mut report = [0u8; 78];
+    report[0] = 1;
+    report[7] = 2;
+    let old = [false; crate::stick::COUNT];
+    for model in [Sony::Ps4, Sony::Ps5] {
+        for len in [10, 78] {
+            let ((keys, _), touch) = model.read(&report[..len], &old).unwrap();
+            assert!(keys[17]);
+            assert!(touch.is_none());
+        }
+    }
+    report[31] = 4;
+    assert!(Sony::Ps4.read(&report[..64], &old).is_none());
+}
+
+#[test]
+fn ds4_gyro_requires_live_motion_reports() {
+    let mut reports = GyroReports::default();
+    let now = Instant::now();
+    let mut b = [0u8; 64];
+    b[0] = 1;
+    assert!(!reports.observe(&b[..10], now));
+    assert!(!reports.observe(&b, now));
+    b[20] = 32; // accelerometer alone
+    assert!(!reports.observe(&b, now));
+    b[10] = 17;
+    assert!(!reports.observe(&b, now));
+    b[13] = 3;
+    assert!(!reports.observe(&b, now)); // duplicate sensor tick
+    b[10] = 18;
+    assert!(reports.observe(&b, now));
+    b[13] = 0;
+    b[10] = 19;
+    assert!(reports.observe(&b, now));
+    assert!(!reports.observe(&b, now + std::time::Duration::from_millis(501)));
+    b[31] = 4; // disconnected receiver
+    assert!(ds4_sensor_frame(&b).is_none());
+}
+
+#[test]
+fn ds4_gyro_rejects_invalid_bluetooth_reports() {
+    let mut b = [0u8; 78];
+    b[0] = 0x11;
+    b[1] = 0x80;
+    b[12..14].copy_from_slice(&123u16.to_le_bytes());
+    b[15] = 4;
+    b[22] = 32;
+    // Independent CRC-32 fixture for 0xA1 followed by this report's 74 bytes.
+    b[74..].copy_from_slice(&0xc4a0_d5b0u32.to_le_bytes());
+    assert_eq!(ds4_sensor_frame(&b), Some((123, [4, 0, 0, 0, 0, 0])));
+    assert!(ds4_sensor_frame(&b[..77]).is_none());
+    b[15] ^= 1;
+    assert!(ds4_sensor_frame(&b).is_none());
 }
 #[test]
 fn physical_only() {
@@ -547,11 +723,14 @@ fn ds4_sticks_and_clicks() {
         bytes[offset..offset + 4].copy_from_slice(&[0, 255, 255, 0]);
         bytes[offset + 4] = 8;
         bytes[offset + 5] = 0xc0;
-        let first = decode(&bytes).unwrap();
+        let (first, axes) = decode_sample(&bytes, &[false; crate::stick::COUNT]).unwrap();
+        assert_eq!(axes, [-32768, 32512, 32512, -32768]);
         assert!(first[7] && first[8] && first[19] && first[20] && first[22] && first[25]);
         assert_eq!(first.iter().filter(|x| **x).count(), 6);
         bytes[offset..offset + 4].fill(128);
         bytes[offset + 5] = 0;
-        assert!(!decode_sample(&bytes, &first).unwrap().iter().any(|v| *v))
+        let (center, axes) = decode_sample(&bytes, &first).unwrap();
+        assert!(!center.iter().any(|v| *v));
+        assert_eq!(axes, [0; 4]);
     }
 }

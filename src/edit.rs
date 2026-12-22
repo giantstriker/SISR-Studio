@@ -1,5 +1,5 @@
 use crate::{
-    profile::{Profile, source},
+    profile::{Profile, active_key, source},
     vdf::{self, Entry, quote},
 };
 pub const TRIGGERS: [&str; 6] = [
@@ -41,6 +41,12 @@ impl Profile {
         Self::parse_selected(t, self.layer.as_deref())
     }
     pub fn add(&self, set: usize, name: &str, trigger: usize, cmd: &str) -> Result<Self, String> {
+        let name = match name {
+            "左摇杆" => "左摇杆按下",
+            "右摇杆" => "右摇杆按下",
+            "右触控板" => "触控板",
+            _ => name,
+        };
         if let Some(next) = self.editable_group(set, name)? {
             return next.add_prepared(set, name, trigger, cmd);
         }
@@ -69,10 +75,19 @@ impl Profile {
                 "\"settings\" { \"chord_button\" \"left_bumper\" }",
             );
         }
+        let mode_shift = trigger == 0 && cmd.starts_with("mode_shift ");
+        if mode_shift {
+            // Steam's basicui template gives the shift command its own
+            // non-interruptible press, independent of existing key timing.
+            act = act.replace(
+                "\"settings\" { }",
+                "\"settings\" { \"interruptable\" \"0\" }",
+            );
+        }
         for link in &links.children {
             let mut parts = link.value.as_deref().unwrap_or("").split_whitespace();
             let group = parts.next().unwrap_or("");
-            if parts.next() != Some("active") {
+            if parts.next() != Some("active") || parts.any(|w| w == "modeshift") {
                 continue;
             }
             let Some(g) = root.all("group").find(|g| g.text("id") == link.name) else {
@@ -93,6 +108,8 @@ impl Profile {
                 "dpad_south",
                 "dpad_east",
                 "dpad_west",
+                "scroll_clockwise",
+                "scroll_counterclockwise",
                 "click",
                 "touch",
             ];
@@ -102,15 +119,19 @@ impl Profile {
                     inputs
                         .children
                         .iter()
-                        .find(|i| source(group, &i.name) == name)
+                        .find(|i| {
+                            active_key(group, g.text("mode"), &i.name)
+                                && source(group, &i.name) == name
+                        })
                         .map(|i| i.name.as_str())
                 })
                 .or_else(|| {
                     keys.iter().copied().find(|k| {
-                        source(group, k) == name
+                        active_key(group, g.text("mode"), k)
+                            && source(group, k) == name
                             && match *k {
                                 "button_a" | "button_b" | "button_x" | "button_y" => {
-                                    group == "button_diamond"
+                                    group == "button_diamond" || group.ends_with("trackpad")
                                 }
                                 "button_back_left" | "button_back_right" | "button_escape"
                                 | "button_menu" | "left_bumper" | "right_bumper" => {
@@ -122,7 +143,11 @@ impl Profile {
                                         || group.contains("trackpad")
                                         || group.contains("trigger")
                                 }
-                                _ => group == "dpad" || crate::stick::SOURCES.contains(&group),
+                                _ => {
+                                    group == "dpad"
+                                        || crate::stick::SOURCES.contains(&group)
+                                        || group.ends_with("trackpad")
+                                }
                             }
                     })
                 });
@@ -145,9 +170,19 @@ impl Profile {
             let Some(acts) = input.get("activators") else {
                 return insert(self, input, &node);
             };
+            if mode_shift {
+                return insert(self, acts, &act);
+            }
             let existing = acts.children.iter().find(|a| {
-                a.name.eq_ignore_ascii_case(typ)
-                    || (trigger == 4 && a.name.eq_ignore_ascii_case("release_press"))
+                (a.name.eq_ignore_ascii_case(typ)
+                    || (trigger == 4 && a.name.eq_ignore_ascii_case("release_press")))
+                    && !a.all("bindings").any(|list| {
+                        list.all("binding").any(|b| {
+                            b.value
+                                .as_deref()
+                                .is_some_and(|cmd| cmd.starts_with("mode_shift "))
+                        })
+                    })
             });
             if let Some(a) = existing {
                 if let Some(list) = a.get("bindings") {
@@ -277,10 +312,11 @@ fn center_trackpad_is_not_duplicated() {
             .into(),
     )
     .unwrap();
-    for key in ["右触控板触摸", "触控板"] {
+    for key in ["中触控板触摸", "中触控板"] {
         p = p.add(0, key, 0, "key_press M").unwrap();
     }
     assert!(!p.text.contains("right_trackpad active"));
-    assert_eq!(p.describe_group(0, "触控板").unwrap().1, "absolute_mouse");
+    assert_eq!(p.describe_group(0, "中触控板").unwrap().1, "absolute_mouse");
+    assert!(p.describe_group(0, "触控板").is_none());
     assert_eq!(p.sets[0].rows.len(), 2);
 }

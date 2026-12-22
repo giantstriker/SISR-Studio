@@ -7,7 +7,7 @@ import "github.com/Alia5/SISR/sdl"
 // HasUI is false: there is no SISR web UI to show, so UI toggles must not reveal the empty window.
 const HasUI = false
 
-// SteamInput Studio build: SISR's embedded web UI is replaced by the Studio front end.
+// SISR Studio build: SISR's embedded web UI is replaced by the Studio front end.
 // The SDL window stays (Steam overlay / input focus); this WebView does nothing.
 type studioWebView struct{ visible bool }
 

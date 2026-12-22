@@ -24,13 +24,37 @@ pub(crate) fn source(group: &str, key: &str) -> String {
     if let Some(n) = crate::stick::name(group, &k) {
         return n.to_owned();
     }
+    let prefix = match group {
+        "left_trackpad" => "左触控板",
+        "right_trackpad" => "右触控板",
+        "center_trackpad" => "中触控板",
+        "joystick" => "左摇杆",
+        "right_joystick" => "右摇杆",
+        _ => "",
+    };
+    if !prefix.is_empty() {
+        let suffix = match k.as_str() {
+            "scroll_clockwise" => Some("顺时针"),
+            "scroll_counterclockwise" => Some("逆时针"),
+            "dpad_north" | "button_y" if group.ends_with("trackpad") => Some("上"),
+            "dpad_south" | "button_a" if group.ends_with("trackpad") => Some("下"),
+            "dpad_west" | "button_x" if group.ends_with("trackpad") => Some("左"),
+            "dpad_east" | "button_b" if group.ends_with("trackpad") => Some("右"),
+            _ => None,
+        };
+        if let Some(suffix) = suffix {
+            return format!("{prefix}{suffix}");
+        }
+    }
     match k.as_str() {
         "touch" if group == "left_trackpad" => "左触控板触摸",
-        "touch" if matches!(group, "right_trackpad" | "center_trackpad") => "右触控板触摸",
+        "touch" if group == "right_trackpad" => "右触控板触摸",
+        "touch" if group == "center_trackpad" => "中触控板触摸",
         "click" if group == "left_trackpad" => "左触控板",
+        "click" if group == "center_trackpad" => "中触控板",
         "button_back_left" => "左背键",
         "button_back_right" => "右背键",
-        "click" if group.contains("trackpad") => "触控板",
+        "click" if group == "right_trackpad" => "触控板",
         "button_escape" => "菜单",
         "button_menu" => "返回",
         "click" | "soft_pull" if group == "left_trigger" => "左扳机",
@@ -52,6 +76,28 @@ pub(crate) fn source(group: &str, key: &str) -> String {
         _ => return format!("{group} · {key}"),
     }
     .to_owned()
+}
+// Preserve dormant bindings in the text, but never pick the old dpad input
+// when editing the same position on the trackpad's four-button layout.
+pub(crate) fn active_key(group: &str, mode: &str, key: &str) -> bool {
+    if crate::stick::name(group, key).is_some() {
+        // A previous WASD layout can remain in inputs while an analog
+        // behavior is selected. Only the center click is shared by both.
+        return mode == "dpad";
+    }
+    if group.ends_with("trackpad") {
+        match key {
+            "button_a" | "button_b" | "button_y" | "button_x" => return mode == "four_buttons",
+            "dpad_north" | "dpad_south" | "dpad_west" | "dpad_east" => {
+                return matches!(mode, "dpad" | "2dscroll");
+            }
+            _ => {}
+        }
+    }
+    if matches!(key, "scroll_clockwise" | "scroll_counterclockwise") {
+        return mode == "scrollwheel";
+    }
+    true
 }
 fn trigger(s: &str) -> String {
     match s.to_ascii_lowercase().as_str() {
@@ -91,6 +137,17 @@ fn output(raw: &str, titles: &HashMap<u32, String>) -> String {
         "mouse_button" | "mouse_wheel" => format!("鼠标 · {arg}"),
         "xinput_button" => format!("手柄 · {arg}"),
         "xinput_trigger" => format!("扳机 · {arg}"),
+        "mode_shift" => format!(
+            "模式切换 · {}",
+            match arg {
+                "joystick" => "左摇杆",
+                "right_joystick" => "右摇杆",
+                "left_trackpad" => "左触控板",
+                "right_trackpad" => "右触控板",
+                "center_trackpad" => "中触控板（整板）",
+                _ => "触控板",
+            }
+        ),
         _ => "进阶指令".into(),
     };
     if name.is_empty() {
@@ -166,14 +223,19 @@ impl Profile {
                 for link in &links.children {
                     let mut words = link.value.as_deref().unwrap_or("").split_whitespace();
                     let group = words.next().unwrap_or("");
-                    if words.next() != Some("active") {
+                    if words.next() != Some("active") || words.any(|w| w == "modeshift") {
                         continue;
                     }
-                    let Some(inputs) = groups.get(link.name.as_str()).and_then(|g| g.get("inputs"))
-                    else {
+                    let Some(g) = groups.get(link.name.as_str()) else {
+                        continue;
+                    };
+                    let Some(inputs) = g.get("inputs") else {
                         continue;
                     };
                     for input in &inputs.children {
+                        if !active_key(group, g.text("mode"), &input.name) {
+                            continue;
+                        }
                         let Some(acts) = input.get("activators") else {
                             continue;
                         };

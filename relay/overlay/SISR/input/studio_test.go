@@ -70,7 +70,7 @@ func TestSourceRevocationRejectsPendingAttach(t *testing.T) {
 }
 
 func TestNoStudioLoopback(t *testing.T) {
-	for _, serial := range []string{"020bf619a500", "1111020BF619A500", "VIIPERNS2PRO", "296013F"} {
+	for _, serial := range []string{"020bf619a500", "1111020BF619A500", "VIIPERNS2PRO", "VIIPER-NS2PRO-00", "viiper-ns2pro-01", "296013F"} {
 		if !studioOutput("Controller", serial) {
 			t.Fatal("Studio serial not recognized")
 		}

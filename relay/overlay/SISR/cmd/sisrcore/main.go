@@ -1,10 +1,11 @@
-// Command sisrcore builds SISR (with VIIPER in-process) as a C shared library for SteamInput Studio.
+// Command sisrcore builds SISR (with VIIPER in-process) as a C shared library for SISR Studio.
 //
 //	go build -buildmode=c-shared -tags studio -o sisrcore.dll ./cmd/sisrcore
 package main
 
 /*
 #include <stdlib.h>
+#include <stdint.h>
 typedef int (*studio_source_check)(const char*);
 static inline int verify_source(studio_source_check check, const char* path) {
     return check(path);
@@ -16,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -32,8 +34,9 @@ import (
 )
 
 var (
-	mu     sync.Mutex
-	cancel context.CancelFunc
+	mu      sync.Mutex
+	cancel  context.CancelFunc
+	session context.Context
 )
 
 // SisrRunWithSourceCheck requires a live verifier from the Rust host.
@@ -57,10 +60,12 @@ func SisrRunWithSourceCheck(args *C.char, check C.studio_source_check) C.int {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	cancel = stop
+	session = ctx
 	mu.Unlock()
 	defer func() {
 		mu.Lock()
 		cancel = nil
+		session = nil
 		mu.Unlock()
 		stop()
 	}()
@@ -110,6 +115,7 @@ func SisrRunWithSourceCheck(args *C.char, check C.studio_source_check) C.int {
 
 	kctx.Bind(c.Config)
 	if err := kctx.Run(); err != nil {
+		slog.Error("Controller relay exited", "error", err, "cancelled", ctx.Err() != nil)
 		fmt.Fprintln(os.Stderr, "sisrcore:", err)
 		return 1
 	}
@@ -123,8 +129,25 @@ func SisrStop() {
 	mu.Lock()
 	defer mu.Unlock()
 	if cancel != nil {
+		slog.Info("Host requested output stop")
 		cancel()
 	}
+}
+
+//export SisrOutputStage
+func SisrOutputStage() C.int { return C.int(sisrcmd.OutputStage()) }
+
+// StudioRumble returns sequence:48 | weak:8 | strong:8. Zero means no live
+// feedback. A normal stop frame retains its own nonzero sequence number.
+//
+//export StudioRumble
+func StudioRumble() C.uint64_t {
+	mu.Lock()
+	defer mu.Unlock()
+	if session == nil || session.Err() != nil {
+		return 0
+	}
+	return C.uint64_t(sisrcmd.RumblePacket())
 }
 
 //export SisrOutputActive

@@ -1,4 +1,4 @@
-Steam Input Studio Rust
+SISR Studio
 Unofficial enhanced fork of Alia5/SISR for Windows
 Copyright (C) 2026 Steam Input Studio Rust contributors
 SPDX-License-Identifier: GPL-3.0-only

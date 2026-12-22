@@ -4,6 +4,11 @@ $ErrorActionPreference = 'Stop'
 if ($Check -and $Publish) { throw 'Cannot publish a check-only build' }
 $root = $PSScriptRoot
 $mapped = $false
+# Restore the caller's process environment before unmapping the temporary drive.
+$previousEnv = @{}
+foreach ($key in 'TEMP','TMP','PATH','RUSTC','CARGO_HOME','CARGO_TARGET_DIR','RUSTFLAGS') {
+    $previousEnv[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
+}
 Push-Location $root
 try {
     # GNU resource and linker tools need a short path without spaces.
@@ -32,25 +37,30 @@ try {
         if ($LASTEXITCODE) { throw 'Cargo fetch failed' }
     }
     if ($Format) { cargo fmt; if ($LASTEXITCODE) { throw 'rustfmt failed' } }
-    if ($Tests) { cargo test --offline --locked --release -j 6; if ($LASTEXITCODE) { throw 'Rust tests failed' } }
+    if ($Tests) { cargo test --workspace --offline --locked --release -j 6; if ($LASTEXITCODE) { throw 'Rust tests failed' } }
     if ($Check) { cargo check --offline --locked --release -j 6 }
     else { cargo build --offline --locked --release -j 6 }
     if ($LASTEXITCODE) { throw 'Rust build failed' }
     if ($Publish) {
-        foreach ($required in 'Engine\sisrcore.dll','Engine\SDL3.dll','Engine\StudioPads.dll','Drivers\HidHide_1.5.230_x64.exe','Drivers\USBip-0.9.8.1-x64.exe') {
+        foreach ($required in 'Engine\vcruntime140.dll','Engine\vcruntime140_1.dll','Engine\sisrcore.dll','Engine\SDL3.dll','Engine\StudioPads.dll','Licenses\Gamepad-HidHide.txt','Drivers\USBip-0.9.8.1-x64.exe') {
             if (!(Test-Path -LiteralPath $required -PathType Leaf)) { throw "Missing $required. See docs/BUILD.md before publishing." }
         }
         $dist = Join-Path $root 'releases\rust'
         [IO.Directory]::CreateDirectory($dist) | Out-Null
-        Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR\release\steam-input-studio.exe" -Destination "$dist\SteamInputStudio.exe" -Force
-        foreach ($folder in 'assets','Engine','Drivers','Licenses') {
+        Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR\release\sisr-studio.exe" -Destination "$dist\SISR Studio.exe" -Force
+        [IO.Directory]::CreateDirectory("$dist\Drivers") | Out-Null
+        Copy-Item -LiteralPath 'Drivers\USBip-0.9.8.1-x64.exe' -Destination "$dist\Drivers" -Force
+        foreach ($folder in 'assets','Engine','Licenses') {
             $dest = Join-Path $dist $folder
             [IO.Directory]::CreateDirectory($dest) | Out-Null
             Get-ChildItem -File -LiteralPath (Join-Path $root $folder) | Copy-Item -Destination $dest -Force
         }
-        Write-Host "Published $dist\SteamInputStudio.exe"
+        Write-Host "Published $dist\SISR Studio.exe"
     }
 } finally {
+    foreach ($key in $previousEnv.Keys) {
+        [Environment]::SetEnvironmentVariable($key,$previousEnv[$key],'Process')
+    }
     Pop-Location
     if ($mapped) { subst.exe $drive /D }
 }

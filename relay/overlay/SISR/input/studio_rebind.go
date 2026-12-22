@@ -32,23 +32,28 @@ func (p *SteamPair) Poll(store DeviceStore, owner *Device, now time.Time) {
 	}
 	// On startup the mapped slot can arrive before its physical device.
 	if owner == nil {
-		for _, d := range ds.Devices() {
-			if d.RealGamepad == nil || d.SteamVirtualGamepad != nil {
+		// HID permissions and Steam handles can become available after SDL's
+		// Added event. Retry through the same verifier, including an empty store.
+		p.retry = now.Add(750 * time.Millisecond)
+		ids, err := sdl.GetGamepads()
+		if err != nil {
+			return
+		}
+		for _, id := range ids {
+			d, exists := ds.DeviceForID(id)
+			if !exists {
+				_, _ = ds.OpenGamePad(id)
 				continue
 			}
-			ids, err := sdl.GetGamepads()
-			if err != nil {
-				return
-			}
-			for _, id := range ids {
-				if _, exists := ds.DeviceForID(id); exists {
-					continue
-				}
-				if candidate, err := ds.OpenGamePad(id); err == nil && candidate != nil && candidate.SteamVirtualGamepad != nil {
-					return
+			d.Lock()
+			r := d.RealGamepad
+			if r != nil && r.ID() == id && d.SteamVirtualGamepad == nil && eligible(r) && d.source.physical(now) {
+				if handle := r.GetSteamHandle(); d.source.allows(model(r), handle) {
+					d.source.handle = handle
+					d.SteamVirtualGamepad = r
 				}
 			}
-			return
+			d.Unlock()
 		}
 		return
 	}

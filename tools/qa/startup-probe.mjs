@@ -1,0 +1,12 @@
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+const probe=eval('('+fs.readFileSync('src/steam_input.js','utf8')+')');
+let pads=[],enabled=true;
+globalThis.window={ControllerStore:{GetControllers:()=>pads},SteamClient:{Input:{GetConfigForAppAndController:async(a,i)=>({bSelected:true,bConfigurationEnabled:enabled})}}};
+const test=async(t)=> (await probe(123,{startupProbe:true},t)).connected;
+const ps={nControllerIndex:0,unVendorID:0x054c,unProductID:0x09cc,strSerialNumber:'020bf619a500'};
+assert.equal(await test(null),false);
+pads=[ps];assert.equal(await test(null),false);assert.equal(await test(1),true);
+pads=[{...ps,strSerialNumber:'physical'}];assert.equal(await test(1),false);assert.equal(await test(null),true);
+enabled=false;assert.equal(await test(null),false);
+console.log('6 probe checks passed');

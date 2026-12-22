@@ -34,6 +34,14 @@ func Start(ctx context.Context, logger *slog.Logger) (*viiperclient.Client, <-ch
 }
 
 func start(ctx context.Context, logger *slog.Logger, usbAddr string, attach bool) (*viiperclient.Client, <-chan error, error) {
+	ep, done, err := startEndpoint(ctx, logger, usbAddr, attach)
+	if err != nil {
+		return nil, nil, err
+	}
+	return viiperclient.NewLocal(ep), done, nil
+}
+
+func startEndpoint(ctx context.Context, logger *slog.Logger, usbAddr string, attach bool) (*endpoint, <-chan error, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -75,19 +83,26 @@ func start(ctx context.Context, logger *slog.Logger, usbAddr string, attach bool
 		logger.Warn("VIIPER auto-attach prerequisites not met (is the USBIP driver installed?)")
 	}
 	session, cancel := context.WithCancel(ctx)
-	client := viiperclient.NewLocal(&endpoint{session: session, server: apiSrv, logger: logger})
+	ep := &endpoint{session: session, server: apiSrv, logger: logger}
 	ch := make(chan error, 1)
 	go func() {
+		var serveErr error
 		select {
 		case <-ctx.Done():
-			cancel()
 			_ = usbSrv.Close()
-			<-usbErr
-			ch <- nil
-		case err := <-usbErr:
-			cancel()
-			ch <- err
+			serveErr = <-usbErr
+		case serveErr = <-usbErr:
 		}
+		cancel()
+		// Close stops only the listener. Removing this server's own buses
+		// cancels each device context, waking established USB/IP URB reads.
+		// Publish completion only after in-flight attachments have drained.
+		ep.devices.Lock()
+		for _, id := range usbSrv.ListBuses() {
+			serveErr = errors.Join(serveErr, usbSrv.RemoveBus(id))
+		}
+		ep.devices.Unlock()
+		ch <- serveErr
 	}()
-	return client, ch, nil
+	return ep, ch, nil
 }

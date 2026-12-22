@@ -29,6 +29,41 @@ func TestStudioRefusesAlternateInputModes(t *testing.T) {
 	}
 }
 
+func TestRepeatedOutputSessionsPreserveJoystickDiscovery(t *testing.T) {
+	var state relaySDL
+	calls := 0
+	init := func() error {
+		calls++
+		if calls == 1 {
+			return context.Canceled
+		}
+		return nil
+	}
+	if err := state.ensureJoystick(init); err == nil || state.joystick {
+		t.Fatal("unsuccessful initialization retained")
+	}
+	for range 8 {
+		if err := state.ensureJoystick(init); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("expected one retry and one retained reference, got %d calls", calls)
+	}
+	var previous *relaySDL
+	for range 3 {
+		if err := onRelayThread(func(now *relaySDL) error {
+			if previous != nil && previous != now {
+				return context.Canceled
+			}
+			previous = now
+			return nil
+		}); err != nil {
+			t.Fatal("output sessions used different SDL owners")
+		}
+	}
+}
+
 func TestStudioSnapshot(t *testing.T) {
 	studioState.Store(nil)
 	requested.Store(false)

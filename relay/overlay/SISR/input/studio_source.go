@@ -43,7 +43,11 @@ func eligible(gp *sdl.Gamepad) bool {
 }
 
 func studioOutput(name, serial string) bool {
-	switch strings.ToLower(strings.TrimSpace(serial)) {
+	serial = strings.ToLower(strings.TrimSpace(serial))
+	if strings.HasPrefix(serial, "viiper-ns2pro-") {
+		return true
+	}
+	switch serial {
 	case "1111020bf619a500", "020bf619a500", "viiperns2pro", "296013f":
 		return true
 	}

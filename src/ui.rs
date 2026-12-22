@@ -1,13 +1,240 @@
 slint::slint! {
 #[edition = "1.19"]
+export struct SignalChip { offset:int, size:int, label:string, held:bool, mouse:bool, preview:bool, keyboard:bool }
 export struct Mapping { source:string, trigger:string, output:string }
 export struct Tile {
     x:int, y:int, w:int, h:int, radius:int, align:int, font:int, bold:bool,
     bg:color, ink:color, edge:color, label:string, action:string, icon:bool,
-    pad:int, kind:int, lane:int, seq:int, photo:image,
+    pad:int, kind:int, lane:int, seq:int, photo:image, selected-part:int,
 }
+// One control covers the entire disk. Geometry is expressed in a 100x100
+// viewbox: radius 26 for the click, 29..48 for the annulus.
+component StickDial inherits Rectangle {
+    in property<float> dx;
+    in property<float> dy;
+    in property<int> button;
+    in property<int> selected-part;
+    in property<int> hover-part;
+    in property<bool> mouse-down;
+    in property<[bool]> keys;
+    private property<bool> displaced: dx!=0 || dy!=0;
+    pure function active(part: int) -> bool {
+        let key = part==0 ? button : (button==7 ? 17 : 21) + part;
+        return key>=0 && key<keys.length && keys[key];
+    }
+    pure function surface(part: int) -> color {
+        if (active(part)) { return #12a7fb; }
+        if (hover-part==part && mouse-down) { return #1b7cb0; }
+        if (selected-part==part) { return #165581; }
+        if (hover-part==part) { return #395772; }
+        return part==0 ? #101e2b : #253647;
+    }
+    pure function rim(part: int) -> color {
+        if (selected-part==part) { return #83ddff; }
+        if (active(part)) { return #aeedff; }
+        if (hover-part==part) { return #68b8e6; }
+        return part==0 ? #768fa7 : #50657a;
+    }
+    border-radius: self.width / 2;
+    background: #09121c;
+    Path {
+        width:100%; height:100%; viewbox-width:100; viewbox-height:100;
+        commands:"M17.5 14.7 A48 48 0 0 1 82.5 14.7 L69 28.1 A29 29 0 0 0 31 28.1 Z";
+        fill:root.surface(1); stroke:root.rim(1); stroke-width:1px;
+    }
+    Path {
+        width:100%; height:100%; viewbox-width:100; viewbox-height:100;
+        commands:"M82.5 85.3 A48 48 0 0 1 17.5 85.3 L31 71.9 A29 29 0 0 0 69 71.9 Z";
+        fill:root.surface(2); stroke:root.rim(2); stroke-width:1px;
+    }
+    Path {
+        width:100%; height:100%; viewbox-width:100; viewbox-height:100;
+        commands:"M14.7 82.5 A48 48 0 0 1 14.7 17.5 L28.1 31 A29 29 0 0 0 28.1 69 Z";
+        fill:root.surface(3); stroke:root.rim(3); stroke-width:1px;
+    }
+    Path {
+        width:100%; height:100%; viewbox-width:100; viewbox-height:100;
+        commands:"M85.3 17.5 A48 48 0 0 1 85.3 82.5 L71.9 69 A29 29 0 0 0 71.9 31 Z";
+        fill:root.surface(4); stroke:root.rim(4); stroke-width:1px;
+    }
+    Path {
+        width:100%; height:100%; viewbox-width:100; viewbox-height:100;
+        commands:"M44 14 L50 9 L56 14 M44 86 L50 91 L56 86 M14 44 L9 50 L14 56 M86 44 L91 50 L86 56";
+        stroke:#c1d5e7; stroke-width:1.3px;
+    }
+    Rectangle {
+        x:parent.width*0.24; y:parent.height*0.24; width:52%; height:52%;
+        border-radius:self.width/2;
+        background:root.surface(0);
+        border-color:root.displaced ? #6ac7eb : root.rim(0); border-width:1px;
+        if !root.displaced: Text {
+            width:100%; height:100%; text:root.button==7 ? "L3" : "R3";
+            horizontal-alignment:center; vertical-alignment:center;
+            font-size:clamp(parent.width*0.38, 8px, 13px);
+            font-weight:600; color:root.active(0) ? white : #c0d7eb;
+        }
+        if root.displaced: Path {
+            width:100%; height:100%; viewbox-width:100; viewbox-height:100;
+            stroke:#8cefff; stroke-width:1.5px;
+            MoveTo { x:50; y:50; }
+            LineTo { x:50 + 30 * root.dx; y:50 + 30 * root.dy; }
+        }
+        if root.displaced: Rectangle {
+            width:36%; height:self.width;
+            x:(parent.width - self.width)/2 + root.dx * parent.width * 0.30;
+            y:(parent.height - self.height)/2 + root.dy * parent.height * 0.30;
+            border-radius:self.width/2;
+            border-width:1px;
+            border-color:#c2f4ff; background:#0f577f;
+            Rectangle {
+                width:max(3px, parent.width * 0.5); height:self.width;
+                x:(parent.width - self.width)/2; y:(parent.height - self.height)/2;
+                border-radius:self.width/2; background:#79fff2;
+            }
+        }
+    }
+}
+
+// Quick editor illustrations. The entire tile opens the behavior or its settings.
+// lane: 0 analog, 1 directional, 2 wheel, 3 disabled, 4 linked menu.
+// selected-part: 1..4 directions, 5 click, 6 touch, 7/8 wheel rotations.
+component BehaviorMarks inherits Rectangle {
+    in property<int> variant;
+    in property<int> selected;
+    if root.variant==1: Path {
+        width:100%; height:100%; viewbox-width:100; viewbox-height:100;
+        commands:"M42 15 L50 7 L58 15 M42 85 L50 93 L58 85 M15 42 L7 50 L15 58 M85 42 L93 50 L85 58";
+        stroke:#7694af; stroke-width:1.8px;
+    }
+    if root.variant==1 && root.selected>=1 && root.selected<=4: Path {
+        width:100%; height:100%; viewbox-width:100; viewbox-height:100;
+        commands:root.selected==1 ? "M41 16 L50 7 L59 16" :
+            root.selected==2 ? "M41 84 L50 93 L59 84" :
+            root.selected==3 ? "M16 41 L7 50 L16 59" : "M84 41 L93 50 L84 59";
+        stroke:#71e4ff; stroke-width:3px;
+    }
+    if root.variant==2: Path {
+        width:100%; height:100%; viewbox-width:100; viewbox-height:100;
+        commands:"M44 10 A41 41 0 0 0 24 81 M11 78 L24 81 L24 68";
+        stroke:root.selected==7 ? #78dfff : #7497b5; stroke-width:2px;
+    }
+    if root.variant==2: Path {
+        width:100%; height:100%; viewbox-width:100; viewbox-height:100;
+        commands:"M56 10 A41 41 0 0 1 76 81 M76 68 L76 81 L89 78";
+        stroke:root.selected==8 ? #78dfff : #7497b5; stroke-width:2px;
+    }
+    if root.variant==4: Path {
+        width:100%; height:100%; viewbox-width:100; viewbox-height:100;
+        commands:"M23 19 A41 41 0 0 1 77 19 M81 23 A41 41 0 0 1 81 77 M77 81 A41 41 0 0 1 23 81 M19 77 A41 41 0 0 1 19 23";
+        stroke:#5cbbed; stroke-width:4px;
+    }
+}
+
+component StickGuide inherits Rectangle {
+    in property<float> dx;
+    in property<float> dy;
+    in property<int> variant;
+    in property<int> selected;
+    in property<bool> right-stick;
+    in property<bool> hovered;
+    private property<bool> moving: dx!=0 || dy!=0;
+    private property<color> accent: variant==3 ? #75879b : moving ? #6ff2e3 : #65c8ff;
+    border-radius:self.width/2; border-width:1px;
+    border-color:hovered ? #73cafa : #445a6d;
+    background:@radial-gradient(circle,#183753,#101b28);
+    Path {
+        width:100%; height:100%; viewbox-width:100; viewbox-height:100;
+        commands:"M18 50 H82 M50 18 V82 M26 26 L29 29 M74 26 L71 29 M26 74 L29 71 M74 74 L71 71";
+        stroke:#54728b; stroke-width:1px;
+    }
+    if root.variant==0: Path {
+        width:100%; height:100%; viewbox-width:100; viewbox-height:100;
+        commands:"M50 4 V11 M50 89 V96 M4 50 H11 M89 50 H96";
+        stroke:root.accent; stroke-width:2px;
+    }
+    Rectangle {
+        x:parent.width*0.18; y:parent.height*0.18; width:64%; height:64%;
+        border-radius:self.width/2; border-width:1px; border-color:#3e6080;
+    }
+    BehaviorMarks { width:100%; height:100%; variant:root.variant; selected:root.selected; }
+    if root.moving: Path {
+        width:100%; height:100%; viewbox-width:100; viewbox-height:100;
+        stroke:root.accent; stroke-width:2px;
+        MoveTo { x:50; y:50; }
+        LineTo { x:50 + root.dx*27; y:50 + root.dy*27; }
+    }
+    // Read the physical analog axes, independent of the configured Steam output.
+    Rectangle {
+        x:parent.width*(0.34 + 0.27*root.dx); y:parent.height*(0.34 + 0.27*root.dy);
+        width:32%; height:32%; border-radius:self.width/2;
+        border-width:1.5px; border-color:root.accent;
+        background:@linear-gradient(160deg,#365573,#132534);
+        Rectangle {
+            x:3px; y:3px; width:parent.width - 6px; height:parent.height - 6px;
+            border-radius:self.width/2; border-width:1px; border-color:#0e1e30;
+            background:#182b3f;
+            Text {
+                width:100%; height:100%; horizontal-alignment:center; vertical-alignment:center;
+                font-size:12px; font-weight:700; color:root.accent;
+                text:root.right-stick ? "R" : "L";
+            }
+        }
+    }
+}
+
+component TouchGuide inherits Rectangle {
+    in property<int> side;
+    in property<int> variant;
+    in property<int> selected;
+    in property<bool> touched;
+    in property<bool> clicked;
+    in property<bool> hovered;
+    private property<color> accent: clicked ? #79f8e1 : variant==3 ? #768da2 : #69c9ff;
+    private property<length> focus-x: self.width * (side==0 ? 0.26 : side==1 ? 0.74 : 0.5);
+    border-width:1px; border-radius:11px;
+    border-color:hovered || clicked ? self.accent : #566c82;
+    background:@linear-gradient(180deg,#1d3245,#111d2a);
+    Rectangle {
+        x:root.side==1 ? parent.width/2 + 1px : 4px;
+        y:4px; width:root.side==2 ? parent.width - 8px : parent.width/2 - 5px;
+        height:parent.height - 8px; border-radius:7px;
+        border-width:1px; border-color:root.accent;
+        background:root.clicked ? #12a7fb : root.touched ? #225775 : root.variant==3 ? #233344 : #173d59;
+    }
+    Path {
+        width:100%; height:100%; viewbox-width:128; viewbox-height:78;
+        commands:"M12 12h2 M24 12h2 M36 12h2 M48 12h2 M60 12h2 M72 12h2 M84 12h2 M96 12h2 M108 12h2 M116 12h2 M12 64h2 M24 64h2 M36 64h2 M48 64h2 M60 64h2 M72 64h2 M84 64h2 M96 64h2 M108 64h2 M116 64h2";
+        stroke:#8299b552; stroke-width:1.6px;
+    }
+    if root.side!=2: Rectangle {
+        x:parent.width/2 - 0.5px; y:7px; height:parent.height - 14px; width:1px; background:#0c1827;
+    }
+    // The glyph is the editing target. Color follows physical contact.
+    Rectangle {
+        width:root.variant==0 || root.variant==3 ? 38px : 26px;
+        height:self.width; x:root.focus-x - self.width/2; y:(parent.height - self.height)/2;
+        if root.selected==5 || root.clicked: Path {
+            width:100%; height:100%; viewbox-width:40; viewbox-height:40;
+            commands:"M20 5 V23 M13 16 L20 23 L27 16 M6 26 V31 Q6 34 10 34 H30 Q34 34 34 31 V26";
+            stroke:root.accent; stroke-width:2px;
+        }
+        if root.selected!=5 && !root.clicked: Path {
+            width:100%; height:100%; viewbox-width:40; viewbox-height:40;
+            commands:"M10 17 A10 10 0 1 1 30 17 M14 15 A6 6 0 1 1 26 15 M17 23 V13 A3 3 0 0 1 23 13 V20 L31 23 Q34 24 33 28 L30 36 H17 L8 26 Q7 22 11 22 L17 26";
+            stroke:root.accent; stroke-width:1.7px;
+        }
+    }
+    BehaviorMarks {
+        x:root.focus-x - self.width/2; y:(parent.height - self.height)/2;
+        width:root.side==2 ? 68px : 56px; height:self.width;
+        variant:root.variant; selected:root.selected;
+    }
+}
+
 export component Studio inherits Window {
-    title:"Steam Input Studio Rust"; no-frame:true;
+    title:"SISR Studio"; no-frame:true;
+    in property <image> brand;
+    icon: root.brand;
     preferred-width:1400px;preferred-height:880px;min-width:1120px;min-height:720px;
     background:#0e141b;default-font-family:"Microsoft YaHei UI";default-font-size:13px;
     in property <[Tile]> tiles;
@@ -15,12 +242,19 @@ export component Studio inherits Window {
     out property<int> frame-w:round(root.width/1px);
     out property<int> frame-h:round(root.height/1px);
     callback operate(string,int);
+    // Window-relative logical pixels, valid only during the right-click callback.
+    out property<int> context-x: -1;
+    out property<int> context-y: -1;
     callback drag(int,int,int);
     callback drop-index(int,int,int)->int;
     private property<length> gap:0px;
     callback scrolled(int,int,int);
     callback typed(string);callback capture(string)->bool;
     callback title-drag;
+    in-out property <int> pointer-owner:0;
+    public function cancel-interaction(){
+        root.pointer-owner=0;root.row-drag=-1;root.dragging=-1;root.offset=0px;
+    }
     private property<int> dragging:-1;
     private property<int> row-drag:-1;
     private property<length> offset:0px;
@@ -28,6 +262,9 @@ export component Studio inherits Window {
     private property<length> origin:0px;
     in property <string> file;
     in property <string> status;
+    in property <string> notice;
+    in property <int> notice-kind;
+    in property <int> notice-id;
     in property <string> pad;
     in property <string> selection;
     in property <[string]> sets;
@@ -38,23 +275,48 @@ export component Studio inherits Window {
     in-out property <int> category:0;
     in property <bool> dirty;
     in property <[bool]> pressed;
+    in property <float> touch-x;
+    in property <float> touch-y;
+    in property <float> touch-x2;
+    in property <float> touch-y2;
+    in property <bool> touch-down;
+    in property <bool> touch-down2;
+    in property <bool> touch-click;
+    in property <bool> touch-left;
+    in property <bool> touch-right;
+    in property <bool> touch-left-click;
+    in property <bool> touch-right-click;
+    in property <[SignalChip]> signals;
+    in property <[SignalChip]> physical-signals;
+    in property <bool> show-signals;
+    in property <bool> output-seen;
+    out property <bool> monitor: root.show-signals && !root.timeline && !root.modal;
+    in property<int> mouse-sticks;
+    in property<float> left-x;
+    in property<float> left-y;
+    in property<float> right-x;
+    in property<float> right-y;
     in property <string> device;
     in property <int> mode:1;
+    in property <int> target-mode: -1;
     in property <bool> running;
     in property <bool> output-active;
+    in property <bool> paused;
+    in property <bool> stopping;
+    in property <int> output-stage;
     in-out property <string> input-name;
     in-out property <int> trigger-index;
     callback choose-trigger(int);
     callback clear;
     callback pair(int);
     in property <string> game:"Steam";
+    in property <int> layout-game-id: -1;
     in property <[string]> catalog;
     in-out property <int> page;
     callback refresh;
     in property <[string]> folders;
     in-out property <int> copy-index:-1;
     callback duplicate(int,int);
-    callback pick(int);
     callback manage(int);
     in property <bool> timeline;
     in property <bool> modal; in property <bool> busy;
@@ -70,9 +332,12 @@ export component Studio inherits Window {
     callback set-options(int,string);
     callback cursor(int,int);
     in-out property <bool> syncing;
+    in-out property <int> sync-result;
     callback sync-toggle;
     in-out property <int> gyro;
+    in property <bool> gyro-available;
     in-out property <bool> passthrough:true;
+    in property <string> startup-check;
     in-out property <bool> game-mode;
     callback gyro-mode(int);
     callback follow(string,bool);
@@ -89,7 +354,7 @@ export component Studio inherits Window {
 
 
     controller:=FocusScope {
-        key-pressed(event)=>{if root.capture(event.text){return accept;}
+        key-pressed(event)=>{if root.startup-check != "" { return accept; } if root.capture(event.text){return accept;}
             if event.text==Key.Escape {root.operate("escape",0);return accept;}
             if event.modifiers.control && event.text=="z" {root.operate("undo",0);return accept;}
             if event.modifiers.control && event.text=="y" {root.operate("redo",0);return accept;}
@@ -100,7 +365,21 @@ export component Studio inherits Window {
             scroll-event(ev)=>{root.scrolled(round(self.mouse-x/1px),round(self.mouse-y/1px),ev.delta-y>0px?-1:1);return accept;}
         }
         for t[n] in root.tiles: Rectangle {
-            private property<bool> held: t.pad>=0 && t.pad<root.pressed.length && root.pressed[t.pad];
+            private property<bool> first-contact: t.kind==13 && root.touch-down && (root.touch-x<0.5 ? 0 : 2)==t.seq;
+            private property<bool> second-contact: t.kind==13 && root.touch-down2 && (root.touch-x2<0.5 ? 0 : 2)==t.seq;
+            private property<bool> touched: first-contact || second-contact || (t.kind==13 && t.seq==1 && root.touch-down);
+            private property<bool> held: t.kind==13 ? root.touch-click && (touched || t.seq==1) : t.kind!=9 && t.kind!=11 && t.kind!=12 && t.pad>=0 && t.pad<root.pressed.length && root.pressed[t.pad];
+            private property<bool> gyro-lit: t.kind==7 && root.gyro-available;
+            // Only the press and release of the same sector constitute a click.
+            private property<float> ux: t.kind==9 ? 100 * (hit.mouse-x/self.width - 0.5) : 0;
+            private property<float> uy: t.kind==9 ? 100 * (hit.mouse-y/self.height - 0.5) : 0;
+            private property<float> rr: ux*ux + uy*uy;
+            private property<int> part: rr>2401 ? -1 : rr<=729 ? 0 :
+                rr<784 || abs(abs(ux) - abs(uy))<1.8 ? -1 :
+                abs(uy)>abs(ux) ? (uy<0 ? 1 : 2) : (ux<0 ? 3 : 4);
+            private property<int> started: -1;
+            private property<bool> valid-hit: t.kind!=9 || (part>=0 && started==part);
+            private property<string> target-action: t.kind!=9 || part==0 ? t.action : "pad:" + ((t.pad==7 ? 17 : 21) + part);
             private property<bool> same:t.kind==6 && t.lane==root.row-drag;
             private property<bool> moving:same && t.seq==root.dragging;
             private property<length> shift:!same ? 0px : moving ? root.offset : t.seq>root.dragging && t.seq<=root.destination ? -root.gap : t.seq<root.dragging && t.seq>=root.destination ? root.gap : 0px;
@@ -108,22 +387,92 @@ export component Studio inherits Window {
             z:moving?1000:0;
             width:t.w*1px; height:t.h*1px;
             border-radius:t.radius*1px;
-            background:self.held ? #12a7fb : hit.pressed && t.action!="" && t.action!="block" && t.action!="dismiss" && t.action!="closequick" && t.action!="title" ? #165782 : hit.has-hover && t.action!="" && t.action!="block" && t.action!="title" && t.action!="closequick" && (t.action!="dismiss" || t.w<190) && t.kind!=2 ? #315172 : t.kind==5 ? @linear-gradient(180deg,#24a7ff,#1984d4) : t.bg;
-            border-color:self.held ? #8cedff : t.edge;
+            background:t.kind==9 ? transparent : self.gyro-lit ? (hit.pressed ? #1277aa : hit.has-hover ? #229ddb : #007fbf) : self.held ? #12a7fb : self.touched ? #225775 : hit.pressed && t.action!="" && t.action!="block" && t.action!="dismiss" && t.action!="closequick" && t.action!="title" ? #165782 : hit.has-hover && t.action!="" && t.action!="block" && t.action!="title" && t.action!="closequick" && (t.action!="dismiss" || t.w<190) && t.kind!=2 ? #315172 : t.kind==5 ? @linear-gradient(180deg,#24a7ff,#1984d4) : t.bg;
+            border-color:self.gyro-lit ? #82dfff : self.held ? #8cedff : self.touched ? #55b6dd : t.edge;
             border-width:t.edge.alpha>0 || self.held ? 1px:0px;
+            if self.first-contact: Rectangle {
+                x:(parent.width - 8px)*clamp(root.touch-x*2 - t.seq/2,0,1); y:(parent.height - 8px)*root.touch-y;
+                width:8px; height:8px; border-radius:4px; background:#cff5ff; border-width:1px; border-color:#087aad;
+            }
+            if self.second-contact: Rectangle {
+                x:(parent.width - 8px)*clamp(root.touch-x2*2 - t.seq/2,0,1); y:(parent.height - 8px)*root.touch-y2;
+                width:8px; height:8px; border-radius:4px; background:#cff5ff; border-width:1px; border-color:#087aad;
+            }
+            if t.kind==14: Rectangle {
+                private property<float> ratio: hit.pressed ? clamp((hit.mouse-x - 9px)/(self.width - 18px),0,1) : t.seq / 100000.0;
+                width:100%; height:100%;
+                Rectangle {x:9px; y:12px; height:5px; width:parent.width - 18px; background:#484952;border-radius:3px;}
+                Rectangle {x:9px; y:12px; height:5px; width:(parent.width - 18px)*parent.ratio; background:#549fff;border-radius:3px;}
+                Rectangle {x:(parent.width - 18px)*parent.ratio;y:5px;width:18px;height:18px;border-radius:9px;background:white;}
+            }
             if t.kind==1: Image {width:100%;height:100%;source:t.photo;image-fit:contain;}
             if t.kind==2: Rectangle {background:@radial-gradient(circle,#10354f77,#0e141b00);}
+            if t.kind==10: Rectangle {
+                width:100%; height:100%; clip:true;
+                private property<bool> physical: t.seq==0;
+                Text { x:15px; width:105px; height:100%; text:parent.physical ? "实体手柄 · 预览" : "虚拟手柄 · 输出";
+                    color:parent.physical ? #76ceff : #abe98e; font-size:12px;vertical-alignment:center; }
+                if (t.seq==0 ? root.physical-signals : root.signals).length==0: Text {
+                    x:124px; width:parent.width - 132px; height:100%; overflow:elide;
+                    text:parent.physical ? "按下已映射的手柄按键或移动摇杆" :
+                        root.game-mode ? "游戏模式不启用虚拟手柄" :
+                        !root.running || root.stopping ? "虚拟输出已停止" :
+                        !root.output-active || !root.output-seen ? "等待虚拟手柄连接" : "等待虚拟手柄信号";
+                    color:#859aaf; font-size:12px;vertical-alignment:center;
+                }
+                for chip in (t.seq==0 ? root.physical-signals : root.signals): Rectangle {
+                    x:chip.offset*1px; y:5px; width:chip.size*1px; height:26px; border-radius:5px;
+                    private property <color> accent: chip.preview ? #66cdff : #a5e68b;
+                    background:chip.held ? #244364 : #202d3b; border-color:chip.held ? self.accent : #344456; border-width:1px;
+                    Text {x:7px; width:20px; height:100%; font-family:"Segoe MDL2 Assets";font-size:14px;
+                        text:chip.keyboard ? "\u{e765}" : chip.mouse ? "\u{e962}" : "\u{e7fc}";
+                        color:parent.accent;vertical-alignment:center;}
+                    Text {x:28px; width:parent.width - 30px; height:100%; font-size:12px; color:chip.held ? #ffffff : parent.accent;
+                        text:chip.label;vertical-alignment:center;}
+                }
+            }
+            if t.kind==9: StickDial {
+                width:100%; height:100%;
+                button:t.pad;
+                keys:root.pressed;
+                dx:t.pad==7 ? root.left-x : root.right-x;
+                dy:t.pad==7 ? root.left-y : root.right-y;
+                selected-part:t.selected-part;
+                hover-part:hit.has-hover ? parent.part : -1;
+                mouse-down:hit.pressed;
+            }
+            if t.kind==11: StickGuide {
+                width:min(parent.width,parent.height) - 10px; height:self.width;
+                x:(parent.width - self.width)/2; y:(parent.height - self.height)/2;
+                right-stick:t.pad==8; variant:t.lane; selected:t.selected-part;
+                dx:t.pad==7 ? root.left-x : root.right-x;
+                dy:t.pad==7 ? root.left-y : root.right-y;
+                hovered:hit.has-hover;
+            }
+            if t.kind==12: TouchGuide {
+                width:parent.width - 12px; height:min(parent.height - 10px,self.width*0.61);
+                x:(parent.width - self.width)/2; y:(parent.height - self.height)/2;
+                side:t.seq; variant:t.lane; selected:t.selected-part;
+                touched:t.seq==0 ? root.touch-left : t.seq==1 ? root.touch-right : root.touch-down;
+                clicked:t.seq==0 ? root.touch-left-click : t.seq==1 ? root.touch-right-click : root.touch-click;
+                hovered:hit.has-hover;
+            }
             if t.kind==7: Path {
                 x:parent.width*0.18; y:parent.height*0.18; width:64%; height:64%; viewbox-width:24; viewbox-height:24;
-                stroke:#f5fbff; stroke-width:1.6px;
+                stroke:root.gyro-available ? #ffffff : #8396a9; stroke-width:1.6px;
                 commands:"M14 2 L7 22 M7 6 C0 6 0 13 10 15 C23 18 27 9 13 7";
             }
-            if t.kind==7: Rectangle {x:parent.width*0.4;y:parent.height*0.4;width:20%;height:20%;border-radius:10px;background:#49bfff;}
-            if t.kind==4: Path {width:100%;height:100%;
+            if t.kind==7: Rectangle {x:parent.width*0.4;y:parent.height*0.4;width:20%;height:20%;border-radius:10px;background:root.gyro-available ? #aafffa : #6e8599;}
+            if t.kind==4 && t.seq==1: Path {width:100%;height:100%;
+                stroke:t.ink;stroke-width:t.bold?1.6px:1px;
+                MoveTo{x:t.align==0?0:t.w; y:t.radius==0?0:t.h;}
+                LineTo{x:t.align==0?t.w:0; y:t.radius==0?t.h:0;}
+            }
+            if t.kind==4 && t.seq!=1: Path {width:100%;height:100%;
                 stroke:t.ink;stroke-width:t.bold?1.6px:1px;
                 MoveTo{x: t.align==0?0:t.w; y:t.radius==0?0:t.h;}
                 LineTo{x:t.align==0?max(0,t.w - t.font):min(t.font,t.w);y:t.radius==0?0:t.h;}
-                LineTo{x:t.align==0?t.w - 16:16;y:t.radius==0?t.h:0;}
+                LineTo{x:t.align==0?t.w - min(16,t.font/3):min(16,t.font/3);y:t.radius==0?t.h:0;}
                 LineTo{x:t.align==0?t.w:0;y:t.radius==0?t.h:0;}
             }
             if t.label!="":Text {width:100%;height:100%;
@@ -135,10 +484,26 @@ export component Studio inherits Window {
             }
             hit:=TouchArea {width:100%;height:100%;
                 enabled:t.action!="";
-                mouse-cursor:t.action=="block" || t.action=="title"?default:pointer;
+                mouse-cursor:t.action=="block" || t.action=="title" || (t.kind==9 && parent.part<0) ? default : pointer;
                 scroll-event(ev)=>{root.scrolled(t.x + round(self.mouse-x/1px),t.y + round(self.mouse-y/1px),ev.delta-y>0px?-1:1);return accept;}
                 pointer-event(e)=>{
-                    if e.kind==PointerEventKind.down && e.button==PointerEventButton.right {root.operate(t.action,1);}
+                    if e.kind==PointerEventKind.down {
+                        root.pointer-owner=e.button==PointerEventButton.left ? 1 : e.button==PointerEventButton.right ? 2 : 0;
+                    }
+                    if e.kind==PointerEventKind.up && e.button==PointerEventButton.left && t.kind==14 && root.pointer-owner==1 {
+                        root.operate(t.action + ":" + round(100000 * clamp((self.mouse-x - 9px)/(self.width - 18px),0,1)),0);
+                    }
+                    if e.kind==PointerEventKind.up {root.pointer-owner=0;}
+                    if e.kind==PointerEventKind.down && t.kind==9 {parent.started=parent.part;}
+                    if e.kind==PointerEventKind.up && e.button==PointerEventButton.right && parent.valid-hit
+                       && self.mouse-x>=0px && self.mouse-x<self.width
+                       && self.mouse-y>=0px && self.mouse-y<self.height {
+                        root.context-x=t.x + round(self.mouse-x/1px);
+                        root.context-y=t.y + round(self.mouse-y/1px);
+                        root.operate(parent.target-action,1);
+                        root.context-x=-1;
+                        root.context-y=-1;
+                    }
                     if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {
                         controller.focus();
                         if t.action=="title" {root.title-drag();}
@@ -147,7 +512,7 @@ export component Studio inherits Window {
                     if e.kind==PointerEventKind.up && e.button==PointerEventButton.left && root.dragging>=0 {
                         root.drag(t.lane,t.seq,root.destination);root.dragging=-1;root.row-drag=-1;root.offset=0px;
                     }
-                    if e.kind==PointerEventKind.cancel {root.row-drag=-1;root.dragging=-1;root.offset=0px;}
+                    if e.kind==PointerEventKind.cancel {parent.started=-1;root.cancel-interaction();}
                 }
                 moved=>{
                     if self.pressed && parent.moving {
@@ -155,7 +520,7 @@ export component Studio inherits Window {
                         root.destination=root.drop-index(t.lane,t.seq,t.x + t.w/2 + round(root.offset / 1px));
                     }
                 }
-                clicked=>{if t.kind!=6 && t.action!="block" && t.action!="title" {root.operate(t.action,0);}}
+                clicked=>{if parent.valid-hit && t.kind!=14 && t.kind!=6 && t.action!="block" && t.action!="title" {root.operate(parent.target-action,0);}}
                 double-clicked=>{root.operate(t.action,2);}
             }
             if t.kind==3: TextInput {
@@ -165,6 +530,26 @@ export component Studio inherits Window {
                 accepted=>{root.operate("ok",0);}
                 edited=>{root.typed(self.text);}
             }
+        }
+    }
+    if root.startup-check != "": Rectangle {
+        y: 44px; height: root.height - 44px; width: root.width;
+        background: #10151af8;
+        Text { text: root.startup-check; color: #adddff; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+        TouchArea { }
+    }
+    if root.notice != "": Rectangle {
+        width: min(620px, root.width - 64px); height: 54px;
+        x: (root.width - self.width)/2; y: root.height - self.height - 48px;
+        background: #1d2935; border-width: 1px; border-color: #405365; border-radius: 6px;
+        Rectangle {
+            x: 1px; y: 4px; width: 4px; height: parent.height - 8px; border-radius: 2px;
+            background: root.notice-kind < 0 ? #ff826a : root.notice-kind > 0 ? #9aca45 : #42baff;
+        }
+        Text {
+            x: 18px; width: parent.width - 32px; height: parent.height;
+            text: root.notice; color: #f2f6fc; wrap: word-wrap; overflow: elide;
+            font-size: 14px; vertical-alignment: center;
         }
     }
     forward-focus:controller;

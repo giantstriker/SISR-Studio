@@ -1,3 +1,4 @@
+// SISR upstream application icon, mirrored from upstream/SISR/assets/icon.ico.
 1 ICON "assets/app.ico"
 
 1 VERSIONINFO
@@ -13,11 +14,11 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription", "Steam Input Studio Rust\0"
+            VALUE "FileDescription", "SISR Studio\0"
             VALUE "FileVersion", "0.1.0.0\0"
-            VALUE "InternalName", "steam-input-studio\0"
-            VALUE "OriginalFilename", "SteamInputStudio.exe\0"
-            VALUE "ProductName", "Steam Input Studio Rust\0"
+            VALUE "InternalName", "sisr-studio\0"
+            VALUE "OriginalFilename", "SISR Studio.exe\0"
+            VALUE "ProductName", "SISR Studio\0"
             VALUE "ProductVersion", "0.1.0.0\0"
         END
     END

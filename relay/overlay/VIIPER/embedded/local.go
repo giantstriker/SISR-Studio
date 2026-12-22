@@ -29,9 +29,13 @@ func (e *endpoint) Call(ctx context.Context, path, body string) (string, error) 
 		return "", fmt.Errorf("unknown VIIPER method %q", path)
 	}
 	// Serialize actual USB removal with admission, including asynchronous closes.
-	if strings.HasSuffix(path, "/add") || strings.HasSuffix(path, "/remove") {
+	if path == "bus/create" || strings.HasSuffix(path, "/add") || strings.HasSuffix(path, "/remove") {
 		e.devices.Lock()
 		defer e.devices.Unlock()
+		// Shutdown may have won the lock while this request was queued.
+		if err := e.session.Err(); err != nil {
+			return "", err
+		}
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}

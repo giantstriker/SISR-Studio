@@ -2,16 +2,11 @@ package input
 
 import (
 	"log/slog"
-	"math"
 	"sync"
 
 	"github.com/Alia5/SISR/input/viiperdevice"
 	"github.com/Alia5/SISR/sdl"
-	"github.com/Alia5/VIIPER/device/dualsense"
 	"github.com/Alia5/VIIPER/device/dualshock4"
-	"github.com/Alia5/VIIPER/device/keyboard"
-	"github.com/Alia5/VIIPER/device/ns2pro"
-	"github.com/Alia5/VIIPER/device/xbox360"
 )
 
 type Device struct {
@@ -88,25 +83,11 @@ func (d *Device) handleFeedback(vd *viiperdevice.Device) {
 				slog.Warn("Received nil feedback for VIIPER device; stopping feedback handling")
 				return
 			}
-			switch fb := fb.(type) {
-			case *xbox360.XRumbleState:
-				d.handleXbox360Feedback(fb)
-				continue
-			case *dualshock4.OutputState:
-				d.handleDualShock4Feedback(fb)
-				continue
-			case *keyboard.LEDState:
-				d.handleKeyboardFeedback(fb)
-				continue
-			case *dualsense.OutputState:
-				d.handleDualSenseFeedback(fb)
-				continue
-			case *ns2pro.OutputState:
-				d.handleNS2ProFeedback(fb)
-				continue
-			default:
-				slog.Warn("Received feedback of unknown type for VIIPER device; ignoring", "feedback", fb)
-				continue
+			// The Rust host owns motor output. Sending the same feedback to the
+			// Steam slot as well can double effects or keep a motor running.
+			vd.CaptureRumble(fb)
+			if ps, ok := fb.(*dualshock4.OutputState); ok && ps != nil && ps.UpdateFlags&dualshock4.UpdateFlagLED != 0 {
+				d.handleLightbar(vd, ps)
 			}
 		case e := <-vd.FeedbackErrCh:
 			if e != nil {
@@ -120,26 +101,13 @@ func (d *Device) handleFeedback(vd *viiperdevice.Device) {
 	}
 }
 
-func (d *Device) handleXbox360Feedback(rs *xbox360.XRumbleState) {
+func (d *Device) handleLightbar(vd *viiperdevice.Device, os *dualshock4.OutputState) {
 	d.mtx.Lock()
 	defer d.mtx.Unlock()
 	gp := d.SteamVirtualGamepad
-	if gp == nil {
-		slog.Warn("Received feedback for VIIPER device without a Steam virtual gamepad assigned; ignoring rumble command")
+	if gp == nil || vd != d.ViiperDevice || vd.IsClosed() {
 		return
 	}
-	_ = gp.Rumble(uint16(rs.LeftMotor)*257, uint16(rs.RightMotor)*257, math.MaxUint32)
-}
-
-func (d *Device) handleDualShock4Feedback(os *dualshock4.OutputState) {
-	d.mtx.Lock()
-	defer d.mtx.Unlock()
-	gp := d.SteamVirtualGamepad
-	if gp == nil {
-		slog.Warn("Received feedback for VIIPER device without a Steam virtual gamepad assigned; ignoring rumble/led command")
-		return
-	}
-	_ = gp.Rumble(uint16(os.RumbleLarge)*257, uint16(os.RumbleSmall)*257, math.MaxUint32)
 
 	// TODO: handleFlashOnFlashOff
 	rgp := d.RealGamepad
@@ -154,30 +122,4 @@ func (d *Device) handleDualShock4Feedback(os *dualshock4.OutputState) {
 			_ = gp.SetLED(avg, avg, avg)
 		}
 	}
-}
-
-func (d *Device) handleKeyboardFeedback(ls *keyboard.LEDState) {
-	// TODO: Implement keyboard LED feedback handling
-}
-
-func (d *Device) handleDualSenseFeedback(os *dualsense.OutputState) {
-	d.mtx.Lock()
-	defer d.mtx.Unlock()
-	gp := d.SteamVirtualGamepad
-	if gp == nil {
-		slog.Warn("Received feedback for VIIPER device without a Steam virtual gamepad assigned; ignoring rumble/led command")
-		return
-	}
-	_ = gp.Rumble(uint16(os.RumbleLarge)*257, uint16(os.RumbleSmall)*257, math.MaxUint32)
-}
-
-func (d *Device) handleNS2ProFeedback(os *ns2pro.OutputState) {
-	d.mtx.Lock()
-	defer d.mtx.Unlock()
-	gp := d.SteamVirtualGamepad
-	if gp == nil {
-		slog.Warn("Received feedback for VIIPER device without a Steam virtual gamepad assigned; ignoring rumble/led command")
-		return
-	}
-	_ = gp.Rumble(uint16(os.LeftRumble[0])*257, uint16(os.RightRumble[0])*257, math.MaxUint32)
 }

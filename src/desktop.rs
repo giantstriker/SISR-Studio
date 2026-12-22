@@ -1,4 +1,19 @@
 //! Native view models. Coordinates are logical pixels, also used for pointer hit-testing.
+mod access;
+mod behavior;
+mod gyro;
+mod motion;
+mod rumble;
+mod region_guide;
+mod region_pixels;
+mod gyro_extra;
+mod pad_fields;
+mod stick_fields;
+mod gyro_fields;
+mod flick_fields;
+mod region_fields;
+mod normalize;
+mod templates;
 use crate::{
     pads::NAMES,
     ui::{Studio, Tile},
@@ -155,18 +170,74 @@ impl Frame {
         t.edge = col(0x42576c);
     }
 }
+// Center each congested run around its anchors while preserving order.
+fn leader_rows(mut rows: Vec<i32>, spacing: i32, height: i32) -> Vec<i32> {
+    let (top, bottom) = (115, height - 149);
+    let gap = spacing.min((bottom - top) / (rows.len() as i32 - 1).max(1));
+    let mut blocks: Vec<(i32, i32)> = Vec::new();
+    for (i, y) in rows.iter().enumerate() {
+        let (mut sum, mut count) = (y - gap * i as i32, 1);
+        while let Some(&(prev, n)) = blocks.last() {
+            if prev * count <= sum * n { break; }
+            blocks.pop();
+            sum += prev;
+            count += n;
+        }
+        blocks.push((sum, count));
+    }
+    let limit = bottom - gap * (rows.len() as i32 - 1);
+    let mut i = 0;
+    for (sum, n) in blocks {
+        let base = (sum / n).clamp(top, limit.max(top));
+        for _ in 0..n {
+            rows[i] = base + gap * i as i32;
+            i += 1;
+        }
+    }
+    rows
+}
+
+#[test]
+fn leaders_separate_shared_anchors_and_clear_status_bar() {
+    for h in [720, 880, 1080] {
+        let lanes = leader_rows(vec![400; 14], 6, h);
+        assert!(lanes.windows(2).all(|a| a[1] - a[0] >= 6));
+        let labels = leader_rows(lanes, 33, h);
+        assert!(labels[0] >= 115 && labels[13] <= h - 149);
+        assert!(labels.windows(2).all(|a| a[1] - a[0] >= 33));
+    }
+}
+
+enum Removal {
+    File {
+        plan: catalog::removal::Plan,
+        snapshot: Option<PathBuf>,
+    },
+    Set {
+        id: String,
+        name: String,
+        version: u64,
+    },
+}
 #[derive(Default)]
 pub struct Desk {
+    installer: Option<std::thread::JoinHandle<Result<bool, String>>>,
+    removal: Option<Removal>,
     timeline: Rc<RefCell<timeline::Timeline>>,
     edit_cmd: String,
     copied: Option<usize>,
+    selected_backup: Option<PathBuf>,
+    context_set: Option<usize>,
+    quick_modifier: usize,
+    pending_mode: Rc<std::cell::Cell<Option<(i32,u64)>>>,
     live: Rc<RefCell<steam::Sync>>,
-    access: hid::Access,
-    advanced: bool,
-    tab: usize,
+    access: access::Panel,
+    native_editor: Option<std::thread::JoinHandle<Result<bool, String>>>,
     scroll: i32,
+    motion_choice: String,
+    motion_advanced: bool,
+    guide: region_guide::Guide,
     menu_scroll: i32,
-    bound: bool,
     popup: String,
     edit: String,
     active: usize,
@@ -183,7 +254,11 @@ pub struct Desk {
     last: String,
     flags: Vec<bool>,
     settings: Preferences,
-    snapshots: Vec<std::path::PathBuf>,
+    snapshots: Vec<catalog::snapshot::Snapshot>,
+    files: LayoutFiles,
+    visible_files: RefCell<LayoutFilter>,
+    running_games: Vec<(u32, String)>,
+    templates: templates::Dialog,
     snapshot_files: Vec<std::path::PathBuf>,
     option: String,
     modifier: usize,
@@ -196,6 +271,38 @@ pub struct Desk {
     selected_menu: usize,
     selected_item: usize,
 }
+
+// Keep the pointer outside the menu. Flip each axis independently, then
+// clamp again on repaint in case the window was resized with the menu open.
+fn context_origin(pointer: (i32, i32), menu: (i32, i32), frame: (i32, i32)) -> (i32, i32) {
+    fn axis(at: i32, size: i32, bounds: i32) -> i32 {
+        const GAP: i32 = 4;
+        let end = (bounds - size - GAP).max(GAP);
+        let at = at.clamp(0, bounds.max(0));
+        if at + GAP <= end {
+            at + GAP
+        } else {
+            (at - size - GAP).clamp(GAP, end)
+        }
+    }
+    (axis(pointer.0, menu.0, frame.0), axis(pointer.1, menu.1, frame.1))
+}
+
+#[test]
+fn layout_context_follows_pointer_and_flips_at_each_edge() {
+    let frame = (1120, 720);
+    // Mapping file, backup file, snapshot file and target game folder.
+    for (w, h) in [(274, 128), (227, 128), (227, 98), (227, 38)] {
+        let origin = |x, y| context_origin((x, y), (w, h), frame);
+        assert_eq!(origin(600, 182), (604, 186));
+        assert_eq!(origin(731, 182), (735, 186));
+        assert_eq!(origin(1100, 182), (1096 - w, 186));
+        assert_eq!(origin(600, 704), (604, 700 - h));
+        assert_eq!(origin(1100, 704), (1096 - w, 700 - h));
+        assert_eq!(origin(1600, 900), (1116 - w, 716 - h));
+    }
+}
+
 fn glyph(mode: i32, i: usize) -> &'static str {
     if i >= stick::FIRST {
         return ["↑", "↓", "←", "→"][(i - stick::FIRST) % 4];
@@ -231,13 +338,13 @@ fn input_title(mode: i32, name: &str) -> String {
             2 | 3 => format!("{g} 键"),
             4 => "分享 / 视图键".into(),
             6 => "选项 / 菜单键".into(),
-            9 | 10 | 15 | 16 => format!("{name} ({g})"),
+            7..=10 | 15 | 16 => format!("{name} ({g})"),
             _ => name.into(),
         };
     }
     name.into()
 }
-fn output(o: &str) -> String {
+pub(crate) fn output(o: &str) -> String {
     if o.starts_with("切换到") {
         return o.to_string();
     }
@@ -281,10 +388,12 @@ impl Desk {
         f.tile(0, 44, w, 1, EDGE);
         f.tile(0, 45, 188, h - 74, SIDE);
         f.tile(188, 45, 1, h - 74, EDGE);
-        f.boxy(15, 9, 26, 26, 0x133549).edge = col(BLUE);
-        f.icon(15, 9, 26, 26, "\u{e7fc}", "", CYAN).font = 16;
-        f.text(51, 0, 179, 44, crate::PRODUCT_NAME, 13, WHITE).bold = true;
-        f.btn(231, 15, 37, 15, "INPUT", "", ROW).font = 9;
+        let logo = f.tile(14, 8, 28, 28, BASE);
+        logo.kind = 1;
+        logo.photo = u.get_brand();
+        logo.action = "title".into();
+        f.text(51, 0, 90, 44, crate::PRODUCT_NAME, 13, WHITE).bold = true;
+        f.btn(142, 15, 37, 15, "INPUT", "", ROW).font = 9;
         let game = u.get_game_mode();
         let running = u.get_running();
         let mut px = w - 225;
@@ -317,12 +426,14 @@ impl Desk {
                 8,
                 90,
                 28,
-                if running {
+                if u.get_stopping() {
+                    "正在停止"
+                } else if running {
                     "■  停止输出"
                 } else {
                     "▶  启动输出"
                 },
-                "output",
+                if u.get_stopping() { "" } else { "output" },
                 if running { 0xde452c } else { 0x609712 },
             )
             .bold = true;
@@ -343,14 +454,20 @@ impl Desk {
         );
         f.icon(px - 40, 6, 34, 32, "\u{e72c}", "refresh", DIM);
         px -= 55;
-        let ready = self.flags.iter().all(|b| *b);
+        let ready = self.flags[..3].iter().all(|b| *b);
         for (s, ok, act) in [
             (if ready { "组件就绪" } else { "待配置" }, ready, "nav:4"),
             (
                 if u.get_output_active() {
                     "正在输出"
                 } else if running {
-                    "等待手柄"
+                    match u.get_output_stage() {
+                        0 if u.get_stopping() => "正在停止",
+                        0 => "正在启动",
+                        3 => "连接虚拟手柄",
+                        // An idle relay is normal for mouse-only layouts.
+                        _ => "",
+                    }
                 } else {
                     "输出已停止"
                 },
@@ -367,7 +484,7 @@ impl Desk {
                 "refresh",
             ),
         ] {
-            if game && act == "output" {
+            if s.is_empty() || (game && act == "output") {
                 continue;
             }
             let len = match act {
@@ -376,7 +493,7 @@ impl Desk {
                 _ => 95,
             };
             px -= len;
-            f.boxy(px, 10, len, 25, ROW).action = act.into();
+            f.boxy(px, 10, len, 25, ROW).action = if act == "output" { "" } else { act }.into();
             f.dot(px + 10, 19, if ok { 0xa5d332 } else { MUTED });
             f.text(px + 22, 10, len - 23, 25, s, 11, WHITE);
             px -= 8;
@@ -405,7 +522,14 @@ impl Desk {
             f.text(41, *y, 139, 38, name, 13, c).bold = sel;
         }
         let d = u.get_device();
-        let online = !d.is_empty() && !d.starts_with('0');
+        let device = if u.get_page() == 1 {
+            self.access.device_name().unwrap_or_default()
+        } else if !d.starts_with('0') {
+            d.rsplit("  ·  ").next().unwrap_or(&d)
+        } else {
+            ""
+        };
+        let online = !device.is_empty();
         f.boxy(11, h - 87, 167, 48, ROW);
         f.dot(22, h - 74, if online { GREEN } else { MUTED });
         f.text(
@@ -413,11 +537,7 @@ impl Desk {
             h - 82,
             139,
             21,
-            if online {
-                d.split("  ·  ").last().unwrap_or(&d)
-            } else {
-                "等待手柄连接"
-            },
+            if online { device } else { "等待手柄连接" },
             11,
             if online { WHITE } else { DIM },
         );
@@ -467,7 +587,7 @@ impl Desk {
         } else if game {
             u.get_game()
         } else {
-            "SteamInput Studio".into()
+            crate::PRODUCT_NAME.into()
         };
         let xx = if w < 1280 {
             125
@@ -499,7 +619,7 @@ impl Desk {
             } else {
                 format!(
                     "{} · {}",
-                    ["Xbox 360", "DualShock 4 (PS4)", "Switch Pro"][u.get_mode() as usize],
+                    ["Xbox 360", "DualShock 4 (PS4)", "Switch Pro"][display_mode(u) as usize],
                     u.get_file()
                 )
             },
@@ -512,7 +632,7 @@ impl Desk {
             .iter()
             .enumerate()
         {
-            let sel = u.get_mode() == i as i32;
+            let sel = display_mode(u) == i as i32;
             f.btn(
                 x + dx,
                 58,
@@ -543,14 +663,14 @@ impl Desk {
         let pos = pos.max(left + width + 42);
         f.boxy(pos, 55, 142, 32, 0x10141a);
         for (i, t) in ["简易布局", "进阶布局"].iter().enumerate() {
-            let active = (i == 1) == self.advanced;
+            let active = i == 0;
             f.btn(
                 pos + 3 + i as i32 * 68,
                 58,
                 68,
                 26,
                 t,
-                format!("view:{i}"),
+                if active { "view:0" } else { "native" },
                 if active { BLUE } else { ROW },
             )
             .font = 12;
@@ -562,14 +682,32 @@ impl Desk {
                 57,
                 85,
                 28,
-                if u.get_syncing() {
-                    "同步已开启"
+                if u.get_target_mode() >= 0 {
+                    "切换中…"
+                } else if u.get_sync_result() == -2 && u.get_syncing() {
+                    "同步已暂停"
                 } else if u.get_dirty() {
-                    "待保存"
+                    if u.get_syncing() {
+                        "待同步"
+                    } else {
+                        "待保存"
+                    }
                 } else {
-                    "手动模式"
+                    match u.get_sync_result() {
+                        2 => "同步中…",
+                        4 => "等待输出",
+                        3 => "已应用",
+                        1 => "已选中布局",
+                        -1 => "未确认 · 重试",
+                        _ if u.get_syncing() => "同步已开启",
+                        _ => "手动模式",
+                    }
                 },
-                "sync",
+                if u.get_sync_result() == -1 && !u.get_dirty() {
+                    "retrylayout"
+                } else {
+                    ""
+                },
                 ROW,
             )
             .radius = 14;
@@ -636,11 +774,11 @@ impl Desk {
         image
     }
     fn overview(&self, f: &mut Frame, u: &Studio, profile: &Profile) {
-        let mode = u.get_mode();
+        let mode = display_mode(u);
         let input = u.get_input_name();
         let quick = !input.is_empty();
         let w = f.w - 189 - if quick { 435 } else { 0 };
-        let h = f.h - 162;
+        let h = f.h - 192;
         let cx = 189 + w / 2;
         let cy = 98 + h / 2;
         let reference = w + if quick { 96 } else { 0 };
@@ -707,6 +845,10 @@ impl Desk {
             (t.w as f32 * u.window().scale_factor()).round() as u32,
         );
         let mut points = vec![];
+        // A single circular hit surface per stick. Direction labels use
+        // the midpoint of the four annular sectors as their leader anchors.
+        let radius = (([34., 38., 41.][mode as usize] * scale).round() as i32).max(18);
+        let distance = (radius as f32 * 0.77).round() as i32;
         let pad_start = f.v.len();
         for (i, name) in NAMES.iter().enumerate() {
             if i == 17 && mode != 1 {
@@ -715,9 +857,6 @@ impl Desk {
             let shoulder = matches!(i, 9 | 10 | 15 | 16);
             let dir = i >= stick::FIRST;
             let axis = i.saturating_sub(stick::FIRST);
-            let distance = ((if mode == 2 { 30. } else { 25. }) * scale)
-                .round()
-                .max(12.) as i32;
             let (x, y) = match i {
                 stick::FIRST.. => {
                     let center = p[7 + axis / 4];
@@ -735,60 +874,92 @@ impl Desk {
                     py(if i < 11 { 51. } else { 24. }),
                 ),
             };
-            let selected = input == *name || (i == 17 && input == "左触控板");
-            let (ww, hh) = if dir {
-                let hit = (distance * 3 / 4).clamp(11, 22);
-                (hit, hit)
-            } else if i == 7 || i == 8 {
-                let side = 2 * distance - (distance * 3 / 4).clamp(11, 22) - 1;
-                (side, side)
+            let selected = input == *name;
+            let stick_center = matches!(i, 7 | 8);
+            let (ww, hh) = if stick_center {
+                (2 * radius, 2 * radius)
             } else if shoulder {
                 ((74. * scale).round() as i32, (23. * scale).round() as i32)
             } else if i == 17 {
                 (sx(332) - sx(0), sy(190) - sy(0))
             } else {
-                let s = ((if i == 7 || i == 8 {
-                    36.
-                } else if (11..15).contains(&i) {
-                    21.
-                } else {
-                    29.
-                }) * scale)
-                    .round() as i32;
+                let s = ((if (11..15).contains(&i) { 21. } else { 29. }) * scale).round() as i32;
                 (s, s)
             };
-            let t = f.btn(
-                x - ww / 2,
-                y - hh / 2,
-                ww,
-                hh,
-                if shoulder { glyph(mode, i) } else { "" },
-                format!("pad:{i}"),
-                if selected {
-                    0x9931a8ff
+            if !dir {
+                let bx = x - ww / 2;
+                let bw = ww;
+                if i == 17 {
+                    for (zone, (group, action, caption)) in [
+                        ("左触控板", "qpad", "左"),
+                        ("中触控板", "qcenter", "中 · 整板"),
+                        ("触控板", "pad:17", "右"),
+                    ].into_iter().enumerate() {
+                        // Steam's center source spans the entire surface. Its strip is
+                        // an editor target, not a third range of physical X values.
+                        let strip = (hh / 3).max(15);
+                        let (from, to, top, height) = match zone {
+                            0 => (bx, x, y - hh / 2, hh - strip),
+                            1 => (bx, bx + ww, y - hh / 2 + hh - strip, strip),
+                            _ => (x, bx + ww, y - hh / 2, hh - strip),
+                        };
+                        let active = behavior::source(&input) == Some(group);
+                        let tile = f.btn(from, top, to - from, height,
+                            caption, action, if active { 0x402688bd } else { 0x330d1723 });
+                        tile.kind = 13;
+                        tile.seq = zone as i32;
+                        tile.font = 11;
+                        tile.radius = 3;
+                        tile.ink = col(if active { WHITE } else { 0x91a9bd });
+                        tile.edge = col(if active { BLUE } else { 0x524e718a });
+                        let outputs = u.get_rows().iter()
+                            .filter(|r| behavior::source(&r.source) == Some(group))
+                            .map(|r| output(&r.output)).collect::<Vec<_>>();
+                        if let Some(first) = outputs.first() {
+                            points.push((zone != 0, top + height / 2, if zone == 0 { from } else { to },
+                                if zone == 1 { usize::MAX } else { i }, first.clone(), outputs.len(), active));
+                        }
+                    }
+                    continue;
+                }
+                let t = f.btn(
+                    bx,
+                    y - hh / 2,
+                    bw,
+                    hh,
+                    if shoulder { glyph(mode, i) } else { "" },
+                    format!("pad:{i}"),
+                    if selected {
+                        0x9931a8ff
+                    } else if shoulder {
+                        0x272d36
+                    } else {
+                        0
+                    },
+                );
+                t.radius = if shoulder { 5 } else { ww / 2 };
+                t.pad = i as i32;
+                t.font = 12;
+                t.bold = true;
+                t.edge = col(if selected {
+                    BLUE
                 } else if shoulder {
-                    0x272d36
+                    0x434b56
                 } else {
                     0
-                },
-            );
-            t.radius = if shoulder || i == 17 { 5 } else { ww / 2 };
-            t.pad = i as i32;
-            t.font = 12;
-            t.bold = true;
-            t.edge = col(if selected {
-                BLUE
-            } else if shoulder {
-                0x434b56
-            } else {
-                0
-            });
-            if dir {
-                t.label = ["\u{e70e}", "\u{e70d}", "\u{e76b}", "\u{e76c}"][axis % 4].into();
-                t.icon = true;
-                t.font = (ww * 3 / 5).clamp(8, 12);
-                t.ink = col(if selected { WHITE } else { 0xabbac9 });
-                t.bold = false;
+                });
+                if stick_center {
+                    t.kind = 9;
+                    t.edge = col(0);
+                    t.bg = col(0);
+                    t.selected_part = if selected {
+                        0
+                    } else {
+                        stick::index(&input)
+                            .filter(|d| d / 4 == i - 7)
+                            .map_or(-1, |d| (d % 4 + 1) as i32)
+                    };
+                }
             }
             let outs = u
                 .get_rows()
@@ -796,9 +967,6 @@ impl Desk {
                 .filter(|r| r.source == *name)
                 .map(|r| output(&r.output))
                 .collect::<Vec<_>>();
-            if dir && !selected && !outs.is_empty() {
-                t.ink = col(CYAN)
-            }
             if let Some(first) = outs.first() {
                 points.push((
                     x > cx || i == 17,
@@ -812,30 +980,41 @@ impl Desk {
             }
         }
         let pad_end = f.v.len();
-        // Keep the touchpad ahead of face buttons and the square ahead of circle at equal height.
-        points.sort_by_key(|a| (a.0, a.1 - if a.3 == 17 { 10 } else { 0 }, a.2));
-        // Reserve room below every leader label before assigning the next row.
-        let right_count = points.iter().filter(|p| p.0).count() as i32;
-        let mut left = [points.len() as i32 - right_count, right_count];
-        let mut last = [92, 92];
-        for (right, y, x, i, label, count, selected) in points {
-            let l = &mut last[right as usize];
-            let remaining = &mut left[right as usize];
-            *remaining -= 1;
-            let ey = y.max(*l + 33).min(f.h - 80 - 33 * *remaining);
-            *l = ey;
+        // Leave space around the outer button when routing the inner button.
+        // Only move the wire. The physical hit targets stay at their artwork coordinates.
+        let offset = |i: usize| match i {
+            17 => -((14. * scale).round() as i32),
+            14 => ((14. * scale).round() as i32).max(6),
+            2 => -((18. * scale).round() as i32).max(7),
+            5 if mode == 1 => -distance / 2,
+            _ => 0,
+        };
+        points.sort_by_key(|a| (a.0, a.1 + offset(a.3), a.2));
+        for right in [false, true] {
+            let side: Vec<_> = points.iter().filter(|p| p.0 == right).collect();
+            if side.is_empty() { continue; }
             let ex = if right { 189 + w - 130 } else { 319 };
+            let sign = if right { 1 } else { -1 };
+            let lanes = leader_rows(side.iter().map(|p| p.1 + offset(p.3)).collect(), 6, f.h);
+            let labels = leader_rows(lanes.clone(), 33, f.h);
+            let rail = side.iter().zip(&lanes)
+                .map(|(p, y)| ((p.2 - ex).abs() - (p.1 - y).abs() - 3).max(1))
+                .min().unwrap().min(82);
+            for ((point, lane), ey) in side.into_iter().zip(lanes).zip(labels) {
+            let (_, y, x, i, label, count, selected) = point.clone();
             let lx = if right { ex } else { ex - 108 };
-            if y == ey {
-                f.tile(
-                    x.min(ex),
-                    y,
-                    (ex - x).abs(),
-                    if selected { 2 } else { 1 },
-                    if selected { BLUE } else { 0x65798d },
-                );
+            let stub = (lane - y).abs().min(((ex - x).abs() - rail).max(0));
+            let start = x + sign * stub;
+            if lane != y && stub > 0 {
+                f.line(x, y, start, lane, selected);
+                f.v.last_mut().unwrap().seq = 1;
+            }
+            if lane == ey {
+                f.tile(start.min(ex), lane, (ex - start).abs(), if selected { 2 } else { 1 },
+                    if selected { BLUE } else { 0x65798d });
             } else {
-                f.line(x, y, ex, ey, selected);
+                f.line(start, lane, ex, ey, selected);
+                f.v.last_mut().unwrap().font = rail;
             }
             for (a, b) in [(x, y), (ex, ey)] {
                 f.tile(a - 2, b - 2, 4, 4, if selected { BLUE } else { 0x8296a9 })
@@ -848,7 +1027,14 @@ impl Desk {
             let n = if count > 1 { 26 } else { 0 };
             let t = f.text(lx + 9, ey - 14, 90 - n, 28, label, 12, WHITE);
             t.align = if right { 0 } else { 2 };
-            t.action = format!("pad:{i}").into();
+            let action = if i == usize::MAX {
+                "qcenter".to_owned()
+            } else if i == 17 && !right {
+                "qpad".to_owned()
+            } else {
+                format!("pad:{i}")
+            };
+            t.action = action.as_str().into();
             if count > 1 {
                 f.btn(
                     lx + if right { 73 } else { 4 },
@@ -856,26 +1042,29 @@ impl Desk {
                     26,
                     15,
                     format!("+{}", count - 1),
-                    format!("pad:{i}"),
+                    action,
                     0x10304a,
                 )
                 .ink = col(CYAN);
             }
         }
+        }
         // Paint the hit areas over leader lines so that a lit direction stays legible.
         f.v[pad_start..].rotate_left(pad_end - pad_start);
-        if mode != 0 {
+        if mode != 0 || u.get_gyro_available() {
             let (gx, gy) = (px(452.), py(if mode == 1 { 264. } else { 297. }));
-            let s = (40. * scale).round() as i32;
-            let a = f.btn(gx - s / 2, gy - s / 2, s, s, "", "quickgyro", 0x252c37);
+            let s = ((40. * scale).round() as i32).max(21);
+            let a = f.btn(gx - s / 2, gy - s / 2, s, s, "", "quickgyro", 0x212b36);
             a.kind = 7;
             a.radius = s / 2;
-            a.font = (s * 2 / 3).max(14);
-            a.ink = col(CYAN);
-            a.edge = col(0x39465b);
+            a.edge = col(if input == "陀螺仪" {
+                WHITE
+            } else {
+                0x455360
+            });
         }
-        f.tile(189, f.h - 65, f.w - 189, 36, BASE);
-        f.tile(189, f.h - 65, f.w - 189, 1, EDGE);
+        f.tile(189, f.h - 131, w, 30, BASE);
+        f.tile(189, f.h - 131, w, 1, EDGE);
         let set = u
             .get_sets()
             .row_data(u.get_set_index() as usize)
@@ -907,9 +1096,9 @@ impl Desk {
         };
         f.text(
             205,
-            f.h - 65,
+            f.h - 131,
             base - 205,
-            36,
+            30,
             format!("操作集 · {set}"),
             12,
             WHITE,
@@ -917,9 +1106,9 @@ impl Desk {
         .bold = true;
         f.text(
             base,
-            f.h - 65,
-            (f.w - base - 330).min(450),
-            36,
+            f.h - 131,
+            (189 + w - base - if quick { 10 } else { 330 }).min(450),
+            30,
             format!(
                 "·  已绑定 {num} / {} 个按键   ·  ●  {device}",
                 total.max(num)
@@ -927,16 +1116,24 @@ impl Desk {
             11,
             DIM,
         );
-        f.text(
-            f.w - 320,
-            f.h - 65,
-            304,
-            36,
-            "选择手柄按键或指令即可编辑  ·  Ctrl+S 保存",
-            11,
-            MUTED,
-        )
-        .align = 2;
+        if !quick {
+            f.text(
+                f.w - 320,
+                f.h - 131,
+                304,
+                30,
+                "选择手柄按键或指令即可编辑  ·  Ctrl+S 保存",
+                11,
+                MUTED,
+            )
+            .align = 2;
+        }
+        for (row, offset) in [101, 65].into_iter().enumerate() {
+            let line = f.tile(189, f.h - offset, w, 36, 0x131c27);
+            line.kind = 10;
+            line.seq = row as i32;
+            f.tile(189, f.h - offset, w, 1, EDGE);
+        }
         if quick {
             self.quick(f, u, profile);
         }
@@ -947,42 +1144,46 @@ impl Desk {
         let mode = u.get_mode();
         f.tile(x - 12, 97, 435, f.h - 162, SURF);
         f.tile(x - 12, 97, 1, f.h - 162, EDGE);
-        f.text(x, 106, 374, 29, input_title(mode, &input), 17, WHITE)
-            .bold = true;
-        f.icon(x + 381, 106, 30, 30, "\u{e711}", "closequick", DIM)
-            .font = 10;
-        let set = u
-            .get_sets()
-            .row_data(u.get_set_index() as usize)
-            .unwrap_or_default();
-        f.text(
-            x,
-            134,
-            401,
-            20,
-            if stick::index(&input).is_some()
-                && !profile
-                    .describe_group(u.get_set_index() as usize, &input)
-                    .is_some_and(|a| a.1 == "dpad")
-            {
-                "绑定方向后，摇杆将改为方向键，按下摇杆的功能不变。".to_owned()
-            } else {
-                format!("{set}  ·  {}", group_label(&input))
-            },
-            11,
-            DIM,
-        );
+        if let Some(g) = behavior::source(&input) {
+            if behavior::header(f, u, profile, x, g) {
+                return;
+            }
+        } else {
+            f.text(x, 106, 374, 29, input_title(mode, &input), 17, WHITE)
+                .bold = true;
+            f.icon(x + 381, 106, 30, 30, "\u{e711}", "closequick", DIM)
+                .font = 10;
+            let set = u
+                .get_sets()
+                .row_data(u.get_set_index() as usize)
+                .unwrap_or_default();
+            f.text(
+                x,
+                134,
+                401,
+                20,
+                format!("{set}  ·  {}", group_label(&input)),
+                11,
+                DIM,
+            );
+        }
         if input == "陀螺仪" {
-            f.text(x + 3, 161, 400, 24, "陀螺仪行为", 13, WHITE).bold = true;
-            for (i, title) in ["关闭", "陀螺仪转鼠标", "陀螺仪转摇杆", "陀螺仪转视角"]
+            f.text(x + 3, 161, 130, 24, "陀螺仪行为", 13, WHITE).bold = true;
+            let (msg, ink) = if u.get_gyro_available() {
+                ("实体手柄陀螺仪可用", CYAN)
+            } else {
+                ("未检测到陀螺仪 · 仍可编辑", DIM)
+            };
+            f.text(x + 135, 161, 269, 24, msg, 12, ink).align = 2;
+            for (i, title) in ["关闭", "陀螺仪转鼠标", "转摇杆视角", "转视角", "鼠标区域", "转摇杆偏移", "十字键", "方向性滑动"]
                 .iter()
                 .enumerate()
             {
                 f.btn(
-                    x + 3,
-                    191 + 36 * i as i32,
-                    403,
-                    31,
+                    x + 3 + 204 * (i as i32 % 2),
+                    190 + 36 * (i as i32 / 2),
+                    199,
+                    27,
                     title,
                     format!("gmode:{i}"),
                     if u.get_gyro() == i as i32 { BLUE } else { KEY },
@@ -1000,9 +1201,17 @@ impl Desk {
             )
             .action = "sensor".into();
             if u.get_gyro() > 0 {
-                f.btn(x + 3, 373, 403, 30, "详细设置", "group:gyro", KEY);
+                let set = u.get_set_index() as usize;
+                gyro::draw(f, profile, set, mode, x + 3, 370, 403);
+                let y = 376 + gyro::HEIGHT;
+                gyro::draw_behavior(f, profile, set, x + 3, y, 403);
+                f.btn(x + 3, y + 34, 100, 30, "普通设置", "group:gyro", KEY);
+                f.btn(x + 108, y + 34, 119, 30, "    高级设置", "advanced:gyro", KEY);
+                f.icon(x + 116, y + 34, 24, 30, "\u{e713}", "advanced:gyro", CYAN);
+                f.btn(x + 232, y + 34, 174, 30, "Steam 进阶布局  ↗", "native", BLUE);
+            } else {
+                f.btn(x + 3, 413, 403, 30, "在 Steam 中打开进阶布局  ↗", "native", BLUE);
             }
-            f.btn(x + 3, 413, 403, 30, "进入进阶布局  →", "gyro", BLUE);
             return;
         }
         for (i, s) in edit::LABELS.iter().enumerate() {
@@ -1165,8 +1374,8 @@ impl Desk {
             y + if tight { 99 } else { 116 },
             403,
             29,
-            "进入进阶布局  →",
-            "view:1",
+            "在 Steam 中打开进阶布局  ↗",
+            "native",
             BLUE,
         );
         if tight {
@@ -1241,794 +1450,16 @@ impl Desk {
         }
         yy
     }
-    fn advanced(&self, f: &mut Frame, u: &Studio, p: &Profile) {
-        let h = f.h;
-        let mode = u.get_mode();
-        f.tile(189, 97, 210, h - 126, SURF);
-        f.tile(398, 97, 1, h - 126, EDGE);
-        f.boxy(199, 109, 189, 30, INPUT).action = "search".into();
-        f.icon(201, 109, 24, 30, "\u{e721}", "search", MUTED).font = 12;
-        f.text(
-            227,
-            109,
-            156,
-            30,
-            if self.filter.is_empty() {
-                "搜索按键或指令…"
-            } else {
-                &self.filter
-            },
-            12,
-            if self.filter.is_empty() { MUTED } else { INK },
-        )
-        .action = "search".into();
-        f.check(201, 147, self.bound, "bound");
-        f.text(224, 144, 151, 22, "仅显示已绑定按键", 12, DIM)
-            .action = "bound".into();
-        let rows = u.get_rows().iter().enumerate().collect::<Vec<_>>();
-        let mut counts = [0; 8];
-        for name in rows
-            .iter()
-            .map(|r| r.1.source.to_string())
-            .collect::<std::collections::HashSet<_>>()
-        {
-            counts[0] += 1;
-            counts[category(&name)] += 1;
-        }
-        let mut entries = names_for_category(0);
-        for name in [
-            "左背键",
-            "右背键",
-            "左触控板",
-            "左触控板触摸",
-            "右触控板触摸",
-        ] {
-            if !entries.iter().any(|s| s == name) {
-                entries.push(name.to_string());
-            }
-        }
-        let standard = if self.tab == 7 {
-            entries.clone()
-        } else {
-            Vec::new()
-        };
-        for (_, r) in &rows {
-            if !entries.iter().any(|s| s == r.source.as_str()) {
-                entries.push(r.source.to_string());
-            }
-        }
-        let mut total = [0usize; 8];
-        for name in &entries {
-            total[0] += 1;
-            total[category(name)] += 1;
-        }
-        let names = [
-            "全部按键",
-            "按键",
-            "十字键",
-            "扳机",
-            "摇杆",
-            "触控板与陀螺仪",
-            "虚拟菜单",
-            "操作集与层",
-        ];
-        for (i, s) in names.iter().enumerate() {
-            let y = 175 + i as i32 * 38;
-            let active = self.tab == i;
-            let c = if active { WHITE } else { DIM };
-            f.tile(189, y, 209, 38, if active { 0x323a47 } else { SURF })
-                .action = format!("section:{i}").into();
-            if active {
-                f.tile(189, y + 5, 3, 28, BLUE);
-            }
-            f.icon(
-                200,
-                y,
-                26,
-                38,
-                [
-                    "\u{ea37}", "\u{e7fc}", "\u{e81d}", "\u{e945}", "\u{e90f}", "\u{e962}",
-                    "\u{e80a}", "\u{e81e}",
-                ][i],
-                "",
-                c,
-            );
-            f.text(231, y, 134, 38, s, 12, c).bold = active;
-            f.text(
-                340,
-                y,
-                41,
-                38,
-                if i == 7 {
-                    p.sets.len().to_string()
-                } else if i == 6 {
-                    String::new()
-                } else {
-                    format!("{}/{}", counts[i], total[i])
-                },
-                11,
-                MUTED,
-            )
-            .align = 2;
-        }
-        f.tile(189, h - 143, 209, 1, EDGE);
-        let device = u.get_device();
-        let online = !device.is_empty() && !device.starts_with('0');
-        f.dot(199, h - 129, if online { GREEN } else { MUTED });
-        f.text(
-            211,
-            h - 136,
-            177,
-            20,
-            if online {
-                device.split("  ·  ").last().unwrap_or(&device)
-            } else {
-                "等待手柄连接"
-            },
-            11,
-            INK,
-        );
-        f.text(
-            199,
-            h - 118,
-            189,
-            19,
-            format!(
-                "手柄外观 · {}",
-                ["Xbox", "PlayStation", "Switch"][mode as usize]
-            ),
-            11,
-            MUTED,
-        );
-        f.tile(199, h - 95, 189, 1, EDGE);
-        let game = if u.get_game_mode() {
-            u.get_game().to_string()
-        } else {
-            "SteamInput Studio".to_string()
-        };
-        let locked = !game.is_empty() && game != "Steam" && !game.starts_with("正在查找");
-        f.dot(199, h - 84, if locked { GREEN } else { MUTED });
-        f.text(
-            211,
-            h - 92,
-            177,
-            21,
-            if locked {
-                format!(
-                    "{} · {game}",
-                    if u.get_game_mode() {
-                        "当前游戏"
-                    } else {
-                        "全局映射"
-                    }
-                )
-            } else {
-                "等待游戏启动".into()
-            },
-            11,
-            DIM,
-        );
-        f.btn(200, h - 67, 187, 28, "    重新加载布局", "reload", KEY)
-            .font = 12;
-        f.icon(245, h - 67, 21, 28, "\u{e72c}", "reload", INK).font = 12;
-        let scrollbar = |f: &mut Frame, from: i32, view: i32, content: i32, offset: i32| {
-            if content > view && view > 0 {
-                let length = (view * view / content).max(24).min(view);
-                let dy = (view - length) * offset / (content - view);
-                f.tile(f.w - 7, from + dy, 6, length, KEY).radius = 3;
-            }
-        };
-        let current = u.get_set_index().max(0) as usize;
-        if self.tab == 7 {
-            let height = 22
-                + 118
-                + 14
-                + p.sets
-                    .iter()
-                    .map(|s| 64 + 41 * p.layers(&s.id).len() as i32)
-                    .sum::<i32>()
-                - 6;
-            let viewport = h - 29 - 162;
-            let scroll = self.scroll.clamp(0, (height - viewport).max(0));
-            let right = f.w - 25 - (if height > viewport { 8 } else { 0 });
-            let width = right - 423;
-            f.text(
-                423,
-                109,
-                width - 193,
-                21,
-                "操作集与层 (ACTION SETS & LAYERS)",
-                11,
-                DIM,
-            )
-            .bold = true;
-            let sync = if u.get_syncing() {
-                "更改实时同步至 Steam。"
-            } else {
-                "点击「应用改动」同步至 Steam。"
-            };
-            f.text(
-                423,
-                128,
-                width - 193,
-                21,
-                format!("操作集层沿用所属操作集的映射，也可单独修改部分按键。{sync}"),
-                12,
-                DIM,
-            );
-            f.btn(right - 180, 116, 97, 28, "＋ 添加操作集", "newset", BLUE)
-                .font = 12;
-            f.btn(
-                right - 73,
-                116,
-                72,
-                28,
-                "＋ 新建层",
-                format!("addlayer:{current}"),
-                KEY,
-            )
-            .font = 12;
-            let mut y = 162 - scroll;
-            for (i, set) in p.sets.iter().enumerate() {
-                if y >= 153 && y + 58 <= h - 29 {
-                    let active = i == current && p.layer.is_none();
-                    let bound = set
-                        .rows
-                        .iter()
-                        .map(|r| r.source.as_str())
-                        .collect::<std::collections::HashSet<_>>();
-                    let groups = bound
-                        .iter()
-                        .filter_map(|s| p.describe_group(i, s).map(|g| g.0))
-                        .collect::<std::collections::HashSet<_>>();
-                    let inputs = standard.len()
-                        + bound
-                            .iter()
-                            .filter(|&&s| !standard.iter().any(|v| v == s))
-                            .count();
-                    f.boxy(423, y, width, 58, ROW).action = format!("set:{i}").into();
-                    let name_width = set
-                        .title
-                        .chars()
-                        .map(|c| if c.is_ascii() { 8 } else { 14 })
-                        .sum::<i32>()
-                        .min(width - 306);
-                    f.text(438, y + 8, name_width.max(30), 23, &set.title, 13, WHITE)
-                        .bold = true;
-                    if active {
-                        let b = f.btn(
-                            438 + name_width + 6,
-                            y + 12,
-                            54,
-                            15,
-                            "当前激活",
-                            "",
-                            0x203d51,
-                        );
-                        b.font = 10;
-                        b.bold = true;
-                        b.ink = col(CYAN);
-                    }
-                    f.text(
-                        438,
-                        y + 30,
-                        width - 236,
-                        19,
-                        format!(
-                            "操作集 {} · {} 个按键组 · 已绑定 {}/{} 个按键",
-                            set.id,
-                            groups.len(),
-                            bound.len(),
-                            inputs
-                        ),
-                        11,
-                        DIM,
-                    );
-                    for (dx, w, caption, cmd) in [
-                        (217, 43, "编辑", "editset"),
-                        (166, 52, "重命名", "rename"),
-                        (106, 41, "复制", "cloneset"),
-                        (57, 41, "删除", "delset"),
-                    ] {
-                        let disabled = cmd == "delset" && set.id == "0";
-                        let action = if disabled {
-                            "block".to_owned()
-                        } else {
-                            format!("{cmd}:{i}")
-                        };
-                        let bg = match cmd {
-                            "editset" => BLUE,
-                            "delset" if disabled => 0x683431,
-                            "delset" => 0xc04131,
-                            _ => KEY,
-                        };
-                        let b = f.btn(right - dx, y + 16, w, 26, caption, action, bg);
-                        b.font = 12;
-                        if disabled {
-                            b.ink = col(MUTED);
-                        }
-                    }
-                }
-                y += 64;
-                for (id, name) in p.layers(&set.id) {
-                    if y >= 153 && y + 38 <= h - 29 {
-                        f.btn(
-                            445,
-                            y,
-                            width - 22,
-                            38,
-                            format!("    ↳ {name}"),
-                            format!("layer:{id}"),
-                            ROW,
-                        )
-                        .align = 0;
-                    }
-                    y += 41;
-                }
-            }
-            y += 16;
-            if let Some(set) = p.sets.get(current)
-                && y >= 152
-                && y + 118 <= h - 29
-            {
-                f.boxy(423, y, width, 118, SURF);
-                f.text(440, y + 10, 247, 23, "根据光标状态自动切换操作集", 11, DIM)
-                    .bold = true;
-                f.text(
-                    688,
-                    y + 10,
-                    width - 283,
-                    23,
-                    format!("· 当前操作集：{}", set.title),
-                    11,
-                    MUTED,
-                );
-                for (i, n) in [u.get_shown(), u.get_hidden()].iter().enumerate() {
-                    let yy = y + 39 + i as i32 * 36;
-                    let label = if i == 0 {
-                        "游戏显示鼠标光标时自动切换至"
-                    } else {
-                        "游戏隐藏鼠标光标时自动切换至"
-                    };
-                    let id = format!("target:{i}");
-                    f.text(440, yy, width - 266, 28, label, 12, INK).action = id.clone().into();
-                    let name = if *n <= 0 {
-                        "不自动切换".to_string()
-                    } else {
-                        u.get_targets()
-                            .row_data(*n as usize)
-                            .unwrap_or_default()
-                            .to_string()
-                    };
-                    let b = f.btn(right - 237, yy, 220, 28, format!("   {name}"), &id, KEY);
-                    b.font = 12;
-                    b.align = 0;
-                    b.edge = col(EDGE);
-                    f.icon(right - 46, yy, 26, 28, "\u{e70d}", &id, DIM).font = 10;
-                }
-            }
-            scrollbar(f, 162, viewport, height, scroll);
-            return;
-        }
-        if self.tab == 6 {
-            self.virtuals(f, p);
-            return;
-        }
-        let order = [
-            NAMES[0],
-            NAMES[1],
-            NAMES[2],
-            NAMES[3],
-            NAMES[9],
-            NAMES[10],
-            NAMES[6],
-            NAMES[4],
-            NAMES[5],
-            "左背键",
-            "右背键",
-            NAMES[11],
-            NAMES[12],
-            NAMES[14],
-            NAMES[13],
-            NAMES[15],
-            NAMES[16],
-            NAMES[7],
-            NAMES[8],
-            "左触控板",
-            "左触控板触摸",
-            NAMES[17],
-            "右触控板触摸",
-        ];
-        entries.retain(|s| self.tab == 0 || category(s) == self.tab);
-        entries.sort_by_key(|s| order.iter().position(|n| *n == s).unwrap_or(order.len()));
-        // Keep a stick's digital outputs next to its center click, independently of the hat.
-        for (side, center) in ["左摇杆按下", "右摇杆按下"].iter().enumerate() {
-            if let Some(pos) = entries.iter().position(|s| s == center) {
-                let mut keys = vec![];
-                entries.retain(|s| {
-                    if stick::index(s).is_some_and(|j| j / 4 == side) {
-                        keys.push(s.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                keys.sort_by_key(|s| stick::index(s));
-                entries.splice(pos + 1..pos + 1, keys);
-            }
-        }
-        let mut list = Vec::new();
-        let mut last = "";
-        let mut pos = if self.tab == 5 { 239 } else { 112 };
-        let filter = self.filter.to_lowercase();
-        for s in &entries {
-            let matches = rows
-                .iter()
-                .filter(|(_, r)| r.source == s.as_str())
-                .collect::<Vec<_>>();
-            if self.bound && matches.is_empty() {
-                continue;
-            }
-            let n = NAMES.iter().position(|k| *k == s);
-            let (key, title): (&str, String) = match s.as_str() {
-                "左触控板" => ("LPad", "左触控板 · 按下".into()),
-                "左触控板触摸" => ("LPad", "左触控板 · 触摸".into()),
-                "触控板" => ("RPad", "右触控板 · 按下".into()),
-                "右触控板触摸" => ("RPad", "右触控板 · 触摸".into()),
-                "左背键" => ("L4", "背键 L4".into()),
-                "右背键" => ("R4", "背键 R4".into()),
-                _ => {
-                    if let Some(i) = n {
-                        let k = glyph(mode, i);
-                        let t = match i {
-                            0..=3 if mode == 2 => {
-                                format!("{k} 键 ({})", ["下", "右", "左", "上"][i])
-                            }
-                            0..=3 if mode == 0 => format!("{k} 键"),
-                            4 if mode == 2 => "减号键 (−)".into(),
-                            4 if mode == 0 => "视图键 (View)".into(),
-                            6 if mode == 2 => "加号键 (+)".into(),
-                            6 if mode == 0 => "菜单键 (Menu)".into(),
-                            7 | 8 => {
-                                format!("{}摇杆 · 按下 ({k})", if i == 7 { "左" } else { "右" })
-                            }
-                            11..=14 => format!("十字键 {}", ["上", "下", "左", "右"][i - 11]),
-                            15 | 16 => format!("{s} · 全按 (Full Pull)"),
-                            _ => input_title(mode, s),
-                        };
-                        (k, t)
-                    } else {
-                        ("•", s.clone())
-                    }
-                }
-            };
-            if !filter.is_empty()
-                && !format!("{s} {title} {key}")
-                    .to_lowercase()
-                    .contains(&filter)
-                && !matches.iter().any(|(_, r)| {
-                    format!("{} {} {}", r.trigger, r.output, output(&r.output))
-                        .to_lowercase()
-                        .contains(&filter)
-                })
-            {
-                continue;
-            }
-            let group = match group_label(s) {
-                "四按钮" => "面键 (动作按键)",
-                g => g,
-            };
-            let heading = if group != last {
-                if !last.is_empty() {
-                    pos += 23;
-                }
-                last = group;
-                let start = pos;
-                pos += 25;
-                let behavior = if matches!(category(s), 2..=4) {
-                    p.describe_group(current, s)
-                        .map(|g| g.1)
-                        .or_else(|| (category(s) == 4).then(String::new))
-                } else {
-                    None
-                };
-                if behavior.is_some() {
-                    pos += 54;
-                }
-                Some((start, group, behavior))
-            } else {
-                None
-            };
-            let height = 46 * matches.len().max(1) as i32;
-            list.push((s, key, title, n, heading, pos, matches));
-            pos += height;
-        }
-        let viewport = h - 126;
-        let height = pos - 97 + 15;
-        let scroll = self.scroll.clamp(0, (height - viewport).max(0));
-        let right = f.w - 23 - (if height > viewport { 8 } else { 0 });
-        let width = right - 421;
-        let clip_from = f.v.len();
-        if self.tab == 5 && scroll < 122 {
-            let y = 112 - scroll;
-            f.text(421, y, width, 22, "陀螺仪", 12, DIM).bold = true;
-            f.boxy(421, y + 24, width, 82, INPUT).edge = col(INPUT);
-            f.text(435, y + 36, 105, 30, "陀螺仪行为", 12, WHITE);
-            let gyro = u.get_gyro().clamp(0, 4) as usize;
-            let label = [
-                "关闭",
-                "陀螺仪转鼠标",
-                "陀螺仪转摇杆",
-                "陀螺仪转视角",
-                "进阶陀螺仪",
-            ][gyro];
-            let a = f.btn(
-                551,
-                y + 36,
-                width - 234,
-                30,
-                format!("   {label}"),
-                "gyroopts",
-                KEY,
-            );
-            a.font = 12;
-            a.align = 0;
-            a.edge = col(EDGE);
-            f.icon(right - 135, y + 36, 30, 30, "\u{e70d}", "gyroopts", DIM)
-                .font = 10;
-            let a = f.btn(
-                right - 93,
-                y + 37,
-                78,
-                28,
-                "详细设置",
-                "group:gyro",
-                if gyro == 0 { ROW } else { KEY },
-            );
-            a.font = 12;
-            if gyro == 0 {
-                a.ink = col(MUTED);
-            }
-            f.check(435, y + 78, u.get_passthrough(), "sensor");
-            f.text(
-                459,
-                y + 74,
-                width - 58,
-                24,
-                "转发传感器数据（PS / NS，下次启动输出时生效）",
-                12,
-                DIM,
-            )
-            .action = "sensor".into();
-        }
-        for (s, key, title, n, heading, start, matches) in list {
-            if let Some((top, group, behavior)) = heading {
-                let y = top - scroll;
-                if y > h - 29 {
-                    break;
-                }
-                if y >= 72 {
-                    let heading = f.text(421, y, width, 25, group, 11, DIM);
-                    heading.bold = true;
-                    // Keep the heading clickable so groups without a mode bar stay editable.
-                    heading.action = format!("group:{s}").into();
-                }
-                let y = y + 25;
-                if let Some(behavior) = behavior
-                    && y >= 49
-                {
-                    let caption = advanced::MODES
-                        .iter()
-                        .find(|a| a.0 == behavior)
-                        .map_or(behavior.as_str(), |a| a.1);
-                    let caption = if behavior.is_empty() {
-                        "未设置 · 选择行为"
-                    } else if behavior == "dpad" {
-                        "方向键"
-                    } else {
-                        caption
-                    };
-                    f.boxy(421, y, width, 48, SURF);
-                    f.text(436, y, 61, 48, "行为模式", 12, DIM);
-                    let a = f.btn(
-                        498,
-                        y + 10,
-                        190,
-                        28,
-                        format!("   {caption}"),
-                        format!("groupmode:{s}"),
-                        KEY,
-                    );
-                    a.font = 12;
-                    a.align = 0;
-                    a.edge = col(EDGE);
-                    f.icon(
-                        659,
-                        y + 10,
-                        26,
-                        28,
-                        "\u{e70d}",
-                        &format!("groupmode:{s}"),
-                        DIM,
-                    )
-                    .font = 10;
-                    if category(s) == 4 {
-                        let first = stick::FIRST + if s.starts_with('右') { 4 } else { 0 };
-                        for dir in 0..4 {
-                            let idx = first + dir;
-                            let a = f.btn(
-                                707 + dir as i32 * 34,
-                                y + 10,
-                                30,
-                                28,
-                                glyph(mode, idx),
-                                format!("source:{}", NAMES[idx]),
-                                ROW,
-                            );
-                            a.pad = idx as i32;
-                            a.ink = col(if rows.iter().any(|(_, r)| r.source == NAMES[idx]) {
-                                CYAN
-                            } else {
-                                DIM
-                            });
-                        }
-                    }
-                    let changed = advanced::controls(s)
-                        .iter()
-                        .filter(|&&(_, k, _, _)| p.read_setting(current, 0, s, k).is_some())
-                        .count();
-                    if changed > 0 && (category(s) != 4 || right > 1020) {
-                        let a = f.btn(
-                            right - 175,
-                            y + 14,
-                            72,
-                            20,
-                            format!("{changed} 项自定义"),
-                            format!("group:{s}"),
-                            0x22384a,
-                        );
-                        a.edge = col(BLUE);
-                        a.ink = col(CYAN);
-                        a.font = 11;
-                    }
-                    f.btn(
-                        right - 92,
-                        y + 11,
-                        76,
-                        26,
-                        "    组设置",
-                        format!("group:{s}"),
-                        KEY,
-                    )
-                    .font = 12;
-                    f.icon(
-                        right - 89,
-                        y + 10,
-                        28,
-                        28,
-                        "\u{e713}",
-                        &format!("group:{s}"),
-                        INK,
-                    )
-                    .font = 12;
-                }
-            }
-            for j in 0..matches.len().max(1) {
-                let y = start - scroll + 46 * j as i32;
-                if y < 49 {
-                    continue;
-                }
-                if y > h - 29 {
-                    break;
-                }
-                let (cmd, lbl, out) = if let Some((i, row)) = matches.get(j) {
-                    let mut out = output(&row.output);
-                    if matches!(out.as_str(), "a" | "b" | "x" | "y") {
-                        out.make_ascii_uppercase();
-                    }
-                    (
-                        format!("bind:{i}"),
-                        if row.trigger == "普通按压" {
-                            "常规按压"
-                        } else {
-                            row.trigger.as_str()
-                        },
-                        out,
-                    )
-                } else {
-                    (format!("newcmd:{s}"), "常规按压", "添加指令".into())
-                };
-                let kw = match key.chars().count() {
-                    3 => 36,
-                    4 => 42,
-                    5.. => 47,
-                    _ => 28,
-                };
-                let x = 448 + kw;
-                f.boxy(421, y, width, 48, ROW);
-                f.tile(422, y + 3, width - 2, 42, 0).action = cmd.clone().into();
-                let t = f.btn(438, y + 11, kw, 26, key, format!("source:{s}"), INPUT);
-                t.edge = col(0x444b57);
-                t.bold = true;
-                t.font = 12;
-                if let Some(i) = n {
-                    t.pad = i as i32;
-                    if i < 4 || matches!(i, 5 | 7 | 8) {
-                        t.radius = 14;
-                    }
-                    if i < 4 && mode != 2 {
-                        let c = if mode == 1 {
-                            [0x86baff, 0xf26658, 0xe67bc5, 0x5bdbc2][i]
-                        } else {
-                            [0x82c44a, 0xef5656, 0x4c9cfd, 0xf4cb42][i]
-                        };
-                        t.ink = col(c);
-                        t.edge = col(c);
-                    }
-                }
-                f.text(x, y, 638 - x, 47, &title, 12, WHITE).action = format!("source:{s}").into();
-                f.text(652, y, 116, 47, lbl, 11, DIM).action = cmd.clone().into();
-                let a = f.btn(776, y + 9, width - 436, 30, format!("    {out}"), &cmd, KEY);
-                a.align = 0;
-                a.bold = !matches.is_empty();
-                a.edge = col(0x444b57);
-                if matches.is_empty() {
-                    a.ink = col(MUTED);
-                }
-                let extra = matches.get(j).map_or(cmd, |(i, _)| format!("props:{i}"));
-                f.icon(right - 74, y + 4, 32, 38, "\u{e713}", &extra, DIM);
-                f.icon(
-                    right - 42,
-                    y + 7,
-                    32,
-                    32,
-                    "\u{e710}",
-                    &format!("newcmd:{s}"),
-                    DIM,
-                )
-                .font = 12;
-            }
-        }
-        // Clip both visuals and their pointer regions to the editor viewport.
-        for item in &mut f.v[clip_from..] {
-            let bottom = (item.y + item.h).min(h - 29);
-            item.y = item.y.max(97);
-            item.h = (bottom - item.y).max(0);
-            if item.h == 0 {
-                item.action = "".into();
-            }
-        }
-        scrollbar(f, 97, viewport, height, scroll);
-    }
-
     fn maintenance(&self, f: &mut Frame, u: &Studio) {
         let (w, h) = (f.w, f.h);
         let folder = self.settings.backup();
         match u.get_page() {
-            1 => {
-                f.check(209, 61, self.settings.shield, "shield");
-                f.text(
-                    233,
-                    55,
-                    w - 260,
-                    28,
-                    "仅允许 Steam 和本应用访问实体手柄",
-                    13,
-                    WHITE,
-                )
-                .action = "shield".into();
-                f.text(209, 90, 540, 32, "实体手柄访问", 19, WHITE);
-                f.text(209,122,w-240,24,"此设置适用于全局模式和游戏模式。其他应用仍可使用虚拟手柄。关闭此选项或正常退出后，将恢复原有权限。",12,DIM);
-                f.text(209, 153, w - 240, 28, u.get_device(), 13, WHITE);
-                f.text(209, 186, w - 240, 28, &self.settings.shield_msg, 12, CYAN);
-                f.btn(209, 224, 168, 28, "打开 HidHide 设置", "manage:1", KEY);
-                f.text(209, 278, w - 240, 32, "虚拟手柄输入限制", 19, WHITE);
-                f.text(209, 312, w - 240, 24, "全局模式仅转发与实体手柄匹配的 Steam 映射。无法验证输入来源时，应用会停止转发。", 12, DIM);
-                f.text(209, 338, w - 240, 24, "键盘可用于编辑布局或设置手柄按键的输出，无法直接控制虚拟手柄。此限制始终生效。", 12, DIM);
-            }
+            1 => self.access.draw(f),
             2 => {
                 f.text(209, 58, 350, 31, "配置备份", 20, WHITE).bold = true;
-                f.text(209, 88, w - 550, 19, folder.display(), 11, DIM);
+                let tools_x = w - 414;
+                f.text(209, 88, tools_x - 220, 19, folder.display(), 11, DIM);
+                f.btn(tools_x, 68, 74, 28, "规范化", "normalize", KEY);
                 f.btn(w - 330, 68, 132, 28, "立即备份全部配置", "backup", BLUE);
                 f.btn(w - 188, 68, 103, 28, "打开备份目录", "manage:3", KEY);
                 f.btn(w - 75, 68, 53, 28, "刷新", "refresh", KEY);
@@ -2052,7 +1483,7 @@ impl Desk {
                         y,
                         362,
                         32,
-                        format!("   {name}"),
+                        format!("   {}", display_title(&name)),
                         format!("folder:{i}"),
                         if self.folder == i as i32 && self.snap < 0 {
                             0x224a6b
@@ -2096,7 +1527,7 @@ impl Desk {
                     if y >= h - 74 {
                         break;
                     }
-                    let n = p.file_name().unwrap_or_default().to_string_lossy();
+                    let n = p.label.as_str();
                     f.btn(
                         213,
                         y,
@@ -2120,7 +1551,7 @@ impl Desk {
                         .row_data(self.folder as usize)
                         .unwrap_or("请选择游戏或快照".into())
                 };
-                f.text(606, 125, w - 835, 30, &title, 14, WHITE).bold = true;
+                f.text(606, 125, w - 835, 30, display_title(&title), 14, WHITE).bold = true;
                 for (j, (s, id, ww)) in [
                     ("还原全部布局", "restore", 107),
                     ("归档快照", "delsnap", 78),
@@ -2150,9 +1581,9 @@ impl Desk {
                                 i,
                                 format!(
                                     "{}   /   {}",
-                                    catalog::title(
+                                    display_title(&catalog::title(
                                         &p.parent().unwrap().file_name().unwrap().to_string_lossy()
-                                    ),
+                                    )),
                                     p.file_name().unwrap().to_string_lossy()
                                 ),
                             )
@@ -2164,11 +1595,17 @@ impl Desk {
                         .enumerate()
                         .filter_map(|(i, d)| {
                             d.split_once("   /   ").and_then(|(n, file)| {
-                                (n == title.as_str()).then(|| (i, file.to_owned()))
+                                (display_title(n) == display_title(&title)).then(|| (i, file.to_owned()))
                             })
                         })
                         .collect()
                 };
+                if self.snap < 0 && rows.is_empty() {
+                    f.text(607, 193, w - 645, 26, "此目录还没有手柄布局", 14, INK)
+                        .bold = true;
+                    let hint = "可从其他目录复制布局，再右键单击左侧的目标游戏进行粘贴。";
+                    f.text(607, 224, w - 645, 23, hint, 12, DIM);
+                }
                 for (index, (i, name)) in rows
                     .iter()
                     .skip(self.file_scroll.max(0) as usize)
@@ -2185,7 +1622,13 @@ impl Desk {
                         36,
                         format!("    {name}"),
                         format!("layout:{i}"),
-                        if *i as i32 == u.get_copy_index() {
+                        if self.selected_backup.as_ref().is_some_and(|path| {
+                            if self.snap >= 0 {
+                                self.snapshot_files.get(*i) == Some(path)
+                            } else {
+                                self.files.borrow().get(*i).is_some_and(|(_, p)| p == path)
+                            }
+                        }) {
                             0x224a6b
                         } else {
                             ROW
@@ -2193,7 +1636,19 @@ impl Desk {
                     );
                     a.align = 0;
                 }
-                f.text(604,h-78,w-650,29,if self.snap>=0{"单击查看副本，右键单击可单独还原。还原前将备份现有布局。"}else{"右键单击布局文件进行复制，再右键单击目标游戏进行粘贴。重名文件将另存为副本。"},11,MUTED);
+                f.text(
+                    604,
+                    h - 78,
+                    w - 650,
+                    29,
+                    if self.snap >= 0 {
+                        "单击选中，双击预览，右键可还原或删除单个 VDF。已删除的文件保留在 Deleted 文件夹。"
+                    } else {
+                        "单击选中，双击打开，右键可应用、复制或删除布局。删除规范布局会同时移除同组的所有手柄版本。"
+                    },
+                    11,
+                    MUTED,
+                );
             }
             3 => {
                 let x = (w + 189 - 960) / 2;
@@ -2209,6 +1664,7 @@ impl Desk {
                     12,
                     DIM,
                 );
+                f.btn(x + width - 206, 68, 106, 30, "振动设置", "motorprefs", KEY);
                 f.btn(x + width - 90, 68, 90, 30, "保存设置", "saveprefs", BLUE);
                 f.tile(189, 119, w - 189, 1, EDGE);
                 for (y, title) in [
@@ -2296,92 +1752,74 @@ impl Desk {
                     89,
                     550,
                     18,
-                    "根据需要安装驱动或启用布局同步功能。",
+                    "手柄输出使用 USB/IP。可选的访问限制驱动请在「手柄访问」页检测。",
                     12,
                     DIM,
                 );
-                f.btn(w - 318, 69, 78, 28, "重新检测", "refresh", KEY);
-                f.btn(w - 230, 69, 103, 28, "重新安装驱动", "installall", KEY);
-                let n = self.flags.iter().filter(|b| **b).count();
-                let ok = n == self.flags.len();
-                let drivers_ready = self.flags[2] && self.flags[3];
-                f.btn(
-                    w - 117,
-                    69,
-                    96,
-                    28,
-                    if drivers_ready {
-                        "驱动已就绪"
-                    } else {
-                        "安装缺失驱动"
-                    },
-                    if drivers_ready { "" } else { "install" },
-                    if drivers_ready { ROW } else { BLUE },
-                );
+                f.btn(w - 110, 69, 89, 28, "重新检测", "refresh", KEY);
+                let bundled = self.flags[1..3].iter().all(|&b| b);
+                let busy = self.installer.is_some();
+                let ready = self.flags[0] && bundled && !busy;
+                let note = if busy {
+                    "正在安装 USB/IP 驱动，请按 Windows 提示确认权限。"
+                } else if !self.flags[1] {
+                    "组件文件缺失或校验失败，请重新解压完整的便携包。"
+                } else if !bundled {
+                    "点击「安装 USB/IP」即可安装虚拟手柄输出所需的驱动。"
+                } else if !self.flags[0] {
+                    "手柄组件已就绪，请在应用设置中指定 Steam 客户端目录。"
+                } else {
+                    "手柄组件和 Steam 客户端均已就绪。"
+                };
                 f.boxy(209, 119, w - 230, 40, SURF);
-                f.tile(210, 120, 4, 38, if ok { GREEN } else { 0xd4894a });
-                f.text(
-                    230,
-                    119,
-                    w - 386,
-                    40,
-                    if ok {
-                        "所有组件均已就绪。"
-                    } else {
-                        "部分组件尚未就绪，请查看下方说明。"
-                    },
-                    12,
-                    WHITE,
-                );
-                f.text(w - 109, 119, 80, 40, format!("{n} / 5 就绪"), 11, GREEN);
-                f.boxy(209, 173, w - 230, h - 382, SURF);
+                f.tile(210, 120, 4, 38, if ready { GREEN } else { 0xd4894a });
+                f.text(230, 119, w - 275, 40, note, 12, WHITE);
+                let rh = ((h - 416) / 3).min(90);
+                f.boxy(209, 173, w - 230, 34 + 3 * rh, SURF);
                 f.boxy(209, 173, w - 230, 34, ROW);
                 f.text(226, 173, 235, 34, "组件及用途", 11, DIM);
                 f.text(w - 219, 173, 90, 34, "状态", 11, DIM);
-                f.text(w - 60, 173, 38, 34, "操作", 11, DIM);
-                let rh = ((h - 416) / 5).min(70);
+                f.text(w - 100, 173, 60, 34, "操作", 11, DIM);
                 for (i, (a, b, c, btn, id)) in [
                     (
+                        "手柄输出组件",
+                        "提供手柄检测、映射转发和虚拟手柄输出",
+                        "集成项目  ·  SISR、VIIPER、SDL3、USB/IP (usbip-win2)",
+                        if busy {
+                            "安装中…"
+                        } else if bundled {
+                            "修复 USB/IP"
+                        } else {
+                            "安装 USB/IP"
+                        },
+                        if busy || !self.flags[1] {
+                            ""
+                        } else if bundled {
+                            "repairusbip"
+                        } else {
+                            "install"
+                        },
+                    ),
+                    (
                         "Steam 客户端",
-                        "通过 Steam Input 读取手柄映射",
+                        "由 Steam Input 提供手柄映射，需单独安装 Steam",
                         self.settings.steam.as_str(),
                         "打开 Steam 目录",
                         "steamfolder",
                     ),
                     (
-                        "手柄映射组件",
-                        "检测手柄并输出映射后的按键信号",
-                        "随本应用提供，无需单独安装",
-                        "检查内置文件",
-                        "refresh",
-                    ),
-                    (
-                        "USB/IP 虚拟手柄驱动",
-                        "让 Windows 识别本应用创建的虚拟手柄",
-                        "用于全局模式下的虚拟手柄输出",
-                        "离线安装",
-                        "manage:6",
-                    ),
-                    (
-                        "HidHide 驱动",
-                        "限制其他应用访问实体手柄，避免重复输入",
-                        "可在「手柄访问」中设置",
-                        "离线安装",
-                        "manage:7",
-                    ),
-                    (
-                        "Steam 布局同步",
+                        "Steam 布局同步（可选）",
                         "通过 Steam 远程调试功能同步手柄布局",
                         "启用后需重启 Steam",
-                        if self.flags[4] { "已就绪" } else { "启用" },
+                        if self.flags[3] { "已启用" } else { "启用" },
                         "cef",
                     ),
                 ]
                 .iter()
                 .enumerate()
                 {
-                    let y = 207 + (i as i32) * rh;
-                    let ready = self.flags[i];
+                    let y = 207 + i as i32 * rh;
+                    let ready = [bundled, self.flags[0], self.flags[3]][i];
                     f.tile(210, y + rh - 1, w - 232, 1, EDGE);
                     f.dot(226, y + rh / 2, if ready { GREEN } else { 0xf19645 });
                     f.text(246, y + 6, w - 560, 21, *a, 13, INK).bold = true;
@@ -2394,7 +1832,13 @@ impl Desk {
                         y + rh / 2 - 10,
                         52,
                         20,
-                        if ready { "已就绪" } else { "缺失" },
+                        if ready {
+                            "已就绪"
+                        } else if i == 2 {
+                            "未启用"
+                        } else {
+                            "待安装"
+                        },
                         "",
                         if ready { 0x64a722 } else { 0xc06739 },
                     )
@@ -2635,113 +2079,6 @@ impl Desk {
         f.btn(x + 889, y + 667, 116, 32, "保存宏", "ma:2", BLUE);
     }
 
-    fn virtuals(&self, f: &mut Frame, p: &Profile) {
-        let w = f.w;
-        f.text(419, 109, 340, 32, "虚拟菜单", 19, WHITE).bold = true;
-        f.text(
-            419,
-            137,
-            w - 815,
-            23,
-            "创建径向轮盘、触摸网格或快捷栏，并将其快速绑定到触控板或摇杆。",
-            12,
-            DIM,
-        );
-        for (i, label) in ["＋ 新建径向菜单", "＋ 新建触摸菜单", "＋ 新建快捷栏"]
-            .iter()
-            .enumerate()
-        {
-            f.btn(
-                w - 365 + i as i32 * 122,
-                120,
-                if i == 2 { 99 } else { 112 },
-                28,
-                label,
-                format!("newmenu:{i}"),
-                if i == 0 { BLUE } else { KEY },
-            )
-            .font = 12;
-        }
-        let menus = p.menus();
-        if menus.is_empty() {
-            f.boxy(419, 178, 520, 88, SURF).radius = 6;
-            f.text(438, 190, 459, 27, "尚未创建任何虚拟菜单", 13, WHITE)
-                .bold = true;
-            f.text(
-                438,
-                216,
-                488,
-                19,
-                "请在右上角选择要创建的菜单类型。",
-                12,
-                DIM,
-            );
-            f.text(
-                438,
-                233,
-                467,
-                20,
-                "创建后可将菜单绑定到摇杆或触控板。",
-                12,
-                DIM,
-            );
-            return;
-        }
-        let capacity = ((f.h - 207) / 40).max(1) as usize;
-        let first = (self.scroll.max(0) as usize / 40).min(menus.len().saturating_sub(capacity));
-        for (index, (name, _)) in menus.iter().enumerate().skip(first).take(capacity) {
-            f.btn(
-                420,
-                175 + (index - first) as i32 * 40,
-                202,
-                36,
-                name,
-                format!("menu:{index}"),
-                if index == self.selected_menu {
-                    BLUE
-                } else {
-                    KEY
-                },
-            );
-        }
-        if let Some((name, items)) = menus.get(self.selected_menu) {
-            f.boxy(638, 175, w - 660, f.h - 225, SURF);
-            f.text(651, 181, w - 935, 30, name, 16, WHITE);
-            for (i, (label, id)) in [
-                ("重命名", "vmrename"),
-                ("绑定到…", "vmbind"),
-                ("＋ 添加", "vmadd"),
-                ("删除", "vmdel"),
-            ]
-            .iter()
-            .enumerate()
-            {
-                f.btn(w - 312 + i as i32 * 70, 182, 66, 28, label, id, KEY)
-                    .font = 12;
-            }
-            let offset = self
-                .scroll
-                .clamp(0, (items.len() as i32 * 43 - (f.h - 281)).max(0));
-            for (i, label) in items.iter().enumerate() {
-                let y = 230 + i as i32 * 43 - offset;
-                if y < 225 || y + 36 > f.h - 50 {
-                    continue;
-                }
-                f.btn(657, y, w - 894, 36, label, format!("vmpick:{i}"), KEY);
-                for (n, cmd) in ["up", "down", "remove"].iter().enumerate() {
-                    f.btn(
-                        w - 224 + n as i32 * 60,
-                        y,
-                        54,
-                        36,
-                        ["↑", "↓", "移除"][n],
-                        format!("vm{cmd}:{i}"),
-                        ROW,
-                    );
-                }
-            }
-        }
-    }
     fn picker(&self, f: &mut Frame, u: &Studio) {
         let (x, y) = f.dialog(940, 640, "选择指令");
         f.tile(x + 1, y + 1, 938, 89, BASE);
@@ -2945,6 +2282,7 @@ impl Desk {
     }
     fn drawer(&self, f: &mut Frame, u: &Studio, p: &Profile) {
         let props = self.popup == "props";
+        if !props && self.motion_advanced && self.motion_draw(f,u,p) {return;}
         let width = if props { 360 } else { 460 };
         let x = f.w - width;
         let y = 97;
@@ -3230,6 +2568,7 @@ impl Desk {
                 .describe_group(set, &self.group)
                 .unwrap_or_else(|| ("—".into(), "未启用".into()));
             let title = match mode.as_str() {
+                _ if self.group == "gyro" => "陀螺仪",
                 "four_buttons" => "面键",
                 "switches" => "背键 / 侧键",
                 "joystick_move" => "摇杆",
@@ -3259,7 +2598,11 @@ impl Desk {
             let category = category(&self.group);
             let rows = crate::advanced::controls(&self.group);
             let row_height = |key: &str, limit: i32| {
-                if matches!(key, "deadzone_shape" | "haptic_intensity") {
+                if key == advanced::GYRO_MASK {
+                    gyro::HEIGHT
+                } else if key == "gyro_button_invert" {
+                    27
+                } else if matches!(key, "deadzone_shape" | "haptic_intensity") {
                     69
                 } else if !group_values(key).is_empty() || limit == 1 {
                     50
@@ -3437,6 +2780,16 @@ impl Desk {
                 let toggle = limit == 1;
                 let hh = row_height(key, limit);
                 if yy + hh > y + 99 && yy < f.h - 29 {
+                    if key == advanced::GYRO_MASK {
+                        gyro::draw(f, p, set, u.get_mode(), x + 17, yy, 427 - gutter);
+                        yy += hh + 6;
+                        continue;
+                    }
+                    if key == "gyro_button_invert" {
+                        gyro::draw_behavior(f, p, set, x + 17, yy, 427 - gutter);
+                        yy += hh + 6;
+                        continue;
+                    }
                     let value = read(key, def).clamp(0, limit);
                     f.boxy(x + 17, yy, 427 - gutter, hh, ROW);
                     if segment {
@@ -3550,6 +2903,41 @@ impl Desk {
         }
         match self.popup.as_str() {
             "" => {}
+            "rumble" => self.rumble_panel(f,u),
+            "newlayout" => self.templates.draw(f),
+            "accessrules" | "accessconfirm" | "accessrecoverconfirm" => {
+                self.access.overlay(f, &self.popup)
+            }
+            "confirmremove" => {
+                if let Some(item) = &self.removal {
+                    let (x,y,h)=match item {
+                        Removal::File { plan, snapshot } => {
+                            let n=plan.entries.len() as i32;
+                            let h=174+n*26;
+                            let title=if snapshot.is_some() {"从快照删除此文件？"} else if n>1 {"删除整组手柄布局？"}else{"删除本地布局？"};
+                            let (x,y)=f.dialog(520,h,title);
+                            let folder=plan.entries[0].0.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
+                            f.text(x+20,y+47,480,22,format!("{folder}  ·  共 {n} 个文件"),13,INK);
+                            for (i,(p,_)) in plan.entries.iter().enumerate(){
+                                f.text(x+20,y+73+i as i32*26,480,25,p.file_name().unwrap_or_default().to_string_lossy().to_string(),14,CYAN).bold=true;
+                            }
+                            let hint=if snapshot.is_some() {"只删除所选快照副本，当前布局不受影响。"}else{"可在「配置备份」的「已删除」快照中恢复。Steam 云可能重新下载文件。"};
+                            f.text(x+20,y+h-94,480,24,hint,12,DIM);
+                            (x,y,h)
+                        }
+                        Removal::Set { name, .. } => {
+                            let (x,y)=f.dialog(484,206,"删除此操作集？");
+                            f.text(x+19,y+48,446,26,name.clone(),15,CYAN).bold=true;
+                            f.text(x+19,y+82,446,22,"指向此操作集的切换指令和光标规则将一并清除。",13,INK);
+                            f.text(x+19,y+107,446,22,"其他操作集将保留原编号。按 Ctrl+Z 可撤销。",12,DIM);
+                            (x,y,206)
+                        }
+                    };
+                    let offset=if matches!(item,Removal::File{..}){36}else{0};
+                    f.btn(x+224+offset,y+h-51,112,32,"取消","dismiss",KEY);
+                    f.btn(x+346+offset,y+h-51,119,32,"确认删除","confirmdelete",0xba4334);
+                }
+            }
             "props" | "group" => self.drawer(f, u, p),
             "picker" => self.picker(f, u),
             "cursor" => {
@@ -3618,14 +3006,17 @@ impl Desk {
                 match kind {
                     "files" => {
                         width = 411;
+                        if u.get_game_mode() {
+                            game_menu_rows(&self.running_games, u.get_layout_game_id(), &mut add);
+                        }
                         add("在 Steam 中选择布局…", "native");
-                        add("打开本地布局文件…", "open");
+                        add("导入本地布局并应用…", "import");
                         add("创建默认手柄映射…", "create");
                         for (i, s) in u.get_catalog().iter().enumerate() {
-                            if !u.get_game_mode() && !s.starts_with("SteamInput Studio") {
+                            if !self.visible_layout(u, i, &s) {
                                 continue;
                             }
-                            add(&s, &format!("pick:{i}"));
+                            add(&layout_caption(&s), &format!("pick:{i}"));
                         }
                         add("查看全部配置…", "nav:2");
                     }
@@ -3645,6 +3036,11 @@ impl Desk {
                     "mode" => {
                         add("全局模式", "global");
                         add("游戏模式", "game");
+                        if !self.running_games.is_empty() {
+                            width = 411;
+                            let current = if u.get_game_mode() { u.get_layout_game_id() } else { 0 };
+                            game_menu_rows(&self.running_games, current, &mut add);
+                        }
                     }
                     "sets" | "pair" | "target" | "fromset" => {
                         if kind == "target" {
@@ -3683,7 +3079,14 @@ impl Desk {
                                 ("复制为新操作集", "cloneset"),
                                 ("从其他操作集复制到此操作集", "fromset"),
                                 ("清空操作集映射", "clearset"),
-                                ("删除操作集", "delset"),
+                                if p.sets[u.get_set_index() as usize].id != "0" && p.sets.len() > 1
+                                {
+                                    ("删除当前操作集…", "delset")
+                                } else if p.sets.len() > 1 {
+                                    ("选择要删除的操作集…", "pickdelete")
+                                } else {
+                                    ("默认操作集不可删除", "dismiss")
+                                },
                             ] {
                                 add(s, id);
                             }
@@ -3698,33 +3101,47 @@ impl Desk {
                         }
                     }
                     "setmenu" => {
-                        width = 209;
-                        add(
-                            &format!(
-                                "操作集  ·  {}  ·  #{}",
-                                p.sets[u.get_set_index() as usize].title,
-                                p.sets[u.get_set_index() as usize].id
-                            ),
-                            "dismiss",
-                        );
-                        for (s, id) in [
-                            ("重命名操作集", "rename"),
-                            ("＋ 新建空白操作集", "newset"),
-                            ("复制为新操作集", "cloneset"),
-                            ("从其他操作集复制到此操作集", "fromset"),
-                            ("清空操作集映射", "clearset"),
-                            ("删除操作集", "delset"),
-                        ] {
-                            add(s, id);
+                        width = 236;
+                        let index = self.context_set.unwrap_or(u.get_set_index() as usize);
+                        if let Some(set) = p.sets.get(index) {
+                            add(&format!("操作集  ·  {}", set.title), "dismiss");
+                            for (s, id) in [
+                                ("重命名操作集", "rename"),
+                                ("＋ 新建空白操作集", "newset"),
+                                ("复制为新操作集", "cloneset"),
+                                ("从其他操作集复制到此操作集", "fromset"),
+                                ("清空操作集映射", "clearset"),
+                            ] {
+                                add(s, &format!("{id}:{index}"));
+                            }
+                            if set.id == "0" || p.sets.len() < 2 {
+                                add("默认操作集不可删除", "dismiss");
+                            } else {
+                                add("删除此操作集…", &format!("delset:{index}"));
+                            }
+                        }
+                    }
+                    "pickdelete" => {
+                        for (index, set) in p.sets.iter().enumerate().filter(|(_, set)| {
+                            set.id != "0" && p.layer.as_deref() != Some(set.id.as_str())
+                        }) {
+                            add(
+                                &format!("删除「{}」…", set.title),
+                                &format!("delset:{index}"),
+                            );
                         }
                     }
                     "gyroopts" => {
-                        for (n, l) in ["关闭", "陀螺仪转鼠标", "陀螺仪转摇杆", "陀螺仪转视角"]
+                        for (n, l) in ["关闭", "陀螺仪转鼠标", "转摇杆视角", "转视角", "鼠标区域", "转摇杆偏移", "十字键", "方向性滑动"]
                             .iter()
                             .enumerate()
                         {
                             add(l, &format!("gmode:{n}"));
                         }
+                    }
+                    "qbehavior" | "qdevice" | "qshift" | "qlink" | "qalt" => {
+                        width = if kind == "qdevice" { 159 } else { 265 };
+                        entries = behavior::options(p, u, &self.group, kind, self.quick_modifier);
                     }
                     "groupmode" => {
                         width = 189;
@@ -3753,12 +3170,28 @@ impl Desk {
                             add(l, &format!("changeact:{n}"));
                         }
                     }
+                    "filemenu" => {
+                        width = 274;
+                        if let Some(path) = self.copied.and_then(|i| self.layout_path(i).ok()) {
+                            add(
+                                &path.file_name().unwrap_or_default().to_string_lossy(),
+                                "dismiss",
+                            );
+                            add("应用此布局", "applyfile");
+                            add("打开所在目录", "openlayoutdir");
+                            add("删除布局…", "trash");
+                        }
+                    }
                     "onefile" => {
                         add("仅还原此布局", "restoreone");
+                        add("打开所在目录", "revealbackup");
+                        add("从快照删除此 VDF…", "trash");
                     }
                     "copy" => {
+                        add("应用到当前映射", "applyfile");
                         add("复制配置", "copyfile");
                         add("打开所在目录", "reveal");
+                        add("删除布局…", "trash");
                     }
                     "paste" => {
                         add("粘贴到此游戏", "pastefile");
@@ -3768,7 +3201,7 @@ impl Desk {
                             add(&name, &format!("use_layer:{id}"));
                         }
                         if p.layers(&p.sets[u.get_set_index() as usize].id).is_empty() {
-                            add("请先创建操作集层", "section:7");
+                            add("请先创建操作集层", "native");
                         }
                     }
                     "vmbind" => {
@@ -3776,6 +3209,7 @@ impl Desk {
                             ("左摇杆", "joystick"),
                             ("右摇杆", "right_joystick"),
                             ("左触控板", "left_trackpad"),
+                            ("中触控板（整板）", "center_trackpad"),
                             ("右触控板", "right_trackpad"),
                         ] {
                             add(s, &format!("vmto:{g}"));
@@ -3795,8 +3229,12 @@ impl Desk {
                         _ => n as i32 * 30 + 8,
                     };
                     let rh = (height - 8) / n as i32;
-                    x = x.clamp(1, f.w - width - 2);
-                    y = y.clamp(1, f.h - height - 2);
+                    if matches!(kind, "filemenu" | "copy" | "onefile" | "paste") {
+                        (x, y) = context_origin(self.menu_xy, (width, height), (f.w, f.h));
+                    } else {
+                        x = x.clamp(1, f.w - width - 2);
+                        y = y.clamp(1, f.h - height - 2);
+                    }
                     f.tile(0, 0, f.w, f.h, 0).action = "dismiss".into();
                     f.boxy(x, y, width, height, SURF).edge = col(0x444b57);
                     for (i, (s, id)) in entries
@@ -3825,6 +3263,10 @@ impl Desk {
                         } else {
                             4 + i as i32 * rh
                         };
+                        if matches!(kind, "qbehavior" | "qalt") {
+                            behavior::draw_option(f, x, top, width, rh, s, id);
+                            continue;
+                        }
                         let header = id == "setmenu";
                         if header {
                             f.tile(x + 35, top - 3, width - 40, 1, 0xb3bac1);
@@ -3832,7 +3274,7 @@ impl Desk {
                         let disabled = header
                             || id == "dismiss"
                             || (id == "delset" && p.sets[u.get_set_index() as usize].id == "0")
-                            || (id == "fromset" && u.get_sets().row_count() < 2)
+                            || (id.starts_with("fromset") && u.get_sets().row_count() < 2)
                             || (kind == "pair" && id == "newset");
                         let a = f.btn(
                             x + 3,
@@ -3853,6 +3295,9 @@ impl Desk {
                             a.kind = 8;
                         }
                         a.font = 13;
+                        if id == "trash" || id.starts_with("delset") || id == "pickdelete" {
+                            a.ink = col(0xff8978);
+                        }
                         if disabled {
                             a.ink = col(0x58616e);
                         }
@@ -3911,16 +3356,20 @@ impl Desk {
             h: u.get_frame_h().max(720),
             v: vec![],
         };
+        u.set_show_signals(u.get_page() == 0);
         self.shell(&mut f, u);
         if u.get_page() == 0 {
             self.toolbar(&mut f, u);
-            if self.advanced {
-                self.advanced(&mut f, u, p)
-            } else {
-                self.overview(&mut f, u, p)
-            }
+            self.overview(&mut f, u, p)
         } else {
             self.maintenance(&mut f, u);
+        }
+        if self.guide.enabled {
+            self.guide.values = if self.popup == "group" && self.motion_advanced && u.get_page()==0 {
+                motion::region_values(p, u.get_set_index() as usize, &self.group)
+            } else { None };
+            if self.guide.values.is_none() { self.guide.enabled=false; }
+            self.guide.refresh(u);
         }
         self.overlays(&mut f, u, p);
         u.set_modal(!self.popup.is_empty() || !self.edit.is_empty());
@@ -3930,6 +3379,7 @@ impl Desk {
 
 fn group_values(k: &str) -> &'static [&'static str] {
     match k {
+        "gyro_axis" => &["偏航", "滚转", "偏航与滚转"],
         "output_joystick" => &[
             "左摇杆 (Left Joystick)",
             "右摇杆 (Right Joystick)",
@@ -4213,6 +3663,58 @@ fn category(n: &str) -> usize {
         1
     }
 }
+fn game_menu_rows(games: &[(u32, String)], current: i32, mut add: impl FnMut(&str, &str)) {
+    for (id, title) in games {
+        let mark = if *id as i32 == current { "✓ 当前" } else { "切换至" };
+        add(&format!("{mark} · {title}  ({id})"), &format!("selectgame:{id}"));
+    }
+}
+
+#[test]
+fn running_game_rows_target_the_id_even_for_duplicate_names() {
+    let games = [(12, "同名游戏".into()), (34, "同名游戏".into())];
+    for current in [0, 34] {
+        let mut rows = Vec::new();
+        game_menu_rows(&games, current, |caption, action| {
+            rows.push((caption.to_owned(), action.to_owned()));
+        });
+        assert_eq!(rows[0].1, "selectgame:12");
+        assert_eq!(rows[1].1, "selectgame:34");
+        assert!(rows[0].0.starts_with("切换至"));
+        assert_eq!(rows[1].0.starts_with("✓ 当前"), current == 34);
+    }
+}
+
+// Only the title shown to the user changes. Keep the actual folder, shortcut
+// identity, file name, menu indices and backup manifest intact.
+fn display_title(name: &str) -> &str {
+    if crate::shortcut::studio_title(name) || name.eq_ignore_ascii_case(crate::PRODUCT_NAME) {
+        crate::PRODUCT_NAME
+    } else {
+        name
+    }
+}
+
+fn layout_caption(label: &str) -> String {
+    match label.split_once("   /   ") {
+        Some((name, file)) => format!("{}   /   {file}", display_title(name)),
+        None => label.to_owned(),
+    }
+}
+
+#[test]
+fn studio_brand_changes_only_the_catalog_title() {
+    for title in ["SteamInput Studio", "Steam Input Studio Rust", "SISR Studio"] {
+        assert_eq!(display_title(title), "SISR Studio");
+        assert_eq!(
+            layout_caption(&format!("{title}   /   SteamInput Studio.vdf")),
+            "SISR Studio   /   SteamInput Studio.vdf"
+        );
+    }
+    let other = "SteamInput Studio Tools   /   custom.vdf";
+    assert_eq!(layout_caption(other), other);
+}
+
 fn group_label(n: &str) -> &'static str {
     if let Some(i) = stick::index(n) {
         return if i < 4 {
@@ -4226,11 +3728,13 @@ fn group_label(n: &str) -> &'static str {
         "右摇杆按下" => "右摇杆 (Right Joystick)",
         "左扳机" => "左扳机 (Left Trigger)",
         "右扳机" => "右扳机 (Right Trigger)",
-        "触控板" | "右触控板触摸" => "右触控板 (Right Trackpad)",
+        "触控板" => "右触控板 (Right Trackpad)",
+        key if key.starts_with("右触控板") => "右触控板 (Right Trackpad)",
         "左肩键" | "右肩键" => "肩键 (Bumpers)",
         "返回" | "菜单" | "主键" => "系统与功能键",
         "左背键" | "右背键" => "背键 (Back Grip)",
-        "左触控板" | "左触控板触摸" => "左触控板 (Left Trackpad)",
+        key if key.starts_with("左触控板") => "左触控板 (Left Trackpad)",
+        key if key.starts_with("中触控板") => "中触控板 · 整板 (Center Trackpad)",
         _ => match category(n) {
             2 => "十字键 (D-Pad)",
             3 => "扳机 (Triggers)",
@@ -4240,22 +3744,13 @@ fn group_label(n: &str) -> &'static str {
         },
     }
 }
-fn names_for_category(tab: usize) -> Vec<String> {
-    [0, 1, 2, 3, 9, 10, 4, 6, 11, 12, 13, 14, 15, 16, 7, 8, 17]
-        .into_iter()
-        .map(|i| NAMES[i].to_owned())
-        .filter(|s| tab == 0 || category(s) == tab)
-        .collect()
-}
 #[derive(Default)]
 struct Preferences {
     steam: String,
     dir: String,
     keep: i32,
-    shield: bool,
     confirm: bool,
     log: String,
-    shield_msg: String,
 }
 pub fn prefs() -> serde_json::Value {
     fs::read_to_string(root().join("Data/settings.json"))
@@ -4263,6 +3758,59 @@ pub fn prefs() -> serde_json::Value {
         .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_else(|| serde_json::json!({}))
 }
+fn write_preferences(dir: &Path, value: &serde_json::Value) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join("settings.tmp");
+    fs::write(&tmp, value.to_string())
+        .and_then(|_| fs::rename(&tmp, dir.join("settings.json")))
+        .map_err(|e| e.to_string())
+}
+
+fn update_flag(dir: &Path, key: &str, enabled: bool) -> Result<(), String> {
+    update_setting(dir,key,enabled.into())
+}
+pub(super) fn save_rumble(v: serde_json::Value) -> Result<(), String> {
+    update_setting(&root().join("Data"),"Rumble",v)
+}
+fn update_setting(dir: &Path, key: &str, enabled: serde_json::Value) -> Result<(), String> {
+    let mut j = match fs::read_to_string(dir.join("settings.json")) {
+        Ok(text) => serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !j.is_object() {
+        return Err("设置文件格式错误，已保留原文件".into());
+    }
+    j[key] = enabled;
+    write_preferences(dir, &j)
+}
+
+pub fn remember(u: &Studio, key: &str, enabled: bool) {
+    if let Err(e) = update_flag(&root().join("Data"), key, enabled) {
+        notify(u, -1, format!("本次选择已生效，但未能保存偏好 · {e}"));
+    }
+}
+
+#[test]
+fn global_switches_survive_restart_and_keep_other_preferences() {
+    let dir = std::env::temp_dir().join(format!("studio-flags-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("settings.json");
+    update_flag(&dir, "LiveSync", true).unwrap();
+    update_flag(&dir, "GameMode", true).unwrap();
+    let read = || serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(read()["LiveSync"], true);
+    update_flag(&dir, "LiveSync", false).unwrap();
+    assert_eq!(read()["LiveSync"], false);
+    assert_eq!(read()["GameMode"], true);
+    fs::write(&file, "broken").unwrap();
+    assert!(update_flag(&dir, "LiveSync", true).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "broken");
+    fs::remove_file(file).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
 pub fn backup_dir() -> PathBuf {
     prefs()["BackupDirectory"]
         .as_str()
@@ -4278,8 +3826,6 @@ impl Preferences {
             dir: backup_dir().display().to_string(),
             keep: j["Retention"].as_i64().unwrap_or(30).clamp(1, 100) as i32,
             confirm: j["Confirm"].as_bool().unwrap_or(true),
-            shield: false,
-            shield_msg: "可在 HidHide 设置中查看实体手柄和允许访问的应用。".into(),
             ..Default::default()
         }
     }
@@ -4289,11 +3835,7 @@ impl Preferences {
         j["BackupDirectory"] = self.dir.clone().into();
         j["Retention"] = self.keep.into();
         j["Confirm"] = self.confirm.into();
-        let dir = root().join("Data");
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        fs::write(dir.join("settings.tmp"), j.to_string())
-            .and_then(|_| fs::rename(dir.join("settings.tmp"), dir.join("settings.json")))
-            .map_err(|e| e.to_string())
+        write_preferences(&root().join("Data"), &j)
     }
     fn backup(&self) -> PathBuf {
         PathBuf::from(&self.dir)
@@ -4304,6 +3846,8 @@ impl Preferences {
 unsafe extern "system" {
     fn GetActiveWindow() -> *mut std::ffi::c_void;
     fn ReleaseCapture() -> i32;
+    fn GetKeyState(key: i32) -> i16;
+    fn GetForegroundWindow() -> *mut std::ffi::c_void;
 }
 pub fn ask(msg: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -4319,24 +3863,84 @@ pub fn ask(msg: &str) -> bool {
     }
 }
 fn open(p: &Path) -> Result<(), String> {
-    std::process::Command::new("explorer.exe")
-        .arg(p)
-        .spawn()
-        .map(drop)
-        .map_err(|e| e.to_string())
+    if !p.is_dir() {
+        return Err(format!("目录不存在或无法访问 · {}", p.display()));
+    }
+    // ShellExecute accepts a directory directly, including spaces and commas.
+    // Explorer does not understand Rust's canonical extended-length prefix.
+    let full = std::path::absolute(p).map_err(|e| e.to_string())?;
+    launch(&shell_directory(&full))
 }
-fn children(path: &Path) -> Vec<PathBuf> {
-    let mut list: Vec<_> = fs::read_dir(path)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()))
-        .map(|e| e.path())
-        .collect();
-    list.sort();
-    list
+fn shell_directory(full: &Path) -> PathBuf {
+    let text = full.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(local) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(local);
+    }
+    full.to_owned()
+}
+#[test]
+fn shell_paths_keep_the_exact_layout_directory() {
+    for (source, dest) in [
+        (r"\\?\D:\Steam Controller Configs\steaminput studio", r"D:\Steam Controller Configs\steaminput studio"),
+        (r"\\?\UNC\server\Backups\快照, 1", r"\\server\Backups\快照, 1"),
+        (r"D:\Backups\日期\123", r"D:\Backups\日期\123"),
+    ] {
+        assert_eq!(shell_directory(Path::new(source)), Path::new(dest));
+    }
 }
 type State = Rc<RefCell<Editor>>;
+type LayoutFiles = Rc<RefCell<Vec<(String, PathBuf)>>>;
+// The mapping menu and its scroll range share a single per-open cache. Keep
+// the original catalog index so backup rows and context actions never shift.
+#[derive(Default)]
+struct LayoutFilter {
+    rows: std::collections::HashMap<usize, (PathBuf, i32, bool)>,
+}
+
+impl LayoutFilter {
+    fn lookup(&self, index: usize, path: &Path, mode: i32) -> Option<bool> {
+        self.rows
+            .get(&index)
+            .filter(|(p, m, _)| p == path && *m == mode)
+            .map(|(_, _, visible)| *visible)
+    }
+
+    fn visible(&mut self, index: usize, path: &Path, mode: i32) -> bool {
+        if let Some(visible) = self.lookup(index, path, mode) {
+            return visible;
+        }
+        let visible = catalog::visible_for_mode(path, mode);
+        self.rows.insert(index, (path.to_owned(), mode, visible));
+        visible
+    }
+}
+
+#[test]
+fn mapping_menu_keeps_original_indices_and_rejects_stale_rows() {
+    let paths = ["训练__Xbox.vdf", "训练__NS.vdf", "训练__PS4.vdf"].map(Path::new);
+    let mut cache = LayoutFilter::default();
+    let indices = paths
+        .iter()
+        .enumerate()
+        .filter_map(|(i, path)| cache.visible(i, path, 1).then_some(i))
+        .collect::<Vec<_>>();
+    assert_eq!(indices, [2]);
+    assert_eq!(cache.lookup(0, paths[0], 1), Some(false));
+    assert_eq!(cache.lookup(2, paths[2], 1), Some(true));
+    assert_eq!(cache.lookup(2, paths[2], 0), None);
+    assert_eq!(cache.lookup(2, paths[1], 1), None);
+    assert!(cache.visible(2, paths[1], 2));
+    assert_eq!(cache.lookup(2, paths[2], 1), None);
+}
+
+enum LayoutChoice {
+    Open(usize),
+    Apply(usize),
+    Import,
+}
 fn apply_change(
     u: &Studio,
     state: &State,
@@ -4353,38 +3957,212 @@ fn apply_change(
 impl Desk {
     fn detect(&mut self) {
         let steam = Path::new(&self.settings.steam);
-        let drivers = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:/Windows".into()))
-            .join("System32/drivers");
         self.flags = vec![
             steam.join("steam.exe").exists(),
-            ["sisrcore.dll", "StudioPads.dll", "SDL3.dll"]
-                .iter()
-                .all(|s| engine::verified(&format!("Engine/{s}")).is_ok()),
-            drivers.join("mausbip.sys").exists() || drivers.join("usbip2.sys").exists(),
-            drivers.join("HidHide.sys").exists(),
+            [
+                "Engine/sisrcore.dll",
+                "Engine/StudioPads.dll",
+                "Engine/SDL3.dll",
+                "Engine/vcruntime140.dll",
+                "Engine/vcruntime140_1.dll",
+                USBIP_INSTALLER,
+            ]
+            .iter()
+            .all(|s| engine::verified(s).is_ok()),
+            usbip_installed(),
             steam.join(".cef-enable-remote-debugging").exists(),
         ];
-        self.settings.log = format!(
-            "检测完成，已有 {} 项就绪",
-            self.flags.iter().filter(|b| **b).count()
-        );
+        self.settings.log = if self.installer.is_some() {
+            "正在安装 USB/IP 驱动…".into()
+        } else {
+            format!(
+                "内置文件 {}    USB/IP {}",
+                if self.flags[1] {
+                    "校验通过"
+                } else {
+                    "异常"
+                },
+                if self.flags[2] {
+                    "已安装"
+                } else {
+                    "未安装"
+                }
+            )
+        };
     }
     fn snapshots(&mut self) {
         self.snap = -1;
         self.snap_scroll = 0;
-        self.snapshots = children(&self.settings.backup())
-            .into_iter()
-            .rev()
-            .filter(|p| {
-                p.is_dir()
-                    && p.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .parse::<u128>()
-                        .is_ok()
-            })
-            .collect();
+        self.snapshots = catalog::snapshot::list(&self.settings.backup(), None);
         self.snapshot_files.clear()
+    }
+    fn visible_layout(&self, u: &Studio, i: usize, label: &str) -> bool {
+        let files = self.files.borrow();
+        let Some((name, path)) = files.get(i) else {
+            return false;
+        };
+        let matches_folder = if u.get_game_mode() {
+            let target = u.get_layout_game_id();
+            target > 0
+                && path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|n| n == target.to_string().as_str())
+        } else {
+            label
+                .split_once("   /   ")
+                .is_some_and(|(name, _)| display_title(name) == crate::PRODUCT_NAME)
+        };
+        name == label
+            && matches_folder
+            && self
+                .visible_files
+                .borrow_mut()
+                .visible(i, path, u.get_mode())
+    }
+    fn check_layout_pick(&self, u: &Studio, index: usize) -> Result<(), String> {
+        let path = self.layout_path(index)?;
+        let listed = self
+            .visible_files
+            .borrow()
+            .lookup(index, &path, u.get_mode());
+        if listed != Some(true)
+            || !u
+                .get_catalog()
+                .row_data(index)
+                .is_some_and(|label| self.visible_layout(u, index, &label))
+        {
+            return Err("手柄类型或配置列表已改变，请重新选择布局".into());
+        }
+        Ok(())
+    }
+    fn layout_path(&self, index: usize) -> Result<PathBuf, String> {
+        self.files
+            .borrow()
+            .get(index)
+            .map(|(_, path)| path.clone())
+            .ok_or_else(|| "列表已改变，请重新选择布局".into())
+    }
+    fn pick_layout(
+        &mut self,
+        u: &Studio,
+        state: &State,
+        choice: LayoutChoice,
+    ) -> Result<(), String> {
+        if u.get_dirty() {
+            return Err("请先保存或撤销当前布局的修改".into());
+        }
+        let apply = !matches!(choice, LayoutChoice::Open(_));
+        let (doc, created) = match choice {
+            LayoutChoice::Import => {
+                let Some(src) = choose() else {
+                    return Ok(());
+                };
+                catalog::select_layout(&src, u.get_game_mode(), true)?
+            }
+            LayoutChoice::Apply(index) => {
+                catalog::select_layout(&self.layout_path(index)?, u.get_game_mode(), false)?
+            }
+            LayoutChoice::Open(index) => (Editor::load(&self.layout_path(index)?)?, false),
+        };
+        let (doc, created) = if apply {
+            let (next, added) = catalog::for_output(&doc, u.get_mode(), u.get_game_mode())?;
+            (next, created || added)
+        } else { (doc, created) };
+        if created {
+            u.invoke_refresh();
+        }
+        let mut ed = state.borrow_mut();
+        *ed = doc;
+        u.set_sync_result(0);
+        ed.draw(u, 0);
+        u.set_page(0);
+        self.scroll = 0;
+        if u.get_game_mode() && !u.get_running() {
+            u.set_mode(match u.get_pad().as_str() {
+                "ps" => 1,
+                "ns" => 2,
+                _ => 0,
+            });
+        }
+        if apply {
+            self.live.borrow_mut().select(u, &ed, created);
+        } else {
+            self.live.borrow_mut().cancel();
+            crate::notify_layout(u, 0, format!("已打开 {}，未切换 Steam 布局", ed.file));
+        }
+        Ok(())
+    }
+    fn stage_removal(&mut self, snapshot: bool) -> Result<(), String> {
+        let index = self.copied.ok_or("请先选择布局")?;
+        let snap = if snapshot {
+            Some(
+                self.snapshots
+                    .get(self.snap as usize)
+                    .ok_or("快照已改变")?
+                    .dir
+                    .as_path(),
+            )
+        } else {
+            None
+        };
+        let path = if snapshot {
+            self.snapshot_files.get(index).ok_or("快照已改变")?.clone()
+        } else {
+            self.layout_path(index)?
+        };
+        self.removal = Some(Removal::File {
+            plan: catalog::removal::Plan::prepare(&path, snapshot)?,
+            snapshot: snap.map(Path::to_path_buf),
+        });
+        Ok(())
+    }
+    fn trash_layout(
+        &mut self,
+        u: &Studio,
+        state: &State,
+        plan: catalog::removal::Plan,
+        snap: Option<&Path>,
+    ) -> Result<(), String> {
+        let current=state.borrow().path.as_ref().is_some_and(|p|plan.contains(p));
+        if current && (u.get_dirty() || u.get_timeline()) {
+            return Err("此组布局有未保存的修改，请先保存或撤销".into());
+        }
+        if plan.entries.iter().any(|(p,_)|self.live.borrow().busy_with(p)) {
+            return Err("正在向 Steam 提交此组布局，请稍后再删除".into());
+        }
+        let backups=self.settings.backup();
+        let root=catalog::apps().ok_or("无法识别当前 Steam 账号")?;
+        plan.execute(&root,&backups,snap)?;
+        if current {
+            self.live.borrow_mut().cancel();
+            let mut ed = state.borrow_mut();
+            ed.path = None;
+            ed.file = format!("{}（已删除，仅预览）", ed.file);
+            ed.version = version();
+            ed.draw(u, 0);
+        }
+        self.copied = None;
+        self.file_scroll = 0;
+        u.set_copy_index(-1);
+        if let Some(dir) = snap {
+            self.snapshot_files = catalog::snapshot::files(dir);
+            if self.snapshot_files.is_empty() {
+                self.snapshots();
+            }
+        } else {
+            let name = u.get_folders().row_data(self.folder as usize);
+            u.invoke_refresh();
+            self.folder = u
+                .get_folders()
+                .iter()
+                .position(|s| Some(&s) == name.as_ref())
+                .unwrap_or(0) as i32;
+            self.folder_scroll = self.folder_scroll.min(self.folder);
+        }
+        if snap.is_none() { self.snapshots(); }
+        notify(u,1,format!("已删除 {} 份布局 · 原文件已保留在 Deleted 文件夹",plan.entries.len()));
+        Ok(())
     }
     fn prompt(&mut self, u: &Studio, cmd: &str, title: &str, value: &str) {
         self.edit_cmd = cmd.into();
@@ -4406,7 +4184,10 @@ impl Desk {
         } else if self.key_mode == 3 {
             apply_change(u, state, set, |p| {
                 p.virtual_edit(set, self.selected_menu, self.selected_item, "vmpick", cmd)
-            })?
+            })?;
+            if behavior::source(&name).is_some() {
+                u.invoke_hot(name);
+            }
         } else {
             let display = u.get_entry().to_string();
             let rename = self.popup == "picker" && !display.trim().is_empty();
@@ -4458,6 +4239,7 @@ impl Desk {
         Ok(())
     }
     fn action(&mut self, u: &Studio, state: &State, id: &str, mouse: i32) -> Result<(), String> {
+        if !u.get_startup_check().is_empty() && !matches!(id, "quit" | "min" | "max") {return Ok(());}
         if u.get_busy() {
             return Ok(());
         }
@@ -4465,25 +4247,47 @@ impl Desk {
         let n = v.parse::<i32>().unwrap_or_default();
         let j = n as usize;
         let row = u.get_selected() as usize;
-        if mouse == 2 && k != "block" {
+        if mouse == 2 && !matches!(k, "block" | "layout") {
             return Ok(());
         }
         if mouse == 1
             && !matches!(
                 k,
-                "folder" | "layout" | "set" | "sets" | "pad" | "row" | "bind"
+                "folder" | "layout" | "pick" | "set" | "sets" | "pad" | "row" | "bind"
             )
         {
             return Ok(());
         }
+        if k=="motorprefs" {self.popup="rumble".into(); return Ok(());}
+        if k=="rumb" && self.popup=="rumble" {return self.rumble_action(u,k,v);}
+        if self.popup == "newlayout" {
+            return self.template_action(u, state, k, v);
+        }
         if !self.edit.is_empty() && !matches!(k, "ok" | "escape" | "cancelentry" | "dismiss") {
             return Ok(());
         }
-        if matches!(k, "rename" | "cloneset") && !v.is_empty() {
+        if matches!(k, "rename" | "cloneset" | "newset" | "clearset" | "fromset") && !v.is_empty() {
             u.invoke_change_set(n);
         }
         let i = u.get_set_index() as usize;
+        if k=="region-guide" {
+            if self.popup=="group" && self.motion_advanced && self.edit.is_empty()
+                && motion::region_values(&state.borrow().profile,i,&self.group).is_some() {
+                self.guide.enabled=!self.guide.enabled;
+                if !self.guide.enabled {self.guide.hide();}
+            }
+            return Ok(());
+        }
         let old = self.popup.clone();
+        let return_gyro = u.get_input_name() == "陀螺仪"
+            && (matches!(k, "gyrokey" | "gyrobehavior")
+                || (self.group == "gyro"
+                    && matches!(k, "slide" | "mslide" | "mselect" | "option_to" | "resetgroup" | "ok")));
+        // Group settings redraw the editor. Keep the movement tab open on dismissal.
+        let return_input = ((matches!(k, "slide" | "mslide" | "mselect" | "option_to" | "resetgroup")
+                || (k == "ok" && (self.edit_cmd.starts_with("numeric:") || self.edit_cmd.starts_with("mnumber:")))))
+        .then(|| u.get_input_name())
+        .filter(|input| behavior::source(input) == Some(self.group.as_str()));
         if !matches!(
             k,
             "ok" | "cancelentry"
@@ -4495,8 +4299,10 @@ impl Desk {
                 | "single"
                 | "special"
                 | "flag"
-                | "numeric"
+                | "numeric" | "mnav" | "mlist" | "mslide" | "mvalue" | "mselect"
                 | "slide"
+                | "gyrokey"
+                | "gyrobehavior"
                 | "resetgroup"
                 | "timing"
                 | "renamecmd"
@@ -4504,11 +4310,22 @@ impl Desk {
         ) {
             self.popup.clear()
         }
-        if let Some(t) = u.get_tiles().iter().find(|t| t.action == id) {
+        if mouse == 1 && matches!(k, "pick" | "layout" | "folder")
+            && u.get_context_x() >= 0 && u.get_context_y() >= 0
+        {
+            self.menu_xy = (u.get_context_x(), u.get_context_y());
+        } else if let Some(t) = u.get_tiles().iter().find(|t| t.action == id) {
             self.menu_xy = (t.x, t.y + t.h)
         }
         let mut menu = String::new();
+        if k == "pick" {
+            self.check_layout_pick(u, j)?;
+        } else if old == "filemenu" && matches!(k, "applyfile" | "openlayoutdir" | "trash") {
+            self.check_layout_pick(u, self.copied.ok_or("请先选择布局")?)?;
+        }
+        if k!="mlist" && k!="mselect" {self.motion_choice.clear();}
         match k {
+            "mnav" | "mlist" | "mslide" | "mvalue" | "mselect" if old=="group" => self.motion_action(u,state,i,k,v)?,
             "min" => u.window().set_minimized(true),
             "max" => u.window().set_maximized(!u.window().is_maximized()),
             "quit" => unsafe {
@@ -4526,6 +4343,7 @@ impl Desk {
                 } else if self.listen {
                     self.listen = false
                 } else if !self.popup.is_empty() {
+                    self.removal = None;
                     self.popup.clear();
                     self.filter.clear();
                     self.key_mode = 0;
@@ -4537,6 +4355,7 @@ impl Desk {
                     u.set_selected(-1);
                 }
             }
+            "output" if u.get_game_mode() => return Err("游戏模式使用 Steam 原生输入".into()),
             "output"
                 if !u.get_running()
                     && !u.get_game_mode()
@@ -4547,13 +4366,44 @@ impl Desk {
                 shortcut::start(u)?
             }
             "register" => shortcut::start(u)?,
-            "output" => u.invoke_toggle(),
+            "output" => {
+                if u.get_stopping() {
+                    return Ok(());
+                }
+                if u.get_running() {
+                    self.live.borrow_mut().cancel();
+                    let gate = crate::steam::output_gate(true);
+                    u.set_paused(true);
+                    u.set_sync_result(0);
+                    u.invoke_toggle();
+                    if let Err(e) = gate {
+                        notify(
+                            u,
+                            -1,
+                            format!("已请求停止虚拟手柄，Steam 原生映射暂停未确认 · {e}"),
+                        );
+                    } else {
+                        notify(u, 0, "已暂停本应用的 Steam 输入，正在停止虚拟手柄");
+                    }
+                } else {
+                    crate::steam::output_gate(false)?;
+                    u.set_paused(false);
+                    u.invoke_toggle();
+                    let ed = state.borrow();
+                    if u.get_running()
+                        && ed.base == ed.profile.text
+                        && let Some(path) = &ed.path
+                    {
+                        self.live.borrow_mut().send(u, path, ed.version);
+                    }
+                }
+            }
             "skin" => u.invoke_change_mode(n),
             "nav" => {
                 u.set_page(n);
                 self.scroll = 0;
-                if n == 1 && !self.settings.shield {
-                    self.settings.shield_msg = hid::report()
+                if n == 1 {
+                    self.access.refresh()
                 }
                 if n == 2 {
                     u.invoke_refresh();
@@ -4564,70 +4414,82 @@ impl Desk {
                 }
             }
             "refresh" => {
+                if u.get_page() == 1 {
+                    self.access.refresh()
+                }
                 self.detect();
                 u.invoke_refresh();
                 self.snapshots()
             }
-            "view" => {
+            "view" if n == 0 => {
                 if n == 0 && state.borrow().profile.layer.is_some() {
                     u.invoke_change_set(0)
                 }
-                self.advanced = n == 1;
                 self.scroll = 0;
-                self.tab = 0;
                 self.filter.clear()
             }
             "files" => {
+                self.running_games = if u.get_game_mode() { catalog::running_games() } else { vec![] };
                 u.invoke_refresh();
+                self.visible_files.get_mut().rows.clear();
                 menu = k.into()
             }
-            "mode" | "more" | "gyroopts" | "actkind" | "vmbind" | "pair" | "fromset" => {
+            "mode" => {
+                self.running_games = catalog::running_games();
+                menu = k.into();
+            }
+            "more" | "gyroopts" | "actkind" | "vmbind" | "pair" | "fromset" => {
                 menu = k.into()
             }
-            "sets" => menu = if mouse == 1 { "setmenu" } else { "sets" }.into(),
-            "game" | "global" => {
-                if u.get_dirty() {
-                    return Err("请先保存或撤销布局修改".into());
-                }
-                if k == "game" && u.get_running() {
-                    u.invoke_toggle()
-                }
-                u.set_game_mode(k == "game");
-                u.invoke_refresh();
-                let game = k == "game";
-                let next = if let Some(path) = catalog::preferred(game) {
-                    Editor::load(&path)?
-                } else {
-                    catalog::template(u.get_mode())?
+            "sets" => {
+                self.context_set = None;
+                menu = if mouse == 1 { "setmenu" } else { "sets" }.into()
+            }
+            "selectgame" | "game" | "global" => {
+                let unsaved = {
+                    let ed = state.borrow();
+                    ed.saved != ed.profile.text
                 };
-                let mut e = state.borrow_mut();
-                *e = next;
-                u.set_syncing(false);
-                e.draw(u, 0);
-                self.live.borrow_mut().follow();
-                u.set_status(
-                    if e.path.is_none() {
-                        "暂无可用布局，请新建或选择布局"
-                    } else {
-                        "已切换至当前模式的布局"
+                if u.get_dirty() || u.get_timeline() || unsaved {
+                    return Err("请先保存、另存或撤销当前布局的修改".into());
+                }
+                let game = k != "global";
+                let target = match k {
+                    "selectgame" => Some(v.parse::<u32>().ok().filter(|id| *id > 0).ok_or("无效的游戏编号")?),
+                    "game" if !u.get_game_mode() => Some(0),
+                    _ => None,
+                };
+                let prior = target.map(|_| catalog::selected_game().unwrap_or(0));
+                if let Some(id) = target {
+                    catalog::select_game(id)?;
+                }
+                let load = || {
+                    if game && u.get_paused() {
+                        crate::steam::output_gate(false)?;
+                        u.set_paused(false);
                     }
-                    .into(),
-                );
-            }
-            "create" => {
-                if u.get_dirty() {
-                    return Err("请先另存或撤销现有修改".into());
+                    if let Some(id) = target && id != 0 && !catalog::still_selected(id) {
+                        return Err("所选游戏已退出，请重新选择正在运行的游戏。".into());
+                    }
+                    load_mode(u, &mut state.borrow_mut(), &mut self.live.borrow_mut(), game)
+                };
+                if let Err(e) = load() {
+                    if let Some(id) = prior {
+                        let _ = catalog::select_game(id);
+                    }
+                    return Err(e);
                 }
-                let doc = catalog::create(u.get_game_mode(), u.get_mode())?;
-                u.invoke_refresh();
-                if let Some(path) = &doc.path {
-                    self.live.borrow_mut().send(u, path, doc.version)
+                if game && u.get_running() && !u.get_stopping() {
+                    u.invoke_toggle();
                 }
-                let mut e = state.borrow_mut();
-                *e = doc;
-                e.draw(u, 0);
-                u.set_status("已根据 Steam 手柄模板创建布局".into());
+                remember(u, "GameMode", game);
+                if k == "global" && !u.get_running() && crate::engine::steam_session() {
+                    crate::steam::output_gate(false)?;
+                    u.set_paused(false);
+                    u.invoke_toggle();
+                }
             }
+            "create" => self.open_template_dialog(u)?,
             "undo" => {
                 if !u.get_timeline() && !state.borrow().history.is_empty() {
                     u.invoke_undo()
@@ -4643,11 +4505,68 @@ impl Desk {
                     }
                 }
             }
+            "retrylayout" => {
+                let ed = state.borrow();
+                let path = ed.path.as_ref().ok_or("请先选择布局")?;
+                if ed.profile.text != ed.base
+                    || std::fs::read_to_string(path).ok().as_ref() != Some(&ed.base)
+                {
+                    return Err("布局已改变，请先检查并保存当前配置".into());
+                }
+                self.live.borrow_mut().send(u, path, ed.version);
+            }
             "sync" => u.invoke_sync_toggle(),
             "open" => u.invoke_open_file(),
-            "pick" => {
-                u.invoke_pick(n);
-                self.scroll = 0
+            "pick" if mouse == 1 => {
+                self.copied = Some(j);
+                menu = "filemenu".into()
+            }
+            "openlayoutdir" | "reveal" | "revealbackup" => {
+                let index = self.copied.ok_or("请先选择布局")?;
+                let path = if k == "revealbackup" {
+                    self.snapshot_files.get(index).ok_or("快照已改变")?.clone()
+                } else {
+                    self.layout_path(index)?
+                };
+                open(path.parent().ok_or("布局目录不存在")?)?;
+            }
+            "pick" => self.pick_layout(u, state, LayoutChoice::Apply(j))?,
+            "import" => self.pick_layout(u, state, LayoutChoice::Import)?,
+            "applyfile" => self.pick_layout(
+                u,
+                state,
+                LayoutChoice::Apply(self.copied.ok_or("请选择布局")?),
+            )?,
+            "trash" if matches!(old.as_str(), "onefile" | "copy" | "filemenu") => {
+                self.stage_removal(old == "onefile")?;
+                menu = "confirmremove".into();
+            }
+            "confirmdelete" if old == "confirmremove" => {
+                match self.removal.take().ok_or("请重新选择要删除的项目")? {
+                    Removal::File { plan, snapshot } => {
+                        self.trash_layout(u, state, plan, snapshot.as_deref())?
+                    }
+                    Removal::Set { id, name, version } => {
+                        let mut ed = state.borrow_mut();
+                        if ed.version != version {
+                            return Err("布局已改变，请重新选择操作集".into());
+                        }
+                        let target = ed
+                            .profile
+                            .sets
+                            .iter()
+                            .position(|s| s.id == id)
+                            .ok_or("操作集已改变")?;
+                        let next = ed.profile.manage_set(target, 2, "")?;
+                        let index = if i == target {
+                            0
+                        } else {
+                            i - usize::from(target < i)
+                        };
+                        ed.apply(u, index, Ok(next), "已删除操作集");
+                        notify(u, 1, format!("已删除操作集「{name}」 · 可按 Ctrl+Z 撤销"));
+                    }
+                }
             }
             "save" => u.invoke_save(),
             "apply" => {
@@ -4663,7 +4582,11 @@ impl Desk {
                             e.file
                         ))
                     {
-                        e.sync(true, &self.settings.backup().join("session"))?;
+                        if u.get_game_mode() && u.get_layout_game_id() != catalog::selected_game().unwrap_or(0) as i32 {
+                            return Err("原游戏已退出，请另存布局副本".into());
+                        }
+                        catalog::save_family(&mut e, u.get_game_mode(), u.get_mode(), &self.settings.backup().join("session"))?;
+                        u.invoke_refresh();
                         u.set_status("布局已保存并验证".into());
                         if let Some(p) = &e.path {
                             self.live.borrow_mut().send(u, p, e.version)
@@ -4689,20 +4612,38 @@ impl Desk {
                 }
             }
             "native" => {
-                let app = if u.get_game_mode() {
-                    catalog::active().to_string()
-                } else {
-                    crate::desktop::shortcut_id()
-                        .ok_or("未在 Steam 库中找到「SteamInput Studio」快捷方式")?
-                };
-                if app == "0" {
-                    return Err("请先启动需要配置的 Steam 游戏".into());
+                if self.native_editor.is_none() {
+                    let game = u.get_game_mode();
+                    let app = if game {
+                        catalog::selected_game()
+                            .filter(|id| *id as i32 == u.get_layout_game_id() && catalog::still_selected(*id))
+                            .ok_or("请先选择正在运行的 Steam 游戏")?
+                    } else {
+                        shortcut::id().ok_or("未在 Steam 库中找到本应用的快捷方式")?
+                    };
+                    let mode = (!game).then(|| u.get_mode());
+                    self.native_editor = Some(std::thread::spawn(move || steam::open_editor(app, mode)));
+                    u.set_status("正在请求 Steam 打开控制器布局…".into());
                 }
-                launch(Path::new(&format!("steam://controllerconfig/{app}")))?;
+            }
+            "qcenter" => u.invoke_hot("中触控板".into()),
+            "qpad" => u.invoke_hot("左触控板".into()),
+            "qbind" | "qsens" | "qdevice" | "qbehavior" | "qinput" | "qsettings" | "qadvanced" | "qvalue"
+            | "qshift" | "qclearshift" | "qmod" | "qaltvalue" | "qnew" | "qlink" | "qlinkto"
+            | "qslot" | "qadd" | "qremove" => {
+                self.behavior_action(u, state, k, v, j, &mut menu)?
             }
             "pad" => {
-                u.invoke_hot(NAMES[j].into());
-                if mouse == 1 {
+                let name = NAMES[j];
+                if j >= stick::FIRST
+                    && let Some(g) = behavior::source(name)
+                {
+                    let mode = state.borrow().profile.quick_mode(i, g).unwrap_or_default();
+                    u.invoke_hot(behavior::selection(g, &mode, name).into());
+                } else {
+                    u.invoke_hot(name.into());
+                }
+                if mouse == 1 && behavior::source(name).is_none() {
                     menu = "picker".into();
                 }
             }
@@ -4711,8 +4652,6 @@ impl Desk {
                 if k == "newcmd" {
                     u.set_selected(-1);
                     menu = "picker".into()
-                } else {
-                    self.advanced = false
                 }
             }
             "row" | "props" | "bind" => {
@@ -4832,34 +4771,32 @@ impl Desk {
                 )?
             }
 
-            "quickgyro" => {
+            "quickgyro" | "gyro" => {
                 u.set_input_name("陀螺仪".into());
                 u.set_selected(-1);
             }
-            "gyro" => {
-                self.advanced = true;
-                self.tab = 5;
-                self.scroll = 0;
-                self.filter.clear();
-                self.bound = false
-            }
             "sensor" => u.set_passthrough(!u.get_passthrough()),
+            "gyrokey" | "gyrobehavior"
+                if u.get_gyro() > 0
+                    && (u.get_input_name() == "陀螺仪" || (old == "group" && self.group == "gyro")) =>
+            {
+                apply_change(u, state, i, |p| {
+                    if k == "gyrokey" {
+                        gyro::edit(p, i, u.get_mode(), v)
+                    } else if matches!(v, "0" | "1" | "2") {
+                        p.write_setting(i, 0, "gyro", "gyro_button_invert", v)
+                    } else {
+                        Err("无效的陀螺仪启动行为".into())
+                    }
+                })?;
+            }
             "gmode" => {
-                let quick = !self.advanced && u.get_input_name() == "陀螺仪";
+                let quick = u.get_input_name() == "陀螺仪";
                 u.invoke_gyro_mode(n);
                 if quick {
                     u.set_input_name("陀螺仪".into());
                     u.set_selected(-1);
                 }
-            }
-            "section" => {
-                self.tab = j;
-                self.scroll = 0;
-                self.filter.clear()
-            }
-            "bound" => {
-                self.bound = !self.bound;
-                self.scroll = 0
             }
             "cursor" => {
                 self.showing = [u.get_shown(), u.get_hidden()];
@@ -4891,19 +4828,19 @@ impl Desk {
                 let mut e = state.borrow_mut();
                 e.profile = Profile::parse_selected(e.profile.text.clone(), Some(v))?;
                 e.draw(u, e.profile.sets.len() - 1);
-                self.tab = 0;
                 self.scroll = 0;
                 u.set_status("正在编辑操作集层".into())
             }
             "set" | "setmenu" => {
-                if !v.is_empty() {
-                    u.invoke_change_set(n)
-                }
                 if mouse == 1 || k == "setmenu" {
+                    self.context_set = if v.is_empty() { None } else { Some(j) };
                     menu = "setmenu".into()
+                } else if !v.is_empty() {
+                    u.invoke_change_set(n);
                 }
                 self.scroll = 0;
             }
+            "pickdelete" => menu = k.into(),
             "rename" => self.prompt(u, k, "重命名操作集", &state.borrow().profile.sets[i].title),
             "newset" | "cloneset" | "addlayer" => {
                 if state.borrow().profile.layer.is_some() {
@@ -4933,21 +4870,22 @@ impl Desk {
                     apply_change(u, state, i, |p| p.copy_into(i, j))?
                 }
             }
-            "editset" => {
-                u.invoke_change_set(n);
-                self.advanced = true;
-                self.tab = 0;
-                self.scroll = 0;
-                self.filter.clear();
-                self.bound = false
-            }
             "delset" => {
-                if ask("是否删除此操作集？") {
-                    if !v.is_empty() {
-                        u.invoke_change_set(n);
-                    }
-                    u.invoke_set_options(2, "".into())
+                let target = if v.is_empty() { i } else { j };
+                let ed = state.borrow();
+                let set = ed.profile.sets.get(target).ok_or("操作集不存在")?;
+                if set.id == "0" || ed.profile.sets.len() < 2 {
+                    return Err("请保留默认操作集".into());
                 }
+                if ed.profile.layer.is_some() {
+                    return Err("请先退出操作集层编辑".into());
+                }
+                self.removal = Some(Removal::Set {
+                    id: set.id.clone(),
+                    name: set.title.clone(),
+                    version: ed.version,
+                });
+                menu = "confirmremove".into();
             }
             "option" => {
                 self.option = v.into();
@@ -4977,9 +4915,10 @@ impl Desk {
                 })?;
                 menu = "group".into()
             }
-            "group" => {
+            "group" | "advanced" => {
+                self.motion_advanced = k == "advanced";
                 self.group = v.to_owned();
-                menu = k.into()
+                menu = "group".into()
             }
             "resetgroup" => apply_change(u, state, i, |p| {
                 let mut q = Profile::parse(p.text.clone())?;
@@ -5106,6 +5045,7 @@ impl Desk {
             }
 
             "folder" => {
+                self.selected_backup = None;
                 self.folder = n;
                 self.snap = -1;
                 self.file_scroll = 0;
@@ -5113,18 +5053,18 @@ impl Desk {
                     menu = "paste".into()
                 }
             }
-            "layout" if self.snap < 0 => {
+            "layout" if mouse != 2 => {
+                self.selected_backup = Some(if self.snap < 0 {
+                    self.layout_path(j)?
+                } else {
+                    self.snapshot_files.get(j).ok_or("快照不可用")?.clone()
+                });
                 if mouse == 1 {
                     self.copied = Some(j);
-                    menu = "copy".into()
-                } else {
-                    u.invoke_pick(n)
+                    menu = if self.snap < 0 { "copy" } else { "onefile" }.into();
                 }
             }
-            "layout" if mouse == 1 => {
-                self.copied = Some(j);
-                menu = "onefile".into()
-            }
+            "layout" if self.snap < 0 => self.pick_layout(u, state, LayoutChoice::Open(j))?,
             "layout" => {
                 let path = self.snapshot_files.get(j).ok_or("快照不可用")?;
                 if u.get_dirty() {
@@ -5132,9 +5072,9 @@ impl Desk {
                 } else {
                     let mut e = state.borrow_mut();
                     *e = Editor::load(path)?;
+                    self.live.borrow_mut().cancel();
                     e.path = None;
                     e.draw(u, 0);
-                    u.set_syncing(false);
                     u.set_page(0);
                     u.set_status("已打开备份副本，可另存为新布局".into())
                 }
@@ -5149,39 +5089,27 @@ impl Desk {
                 if u.get_copy_index() < 0 {
                     return Err("请先复制配置".into());
                 }
-                u.invoke_duplicate(u.get_copy_index(), self.folder)
-            }
-            "reveal" => {
-                let name = u
-                    .get_folders()
-                    .row_data(self.folder as usize)
-                    .ok_or("请选择目录")?;
-                if let Some((_, p)) = catalog::destinations()
-                    .into_iter()
-                    .find(|(n, _)| *n == name.as_str())
-                {
-                    open(&p)?
+                if self.pending_mode.get().is_some() {
+                    return Err("请等待手柄类型切换完成".into());
                 }
+                self.visible_files.get_mut().rows.clear();
+                u.invoke_duplicate(u.get_copy_index(), self.folder);
+                self.file_scroll = 0;
             }
+            "normalize" if u.get_page() == 2 => self.normalize_layouts(u, state)?,
             "backup" => {
                 u.invoke_manage(2);
                 self.snapshots()
             }
             "snap" => {
+                self.selected_backup = None;
                 self.snap = n;
                 self.file_scroll = 0;
-                self.snapshot_files = children(&self.snapshots[j])
-                    .into_iter()
-                    .filter(|p| p.is_dir())
-                    .flat_map(|p| children(&p))
-                    .filter(|p| {
-                        p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vdf"))
-                            && Editor::load(p).is_ok()
-                    })
-                    .collect()
+                self.snapshot_files =
+                    catalog::snapshot::files(&self.snapshots.get(j).ok_or("快照已改变")?.dir);
             }
             "delsnap" => {
-                if let Some(p) = self.snapshots.get(self.snap as usize) {
+                if let Some(p) = self.snapshots.get(self.snap as usize).map(|s| &s.dir) {
                     if ask("是否归档此快照？文件将移至备份目录下的 Archive 文件夹。")
                     {
                         let dest = self.settings.backup().join("Archive");
@@ -5204,19 +5132,20 @@ impl Desk {
                     if u.get_dirty() {
                         return Err("请先保存当前配置".into());
                     }
-                    let snap = self.snapshots.get(self.snap as usize).ok_or("快照已改变")?;
+                    let snap = &self
+                        .snapshots
+                        .get(self.snap as usize)
+                        .ok_or("快照已改变")?
+                        .dir;
                     let dest = catalog::apps().ok_or("无法识别当前 Steam 账号")?;
-                    let meta = fs::read_to_string(snap.join("meta.json"))
-                        .ok()
-                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    let meta = catalog::snapshot::manifest(snap)
                         .ok_or("未找到有效快照清单")?;
                     let account = dest
                         .parent()
                         .and_then(Path::file_name)
                         .and_then(|s| s.to_str())
                         .ok_or("无法确认账号")?;
-                    if meta["source"] != "SteamInputStudio-Rust"
-                        || meta["account"] != account
+                    if meta["account"] != account
                         || meta["files"] != self.snapshot_files.len()
                     {
                         return Err("快照不完整或属于其他账号，未还原".into());
@@ -5294,7 +5223,7 @@ impl Desk {
             "steamfolder" => open(Path::new(&self.settings.steam))?,
             "clearlog" => self.settings.log.clear(),
             "cef" => {
-                if !self.flags[4]
+                if !self.flags[3]
                     && ask(
                         "是否为布局同步启用 Steam 远程调试？本应用将在 Steam 目录中创建调试标记文件。重启 Steam 后生效。",
                     )
@@ -5305,30 +5234,27 @@ impl Desk {
                     self.detect()
                 }
             }
-            "install" | "installall" => {
-                for j in 2..4 {
-                    if !self.flags[j] || k == "installall" {
-                        u.invoke_manage(j as i32 + 4);
-                        self.settings.log = u.get_status().to_string()
+            "install" | "repairusbip" => {
+                if self.installer.is_none() {
+                    self.detect();
+                    if !self.flags[1] {
+                        return Err("请重新解压完整的便携包".into());
+                    }
+                    let repair = k == "repairusbip";
+                    if needs_usbip(self.flags[2], repair)
+                        && (!repair || ask("重新安装 USB/IP 会暂时中断虚拟手柄连接，是否继续？"))
+                    {
+                        self.installer = Some(std::thread::spawn(install_usbip));
+                        self.settings.log = "正在安装 USB/IP 驱动，请按系统提示确认。".into();
                     }
                 }
             }
-            "shield" => {
-                if self.settings.shield {
-                    self.access.restore()?;
-                    self.settings.shield = false;
-                    self.settings.shield_msg = hid::report()
-                } else if ask(
-                    "是否仅允许 Steam 和本应用访问当前连接的实体手柄？其他应用仍可使用虚拟手柄。正常退出后将恢复原有权限。",
-                ) {
-                    match self.access.enable() {
-                        Ok(s) => {
-                            self.settings.shield_msg = s;
-                            self.settings.shield = true
-                        }
-                        Err(e) => self.settings.shield_msg = e,
-                    }
-                }
+            "shield" | "accesspad" | "accessrefresh" | "accesspause" | "accessresume"
+            | "accessforget" | "accessrelease" | "accessrules" | "accessnext" | "accessprev" | "accesscommit"
+            | "accessrecover" | "accessrestore"
+                if u.get_page() == 1 =>
+            {
+                self.access.process(u, k, j, &old, &mut menu)?;
             }
             "ok" if !self.edit.is_empty() => {
                 let cmd = self.edit_cmd.clone();
@@ -5368,6 +5294,7 @@ impl Desk {
                         })?
                     }
                     "addlayer" => apply_change(u, state, i, |p| p.add_layer(i, value))?,
+                    "mnumber" => self.motion_action(u,state,i,cmd,&format!("{param}:{value}"))?,
                     "timing" | "numeric" => {
                         let g = if cmd == "timing" { "" } else { &self.group };
                         let (min, max, _) = if g.is_empty() {
@@ -5409,6 +5336,7 @@ impl Desk {
                             u.set_delay(value.into())
                         }
                     }
+                    "qnew" => self.quick_menu(u, state, i, value)?,
                     "newmenu" | "vmrename" => {
                         let idx = if cmd == "newmenu" {
                             self.active
@@ -5441,6 +5369,15 @@ impl Desk {
             }
             _ => {}
         }
+        if return_gyro {
+            u.set_input_name("陀螺仪".into());
+            u.set_selected(-1);
+        }
+        if let Some(input) = return_input
+            && u.get_input_name().is_empty()
+        {
+            u.invoke_hot(input);
+        }
         if (menu == "props" || self.popup == "props")
             && self.edit.is_empty()
             && u.get_selected() >= 0
@@ -5463,12 +5400,22 @@ impl Desk {
         }
         Ok(())
     }
+    pub fn release_access(&mut self) -> Result<(), String> {
+        self.access.release_all()
+    }
+    // UI smoke fixtures only. Selection always revalidates the real Steam ID.
+    pub(super) fn preview_games(&mut self, games: Vec<(u32, String)>) {
+        self.running_games = games;
+    }
     pub fn paint_now(&mut self, u: &Studio, p: &Profile) {
         self.paint(u, p)
     }
 }
 pub fn shortcut_id() -> Option<String> {
     shortcut::id().map(|n| n.to_string())
+}
+fn display_mode(u: &Studio) -> i32 {
+    match u.get_target_mode() { n @ 0..=2 => n, _ => u.get_mode() }
 }
 fn signature(u: &Studio) -> String {
     format!(
@@ -5477,16 +5424,20 @@ fn signature(u: &Studio) -> String {
             u.get_frame_w(),
             u.get_frame_h(),
             u.get_page(),
-            u.get_mode(),
+            (u.get_mode(),u.get_target_mode()),
             u.get_set_index(),
             u.get_selected(),
-            u.get_gyro()
+            (u.get_gyro(), u.get_gyro_available())
         ),
         (
             u.get_dirty(),
             u.get_running(),
-            u.get_output_active(),
-            u.get_syncing(),
+            (
+                u.get_output_active(),
+                u.get_output_stage(),
+                u.get_stopping()
+            ),
+            (u.get_syncing(), u.get_sync_result()),
             u.get_game_mode(),
             u.get_rows().row_count()
         ),
@@ -5497,11 +5448,19 @@ fn signature(u: &Studio) -> String {
         u.get_status()
     )
 }
+// Cancel the Slint grab without manufacturing a click, menu action or macro drop.
+pub(crate) fn cancel_pointer(w: &Studio) {
+    w.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerExited);
+    w.invoke_cancel_interaction();
+}
 pub fn wire(
     w: &Studio,
     state: State,
     timeline: Rc<RefCell<timeline::Timeline>>,
     live: Rc<RefCell<steam::Sync>>,
+    files: LayoutFiles,
+    pending_mode: Rc<std::cell::Cell<Option<(i32,u64)>>>,
 ) -> (Rc<RefCell<Desk>>, slint::Timer) {
     let base = catalog::steam()
         .unwrap_or_default()
@@ -5514,6 +5473,8 @@ pub fn wire(
         })
         .to_vec();
     let mut d = Desk {
+        pending_mode,
+        files,
         live,
         art,
         settings: Preferences::load(),
@@ -5522,6 +5483,7 @@ pub fn wire(
         ..Desk::default()
     };
     d.detect();
+    d.access.startup(w);
     d.paint(w, &state.borrow().profile);
     let desk = Rc::new(RefCell::new(d));
     let d = desk.clone();
@@ -5534,7 +5496,21 @@ pub fn wire(
         };
 
         if let Err(e) = desk.action(&u, &st, id.as_str(), mouse) {
-            u.set_status(e.into())
+            let action = id.split(':').next().unwrap_or_default();
+            match action {
+                "rumb" | "gyrokey" | "gyrobehavior" => notify(&u, -1, e),
+                a if a.starts_with('q') || a.starts_with("access") || a == "shield" => {
+                    notify(&u, -1, e)
+                }
+                "normalize" => notify(&u, -1, e),
+                "delset" => notify(&u, -1, format!("无法删除操作集 · {e}")),
+                "trash" | "confirmdelete" => notify(&u, -1, format!("删除失败 · {e}")),
+                "native" | "openlayoutdir" | "reveal" | "revealbackup" => notify(&u, -1, e),
+                "pick" | "import" | "applyfile" | "create" | "selectgame" | "game" | "global" => {
+                    notify(&u, -1, format!("切换配置失败 · {e}"))
+                }
+                _ => u.set_status(e.into()),
+            }
         }
 
         desk.last = signature(&u);
@@ -5586,10 +5562,8 @@ pub fn wire(
             if !d.popup.is_empty() {
                 let max = match d.popup.as_str() {
                     "props" => (1300 - u.get_frame_h()).max(0),
-                    "group" => (advanced::controls(&d.group).len() as i32 * 74 + 510
-                        - u.get_frame_h())
-                    .max(0),
-                    "sets" | "pair" | "target" | "fromset" => {
+                    "group" => d.motion_max(&st.borrow().profile,&u).unwrap_or_else(||(advanced::controls(&d.group).len() as i32 * 74 + 510 - u.get_frame_h()).max(0)),
+                    "sets" | "pair" | "target" | "fromset" | "pickdelete" => {
                         let extra = match d.popup.as_str() {
                             "sets" => 7,
                             "target" => 1,
@@ -5600,12 +5574,21 @@ pub fn wire(
                             .max(0)
                             * 30
                     }
+                    "qlink" => {
+                        (st.borrow().profile.menus().len() as i32 - (u.get_frame_h() - 140) / 30)
+                            .max(0)
+                            * 30
+                    }
+                    "mode" => (d.running_games.len() as i32 + 2 - (u.get_frame_h() - 140) / 30)
+                        .max(0)
+                        * 30,
                     "files" => {
                         (u.get_catalog()
                             .iter()
-                            .filter(|s| u.get_game_mode() || s.starts_with("SteamInput Studio"))
+                            .enumerate()
+                            .filter(|(i, s)| d.visible_layout(&u, *i, s))
                             .count() as i32
-                            + 3
+                            + 4 + d.running_games.len() as i32
                             - (u.get_frame_h() - 140) / 30)
                             .max(0)
                             * 30
@@ -5614,6 +5597,8 @@ pub fn wire(
                 };
 
                 d.menu_scroll = (d.menu_scroll + dy * 30).clamp(0, max);
+            } else if u.get_page() == 1 {
+                d.access.scroll(u.get_frame_h(), dy);
             } else if u.get_page() == 2 {
                 let mid = (u.get_frame_h() - 178) / 2 + 117;
                 if x < 589 && y > mid {
@@ -5663,10 +5648,25 @@ pub fn wire(
         }
         true
     });
-    w.on_title_drag(|| unsafe {
-        let win = GetActiveWindow();
-        ReleaseCapture();
-        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(win, 0xa1, 2, 0);
+    let title = w.as_weak();
+    w.on_title_drag(move || {
+        let weak = title.clone();
+        // The TouchArea only grabs after its down handler returns. Cancel it
+        // before entering Windows' non-client move loop, which consumes button-up.
+        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+            let Some(u) = weak.upgrade() else { return };
+            if u.get_pointer_owner() != 1 {
+                return;
+            }
+            cancel_pointer(&u);
+            unsafe {
+                let win = GetActiveWindow();
+                if !win.is_null() && win == GetForegroundWindow() && GetKeyState(1) < 0 {
+                    ReleaseCapture();
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(win, 0xa1, 2, 0);
+                }
+            }
+        });
     });
     let weak = w.as_weak();
     let d = desk.clone();
@@ -5677,12 +5677,59 @@ pub fn wire(
         std::time::Duration::from_millis(90),
         move || {
             let Some(u) = weak.upgrade() else { return };
+            let button = u.get_pointer_owner();
+            if button != 0 {
+                // GetKeyState reflects events processed by this UI thread.
+                // Do not replace the pressed tile model during a real drag.
+                if unsafe {
+                    !GetActiveWindow().is_null()
+                        && GetActiveWindow() == GetForegroundWindow()
+                        && GetKeyState(button) < 0
+                } {
+                    return;
+                }
+                cancel_pointer(&u);
+            }
             let Ok(mut d) = d.try_borrow_mut() else {
                 return;
             };
-            let sig = signature(&u);
+            if d.guide.enabled { d.guide.refresh(&u); }
+            if d.native_editor.as_ref().is_some_and(|job| job.is_finished()) {
+                match d.native_editor.take().unwrap().join() {
+                    Ok(Ok(true)) => u.set_status("已请求 Steam 打开当前手柄布局".into()),
+                    Ok(Ok(false)) => notify(&u, 0, "已请求打开 Steam 布局，请在 Steam 中确认手柄选择"),
+                    Ok(Err(e)) => notify(&u, -1, e),
+                    Err(_) => notify(&u, -1, "Steam 布局窗口请求中断"),
+                }
+            }
+            if d.installer.as_ref().is_some_and(|t| t.is_finished()) {
+                let result = d
+                    .installer
+                    .take()
+                    .unwrap()
+                    .join()
+                    .unwrap_or_else(|_| Err("安装任务异常退出".into()));
+                d.detect();
+                let msg = match result {
+                    Err(e) => e,
+                    Ok(true) => "USB/IP 安装完成，请重启 Windows。".into(),
+                    Ok(false) if d.flags[1..3].iter().all(|&b| b) => {
+                        "USB/IP 安装完成，检测通过。".into()
+                    }
+                    Ok(false) => format!("安装后未完全就绪，请重启后重新检测。{}", d.settings.log),
+                };
+                u.set_status(msg.clone().into());
+                d.settings.log = msg;
+                d.last.clear();
+            }
+            if (u.get_page() == 1 || d.access.waiting()) && !d.popup.starts_with("access") && d.access.update_due() {
+                d.access.poll(&u);
+                d.last.clear();
+            }
+            let mut sig = signature(&u);
+            if d.popup=="rumble" {sig.push_str(&crate::rumble::status());}
             let Ok(e) = state.try_borrow() else { return };
-            if (painted != e.version || d.last != sig || d.preview.is_some())
+            if (painted != e.version || d.last != sig || d.preview.is_some() )
                 && d.edit.is_empty()
                 && d.popup != "picker"
             {
@@ -5696,4 +5743,80 @@ pub fn wire(
         },
     );
     (desk, timer)
+}
+
+const USBIP_INSTALLER: &str = "Drivers/USBip-0.9.8.1-x64.exe";
+
+// mausbip.sys is an inbox Windows component, not the USBip-Win2 driver.
+fn usbip_installed() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RegGetValueW, RRF_RT_REG_SZ, RRF_RT_REG_EXPAND_SZ, RRF_NOEXPAND};
+    ["usbip2_ude", "usbip2_filter"].iter().all(|name| {
+        let path: Vec<_> = format!(r"SYSTEM\CurrentControlSet\Services\{name}").encode_utf16().chain([0]).collect();
+        let mut size = 0;
+        unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, path.as_ptr(), windows_sys::w!("ImagePath"),
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+                std::ptr::null_mut(), std::ptr::null_mut(), &mut size) == 0 && size > 2
+        }
+    })
+}
+
+fn needs_usbip(installed: bool, repair: bool) -> bool {
+    !installed || repair
+}
+
+#[test]
+fn offline_install_plan() {
+    assert!(needs_usbip(false, false));
+    assert!(!needs_usbip(true, false));
+    assert!(needs_usbip(true, true));
+}
+
+fn install_usbip() -> Result<bool, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+        UI::Shell::{
+            SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+        },
+    };
+    let name = "USB/IP";
+    let args = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RESTARTEXITCODE=3010";
+    let path = engine::verified(USBIP_INSTALLER)?;
+    let path = path
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect::<Vec<_>>();
+    let args = args.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let mut info = SHELLEXECUTEINFOW::default();
+    info.cbSize = std::mem::size_of_val(&info) as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    info.lpVerb = windows_sys::w!("runas");
+    info.lpFile = path.as_ptr();
+    info.lpParameters = args.as_ptr();
+    info.nShow = 1;
+    let mut code = 0;
+    unsafe {
+        if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
+            return Err(format!(
+                "{name} 安装未启动，{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let ok = WaitForSingleObject(info.hProcess, u32::MAX) == 0
+            && GetExitCodeProcess(info.hProcess, &mut code) != 0;
+        CloseHandle(info.hProcess);
+        if !ok {
+            return Err(format!("无法确认 {name} 安装结果，请重新检测"));
+        }
+    }
+    match code {
+        0 => Ok(false),
+        3010 => Ok(true),
+        _ => Err(format!(
+            "{name} 安装未完成（错误码 {code}），请重新检测后重试。"
+        )),
+    }
 }

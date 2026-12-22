@@ -8,7 +8,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 const SDL: &str = "8B2FA39BB73EB72431AFE9DD3599D1E36CCB95973CDB9DBBA8450464CC6DA9D1";
-const CORE: &str = "46CEFD1D44DA981DEAE525EEA22CCA729CF7A5120DE16ED29DA470B802F1E0EC";
+const CORE: &str = "9985708D6CB97A4BEF4B1A97FCB3A468299144DCBFB822389518793BD2BDD3F7";
 const MODES: [&str; 3] = ["xbox360", "dualshock4", "ns2pro"];
 #[link(name = "crypt32")]
 unsafe extern "system" {
@@ -24,11 +24,14 @@ unsafe extern "system" {
 }
 pub fn verified(file: &str) -> Result<PathBuf, String> {
     let expected = match file {
+        "Engine/vcruntime140.dll" => {
+            "79FFF492268D30DD8A9B0D36AD40F9FB1128FE9C94F3B1FB5059F31A38584055"
+        }
+        "Engine/vcruntime140_1.dll" => {
+            "6355AE86DA8AA1AE02ABD22DEC90EF1CF84157EB208312380674DFE056912A47"
+        }
         "Engine/sisrcore.dll" => CORE,
         "Engine/SDL3.dll" | "Engine/StudioPads.dll" => SDL,
-        "Drivers/HidHide_1.5.230_x64.exe" => {
-            "F4BBBCB82E6258641B887C74BC81C4C5F66E4AA811808DFC304347687B7605F6"
-        }
         "Drivers/USBip-0.9.8.1-x64.exe" => {
             "38CAD6D4432B52D5BB9409D9AD03B72FDFFC4ADA4CD3A48FBECA1A2752A8518A"
         }
@@ -65,6 +68,16 @@ pub fn verified(file: &str) -> Result<PathBuf, String> {
 }
 pub fn library(file: &str) -> Result<&'static Library, String> {
     let path = verified(file)?;
+    static CRT: OnceLock<Result<(), String>> = OnceLock::new();
+    CRT.get_or_init(|| {
+        for name in ["Engine/vcruntime140.dll", "Engine/vcruntime140_1.dll"] {
+            let dll = unsafe { Library::new(verified(name)?) }.map_err(|e| e.to_string())?;
+            std::mem::forget(dll);
+        }
+        Ok(())
+    })
+    .as_ref()
+    .map_err(Clone::clone)?;
     // Keep native runtimes alive for process lifetime, including Go background threads.
     unsafe { Library::new(path) }
         .map(|l| &*Box::leak(Box::new(l)))
@@ -96,9 +109,12 @@ struct Api {
     run: unsafe extern "C" fn(*const c_char, Invoke) -> i32,
     stop: unsafe extern "C" fn(),
     active: unsafe extern "C" fn() -> i32,
+    stage: unsafe extern "C" fn() -> i32,
     switch: Invoke,
+    rumble: unsafe extern "C" fn()->u64,
     snapshot: unsafe extern "C" fn(*mut u8, i32) -> i32,
 }
+pub fn rumble() -> u64 { load().map(|a|unsafe{(a.rumble)()}).unwrap_or(0) }
 fn load() -> Result<&'static Api, String> {
     static API: OnceLock<Result<Api, String>> = OnceLock::new();
     API.get_or_init(|| {
@@ -111,8 +127,10 @@ fn load() -> Result<&'static Api, String> {
                     .get(b"SisrRunWithSourceCheck")
                     .map_err(|e| e.to_string())?,
                 stop: *lib.get(b"SisrStop").map_err(|e| e.to_string())?,
+                stage: *lib.get(b"SisrOutputStage").map_err(|e| e.to_string())?,
                 active: *lib.get(b"SisrOutputActive").map_err(|e| e.to_string())?,
                 switch: *lib.get(b"SisrSwitchOutput").map_err(|e| e.to_string())?,
+                rumble: *lib.get(b"StudioRumble").map_err(|e|e.to_string())?,
                 snapshot: *lib.get(b"SisrSnapshot").map_err(|e| e.to_string())?,
             })
         }
@@ -121,7 +139,6 @@ fn load() -> Result<&'static Api, String> {
     .map_err(Clone::clone)
 }
 pub fn probe() -> Result<(), String> {
-    verified("Drivers/HidHide_1.5.230_x64.exe")?;
     verified("Drivers/USBip-0.9.8.1-x64.exe")?;
     verified("Engine/StudioPads.dll")?;
     let mut b = [0; 8192];
@@ -149,11 +166,17 @@ unsafe extern "system" {
     fn CloseHandle(handle: *mut c_void) -> i32;
     fn GetLastError() -> u32;
 }
-struct Token(*mut c_void);
+pub(crate) struct Token(*mut c_void);
 impl Token {
     fn take() -> Result<Self, String> {
-        let name: Vec<u16> = "Local\\SteamInputStudio.Rust.Output\0"
-            .encode_utf16()
+        // Shared with earlier releases to prevent duplicate virtual outputs during upgrades.
+        let key = "Local\\SteamInputStudio.Rust.Output\0";
+        let name: Vec<u16> = key.encode_utf16().collect();
+        #[cfg(test)]
+        let name: Vec<u16> = name
+            .into_iter()
+            .take_while(|&c| c != 0)
+            .chain(format!(".test.{}\0", std::process::id()).encode_utf16())
             .collect();
         // Atomic named event prevents two Rust instances opening the same virtual output.
         unsafe {
@@ -190,10 +213,23 @@ pub struct Engine {
     stopping: bool,
     token: Option<Token>,
 }
+pub fn steam_session() -> bool {
+    ["SteamAppId", "SteamGameId"].iter().any(|k| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .is_some_and(|v| v > 0)
+    })
+}
 impl Engine {
     pub fn toggle(&mut self, w: &Studio) -> Result<(), String> {
         if self.run.is_some() {
+            if self.stopping {
+                return Ok(());
+            }
             self.stopping = true;
+            w.set_stopping(true);
+            w.set_output_stage(0);
             unsafe { (load()?.stop)() };
             w.set_status("正在停止输出".into());
             return Ok(());
@@ -237,9 +273,10 @@ impl Engine {
             (api.run)(json.as_ptr(), verify_controller)
         }));
         w.set_running(true);
-        w.set_status("正在等待可验证的实体手柄和对应的 Steam 映射".into());
+        w.set_status("正在等待 Steam 手柄映射".into());
         Ok(())
     }
+    pub fn changing(&self) -> bool { self.switch.is_some() }
     pub fn mode(&mut self, w: &Studio, i: i32) -> Result<(), String> {
         let mode = MODES.get(i as usize).ok_or("未知手柄")?;
         if self.switch.is_some() || self.stopping {
@@ -260,13 +297,21 @@ impl Engine {
     }
     pub fn tick(&mut self, w: &Studio) {
         if self.run.is_some() {
-            let active = !self.stopping && load().is_ok_and(|api| unsafe { (api.active)() == 1 });
+            let stage = if self.stopping {
+                0
+            } else {
+                load().map_or(0, |api| unsafe { (api.stage)() })
+            };
+            if stage != w.get_output_stage() {
+                w.set_output_stage(stage);
+            }
+            let active = stage == 4;
             if active != w.get_output_active() {
                 w.set_output_active(active);
                 if active {
                     w.set_status("已连接实体手柄，正在转发 Steam 映射".into());
                 } else if !self.stopping && self.switch.is_none() {
-                    w.set_status("已暂停输出，正在等待可验证的实体手柄和对应的 Steam 映射".into());
+                    w.set_status("已暂停输出，正在等待 Steam 手柄映射".into());
                 }
             }
         }
@@ -278,9 +323,9 @@ impl Engine {
         if self.switch.as_ref().is_some_and(|(_, t)| t.is_finished()) {
             let (i, t) = self.switch.take().unwrap();
             let result = t.join().unwrap_or(-99);
-            if result == 0 {
+            if result == 0 || result == -4 {
                 w.set_mode(i);
-                w.set_status("已选择手柄类型，正在等待可验证的实体手柄和对应的 Steam 映射".into())
+                w.set_status("已选择手柄类型，正在等待 Steam 手柄映射".into())
             } else if result == 1 {
                 w.set_mode(i);
                 w.set_status("虚拟手柄切换成功".into())
@@ -294,9 +339,19 @@ impl Engine {
             let code = self.run.take().unwrap().join().unwrap_or(-99);
             self.token = None;
             self.stopping = false;
+            w.set_stopping(false);
+            w.set_output_stage(0);
             w.set_running(false);
             w.set_output_active(false);
-            w.set_status(format!("手柄输出已停止（状态码 {code}）").into())
+            if code != 0 {
+                crate::notify(
+                    w,
+                    -1,
+                    format!("手柄输出启动失败（{code}），请查看程序目录中的 engine.log"),
+                );
+            } else {
+                w.set_status("手柄输出已停止".into())
+            }
         }
     }
 }

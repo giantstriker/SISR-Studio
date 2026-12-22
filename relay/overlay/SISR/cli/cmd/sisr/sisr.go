@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -40,11 +42,55 @@ type SISR struct {
 	targetFrameDuration time.Duration
 }
 
-func (s *SISR) Run(cfg config.Global) error {
+// The Rust caller can use a different native thread for each start. SDL's
+// joystick event subsystem must always be pumped on its initializing thread.
+type relaySDL struct {
+	joystick bool
+}
+
+var relayThread = sync.OnceValue(func() chan func(*relaySDL) {
+	work := make(chan func(*relaySDL))
+	go func() {
+		runtime.LockOSThread()
+		var state relaySDL
+		for run := range work {
+			run(&state)
+		}
+	}()
+	return work
+})
+
+func onRelayThread(run func(*relaySDL) error) error {
+	result := make(chan error, 1)
+	relayThread() <- func(state *relaySDL) { result <- run(state) }
+	return <-result
+}
+
+// SDL 3 clears its Steam slot table on joystick shutdown but retains the
+// SteamVirtualGamepadInfo file timestamp. An unchanged file won't be reloaded
+// next time, so keep just one joystick reference for the DLL lifetime.
+// Gamepad handles, Steam source validation and USB/IP exports remain session-local.
+func (state *relaySDL) ensureJoystick(init func() error) error {
+	if !state.joystick {
+		if err := init(); err != nil {
+			return err
+		}
+		state.joystick = true
+	}
+	return nil
+}
+
+func (s *SISR) Run(_ config.Global) error {
+	defer feedbackOwner.Store(nil)
 	defer outputActive.Store(false)
+	defer outputStage.Store(0)
 	if s.NoSteam || s.KeyboardMouseEmulation || input.SourceCheck(BaseContext) == nil {
 		return fmt.Errorf("Studio requires Steam and verified gamepad input")
 	}
+	return onRelayThread(s.runSession)
+}
+
+func (s *SISR) runSession(state *relaySDL) error {
 	ctx, stop := signal.NotifyContext(
 		BaseContext,
 		os.Interrupt, syscall.SIGTERM,
@@ -88,25 +134,41 @@ func (s *SISR) Run(cfg config.Global) error {
 		wv.Destroy()
 		renderer.Destroy()
 		window.Destroy()
-		sdl.Quit()
+		sdl.QuitSubSystem(sdl.InitFlagVideo)
 	}()
 
 	UnhookSteamHid()
+	if state.joystick {
+		// Drain stale removal and window events before SDL re-enumerates
+		// currently connected gamepads and builds a fresh verified store.
+		for {
+			if _, ok := sdl.PollEvent(); !ok {
+				break
+			}
+		}
+	}
+	if err := state.ensureJoystick(sdl.InitJoystickSubSystem); err != nil {
+		return fmt.Errorf("initialize SDL joystick discovery: %w", err)
+	}
 	err = sdl.InitSubSystem(sdl.InitFlagGamepad)
 	if err != nil {
 		slog.Error("Failed to initialize SDL Gamepad subsystem", "error", err)
 		return err
 	}
+	defer sdl.QuitSubSystem(sdl.InitFlagGamepad)
 	err = sdl.InitSubSystem(sdl.InitFlagSensor)
 	if err != nil {
 		slog.Error("Failed to initialize SDL Sensor subsystem", "error", err)
 		return err
 	}
+	defer sdl.QuitSubSystem(sdl.InitFlagSensor)
 	err = sdl.InitSubSystem(sdl.InitFlagHaptic)
 	if err != nil {
 		// Haptic (DirectInput force feedback) is optional; gamepad rumble uses SDL's gamepad API.
-		// SteamInput Studio: do not abort the whole engine when it fails to initialize.
+		// SISR Studio: do not abort the whole engine when it fails to initialize.
 		slog.Warn("Failed to initialize SDL Haptic subsystem; continuing without it", "error", err)
+	} else {
+		defer sdl.QuitSubSystem(sdl.InitFlagHaptic)
 	}
 
 	trayNotifyCh := make(chan any, 10)
@@ -123,6 +185,12 @@ func (s *SISR) Run(cfg config.Global) error {
 	if err != nil {
 		return fmt.Errorf("start controller output: %w", err)
 	}
+	defer func() {
+		stop()
+		if err := viiperBridge.WaitForShutdown(); err != nil {
+			slog.Error("VIIPER shutdown failed", "error", err)
+		}
+	}()
 	if s.KeyboardMouseEmulation && viiperBridge.IsLoopbackAddress() {
 		slog.Warn("Keyboard/mouse emulation requires non-loopback VIIPER address; disabling", "viiperAddress", viiperBridge.ResolvedAddressAndPort())
 		s.KeyboardMouseEmulation = false
@@ -243,7 +311,7 @@ func (s *SISR) Run(cfg config.Global) error {
 	return s.run(ctx, cmdCtx, renderer, window, wv, eventRouter, winDispatcher)
 }
 
-// BaseContext lets an embedding host (SteamInput Studio) stop SISR without signals.
+// BaseContext lets an embedding host (SISR Studio) stop SISR without signals.
 var BaseContext = context.Background()
 
 func (s *SISR) run(
@@ -257,6 +325,10 @@ func (s *SISR) run(
 	var output outputSession
 	defer studioState.Store(nil)
 	for {
+		// Don't schedule a replacement controller during session teardown.
+		if ctx.Err() != nil {
+			return nil
+		}
 		if session.SingleOutput {
 			output.poll(ctx, session)
 		}
@@ -267,6 +339,9 @@ func (s *SISR) run(
 		default:
 		}
 		ev, _ := sdl.WaitEventTimeout(s.targetFrameDuration)
+		if ctx.Err() != nil {
+			return nil
+		}
 		if ev != nil {
 			router.RouteEvent(ctx, ev)
 			drainEvents(ctx, router)

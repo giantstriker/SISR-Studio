@@ -42,7 +42,7 @@ func (s *SISR) createWindow(
 	)
 	if err != nil {
 		slog.Error("Failed to create window", "error", err)
-		sdl.Quit()
+		sdl.QuitSubSystem(sdl.InitFlagVideo)
 		return nil, nil, nil, err
 	}
 
@@ -56,16 +56,18 @@ func (s *SISR) createWindow(
 	err = renderer.SetRenderDrawColor(0, 0, 0, 0)
 	if err != nil {
 		slog.Error("Failed to set render draw color", "error", err)
-		sdl.Quit()
+		renderer.Destroy()
 		window.Destroy()
+		sdl.QuitSubSystem(sdl.InitFlagVideo)
 		return nil, nil, nil, err
 	}
 
 	wv, err := webview.New(window, 1280, 720, os.Getenv("DEV") == "1")
 	if err != nil {
 		slog.Error("Failed to create webview", "error", err)
-		sdl.Quit()
+		renderer.Destroy()
 		window.Destroy()
+		sdl.QuitSubSystem(sdl.InitFlagVideo)
 		return nil, nil, nil, err
 	}
 

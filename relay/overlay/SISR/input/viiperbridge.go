@@ -28,6 +28,7 @@ type ViiperBridge interface {
 	Ready() bool
 	ResolvedAddressAndPort() string
 	IsLoopbackAddress() bool
+	WaitForShutdown() error
 }
 
 const minSupportedVIIPERVersion = "v0.9.0"
@@ -55,6 +56,7 @@ func NewViiperBridge(ctx context.Context, dl DeviceStore, cfg *config.Viiper) (V
 
 type viiperBridge struct {
 	embeddedServer   atomic.Bool
+	embeddedDone     <-chan error
 	client           *viiperclient.Client
 	busID            uint32
 	viiperServerInfo *viiperclient.PingResponse
@@ -350,5 +352,19 @@ func (v *viiperBridge) embeddedShutdown() bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// The host may start another output session as soon as SISR returns.
+// Wait for our own exported devices to go away before yielding ownership.
+func (v *viiperBridge) WaitForShutdown() error {
+	if v.embeddedDone == nil {
+		return nil
+	}
+	select {
+	case err := <-v.embeddedDone:
+		return err
+	case <-time.After(3 * time.Second):
+		return errors.New("timed out releasing embedded USB/IP devices")
 	}
 }

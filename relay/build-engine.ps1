@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Online)
+param([switch]$Online, [switch]$StageOnly, [switch]$BuildRumbleProbe)
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $project '.build'
@@ -55,6 +55,15 @@ try {
         if ($entry.Extension -eq '.go') { $files[$virtual] = $entry.FullName }
         else { Copy-Item -LiteralPath $entry.FullName -Destination $virtual -Force }
     }
+    # Studio attaches directly to the Windows driver. Never search PATH for usbip.exe.
+    $attach = Join-Path $stage 'VIIPER\internal\server\api\autoattach_windows.go'
+    $src = [IO.File]::ReadAllText($attach)
+    $begin = $src.IndexOf('if useNativeIOCTL {', $src.IndexOf('func attachLocalhostClientImpl('))
+    $end = $src.IndexOf(([string][char]10 + '}'), $begin)
+    if ($begin -lt 0 -or $end -lt 0 -or !$src.Substring($begin,$end-$begin).Contains('return attachViaCommand(')) { throw 'Review updated VIIPER attachment code' }
+    $native = Join-Path $target 'studio_autoattach_windows.go'
+    [IO.File]::WriteAllText($native, $src.Substring(0,$begin) + 'return attachViaIOCTL(ctx, deviceExportMeta, usbipServerPort, logger)' + $src.Substring($end))
+    $files[$attach] = $native
     $map = Join-Path $target 'overlay.json'
     [IO.File]::WriteAllText($map, (@{Replace=$files} | ConvertTo-Json -Depth 4))
     $opts = @("-overlay=$map", '-tags=studio')
@@ -65,6 +74,11 @@ try {
     go test @opts -count=1 ./device/ns2pro ./device/dualshock4 ./device/xbox360 ./embedded
     if ($LASTEXITCODE) { throw 'Controller tests failed' }
     Set-Location "$stage\SISR"
+    if ($BuildRumbleProbe) {
+        go build "-overlay=$map" '-tags=studio,rumbleprobe' -trimpath -o "$target\studio-rumble-probe.exe" ./cmd/studio-rumble-probe
+        if ($LASTEXITCODE) { throw 'USB/IP feedback diagnostic build failed' }
+        Write-Host "Staged diagnostic $target\studio-rumble-probe.exe (not run or packaged)"
+    }
     go test @opts -count=1 ./input ./input/viiperdevice ./cli/cmd/sisr
     if ($LASTEXITCODE) { throw 'Output tests failed' }
     # Local build IDs depend on the compiler path. Retain the explicit source revision instead.
@@ -74,6 +88,7 @@ try {
     $hash = (Get-FileHash -LiteralPath "$target\sisrcore.dll" -Algorithm SHA256).Hash
     $expected = [regex]::Match([IO.File]::ReadAllText("$project\src\engine.rs"),'const CORE: &str = "([A-Fa-f0-9]{64})"').Groups[1].Value
     Write-Host "Staged engine SHA256 $hash"
+    if ($StageOnly) { return }
     if ($hash -ne $expected) { throw 'Staged engine differs from the pinned build. Review before updating Engine and src/engine.rs.' }
     Copy-Item -LiteralPath "$target\sisrcore.dll" -Destination "$project\Engine\sisrcore.dll" -Force
 } finally {

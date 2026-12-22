@@ -4,6 +4,9 @@ use crate::{
     vdf::{Entry, quote, read},
 };
 use std::ops::Range;
+mod quick;
+pub use quick::quick_modes;
+pub(crate) const GYRO_MASK: &str = "gyro_ratchet_button_mask";
 type Change = (Range<usize>, String);
 fn change(p: &Profile, mut edits: Vec<Change>) -> Result<Profile, String> {
     let mut text = p.text.clone();
@@ -38,16 +41,18 @@ fn src(n: &str) -> &str {
         "菜单" | "返回" | "左肩键" | "右肩键" | "左背键" | "右背键" => "switch",
         "左扳机" => "left_trigger",
         "右扳机" => "right_trigger",
-        "左摇杆按下" => "joystick",
-        "右摇杆按下" => "right_joystick",
-        "触控板" | "右触控板触摸" => "right_trackpad",
-        "左触控板" | "左触控板触摸" => "left_trackpad",
+        n if n.starts_with("左摇杆") => "joystick",
+        n if n.starts_with("右摇杆") => "right_joystick",
+        "触控板" => "right_trackpad",
+        n if n.starts_with("右触控板") => "right_trackpad",
+        n if n.starts_with("左触控板") => "left_trackpad",
+        n if n.starts_with("中触控板") => "center_trackpad",
         "陀螺仪" => "gyro",
         n if n.contains("方向") => "dpad",
         _ => n.split_whitespace().next().unwrap_or(n),
     }
 }
-pub const MODES: [(&str, &str); 14] = [
+pub const MODES: [(&str, &str); 16] = [
     ("absolute_mouse", "绝对鼠标"),
     ("disabled", "禁用"),
     ("dpad", "方向键"),
@@ -58,6 +63,8 @@ pub const MODES: [(&str, &str); 14] = [
     ("joystick_mouse", "摇杆鼠标"),
     ("joystick_move", "摇杆移动"),
     ("mouse_joystick", "鼠标摇杆"),
+    ("mouse_region", "鼠标区域"),
+    ("2dscroll", "方向性滑动"),
     ("scrollwheel", "滚轮"),
     ("single_button", "单按键"),
     ("switches", "开关"),
@@ -82,7 +89,7 @@ fn alias(k: &str) -> &str {
 }
 pub fn controls(group: &str) -> &'static [(&'static str, &'static str, i32, i32)] {
     match src(group) {
-        "button_diamond" | "switch" | "left_trackpad" | "right_trackpad" => {
+        "button_diamond" | "switch" | "left_trackpad" | "right_trackpad" | "center_trackpad" => {
             &[("触觉反馈强度", "haptic_intensity", 1, 3)]
         }
         "left_trigger" | "right_trigger" => &[
@@ -103,8 +110,8 @@ pub fn controls(group: &str) -> &'static [(&'static str, &'static str, i32, i32)
             ("触觉反馈强度", "haptic_intensity", 1, 3),
         ],
         "gyro" => &[
-            ("启用按键", "gyro_button", 0, 32),
-            ("按键行为", "gyro_button_invert", 0, 1),
+            ("启动键", GYRO_MASK, 0, 0),
+            ("按键行为", "gyro_button_invert", 0, 2),
             ("转向轴", "gyro_axis", 0, 2),
             ("灵敏度", "sensitivity", 100, 1000),
             ("垂直灵敏度", "sensitivity_vert_scale", 100, 200),
@@ -133,7 +140,10 @@ pub fn controls(group: &str) -> &'static [(&'static str, &'static str, i32, i32)
     }
 }
 fn menu(g: &Entry) -> bool {
-    matches!(g.text("mode"), "radial_menu" | "touch_menu" | "hotbar_menu")
+    matches!(
+        g.text("mode"),
+        "radial_menu" | "touch_menu" | "hotbar" | "hotbar_menu"
+    )
 }
 fn next(root: &Entry, kind: &str) -> Result<u32, String> {
     root.all(kind)
@@ -156,15 +166,15 @@ impl Profile {
     // Steam's own WASD templates use a dpad group on the joystick source.
     // Inspecting the stick alone never commits a mode change.
     pub(crate) fn editable_group(&self, i: usize, name: &str) -> Result<Option<Self>, String> {
-        let direction = crate::stick::index(name).is_some();
-        let mut source = src(name);
+        let source = src(name);
+        let forced_mode = quick::required_mode(name);
         let default_mode = match source {
-            "joystick" | "right_joystick" if direction => "dpad",
             "joystick" | "right_joystick" => "joystick_move",
             "switch" => "switches",
             "button_diamond" => "four_buttons",
+            "gyro" => "gyro_to_mouse",
             "left_trigger" | "right_trigger" => "trigger",
-            "left_trackpad" | "right_trackpad" => "single_button",
+            "left_trackpad" | "right_trackpad" | "center_trackpad" => "single_button",
             "dpad" => "dpad",
             _ => return Ok(None),
         };
@@ -184,26 +194,13 @@ impl Profile {
         if links.value.is_some() {
             return Err("无效的输入组列表".into());
         }
-        if source == "right_trackpad"
-            && links
-                .children
-                .iter()
-                .any(|l| l.value.as_deref() == Some("center_trackpad active"))
-            && !links
-                .children
-                .iter()
-                .any(|l| l.value.as_deref() == Some("right_trackpad active"))
-        {
-            source = "center_trackpad";
-        }
-        let mut active = links.children.iter().filter(|l| {
-            let mut fields = l.value.as_deref().unwrap_or("").split_whitespace();
-            fields.next() == Some(source) && fields.next() == Some("active")
-        });
+        let mut active = links
+            .children
+            .iter()
+            .filter(|l| quick::bound(l, source, "active", false));
         let new_id = || next(&root, "group").map(|v| v.to_string());
         let mut changes = vec![];
-        let mut cloned = None;
-        if let Some(link) = active.next() {
+        let data = if let Some(link) = active.next() {
             if active.next().is_some() {
                 return Err("同一输入存在多个活动组，无法选定目标".into());
             }
@@ -211,6 +208,17 @@ impl Profile {
                 .all("group")
                 .find(|g| g.text("id") == link.name)
                 .ok_or("输入源指向不存在的组")?;
+            let forced_mode = forced_mode.filter(|m| {
+                !(*m == "dpad"
+                    && source.ends_with("trackpad")
+                    && matches!(group.text("mode"), "four_buttons" | "2dscroll"))
+            });
+            if let Some(mode) = forced_mode.filter(|m| *m != group.text("mode")) {
+                let switched = self.activate_behavior(i, source, mode, false)?;
+                return Ok(Some(
+                    switched.editable_group(i, source)?.unwrap_or(switched),
+                ));
+            }
             let shared = root
                 .all("preset")
                 .filter(|a| {
@@ -220,38 +228,34 @@ impl Profile {
                 .count()
                 > 1;
             if !shared {
-                if !direction || group.text("mode") == "dpad" {
-                    return Ok(None);
-                }
-                changes.push(set(group, "mode", "dpad"));
-            } else {
-                let id = new_id()?;
-                let mut data = self.text[group.span.clone()].to_owned();
-                let mut edits = vec![set(group, "id", &id)];
-                if direction {
-                    edits.push(set(group, "mode", "dpad"));
-                }
-                edits.sort_by_key(|a| std::cmp::Reverse(a.0.start));
-                for (range, value) in edits {
-                    data.replace_range(
-                        range.start - group.span.start..range.end - group.span.start,
-                        &value,
-                    )
-                }
-                changes.push((link.key_start..link.span.start, format!("{} ", quote(&id))));
-                cloned = Some(data)
+                return Ok(None);
             }
-        } else {
             let id = new_id()?;
+            let mut data = self.text[group.span.clone()].to_owned();
+            let (range, value) = set(group, "id", &id);
+            data.replace_range(
+                range.start - group.span.start..range.end - group.span.start,
+                &value,
+            );
+            changes.push((link.key_start..link.span.start, format!("{} ", quote(&id))));
+            data
+        } else {
+            if !quick_modes(source).is_empty() {
+                let mode = forced_mode.unwrap_or(default_mode);
+                let switched = self.activate_behavior(i, source, mode, false)?;
+                return Ok(Some(
+                    switched.editable_group(i, source)?.unwrap_or(switched),
+                ));
+            }
+            let id = new_id()?;
+            let default_mode = forced_mode.unwrap_or(default_mode);
             changes.push(append(links, format!("{} \"{source} active\"", quote(&id))));
-            cloned = Some(format!(
+            format!(
                 "{{ \"id\" {} \"mode\" \"{default_mode}\" \"inputs\" {{ }} }}",
                 quote(&id)
-            ));
-        }
-        if let Some(data) = cloned {
-            changes.push(append(&root, format!("\"group\" {data}")))
-        }
+            )
+        };
+        changes.push(append(&root, format!("\"group\" {data}")));
         change(self, changes).map(Some)
     }
 
@@ -274,24 +278,11 @@ impl Profile {
             owner(root, b.span.start).ok_or("没有触发器".into())
         } else {
             let links = self.links(root, i)?;
+            let source = src(group);
             let id = &links
                 .children
                 .iter()
-                .find(|l| {
-                    l.value
-                        .as_deref()
-                        .is_some_and(|v| v.trim() == format!("{} active", src(group)))
-                })
-                .or_else(|| {
-                    if src(group) == "right_trackpad" {
-                        links
-                            .children
-                            .iter()
-                            .find(|l| l.value.as_deref() == Some("center_trackpad active"))
-                    } else {
-                        None
-                    }
-                })
+                .find(|l| quick::bound(l, source, "active", false))
                 .ok_or("当前布局未启用此输入组")?
                 .name;
             root.all("group")
@@ -317,11 +308,16 @@ impl Profile {
         k: &str,
         v: &str,
     ) -> Result<Self, String> {
-        if k == "mode"
-            && matches!(g, "左摇杆按下" | "右摇杆按下")
-            && let Some(private) = self.editable_group(i, g)?
+        if !g.is_empty()
+            && (!quick_modes(g).is_empty()
+                || (src(g) == "gyro" && self.describe_group(i, g).is_some()))
         {
-            return private.write_setting(i, row, g, k, v);
+            if k == "mode" && quick_modes(g).iter().any(|m| m.0 == v) {
+                return self.set_quick_mode(i, g, v);
+            }
+            if let Some(private) = self.editable_group(i, src(g))? {
+                return private.write_setting(i, row, g, k, v);
+            }
         }
         let root = read(&self.text)?;
         let e = self.target(&root, i, row, g)?;
@@ -360,6 +356,27 @@ impl Profile {
             let (lo, hi, _) = bounds(k);
             if !v.parse::<i32>().is_ok_and(|n| (lo..=hi).contains(&n)) {
                 return Err(format!("可用范围为 {lo}–{hi}"));
+            }
+        }
+        if src(g) == "gyro" && k == GYRO_MASK {
+            // Steam setting 157 is long_value. The legacy gyro_button is an
+            // enum, not a mask; replace it only on an explicit settings edit.
+            v.parse::<i64>().map_err(|_| "陀螺仪启动键数据无效")?;
+            if let Some(o) = e.get("settings") {
+                if e.all("settings").count() != 1
+                    || o.value.is_some()
+                    || [GYRO_MASK, "gyro_button"].iter().any(|key| {
+                        o.all(key).count() > 1
+                            || o.get(key).is_some_and(|item| item.value.is_none())
+                    })
+                {
+                    return Err("陀螺仪启动键设置重复或格式异常，已保留原配置".into());
+                }
+                let mut edits = vec![set(o, k, v)];
+                if let Some(old) = o.get("gyro_button") {
+                    edits.push((old.key_start..old.span.end, String::new()));
+                }
+                return change(self, edits);
             }
         }
         let edit = if let Some(o) = e.get("settings") {
@@ -461,38 +478,90 @@ impl Profile {
         }
         change(self, edits)
     }
-    pub fn copy_into(&self, i: usize, j: usize) -> Result<Self, String> {
-        if i == j {
-            return Err("请另选操作集".into());
+    pub(crate) fn cloned_groups(&self, i: usize) -> Result<(String, String), String> {
+        self.clone_groups_for(i, false)
+    }
+    fn clone_groups_for(&self, i: usize, layer: bool) -> Result<(String, String), String> {
+        if self.missing_links(i)?.is_some() {
+            return Ok((String::new(), String::new()));
         }
         let root = read(&self.text)?;
         let mut n = next(&root, "group")?;
-        let mut s = String::new();
-        let mut links = String::from("{");
-        for l in &self.links(&root, j)?.children {
+        let mut groups = String::new();
+        let mut links = String::new();
+        let mut ids = std::collections::HashMap::new();
+        let source = self.links(&root, i)?;
+        for link in &source.children {
+            if ids.insert(link.name.as_str(), n).is_some() {
+                return Err("输入组编号重复".into());
+            }
+            n = n.checked_add(1).ok_or("编号溢出")?;
+        }
+        for l in &source.children {
+            let gid = ids[l.name.as_str()];
             let g = root
                 .all("group")
                 .find(|g| g.text("id") == l.name)
                 .ok_or("输入组不存在")?;
-            let id = g.get("id").ok_or("无效输入组")?;
-            s.push_str(&format!(
-                "\n\"group\" {}{}{}",
-                &self.text[g.span.start..id.span.start],
-                quote(&n.to_string()),
-                &self.text[id.span.end..g.span.end]
-            ));
+            let mut copy = self.text[g.span.clone()].to_owned();
+            let mut edits = vec![set(g, "id", &gid.to_string())];
+            if layer {
+                edits.push(if let Some(settings) = g.get("settings") {
+                    set(settings, "layer", "1")
+                } else {
+                    append(g, "\"settings\" { \"layer\" \"1\" }".to_owned())
+                });
+            }
+            // A mode shift references another group in the same preset. Patch
+            // only the command field, never titles, labels or unrelated IDs.
+            for b in g
+                .get("inputs")
+                .into_iter()
+                .flat_map(|inputs| &inputs.children)
+                .filter_map(|input| input.get("activators"))
+                .flat_map(|a| &a.children)
+                .filter_map(|act| act.get("bindings"))
+                .flat_map(|list| list.all("binding"))
+            {
+                let raw = b.value.as_deref().unwrap_or("");
+                let mut cmd = raw.split(',').next().unwrap_or("").split_whitespace();
+                if cmd.next() == Some("mode_shift")
+                    && let (Some(source), Some(old), None) = (cmd.next(), cmd.next(), cmd.next())
+                    && let Some(new_id) = ids.get(old)
+                {
+                    let value = crate::profile::retarget(
+                        &self.text[b.span.clone()],
+                        &format!("mode_shift {source} {new_id}"),
+                    );
+                    edits.push((b.span.clone(), value));
+                }
+            }
+            edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
+            for (range, value) in edits {
+                copy.replace_range(range.start - g.span.start..range.end - g.span.start, &value);
+            }
+            groups.push_str(&format!("\n\"group\" {copy}\n"));
             links.push_str(&format!(
-                " \"{n}\" {} ",
+                " \"{gid}\" {} ",
                 quote(l.value.as_deref().ok_or("无效绑定")?)
             ));
-            n = n.checked_add(1).ok_or("编号溢出")?;
         }
-        links.push('}');
+        Ok((groups, links))
+    }
+    pub fn copy_into(&self, i: usize, j: usize) -> Result<Self, String> {
+        if i == j {
+            return Err("请另选操作集".into());
+        }
+        if let Some(p) = self.missing_links(i)? {
+            return p.copy_into(i, j);
+        }
+        let root = read(&self.text)?;
+        let (groups, links) = self.cloned_groups(j)?;
         change(
             self,
             vec![
-                (self.links(&root, i)?.span.clone(), links),
-                append(&root, s),
+                (self.links(&root, i)?.span.clone(), format!("{{ {links} }}")),
+                append(&root, groups),
             ],
         )
     }
@@ -542,32 +611,7 @@ impl Profile {
         } else {
             append(&root, format!("\"action_layers\" {{ {meta} }}"))
         };
-        let mut gid = next(&root, "group")?;
-        let mut groups = String::new();
-        let mut bindings = String::new();
-        for l in &self.links(&root, i)?.children {
-            let g = root
-                .all("group")
-                .find(|g| g.text("id") == l.name)
-                .ok_or("缺失输入组")?;
-            let mut buf = self.text[g.span.clone()].to_owned();
-            let mut diff = vec![set(g, "id", &gid.to_string())];
-            if let Some(settings) = g.get("settings") {
-                diff.push(set(settings, "layer", "1"))
-            } else {
-                diff.push(append(g, "\"settings\" { \"layer\" \"1\" }".to_owned()))
-            }
-            diff.sort_by_key(|e| e.0.start);
-            for (span, value) in diff.into_iter().rev() {
-                buf.replace_range(span.start - g.span.start..span.end - g.span.start, &value)
-            }
-            groups.push_str(&format!("\"group\" {buf}\n"));
-            bindings.push_str(&format!(
-                " \"{gid}\" {} ",
-                quote(l.value.as_deref().ok_or("分组错误")?)
-            ));
-            gid = gid.checked_add(1).ok_or("编号溢出")?;
-        }
+        let (groups, bindings) = self.clone_groups_for(i, true)?;
         let preset = format!(
             "{groups}\"preset\" {{ \"id\" \"{id}\" \"name\" \"{key}\" \"layer\" \"1\" \"parent_preset\" \"{parent}\" \"group_source_bindings\" {{ {bindings} }} }}"
         );
@@ -618,7 +662,9 @@ impl Profile {
     ) -> Result<Self, String> {
         let root = read(&self.text)?;
         if action == "newmenu" {
-            let kind = ["radial_menu", "touch_menu", "hotbar_menu"][idx];
+            let kind = ["radial_menu", "touch_menu", "hotbar"]
+                .get(idx)
+                .ok_or("未知菜单类型")?;
             let mode = [1, 0, 2][idx];
             let id = next(&root, "group")?;
             let buttons = (0..4)
@@ -656,6 +702,9 @@ impl Profile {
                 }
             }
             "vmto" => {
+                if !quick_modes(arg).is_empty() {
+                    return self.link_menu(set_idx, arg, idx);
+                }
                 let links = self.links(&root, set_idx)?;
                 for l in &links.children {
                     if l.name != id && l.value.as_deref() == Some(&format!("{arg} active")) {

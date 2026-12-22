@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Alia5/VIIPER/viiperclient"
 )
@@ -39,6 +40,7 @@ type Device struct {
 
 	FeedbackCh    <-chan encoding.BinaryUnmarshaler
 	FeedbackErrCh <-chan error
+	rumble        atomic.Uint64
 
 	state     encoding.BinaryMarshaler
 	stateChan chan []byte

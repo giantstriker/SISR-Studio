@@ -8,7 +8,7 @@ import (
 	"github.com/Alia5/SISR/cmd"
 )
 
-// SteamInput Studio build: no separate tray icon, the Studio window controls the engine.
+// SISR Studio build: no separate tray icon, the Studio window controls the engine.
 type TrayNotifyCh chan any
 
 type UpdateAvailableNotification struct {

@@ -18,6 +18,8 @@
 /probe.txt
 /stick-check.txt
 /assets/*.png
+!/assets/app.png
+!/assets/steam-*.png
 /upstream/go.work.sum
 **/__pycache__/
 *.pyc

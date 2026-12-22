@@ -1,6 +1,6 @@
 # Download pinned runtime inputs without running an installer.
 [CmdletBinding()]
-param([switch]$Drivers)
+param([switch]$Drivers, [string]$CrtDirectory)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $cache = Join-Path $root '.build\downloads'
@@ -41,20 +41,39 @@ if (!(Test-StudioFile $sdl $hash)) {
 }
 $pads = Join-Path $engine 'StudioPads.dll'
 if (!(Test-StudioFile $pads $hash)) { Copy-Item -LiteralPath $sdl -Destination $pads }
-Write-Host 'SDL runtime verified'
+# Use the x64 Microsoft VC redistributable at build time only.
+$crt = @{
+    'vcruntime140.dll' = '79FFF492268D30DD8A9B0D36AD40F9FB1128FE9C94F3B1FB5059F31A38584055'
+    'vcruntime140_1.dll' = '6355AE86DA8AA1AE02ABD22DEC90EF1CF84157EB208312380674DFE056912A47'
+}
+foreach ($name in $crt.Keys) {
+    $output = Join-Path $engine $name
+    if (Test-StudioFile $output $crt[$name]) { continue }
+    if (!$CrtDirectory) {
+        $cab = Join-Path $env:ProgramData 'Package Cache\{CE16724D-0E59-47A4-9E10-6C836A8C069D}v14.52.37025\packages\vcRuntimeMinimum_amd64\cab1.cab'
+        if (!(Test-Path -LiteralPath $cab)) { throw 'Supply -CrtDirectory with the x64 Microsoft VC 14.52.37025 redist DLLs.' }
+        $CrtDirectory = Join-Path $cache 'crt-14.52.37025'
+        [IO.Directory]::CreateDirectory($CrtDirectory) | Out-Null
+        & "$env:SystemRoot\System32\expand.exe" $cab '-F:vcruntime140*.dll_amd64' $CrtDirectory | Out-Null
+        if ($LASTEXITCODE) { throw 'Unable to extract the VC redist' }
+    }
+    $inputFile = Join-Path $CrtDirectory $name
+    if (!(Test-Path -LiteralPath $inputFile)) { $inputFile += '_amd64' }
+    if (!(Test-StudioFile $inputFile $crt[$name])) { throw "Missing $name in $CrtDirectory" }
+    Copy-Item -LiteralPath $inputFile -Destination $output
+}
+Write-Host 'SDL and app-local VC runtimes verified'
 if ($Drivers) {
     $folder = Join-Path $root 'Drivers'
     [IO.Directory]::CreateDirectory($folder) | Out-Null
-    $artifacts = [ordered]@{
-        'https://github.com/nefarius/HidHide/releases/download/v1.5.230.0/HidHide_1.5.230_x64.exe' = 'F4BBBCB82E6258641B887C74BC81C4C5F66E4AA811808DFC304347687B7605F6'
-        'https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe' = '38CAD6D4432B52D5BB9409D9AD03B72FDFFC4ADA4CD3A48FBECA1A2752A8518A'
+    # Gamepad access is a Rust path dependency. The optional, independently
+    # signed kernel driver is outside Studio's runtime distribution.
+    $url = 'https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe'
+    $installerHash = '38CAD6D4432B52D5BB9409D9AD03B72FDFFC4ADA4CD3A48FBECA1A2752A8518A'
+    $dest = Join-Path $folder ([IO.Path]::GetFileName($url))
+    if (!(Test-StudioFile $dest $installerHash)) {
+        $file = Get-StudioArtifact $url $installerHash
+        Copy-Item -LiteralPath $file -Destination $dest
     }
-    foreach ($url in $artifacts.Keys) {
-        $dest = Join-Path $folder ([IO.Path]::GetFileName($url))
-        if (!(Test-StudioFile $dest $artifacts[$url])) {
-            $file = Get-StudioArtifact $url $artifacts[$url]
-            Copy-Item -LiteralPath $file -Destination $dest
-        }
-    }
-    Write-Host 'Both installer hashes verified. No drivers were installed.'
+    Write-Host 'USB/IP installer verified. No drivers were installed.'
 }

@@ -24,16 +24,35 @@ for k in list(env):
 fixture=base/'examples'/'controller-test.vdf'
 assert fixture.is_file()
 results={}
-with tempfile.TemporaryDirectory(prefix='Steam Input Studio Rust package ') as dirname:
+with tempfile.TemporaryDirectory(prefix='SISR Studio package ') as dirname:
     folder=Path(dirname)
     with zipfile.ZipFile(release) as z:
         assert set(z.namelist()) == set(report['files'])
+        assert [n for n in z.namelist() if n.casefold().startswith('drivers/')] == ['Drivers/USBip-0.9.8.1-x64.exe']
+        assert 'Licenses/Gamepad-HidHide.txt' in z.namelist()
+        assert not any('hidhide' in n.casefold() and not n.startswith('Licenses/') for n in z.namelist())
         for f in z.namelist():
             assert (folder/f).resolve().is_relative_to(folder.resolve())
         z.extractall(folder)
-    exe=folder/'SteamInputStudio.exe'
+    exe=folder/'SISR Studio.exe'
     assert sha256(exe.read_bytes()).hexdigest()==report['files'][exe.name]['sha256']
-    for opt in [['--probe'],['--smoke',str(fixture)]]:
+    # Previous versions left global preferences and private rollback records.
+    # Neither backend may rewrite or discard these during a read-only probe.
+    legacy = {
+        folder/'Data'/'controller-access.json': b'["HID\\\\LEGACY_TEST_ONLY"]',
+        folder/'Data'/'hidhide-session.json': b'{"test":"do not restore"}',
+    }
+    (folder/'Data').mkdir(exist_ok=True)
+    for path, payload in legacy.items():
+        path.write_bytes(payload)
+    for current, name in enumerate(['1797918368045','2026-12-22_14-00-00.046']):
+        backup=folder/'Backups'/name
+        (backup/'42').mkdir(parents=True)
+        copyfile(fixture,backup/'42'/'sample.vdf')
+        meta={'account':'100','format':1,'source':'SteamInputStudio-Rust','files':1}
+        if current: meta.update(created_ms=1797918368046,source='SISR Studio')
+        (backup/'meta.json').write_text(json.dumps(meta),encoding='utf-8')
+    for opt in [['--probe'],['--smoke',str(fixture),'--check-backup-ui']]:
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         si.wShowWindow = subprocess.SW_HIDE
@@ -41,23 +60,54 @@ with tempfile.TemporaryDirectory(prefix='Steam Input Studio Rust package ') as d
         results[opt[0]]=ret.returncode
         panic=folder/'native-panic.log'
         if panic.exists(): raise RuntimeError(panic.read_text(encoding='utf-8'))
+        if ret.returncode: print(ret.stderr[-400:],ret.stdout[-300:],sorted([(x.stat().st_mtime,x.name) for x in folder.rglob("*.png")])[-3:])
         ret.check_returncode()
+    for path, payload in legacy.items():
+        assert path.read_bytes() == payload, path.name
+    # Discovery must not create recovery state or activate a rule.
+    assert not (folder/'Data'/'controller-compat-v1.bin').exists()
+    probe=(folder/'probe.txt').read_text(encoding='utf-8')
+    backends=('Gamepad HidHide v2','HidHide 兼容模式')
+    reported=next((line for line in probe.splitlines() if line.startswith(backends)), None)
+    assert reported, 'Missing controller-access backend in probe'
+    results['access_backend']=next(mode for mode in backends if reported.startswith(mode))
+    results['legacy_access_files_unchanged'] = True
     copyfile(folder/'probe.txt',out/'probe.txt')
     stick=(folder/'stick-check.txt').read_text(encoding='utf-8')
     runs=[line for line in stick.splitlines() if 'highlight_samples=' in line]
-    assert len(runs)==18 and all(line.endswith('clicks=20 highlight_samples=30 PASS') for line in runs)
+    assert len(runs)==18 and all(line.endswith('clicks=60 rejected=28 highlight_samples=30 PASS') for line in runs)
     assert sum('scale=1.25' in line for line in runs)==6
     assert sum('draft=true' in line for line in runs)==6
-    assert 'Advanced editor direction clicks=8 PASS' in stick
+    assert 'Steam native layout entry PASS' in stick
     assert 'VDF 8 directional bindings + byte-exact undo PASS' in stick and 'All 8 bindings active and undo PASS' in stick
-    results['stick_pointer_clicks']=len(runs)*20+8
+    assert stick.count('analog_samples=10')==18
+    results['analog_samples']=180
+    results['stick_pointer_clicks']=len(runs)*60+16
+    results['stick_rejected']=len(runs)*28
+    assert stick.count("gyro unavailable -> available -> disconnected: 3 skins PASS")==3
     results['stick_color_samples']=len(runs)*30
-    for item in ['minimum-dpi-test.png','minimum-dialog-test.png','stick-check.txt','stick-test.png','quick-gyro-test.png']:
+    for item in ['signal-row.png','access-minimum.png','stick-ready.png','stick-analog.png','minimum-dpi-test.png','minimum-dialog-test.png','stick-check.txt','stick-test.png','quick-gyro-test.png']:
         copyfile(folder/item,out/item)
     images=list((folder/'visual-tests').glob('*.png'))
-    references={p.name for p in (base/'verification'/'reference').glob('*.png')}
-    assert len(images) >= 54
-    if references: assert references.issubset({p.name for p in images}) and len(references)==54
+    # Private WPF reference sets predate the access page rename.
+    references={'gamepad-access.png' if p.stem=='hidhide' else p.name
+                for p in (base/'verification'/'reference').glob('*.png') if not p.stem.startswith('editor-')}
+    assert {'running-games','gamepad-access','backup-live-menu','backup-snapshot-menu','switch-error'} <= {img.stem for img in images}
+    assert {'set-row-menu','layout-delete-menu','backup-delete-confirm','quick-stick-behaviors','quick-touch-behaviors','quick-touch-radial'} <= {img.stem for img in images}
+    assert {'touch-contact','touch-click','touch-dual','gyro-picker'} <= {img.stem for img in images}
+    # Test the rendered surface, not only the input state. Probe the left,
+    # right and whole-pad regions in the 1400x880 portable test fixture.
+    from PIL import Image
+    for state in ('contact', 'click', 'dual'):
+        with Image.open(folder/'visual-tests'/f'touch-{state}.png') as frame:
+            def rgb(x,y):
+                return frame.getpixel((x,y))[:3]
+            expected = (18,167,251) if state == 'click' else (34,87,117)
+            assert rgb(524,380) == rgb(526,405) == rgb(1000,220) == expected, state
+            assert (rgb(620,380) == expected) == (state == 'dual'), state
+    assert not any(img.stem.startswith("editor-") for img in images)
+    assert len(images) >= 56
+    if references: assert references.issubset({p.name for p in images}) and len(references)==46
     (base/'verification'/'rendered').mkdir(exist_ok=True)
     for p in images: copyfile(p,base/'verification'/'rendered'/p.name)
     results['zip_sha256']=report['sha256']

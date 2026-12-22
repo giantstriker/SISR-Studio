@@ -16,12 +16,8 @@ func (v *viiperBridge) connect(ctx context.Context, _ *config.Viiper) error {
 		return err
 	}
 	v.embeddedServer.Store(true)
+	v.embeddedDone = done
 	v.client = client
-	go func() {
-		if err := <-done; err != nil {
-			slog.Error("VIIPER stopped", "error", err)
-		}
-	}()
 	_, err = v.Ping(ctx)
 	if err == nil {
 		slog.Info("VIIPER in-process transport ready")
