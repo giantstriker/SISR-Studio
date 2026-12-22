@@ -1,0 +1,27 @@
+# Local build environment and runtime
+/.build/
+/target/
+/Engine/
+/Drivers/
+/releases/
+/verification/
+/Data/
+/Exports/
+/Backups/
+/Archive/
+/visual-tests/
+/*.exe
+/*.lnk
+/*.log
+/*-test.png
+/check.txt
+/probe.txt
+/stick-check.txt
+/assets/*.png
+/upstream/go.work.sum
+**/__pycache__/
+*.pyc
+.env
+.env.*
+*.pfx
+*.key

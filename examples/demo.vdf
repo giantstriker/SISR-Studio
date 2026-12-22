@@ -1,0 +1,19 @@
+"controller_mappings"
+{
+    "version" "3"
+    "title" "Studio Demo"
+    "controller_type" "controller_ps4"
+    "actions" { "Default" { "title" "Default" "legacy_set" "1" } "Bag" { "title" "背包" "legacy_set" "1" } }
+    "group" { "id" "0" "mode" "four_buttons" "inputs" {
+        "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button A, , " } } } }
+        "button_y" { "activators" { "Start_Press" { "bindings" { "binding" "controller_action CHANGE_PRESET 2 0 0, , " } } } }
+        "button_b" { "activators" { "Full_Press" { "bindings" { "binding" "key_press ESCAPE, , " } } } }
+        "button_x" { "activators" { "Full_Press" { "bindings" { "binding" "key_press R, , " } } } }
+    } }
+    "group" { "id" "1" "mode" "four_buttons" "inputs" {
+        "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "key_press SPACE, , " } } } }
+        "button_y" { "activators" { "release" { "bindings" { "binding" "controller_action CHANGE_PRESET 1 0 0, , " } } } }
+    } }
+    "preset" { "id" "0" "name" "Default" "group_source_bindings" { "0" "button_diamond active" } }
+    "preset" { "id" "1" "name" "Bag" "group_source_bindings" { "1" "button_diamond active" } }
+}

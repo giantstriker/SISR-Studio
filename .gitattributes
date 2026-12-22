@@ -1,0 +1,11 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.ico binary
+*.png binary
+*.jpg binary
+*.gif binary
+# Preserve Git blobs verbatim in both upstream snapshots.
+upstream/SISR/** -text !eol
+upstream/VIIPER/** -text !eol
+relay/overlay/VIIPER/internal/install/bundle/licenses.txt -text !eol -whitespace
+Licenses/** -text !eol -whitespace

@@ -1,0 +1,18 @@
+[package]
+name = "steam-input-studio"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+description = "Steam Input Studio Rust, an unofficial enhanced fork of SISR for Windows"
+
+[dependencies]
+serde_json = '1'
+windows-sys = { version = '0.61', features = ['Win32_UI_Controls_Dialogs','Win32_UI_WindowsAndMessaging'] }
+slint = { version = "=1.19.1", default-features = false, features = ["std","compat-1-2","backend-winit","renderer-software","software-renderer-systemfonts"] }
+libloading = "0.8.9"
+png = "0.18.1"
+
+[profile.release]
+strip = true
+opt-level = 2

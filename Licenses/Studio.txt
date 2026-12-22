@@ -1,0 +1,17 @@
+Steam Input Studio Rust
+Unofficial enhanced fork of Alia5/SISR for Windows
+Copyright (C) 2026 Steam Input Studio Rust contributors
+SPDX-License-Identifier: GPL-3.0-only
+
+This program is free software distributed under version 3 of the GNU General
+Public License, without any warranty. The full license is in LICENSE in the
+source tree and in SISR.txt in the Windows package.
+
+SISR and VIIPER are copyright (C) 2025-2026 Peter Repukat, GPL-3.0-or-later.
+Studio-specific changes live in relay/overlay. The editor uses Slint under
+GPL-3.0-only. Separate third-party components keep their own licenses.
+
+Source and change notices
+https://github.com/giantstriker/Steam-Input-Studio-Rust
+https://github.com/Alia5/SISR
+https://github.com/Alia5/VIIPER

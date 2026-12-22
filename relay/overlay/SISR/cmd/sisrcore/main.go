@@ -1,0 +1,135 @@
+// Command sisrcore builds SISR (with VIIPER in-process) as a C shared library for SteamInput Studio.
+//
+//	go build -buildmode=c-shared -tags studio -o sisrcore.dll ./cmd/sisrcore
+package main
+
+/*
+#include <stdlib.h>
+*/
+import "C"
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"unsafe"
+
+	"github.com/alecthomas/kong"
+
+	"github.com/Alia5/SISR/cli"
+	sisrcmd "github.com/Alia5/SISR/cli/cmd/sisr"
+	"github.com/Alia5/SISR/helper"
+	"github.com/Alia5/SISR/logging"
+	"github.com/Alia5/SISR/meta"
+)
+
+var (
+	mu     sync.Mutex
+	cancel context.CancelFunc
+)
+
+// SisrRun runs SISR on the calling thread until it exits or SisrStop is called.
+// args is a UTF-8 JSON array of SISR command-line arguments. Returns 0 on success.
+//
+//export SisrRun
+func SisrRun(args *C.char) C.int {
+	var argv []string
+	if err := json.Unmarshal([]byte(C.GoString(args)), &argv); err != nil {
+		fmt.Fprintln(os.Stderr, "sisrcore: invalid argument list:", err)
+		return 2
+	}
+
+	mu.Lock()
+	if cancel != nil {
+		mu.Unlock()
+		return 3
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	cancel = stop
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		cancel = nil
+		mu.Unlock()
+		stop()
+	}()
+	sisrcmd.BaseContext = ctx
+
+	var c cli.CLI
+	parser, err := kong.New(&c,
+		kong.Name("SISR"),
+		kong.Description(meta.Description()),
+		kong.Exit(func(int) {}),
+	)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sisrcore:", err)
+		return 2
+	}
+	kctx, err := parser.Parse(argv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sisrcore:", err)
+		return 2
+	}
+
+	if c.Config.Log.File == "" {
+		if dir, err := helper.GetDataDir(); err == nil {
+			c.Config.Log.File = filepath.Join(dir, "SISR.log")
+		}
+	}
+	if c.Config.Log.File != "" {
+		_ = os.MkdirAll(filepath.Dir(c.Config.Log.File), 0o755)
+	}
+	_, closeFiles, err := logging.SetupLogger(c.Config.Log.Level, c.Config.Log.File)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sisrcore: failed to setup logger:", err)
+		return 2
+	}
+	defer func() {
+		for _, f := range closeFiles {
+			_ = f.Close()
+		}
+	}()
+
+	kctx.Bind(c.Config)
+	if err := kctx.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "sisrcore:", err)
+		return 1
+	}
+	return 0
+}
+
+// SisrStop asks a running SisrRun to shut down (same as SISR's quit).
+//
+//export SisrStop
+func SisrStop() {
+	mu.Lock()
+	defer mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+//export SisrSwitchOutput
+func SisrSwitchOutput(mode *C.char) C.int {
+	return C.int(sisrcmd.SwitchOutput(C.GoString(mode)))
+}
+
+// SisrSnapshot writes UTF-8 JSON to caller-owned memory. Zero means offline.
+//
+//export SisrSnapshot
+func SisrSnapshot(dst *C.char, capacity C.int) C.int {
+	data := sisrcmd.StudioSnapshot()
+	if len(data) == 0 {
+		return 0
+	}
+	if dst == nil || int(capacity) < len(data) {
+		return -C.int(len(data))
+	}
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(dst)), len(data)), data)
+	return C.int(len(data))
+}
+
+func main() {}
