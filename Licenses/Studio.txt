@@ -12,6 +12,6 @@ Studio-specific changes live in relay/overlay. The editor uses Slint under
 GPL-3.0-only. Separate third-party components keep their own licenses.
 
 Source and change notices
-https://github.com/giantstriker/Steam-Input-Studio-Rust
+https://github.com/giantstriker/SISR-Studio
 https://github.com/Alia5/SISR
 https://github.com/Alia5/VIIPER

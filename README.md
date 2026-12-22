@@ -1,6 +1,6 @@
 # Steam Input Studio Rust
 
-**Steam Input Studio Rust** is an unofficial enhanced fork of [Alia5/SISR](https://github.com/Alia5/SISR) for Windows x64. It pairs a native Rust and Slint layout editor with SISR and VIIPER running inside the application.
+[SISR-Studio](https://github.com/giantstriker/SISR-Studio) is the source repository for **Steam Input Studio Rust**, an unofficial enhanced fork of [Alia5/SISR](https://github.com/Alia5/SISR) for Windows x64. It pairs a native Rust and Slint layout editor with SISR and VIIPER running inside the application.
 
 [中文使用指南](docs/user-guide.md) · [Build from source](docs/BUILD.md) · [Upstream source and changes](docs/upstream.md) · [GPL-3.0](LICENSE)
 

@@ -3,8 +3,8 @@
 Start with Git for Windows, PowerShell and the Windows `tar.exe` command. Use a Git clone so the build can verify both upstream trees and access the pinned SDL submodule.
 
 ```powershell
-git clone https://github.com/giantstriker/Steam-Input-Studio-Rust.git
-Set-Location Steam-Input-Studio-Rust
+git clone https://github.com/giantstriker/SISR-Studio.git
+Set-Location SISR-Studio
 git submodule update --init --depth 1 upstream/SISR/deps/SDL
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify-upstream.ps1
 ```
