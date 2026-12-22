@@ -1,6 +1,6 @@
 # Upstream source and Studio changes
 
-Steam Input Studio Rust continues the full history of [Alia5/SISR](https://github.com/Alia5/SISR). The first fork commit relocates the SISR tree unchanged and imports the matching VIIPER release. The Studio editor and build overlays are separate commits.
+SISR Studio continues the full history of [Alia5/SISR](https://github.com/Alia5/SISR). The first fork commit relocates the SISR tree unchanged and imports the matching VIIPER release. The Studio editor and build overlays are separate commits.
 
 | Directory | Source revision | Pinned Git tree |
 | --- | --- | --- |
