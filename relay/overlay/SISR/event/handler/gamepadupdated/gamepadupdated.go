@@ -31,38 +31,18 @@ func gpUpdate(c *cmd.SISRContext) func(ctx context.Context, ev *sdl.GamepadDevic
 			return nil
 		}
 
-		if dev.SteamVirtualGamepad.ID() != gpID {
-
+		// Steam can expose a distinct mapped slot, or put its mapping on
+		// the verified HID itself. In both cases a paddle-only input must
+		// reach the output without waiting for a mapped button transition.
+		physical := dev.RealGamepad.ID() == gpID
+		mapped := dev.SteamVirtualGamepad.ID() == gpID
+		back, touch := false, false
+		if physical && dev.ViiperDevice != nil {
 			c.Config.Lock()
-			backButtonPassthrough := c.Config.BackButtonPassthrough
-			touchpadPassthrough := c.Config.TouchpadPassthrough
+			back, touch = passthrough(dev.ViiperDevice.Type(), c.Config.BackButtonPassthrough, c.Config.TouchpadPassthrough)
 			c.Config.Unlock()
-
-			if dev.RealGamepad != nil && dev.RealGamepad.ID() == gpID &&
-				dev.ViiperDevice != nil {
-				dType := dev.ViiperDevice.Type()
-
-				if backButtonPassthrough {
-					switch dType {
-					case viiperdevice.DeviceTypeDualSenseEdge:
-						dualSenseBackButtonPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
-					case viiperdevice.DeviceTypeNS2Pro:
-						ns2ProBackButtonPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
-					default:
-					}
-				}
-
-				if touchpadPassthrough {
-					switch dType {
-					case viiperdevice.DeviceTypeDualShock4:
-						ds4TouchpadClickPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
-					case viiperdevice.DeviceTypeDualSense, viiperdevice.DeviceTypeDualSenseEdge:
-						dualSenseTouchpadClickPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
-					default:
-					}
-				}
-			}
-
+		}
+		if !mapped && !back && !touch {
 			return nil
 		}
 
@@ -87,15 +67,40 @@ func gpUpdate(c *cmd.SISRContext) func(ctx context.Context, ev *sdl.GamepadDevic
 			toXbox360State(dev.SteamVirtualGamepad, dev.ViiperDevice.State())
 		case viiperdevice.DeviceTypeDualShock4:
 			toDualShock4State(dev.SteamVirtualGamepad, dev.ViiperDevice.State())
+			if touch {
+				ds4TouchpadClickPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
+			}
 		case viiperdevice.DeviceTypeDualSense, viiperdevice.DeviceTypeDualSenseEdge:
 			toDualSenseState(dev.SteamVirtualGamepad, dev.ViiperDevice.State())
+			if back {
+				dualSenseBackButtonPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
+			}
+			if touch {
+				dualSenseTouchpadClickPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
+			}
 		case viiperdevice.DeviceTypeNS2Pro:
 			toNS2ProState(dev.SteamVirtualGamepad, dev.ViiperDevice.State())
+			if back {
+				ns2ProBackButtonPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
+			}
 		default:
 			slog.Warn("Cant update unknown VIIPER device type", "device_type", dType)
 		}
 		dev.ViiperDevice.QueueStateSend()
 
 		return nil
+	}
+}
+
+func passthrough(kind viiperdevice.Type, back, touch bool) (bool, bool) {
+	switch kind {
+	case viiperdevice.DeviceTypeDualSenseEdge:
+		return back, touch
+	case viiperdevice.DeviceTypeDualSense, viiperdevice.DeviceTypeDualShock4:
+		return false, touch
+	case viiperdevice.DeviceTypeNS2Pro:
+		return back, false
+	default:
+		return false, false
 	}
 }

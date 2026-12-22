@@ -2,7 +2,7 @@
 //! old URL after a move, so remember exact source-to-family associations.
 use super::{
     batch, family_name, game_id, is_link, mapped, named,
-    output::{TYPES, path_for, render},
+    output::{compatible, path_for, render, shared_content, types},
     snapshot,
 };
 use std::{
@@ -14,6 +14,7 @@ use std::{
 #[derive(Default)]
 pub struct Report {
     moves: HashMap<PathBuf, (usize, Vec<PathBuf>)>,
+    backups: Option<PathBuf>,
     pub created: usize,
     suppressed: usize,
     pub errors: Vec<String>,
@@ -22,6 +23,9 @@ pub struct Report {
 impl Report {
     pub fn merge_moves(&mut self, other: Self) {
         self.moves.extend(other.moves);
+        if other.backups.is_some() {
+            self.backups = other.backups;
+        }
     }
     pub fn replacement(&self, old: &Path, mode: i32) -> Option<PathBuf> {
         self.moves
@@ -45,13 +49,24 @@ impl Report {
             .unwrap_or(old)
     }
     pub fn redirect(&self, dir: &Path, stem: &str, mode: i32) -> Option<PathBuf> {
-        let (_, (_, paths)) = self.moves.iter().find(|(old, _)| {
-            old.parent() == Some(dir)
+        if let Some((_, (_, paths))) = self.moves.iter().find(|(old, _)| {
+            old.parent().is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(dir.as_os_str()))
                 && old
                     .file_stem()
-                    .is_some_and(|s| s.to_string_lossy().to_lowercase() == stem)
-        })?;
-        paths.get(mode as usize).cloned()
+                    .is_some_and(|s| s.to_string_lossy().to_lowercase() == stem.to_lowercase())
+        }) {
+            return paths.get(mode as usize).cloned();
+        }
+        // Steam can still report the old URL on later launches. Resolve a
+        // numbered conflict using the archived original's own account record.
+        if !family_name::legacy_ps(stem) || named::stem(stem).ok()? != stem || is_link(dir) {
+            return None;
+        }
+        let prior = self.backups.as_deref()
+            .and_then(|backups| snapshot::ps_target(backups, dir, stem));
+        let base = prior.as_deref().unwrap_or_else(|| family_name::base(stem));
+        let target = path_for(dir, base, mode).ok()?;
+        target.is_file().then_some(target)
     }
     pub fn message(&self) -> Option<String> {
         if self.moves.is_empty()
@@ -100,6 +115,7 @@ fn migrate(root: &Path, studio: &str, backups: &Path, current: impl Fn() -> bool
         report.errors.push("请检查布局和备份路径".into());
         return report;
     }
+    report.backups = Some(backups.to_owned());
     let mut dirs = super::children(root);
     dirs.sort();
     for dir in dirs {
@@ -119,13 +135,10 @@ fn migrate(root: &Path, studio: &str, backups: &Path, current: impl Fn() -> bool
         let mut paths = super::children(&dir);
         // Process legacy files first, then repair any incomplete typed families.
         paths.sort_by_key(|p| {
-            (
-                p.file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(family_name::canonical)
-                    .is_some(),
-                p.clone(),
-            )
+            let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            let rank = if family_name::legacy_ps(name) { 0 }
+                else if family_name::canonical(name).is_none() { 1 } else { 2 };
+            (rank, p.clone())
         });
         let mut checked = std::collections::HashSet::new();
         for path in paths {
@@ -141,6 +154,7 @@ fn migrate(root: &Path, studio: &str, backups: &Path, current: impl Fn() -> bool
             };
             let base = family_name::base(stem);
             let canonical = family_name::canonical(stem);
+            let legacy_ps = family_name::legacy_ps(stem);
             if canonical.is_some() && !checked.insert(base.to_lowercase()) {
                 continue;
             }
@@ -155,9 +169,12 @@ fn migrate(root: &Path, studio: &str, backups: &Path, current: impl Fn() -> bool
                     && super::removal::already_deleted(&path, &doc.base, backups)
                     && current()
                 {
-                    snapshot::archive_original(&path, &doc.base, backups)?;
+                    snapshot::archive_original(&path, &doc.base, backups, None)?;
                     report.suppressed += 1;
                     return Ok(());
+                }
+                if legacy_ps && !compatible(&doc.profile.controller, "controller_ps4") {
+                    return Err("旧版 PS 文件的手柄类型不匹配，已保留原件".into());
                 }
                 let mode = canonical.unwrap_or_else(|| {
                     let ty = doc.profile.controller.as_str();
@@ -181,10 +198,8 @@ fn migrate(root: &Path, studio: &str, backups: &Path, current: impl Fn() -> bool
                         format!("{base} ({index})")
                     };
                     if index > 1
-                        && dir
-                            .join(format!("{candidate}.vdf"))
-                            .try_exists()
-                            .map_err(|e| e.to_string())?
+                        && (dir.join(format!("{candidate}.vdf")).try_exists().map_err(|e| e.to_string())?
+                            || dir.join(format!("{candidate}__PS4.vdf")).try_exists().map_err(|e| e.to_string())?)
                     {
                         continue;
                     }
@@ -196,14 +211,21 @@ fn migrate(root: &Path, studio: &str, backups: &Path, current: impl Fn() -> bool
                     }
                     let mut changes = vec![];
                     let mut expected = vec![];
-                    for (dest, (_, kind)) in family.iter().zip(TYPES) {
-                        let text = render(&doc.base, dest, kind)?;
+                    let kinds = types(!folder.eq_ignore_ascii_case(studio));
+                    for (dest, (_, kind)) in family.iter().zip(kinds) {
                         if dest.try_exists().map_err(|e| e.to_string())? {
                             let existing = mapped(dest)?;
-                            if existing.profile.controller != kind
-                                || (existing.base != text
-                                    && render(&existing.base, dest, kind)? != text)
-                            {
+                            let actual = existing.profile.controller.as_str();
+                            // Legacy PS files used to be independent members of
+                            // a family. Keep each Xbox/NS sibling's own edits.
+                            let compatible_content = if legacy_ps && index == 1 && dest != &family[1] {
+                                true
+                            } else {
+                                let text = render(&doc.base, dest, actual)?;
+                                existing.base == text || render(&existing.base, dest, actual)? == text
+                                    || (dest == &family[1] && shared_content(&existing.base)? == shared_content(&text)?)
+                            };
+                            if !compatible(actual, kind) || !compatible_content {
                                 if canonical.is_some() {
                                     return Err("同组文件有差异，未覆盖".into());
                                 }
@@ -211,6 +233,7 @@ fn migrate(root: &Path, studio: &str, backups: &Path, current: impl Fn() -> bool
                             }
                             expected.push(existing.base);
                         } else {
+                            let text = render(&doc.base, dest, kind)?;
                             changes.push((dest.clone(), None, text.clone()));
                             expected.push(text);
                         }
@@ -234,7 +257,7 @@ fn migrate(root: &Path, studio: &str, backups: &Path, current: impl Fn() -> bool
                     if !current() {
                         return Err("账号已改变".into());
                     }
-                    snapshot::archive_original(&path, &doc.base, backups)?;
+                    snapshot::archive_original(&path, &doc.base, backups, Some(&family[mode as usize]))?;
                     report.moves.insert(path.clone(), (mode as usize, family));
                 }
                 Ok(())
@@ -260,6 +283,53 @@ mod tests {
         p
     }
     #[test]
+    fn ps4_alias_keeps_siblings_and_redirects_a_numbered_conflict_after_restart() {
+        let tmp = sandbox();
+        let root = tmp.join("123/config");
+        let dir = root.join("730");
+        let backups = tmp.join("Backups");
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("训练__PS4.vdf");
+        let ps = dir.join("训练__PS.vdf");
+        let xbox = dir.join("训练__Xbox.vdf");
+        let ns = dir.join("训练__NS.vdf");
+        let gamepad = include_str!("../../templates/gamepad.vdf");
+        let fps = include_str!("../../templates/keyboard-mouse-fps.vdf");
+        let original = render(gamepad, &old, "controller_ps4").unwrap();
+        let separate = render(fps, &xbox, "controller_xbox360").unwrap();
+        fs::write(&old, &original).unwrap();
+        fs::write(&xbox, &separate).unwrap();
+        fs::write(&ns, render(gamepad, &ns, "controller_switch2_pro").unwrap()).unwrap();
+        let report = migrate(&root, "sisrstudio", &backups, || true);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!((report.created, report.moves.len()), (1, 1));
+        assert_eq!(report.preferred(old.clone()), ps);
+        assert_eq!(report.redirect(&dir, "训练__ps4", 2), Some(ns));
+        assert_eq!(fs::read_to_string(&xbox).unwrap(), separate);
+        assert!(!old.exists());
+        let canonical = fs::read_to_string(&ps).unwrap();
+        let doc = crate::vdf::read(&canonical).unwrap();
+        assert_eq!(doc.text("title"), "训练__PS");
+        assert!(doc.text("url").ends_with("/训练__PS"));
+        fs::write(&old, &original).unwrap();
+        let duplicate = migrate(&root, "sisrstudio", &backups, || true);
+        assert_eq!(duplicate.created, 0);
+        assert_eq!(duplicate.preferred(old.clone()), ps);
+        fs::write(&old, render(fps, &old, "controller_ps4").unwrap()).unwrap();
+        let conflict = migrate(&root, "sisrstudio", &backups, || true);
+        assert!(conflict.errors.is_empty(), "{:?}", conflict.errors);
+        let numbered = dir.join("训练 (2)__PS.vdf");
+        assert_eq!(conflict.replacement(&old, 1), Some(numbered.clone()));
+        assert_eq!(fs::read_to_string(&ps).unwrap(), canonical);
+        assert!(!old.exists());
+        let next = migrate(&root, "sisrstudio", &backups, || true);
+        assert!(next.message().is_none(), "{:?}", next.errors);
+        assert_eq!(next.redirect(&dir, "训练__ps4", 1), Some(numbered));
+        assert_eq!(next.redirect(&dir, "训练__PS4", 0), Some(dir.join("训练 (2)__Xbox.vdf")));
+        assert!(next.redirect(&dir, "../训练__PS4", 1).is_none());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+    #[test]
     fn startup_scope_repeat_conflict() {
         let tmp = sandbox();
         let root = tmp.join("123/config");
@@ -274,7 +344,7 @@ mod tests {
         let r = migrate(&root, "sisrstudio", &dest, || true);
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!((r.created, r.moves.len()), (6, 2));
-        assert_eq!(r.preferred(old.clone()), root.join("730/测试__PS4.vdf"));
+        assert_eq!(r.preferred(old.clone()), root.join("730/测试__PS.vdf"));
         assert_eq!(
             r.redirect(&root.join("730"), "测试", 0),
             Some(root.join("730/测试__Xbox.vdf"))
@@ -291,7 +361,7 @@ mod tests {
         let r = migrate(&root, "sisrstudio", &dest, || true);
         assert!(r.errors.is_empty());
         assert!(!old.exists());
-        assert_eq!(r.preferred(old.clone()), root.join("730/测试 (2)__PS4.vdf"));
+        assert_eq!(r.preferred(old.clone()), root.join("730/测试 (2)__PS.vdf"));
         let mut history = Report::default();
         history.merge_moves(r);
         history.merge_moves(migrate(&root, "sisrstudio", &dest, || true));

@@ -152,7 +152,7 @@ mod tests {
         assert!(create_in(&dir, "布局", "not vdf", 1, || true).is_err());
         assert!(!dir.exists());
         let (first, created) = create_in(&dir, "布局", GAMEPAD, 1, || true).unwrap();
-        assert!(created && first.file == "布局__PS4.vdf");
+        assert!(created && first.file == "布局__PS.vdf");
         let path = first.path.unwrap();
         assert!(create_in(&dir, "布局.vdf", FPS, 1, || true).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), first.profile.text);

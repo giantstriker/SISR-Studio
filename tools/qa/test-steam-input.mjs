@@ -87,12 +87,14 @@ const virtualPads = [
     {unVendorID:0x045e, unProductID:0x028e, strSerialNumber:'45E-28E-9E782AB', nControllerIndex:7},
     {unVendorID:0x054c, unProductID:0x09cc, strSerialNumber:'020bf619a500', nControllerIndex:5},
     {unVendorID:0x057e, unProductID:0x2069, strSerialNumber:'VIIPERNS2PRO', nControllerIndex:9},
+    {unVendorID:0x054c,unProductID:0x0ce6,strSerialNumber:'DSa5fa9ccf9200',nControllerIndex:10},
+    {unVendorID:0x054c,unProductID:0x0df2,strSerialNumber:'DSEa5fe9ccf9200',nControllerIndex:11},
 ];
 test('global reads, selection and verification stay on the requested virtual controller',async()=>{
     for (const [mode,pad] of virtualPads.entries()) {
         const physical={...pad,...device};
         const other=virtualPads[(mode+1)%3];
-        const aliases=[['296013F'],['1111020BF619A500'],[]];
+        const aliases=[['296013F'],['1111020BF619A500'],[],['0092cf9cfaa5'],['0092cf9cfea5']];
         for (const serial of [pad.strSerialNumber,...aliases[mode]]) {
             const target={...pad,strSerialNumber:serial};
             const {bridge,reads,writes}=setup({
@@ -110,10 +112,26 @@ test('global reads, selection and verification stay on the requested virtual con
         }
     }
 });
+test('all PlayStation models use the shared PS layout and reject a stale PS4 URL', async () => {
+    const stem = '中文__PS';
+    const ps = {stem, local:`autosave://D:/Steam/42/${stem}.vdf`, cloud:`usercloud://42/${stem}`};
+    for (const mode of [1, 3, 4]) {
+        const pad = virtualPads[mode];
+        for (const suffix of ['.vdf', '4.vdf']) {
+            const {bridge,writes} = setup({
+                controllerList:[pad], enabled:true, previous:{URL:choice.cloud},
+                readback:()=>encodeURI(ps.cloud + suffix),
+            });
+            const result = await bridge(42, ps, mode);
+            assert.equal(result.verified === true, suffix === '.vdf');
+            assert.deepEqual(writes, [[42, pad.nControllerIndex, ps.cloud, true, 1]]);
+        }
+    }
+});
 test('global mode never falls back to a physical, mismatched, remote or ambiguous device',async()=>{
     for (const [mode,pad] of virtualPads.entries()) {
         const physical={...pad,...device};
-        const label=['Studio Virtual Xbox','Studio Virtual PS4','Studio Virtual NS'][mode];
+        const label=['Studio Virtual Xbox','Studio Virtual PS4','Studio Virtual NS','Studio Virtual DualSense','Studio Virtual DualSense Edge'][mode];
         for (const [reason,candidates] of Object.entries({
             missing:[],
             wrongMode:[virtualPads[(mode+1)%3]],
@@ -502,11 +520,11 @@ test('global changes refresh only the pinned virtual cache and require native UI
 });
 
 test('virtual names use verified serial aliases, preserve physical and custom names, and require readback',async()=>{
-    const labels=['Studio Virtual Xbox','Studio Virtual PS4','Studio Virtual NS'];
+    const labels=['Studio Virtual Xbox','Studio Virtual PS4','Studio Virtual NS','Studio Virtual DualSense','Studio Virtual DualSense Edge'];
     for (const [mode,pad] of virtualPads.entries()) {
-        const alias=['296013F','02-0B-F6-19-A5-00','VIIPER-NS2PRO-00'][mode];
+        const alias=['296013F','02-0B-F6-19-A5-00','VIIPER-NS2PRO-00','A5:FA:9C:CF:92:00','A5:FE:9C:CF:92:00'][mode];
         for (const strSerialNumber of [alias,pad.strSerialNumber]) {
-            const v={...pad,strSerialNumber,strName:['Xbox 360 Controller','PS4 手柄','Nintendo Switch 2 Pro Controller'][mode]};
+            const v={...pad,strSerialNumber,strName:['Xbox 360 Controller','PS4 手柄','Nintendo Switch 2 Pro Controller','DualSense Wireless Controller','DualSense Edge Wireless Controller'][mode]};
             const real={...v,strSerialNumber:'physical',nControllerIndex:1};
             const list=[v,real];
             const {bridge,window}=setup({controllerList:list});

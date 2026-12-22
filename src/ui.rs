@@ -261,6 +261,7 @@ export component Studio inherits Window {
     private property<int> destination:-1;
     private property<length> origin:0px;
     in property <string> file;
+    in property <bool> layout-loaded;
     in property <string> status;
     in property <string> notice;
     in property <int> notice-kind;

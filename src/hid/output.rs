@@ -27,9 +27,11 @@ fn unique_path() -> Option<String> {
         let Some(id) = interface_id(path) else {
             return false;
         };
-        devices::product_id(&id) == Some((0x054c, 0x09cc))
-            && ancestry(&id)
-                .is_some_and(|(parents, bus)| origin(&id, &parents, bus) == Origin::UsbIp(1))
+        matches!(
+            devices::product_id(&id),
+            Some((0x054c, 0x09cc | 0x0ce6 | 0x0df2))
+        ) && ancestry(&id)
+            .is_some_and(|(parents, bus)| origin(&id, &parents, bus) == Origin::UsbIp(1))
     });
     let path = matches.next()?;
     matches.next().is_none().then_some(path)
@@ -48,11 +50,16 @@ impl Reader {
         let weak = Arc::downgrade(&sample);
         let device = path.clone();
         let worker = std::thread::spawn(move || {
+            let model = match interface_id(&device).and_then(|id| devices::product_id(&id)) {
+                Some((0x054c, 0x09cc)) => Sony::Ps4,
+                Some((0x054c, 0x0ce6 | 0x0df2)) => Sony::Ps5,
+                _ => return,
+            };
             let Ok(mut file) = OpenOptions::new().read(true).share_mode(3).open(device) else {
                 return;
             };
             let mut feature = [0u8; 64];
-            feature[0] = 0x12;
+            feature[0] = if model == Sony::Ps4 { 0x12 } else { 0x09 };
             if unsafe {
                 HidD_GetFeature(
                     file.as_raw_handle(),
@@ -60,7 +67,12 @@ impl Reader {
                     feature.len() as u32,
                 )
             } == 0
-                || !studio_ds4(&feature)
+                || !match model {
+                    Sony::Ps4 => studio_ds4(&feature),
+                    Sony::Ps5 => {
+                        matches!(&feature[..7], [9, 0, 0x92, 0xcf, 0x9c, 0xfa | 0xfe, 0xa5])
+                    }
+                }
             {
                 return;
             }
@@ -70,7 +82,7 @@ impl Reader {
                     break;
                 }
                 let Some(sink) = weak.upgrade() else { break };
-                if let Some(((keys, axes), _)) = Sony::Ps4.read(&bytes[..n], &[false; stick::COUNT])
+                if let Some(((keys, axes), _)) = model.read(&bytes[..n], &[false; stick::COUNT])
                     && let Ok(mut current) = sink.lock()
                 {
                     *current = Some((Instant::now(), std::array::from_fn(|i| keys[i]), axes));

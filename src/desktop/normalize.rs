@@ -36,6 +36,7 @@ impl Desk {
                     summary.push_str(&format!(" · 无法加载新布局，保留预览 · {e}"));
                     ed.path = None;
                     ed.version = version();
+                    ed.draw(u, 0);
                 }
             }
         } else if ed.path.as_ref().is_some_and(|p| !p.exists()) {

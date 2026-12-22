@@ -59,7 +59,7 @@ pub fn start(w: &Studio, game: bool) -> std::rc::Rc<Timer> {
     let started = Cell::new(false);
     let confirmed = Cell::new(false);
     let pending = std::cell::RefCell::new(None::<std::thread::JoinHandle<bool>>);
-    let target = if game { Some(w.get_mode()) } else { None };
+    let target = if game { Some(crate::ps::wanted(w.get_mode())) } else { None };
     w.set_startup_check("正在检查 Steam 手柄连接…".into());
     timer.start(TimerMode::Repeated, Duration::from_millis(120), move || {
         let Some(w) = weak.upgrade() else { return };
@@ -82,7 +82,7 @@ pub fn start(w: &Studio, game: bool) -> std::rc::Rc<Timer> {
                         && !w.get_stopping()
                         && w.get_output_stage() == 4
                         && w.get_target_mode() < 0
-                        && Some(w.get_mode()) == target);
+                        && Some(crate::ps::wanted(w.get_mode())) == target);
                 let mut job = pending.borrow_mut();
                 if job.as_ref().is_some_and(|j| j.is_finished()) {
                     confirmed.set(job.take().unwrap().join().unwrap_or(false) && ready);

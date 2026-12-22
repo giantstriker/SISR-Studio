@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Alia5/SISR/input/viiperdevice"
+	"github.com/Alia5/VIIPER/device/dualsense"
 	"github.com/Alia5/VIIPER/device/dualshock4"
 	"github.com/Alia5/VIIPER/device/ns2pro"
 	"github.com/Alia5/VIIPER/device/xbox360"
@@ -23,7 +25,7 @@ import (
 
 func main() {
 	attach := flag.Bool("attach", false, "temporarily attach neutral USB/IP controllers for feedback testing")
-	mode := flag.String("mode", "all", "all, ns2pro, dualshock4, or xbox360")
+	mode := flag.String("mode", "all", "all, ns2pro, dualshock4, xbox360, dualsense, or dualsenseedge")
 	flag.Parse()
 	if !*attach {
 		flag.Usage()
@@ -44,6 +46,8 @@ func run(mode string) (err error) {
 		{"ns2pro", ns2pro.NewInputState()},
 		{"dualshock4", dualshock4.NewInputState()},
 		{"xbox360", xbox360.NewInputState()},
+		{"dualsense", dualsense.NewInputState()},
+		{"dualsenseedge", dualsense.NewInputState()},
 	}
 	if mode != "all" {
 		for _, pad := range controllers {
@@ -91,6 +95,7 @@ func sample(ctx context.Context, client *viiperclient.Client, bus uint32, mode s
 	}
 	dev := viiperdevice.New(stream, info, nil)
 	var events, active int
+	var effects uint64
 	defer func() {
 		err = errors.Join(err, dev.Close())
 		if ctx.Err() == nil {
@@ -131,6 +136,12 @@ func sample(ctx context.Context, client *viiperclient.Client, bus uint32, mode s
 					active++
 				}
 				fmt.Printf("mode=%s event=%d strong=%d weak=%d\n", mode, packet>>16, byte(packet), byte(packet>>8))
+			}
+			if packet := dev.EffectsPacket(); packet != [32]byte{} {
+				if seq := binary.LittleEndian.Uint64(packet[:8]); seq != effects {
+					effects = seq
+					fmt.Printf("mode=%s effects=%d sides=%d right=%x left=%x\n", mode, seq, packet[8], packet[9:20], packet[20:31])
+				}
 			}
 		}
 	}

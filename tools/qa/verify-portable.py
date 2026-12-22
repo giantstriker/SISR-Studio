@@ -30,6 +30,7 @@ with tempfile.TemporaryDirectory(prefix='SISR Studio package ') as dirname:
         assert set(z.namelist()) == set(report['files'])
         assert [n for n in z.namelist() if n.casefold().startswith('drivers/')] == ['Drivers/USBip-0.9.8.1-x64.exe']
         assert 'Licenses/Gamepad-HidHide.txt' in z.namelist()
+        assert z.read('Licenses/USBip.txt') == (base/'tools/installer/USBip.txt').read_bytes()
         assert not any('hidhide' in n.casefold() and not n.startswith('Licenses/') for n in z.namelist())
         for f in z.namelist():
             assert (folder/f).resolve().is_relative_to(folder.resolve())
@@ -45,18 +46,33 @@ with tempfile.TemporaryDirectory(prefix='SISR Studio package ') as dirname:
     (folder/'Data').mkdir(exist_ok=True)
     for path, payload in legacy.items():
         path.write_bytes(payload)
+    snapshot_files = []
     for current, name in enumerate(['1797918368045','2026-12-22_14-00-00.046']):
         backup=folder/'Backups'/name
         (backup/'42').mkdir(parents=True)
-        copyfile(fixture,backup/'42'/'sample.vdf')
+        # Live layout migration must leave historical snapshot filenames intact.
+        layout = backup/'42'/('sample__PS.vdf' if current else 'sample__PS4.vdf')
+        copyfile(fixture,layout)
+        snapshot_files.append(layout)
         meta={'account':'100','format':1,'source':'SteamInputStudio-Rust','files':1}
         if current: meta.update(created_ms=1797918368046,source='SISR Studio')
         (backup/'meta.json').write_text(json.dumps(meta),encoding='utf-8')
+    # Newer deleted and legacy entries must never push the manual entries out.
+    for category, flag, count in [('Deleted','deleted',2),('NonStandard','legacy',8)]:
+        for index in range(count):
+            stamp=1797918368050+index+(10 if flag=='legacy' else 0)
+            backup=folder/'Backups'/category/str(stamp)
+            (backup/'42').mkdir(parents=True)
+            layout=backup/'42'/f'{category}-{index}.vdf'
+            copyfile(fixture,layout)
+            snapshot_files.append(layout)
+            meta={'account':'100','format':1,'source':'SISR Studio','files':1,'created_ms':stamp,flag:True}
+            (backup/'meta.json').write_text(json.dumps(meta),encoding='utf-8')
     for opt in [['--probe'],['--smoke',str(fixture),'--check-backup-ui']]:
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         si.wShowWindow = subprocess.SW_HIDE
-        ret = subprocess.run([str(exe)]+opt, cwd=folder, env=env, startupinfo=si, capture_output=True, timeout=45)
+        ret = subprocess.run([str(exe)]+opt, cwd=folder, env=env, startupinfo=si, capture_output=True, timeout=120 if opt[0]=="--smoke" else 45)
         results[opt[0]]=ret.returncode
         panic=folder/'native-panic.log'
         if panic.exists(): raise RuntimeError(panic.read_text(encoding='utf-8'))
@@ -64,6 +80,9 @@ with tempfile.TemporaryDirectory(prefix='SISR Studio package ') as dirname:
         ret.check_returncode()
     for path, payload in legacy.items():
         assert path.read_bytes() == payload, path.name
+    for layout in snapshot_files:
+        assert list(layout.parent.glob('*.vdf')) == [layout], layout.name
+        assert layout.read_bytes() == fixture.read_bytes(), layout.name
     # Discovery must not create recovery state or activate a rule.
     assert not (folder/'Data'/'controller-compat-v1.bin').exists()
     probe=(folder/'probe.txt').read_text(encoding='utf-8')
@@ -92,7 +111,7 @@ with tempfile.TemporaryDirectory(prefix='SISR Studio package ') as dirname:
     # Private WPF reference sets predate the access page rename.
     references={'gamepad-access.png' if p.stem=='hidhide' else p.name
                 for p in (base/'verification'/'reference').glob('*.png') if not p.stem.startswith('editor-')}
-    assert {'running-games','gamepad-access','backup-live-menu','backup-snapshot-menu','switch-error'} <= {img.stem for img in images}
+    assert {'running-games','gamepad-access','backup-live-menu','backup-snapshot-menu','backup-sections','switch-error'} <= {img.stem for img in images}
     assert {'set-row-menu','layout-delete-menu','backup-delete-confirm','quick-stick-behaviors','quick-touch-behaviors','quick-touch-radial'} <= {img.stem for img in images}
     assert {'touch-contact','touch-click','touch-dual','gyro-picker'} <= {img.stem for img in images}
     # Test the rendered surface, not only the input state. Probe the left,

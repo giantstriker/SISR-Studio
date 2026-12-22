@@ -55,6 +55,7 @@ try {
             [IO.Directory]::CreateDirectory($dest) | Out-Null
             Get-ChildItem -File -LiteralPath (Join-Path $root $folder) | Copy-Item -Destination $dest -Force
         }
+        Copy-Item -LiteralPath 'tools/installer/USBip.txt' -Destination "$dist/Licenses" -Force
         Write-Host "Published $dist\SISR Studio.exe"
     }
 } finally {

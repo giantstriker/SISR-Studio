@@ -46,7 +46,7 @@ func TestStudioModeWithoutInput(t *testing.T) {
 		requests <- modeRequest{mode: mode, result: result, deadline: time.Now().Add(7 * time.Second)}
 		return result
 	}
-	for _, mode := range []string{"ns2pro", "dualshock4", "xbox360"} {
+	for _, mode := range []string{"ns2pro", "dualshock4", "xbox360", "dualsense", "dualsenseedge"} {
 		result := queue(mode)
 		poll()
 		select {
@@ -109,7 +109,7 @@ func TestStudioSwitchOutputLatencyWithoutDevices(t *testing.T) {
 	var session outputSession
 	ctx := context.Background()
 	session.poll(ctx, c)
-	for _, mode := range []string{"ns2pro", "dualshock4", "xbox360"} {
+	for _, mode := range []string{"ns2pro", "dualshock4", "xbox360", "dualsense", "dualsenseedge"} {
 		start := time.Now()
 		result := make(chan int, 1)
 		go func() { result <- SwitchOutput(mode) }()

@@ -7,6 +7,7 @@ mod edit;
 mod engine;
 mod hid;
 mod pads;
+mod ps;
 mod rumble;
 mod picker;
 mod profile;
@@ -119,7 +120,7 @@ fn load_mode(
         let doc = Editor::load(&path)?;
         catalog::for_output(&doc, u.get_mode(), game)?.0
     } else {
-        catalog::template(u.get_mode())?
+        catalog::template_for(u.get_mode(),game)?
     };
     u.set_game_mode(game);
     u.set_layout_game_id(id as i32);
@@ -214,6 +215,7 @@ impl Editor {
             self.profile.quick_mode(set, source).as_deref() == Some("joystick_mouse")
         };
         w.set_mouse_sticks(i32::from(mouse("左摇杆")) + 2 * i32::from(mouse("右摇杆")));
+        w.set_layout_loaded(self.path.is_some());
         w.set_file(self.file.as_str().into());
         let ty = &self.profile.controller;
         w.set_pad(
@@ -397,6 +399,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     w.window().set_size(slint::LogicalSize::new(1400., 880.));
     let regular = args.is_empty() || args.iter().any(|a| a == "--studio-relay" || a == "--engine");
+    if regular { ps::observe(&hid::pads()); ps::commit(ps::wanted(1)); }
     let preferences = desktop::prefs();
     let game = regular && preferences["GameMode"].as_bool().unwrap_or(false);
     w.set_game_mode(game);
@@ -406,7 +409,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|a| !a.to_string_lossy().starts_with("--") || *a == "--smoke")
         .map(PathBuf::from)
         .or_else(|| catalog::preferred(game));
-    let migration = if regular { catalog::startup::run() } else { Default::default() };
+    let mut migration = if regular { catalog::startup::run() } else { Default::default() };
+    if regular {
+        let keep = preferences["Retention"].as_i64().unwrap_or(30).clamp(1, 100) as i32;
+        if let Err(e) = catalog::snapshot::enforce_retention(&desktop::backup_dir(), keep) {
+            migration.errors.push(format!("备份归档未完成 · {e}"));
+        }
+    }
     let migration_notice = migration.message().map(|msg| (if migration.errors.is_empty(){1}else{-1},msg));
     let initial = initial.map(|p| migration.preferred(p));
     let first = initial.as_deref().map(Editor::load);
@@ -471,7 +480,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eng.borrow_mut().tick(&w);
                 if let Some(p) = &mut pads {
                     p.poll(&w);
-                    if regular && w.get_startup_check().is_empty() { vibration.tick(&w,p); }
+                    if w.get_startup_check().is_empty() && (regular || w.get_page()==5) { vibration.tick(&w,p); }
                 }
                 signals.tick(&w, pads.as_ref());
                 live_rows::tick(&w);
@@ -1091,6 +1100,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             click(1040., 277.);
             assert_eq!(w.get_category(), 0);
             let act = |id: &str| w.invoke_operate(id.into(), 0);
+            for live in [true,false] {
+                use slint::Model;
+                w.set_syncing(live);
+                for loaded in [false,true] {
+                    w.set_layout_loaded(loaded);
+                    act("dismiss");
+                    let has = |id: &str| w.get_tiles().iter().any(|t| t.action == id);
+                    assert!(!has("gyro"));
+                    assert_eq!(has("sets"),loaded);
+                    assert_eq!(has("cursor"),loaded);
+                    assert!(has("apply") && has("savechanges"));
+                    if !loaded {
+                        for mouse in [0,1] {
+                            w.invoke_operate("sets".into(),mouse);
+                            assert!(!has("set:0") && !has("newset"));
+                        }
+                    }
+                }
+            }
+            w.set_layout_loaded(state.borrow().path.is_some());
+            act("dismiss");
             let folder = root().join("visual-tests");
             fs::create_dir_all(&folder)?;
             let show = |name: &str| shot(&format!("visual-tests/{name}.png"));
@@ -1272,7 +1302,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Only inspect menu actions. Do not confirm deletion or call Steam.
                 let menu_fixture=std::env::temp_dir().join(format!("sisr-menu-{}-{}",std::process::id(),version()));
                 fs::create_dir(&menu_fixture)?;
-                for label in ["PS4","NS","Xbox"] {
+                let layout_suffixes = ["PS", "NS", "Xbox"];
+                for label in layout_suffixes {
                     fs::write(menu_fixture.join(format!("sample__{label}.vdf")),include_str!("../templates/gamepad.vdf"))?;
                 }
                 act("nav:2");
@@ -1287,11 +1318,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     [SharedString::from("SISR Studio")].as_slice(),
                 ));
                 w.set_catalog(ModelRc::from(
-                    [SharedString::from("SISR Studio   /   sample__PS4.vdf")].as_slice(),
+                    [SharedString::from("SISR Studio   /   sample__PS.vdf")].as_slice(),
                 ));
                 *files.borrow_mut() = vec![(
-                    "SISR Studio   /   sample__PS4.vdf".into(),
-                    menu_fixture.join("sample__PS4.vdf"),
+                    "SISR Studio   /   sample__PS.vdf".into(),
+                    menu_fixture.join("sample__PS.vdf"),
                 )];
                 act("folder:0");
                 assert!(has("layout:0"));
@@ -1302,20 +1333,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 show("backup-live-menu")?;
                 left("trash");
                 assert!(has("confirmdelete"));
-                for label in ["PS4","NS","Xbox"] {
+                for label in layout_suffixes {
                     assert!(w.get_tiles().iter().any(|t| t.label == format!("sample__{label}.vdf")));
                 }
                 show("backup-delete-confirm")?;
                 act("dismiss");
-                let labels: Vec<_> = w
-                    .get_tiles()
-                    .iter()
-                    .filter(|t| t.action.starts_with("snap:"))
-                    .map(|t| t.label)
-                    .collect();
-                assert_eq!(labels.len(), 2);
-                assert!(labels[0].ends_with(".046") && labels[1].ends_with(".045"));
-                act("snap:0");
+                let snapshot_tile = |suffix: &str| w.get_tiles().iter()
+                    .find(|t| t.action.starts_with("snap:") && t.label.ends_with(suffix))
+                    .unwrap_or_else(||panic!("missing snapshot {suffix}"));
+                let manual=snapshot_tile(".046");
+                let deleted=snapshot_tile(".051");
+                assert!(manual.y < snapshot_tile(".045").y);
+                assert!(deleted.y < snapshot_tile(".050").y);
+                assert!(snapshot_tile(".045").y + manual.h <= deleted.y);
+                show("backup-sections")?;
+                left("snaplegacy");
+                assert!(has("snapmanual") && has(deleted.action.as_str()) && !has(manual.action.as_str()));
+                let latest=snapshot_tile(".067");
+                assert!(latest.y < snapshot_tile(".066").y);
+                left("snapdown:2");
+                assert!(has(deleted.action.as_str()) && !has(latest.action.as_str()));
+                left("snapmanual");
+                assert!(has(manual.action.as_str()) && has(deleted.action.as_str()));
+                let opens_file = |suffix:&str| w.get_tiles().iter()
+                    .any(|t| t.action=="layout:0" && t.label.ends_with(suffix));
+                left(deleted.action.as_str());
+                assert!(opens_file("Deleted-1.vdf"));
+                left(manual.action.as_str());
+                assert!(opens_file("sample__PS.vdf"));
                 assert!(has("layout:0"));
                 left("layout:0");
                 assert_eq!(w.get_page(), 2);
@@ -1354,11 +1399,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 act("files");
                 assert!(!w.get_tiles().iter().any(|t| t.label.contains("旧目录")));
                 let old_files = files.replace(vec![(
-                    "SISR Studio   /   sample__PS4.vdf".into(),
-                    menu_fixture.join("sample__PS4.vdf"),
+                    "SISR Studio   /   sample__PS.vdf".into(),
+                    menu_fixture.join("sample__PS.vdf"),
                 )]);
                 w.set_catalog(ModelRc::from(
-                    [SharedString::from("SISR Studio   /   sample__PS4.vdf")].as_slice(),
+                    [SharedString::from("SISR Studio   /   sample__PS.vdf")].as_slice(),
                 ));
                 redraw();
                 let initial = w.get_file();
@@ -1369,7 +1414,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 assert!(has("confirmdelete"));
                 act("dismiss");
                 files.replace(old_files);
-                for label in ["PS4","NS","Xbox"] {
+                for label in layout_suffixes {
                     fs::remove_file(menu_fixture.join(format!("sample__{label}.vdf")))?;
                 }
                 fs::remove_dir(menu_fixture)?;
@@ -1636,8 +1681,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("nav:1", "shield"),
             ("nav:2", "backup"),
             ("nav:3", "settings"),
-            ("motorprefs", "rumble"),
-            ("dismiss", "rumble_closed"),
+            ("nav:5", "rumble"),
             ("nav:4", "install"),
             ("nav:0", "main"),
             ("view:0", "quick"),
@@ -1645,6 +1689,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ] {
             w.invoke_operate(id.into(), 0);
             shot(&format!("{name}-test.png"))?;
+            if id=="nav:0" {
+                use slint::Model;
+                w.invoke_operate("psmodels".into(),0);
+                shot("psmodels-test.png")?;
+                for action in ["psmodel:0","psmodel:1","psmodel:2","psmodel:3"]{
+                    assert!(w.get_tiles().iter().any(|t|t.action==action),"missing {action}");
+                }
+                w.invoke_operate("dismiss".into(),0);
+            }
+            if id=="nav:5" {
+                use slint::Model;
+                assert_eq!(w.get_page(),5);
+                for action in ["rumb:test","rumb:game","rumb:sets","rumb:buttons","rumb:left","rumb:right"]{
+                    assert!(w.get_tiles().iter().any(|t|t.action==action),"missing {action}");
+                }
+            }
         }
         w.invoke_operate("dismiss".into(), 0);
         w.set_page(0);

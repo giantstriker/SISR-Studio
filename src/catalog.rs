@@ -369,21 +369,13 @@ pub fn backup() -> Result<String, String> {
         .and_then(|p| p.file_name()?.to_str())
         .ok_or("无法确认账号")?;
     let meta = serde_json::json!({"format":1,"files":n,"source":crate::PRODUCT_NAME,"account":account,"created_ms":created_ms});
-    fs::write(dest.join("meta.json"), meta.to_string()).map_err(|e| e.to_string())?;
+    snapshot::write_new(&dest.join("meta.json"), &meta.to_string())?;
     let keep = crate::desktop::prefs()["Retention"]
-        .as_u64()
+        .as_i64()
         .unwrap_or(30)
-        .clamp(1, 100) as usize;
-    for snap in snapshot::list(&base, Some(account)).into_iter().skip(keep) {
-        let p = snap.dir;
-        let archive = base.join("Archive");
-        let out = archive.join(p.file_name().unwrap());
-        if !out.exists() {
-            fs::create_dir_all(&archive)
-                .and_then(|_| fs::rename(&p, out))
-                .map_err(|e| e.to_string())?;
-        }
-    }
+        .clamp(1, 100) as i32;
+    snapshot::retain(&base, account, keep, snapshot::Category::Manual)
+        .map_err(|e| format!("已创建快照，旧手动备份未能全部归档 · {e}"))?;
     Ok(format!("已备份 {n} 份布局 · {}", dest.display()))
 }
 #[test]
@@ -521,7 +513,7 @@ fn paste_family(root: &Path, src: &Path, dest: &Path, mode: i32, current: impl F
     let base = family_name::base(stem);
     for n in 1..=1000 {
         let name = if n == 1 { base.to_owned() } else { format!("{base} ({n})") };
-        let mut paths = vec![dest.join(format!("{name}.vdf"))];
+        let mut paths = vec![dest.join(format!("{name}.vdf")), dest.join(format!("{name}__PS4.vdf"))];
         for i in 0..3 { paths.push(output::path_for(dest, &name, i)?); }
         if paths.iter().any(|p| p.try_exists().unwrap_or(true)) { continue; }
         let selected = output::path_for(dest, &name, mode)?;
@@ -546,7 +538,7 @@ fn paste_allocates_a_complete_fresh_family_for_studio_and_games() {
         let doc = paste_family(&root, &src, &dest, mode, || true).unwrap();
         let base = format!("训练 ({})", mode + 3);
         assert_eq!(doc.path.unwrap(), output::path_for(&dest, &base, mode).unwrap());
-        for (i, (_, kind)) in output::TYPES.iter().enumerate() {
+        for (i, (_, kind)) in output::types(dest == root.join("730")).iter().enumerate() {
             let path = output::path_for(&dest, &base, i as i32).unwrap();
             let file = mapped(&path).unwrap();
             assert_eq!(crate::vdf::read(&file.base).unwrap().text("controller_type"), *kind);
@@ -665,16 +657,25 @@ fn preferred_in(dir: &Path) -> Option<PathBuf> {
         .find(|path| mapped(path).is_ok())
 }
 pub fn template(mode: i32) -> Result<Editor, String> {
+    template_for(mode, false)
+}
+pub fn template_for(mode: i32, game: bool) -> Result<Editor, String> {
     let kind = match mode {
-        1 => "controller_ps4",
+        1 => output::types(game)[1].1,
         2 => "controller_switch_pro",
         _ => "controller_xbox360",
     };
-    let path = steam()
+    let dir = steam()
         .ok_or("未检测到 Steam")?
-        .join("controller_base/templates")
-        .join(format!("{kind}_gamepad_joystick.vdf"));
+        .join("controller_base/templates");
+    let path = dir.join(format!("{kind}_gamepad_joystick.vdf"));
     let mut doc = Editor::load(&path)?;
+    if mode == 1 && doc.profile.controller != kind {
+        let text = output::typed(&doc.base, kind)?;
+        doc.profile = crate::profile::Profile::parse(text.clone())?;
+        doc.saved = text.clone();
+        doc.base = text;
+    }
     doc.file = format!("{kind}.vdf");
     doc.path = None;
     Ok(doc)

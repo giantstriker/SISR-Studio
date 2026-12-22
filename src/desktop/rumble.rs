@@ -1,4 +1,6 @@
-use super::{BLUE, CYAN, DIM, Desk, Frame, INK, KEY, ROW, Studio, WHITE, col};
+use super::{BLUE, CYAN, DIM, Desk, EDGE, Frame, INK, KEY, ROW, SURF, Studio, WHITE, col};
+
+pub(super) const PAGE: i32 = 5;
 
 // Slint sliders send a normalized position once on release.
 fn intensity(current: u8, value: &str) -> Result<u8, String> {
@@ -14,16 +16,17 @@ fn intensity(current: u8, value: &str) -> Result<u8, String> {
     }
 }
 
-fn motor(f: &mut Frame, x: i32, y: i32, label: &str, channel: &str, level: u8) {
-    f.text(x + 14, y, 76, 30, label, 14, INK);
+fn motor(f: &mut Frame, x: i32, y: i32, width: i32, label: &str, channel: &str, level: u8) {
+    f.text(x + 17, y, 96, 30, label, 14, INK);
     let action = format!("rumb:{channel}");
-    let slider = f.tile(x + 94, y + 1, 330, 28, 0);
+    let slider = f.tile(x + 122, y + 1, width - 283, 28, 0);
     slider.kind = 14;
     slider.seq = i32::from(level) * 500;
     slider.action = action.clone().into();
-    for (offset, symbol, suffix, enabled) in
-        [(433, "−", "dec", level > 0), (516, "+", "inc", level < 200)]
-    {
+    for (offset, symbol, suffix, enabled) in [
+        (width - 136, "−", "dec", level > 0),
+        (width - 45, "+", "inc", level < 200),
+    ] {
         let id = if enabled {
             format!("{action}:{suffix}")
         } else {
@@ -42,7 +45,7 @@ fn motor(f: &mut Frame, x: i32, y: i32, label: &str, channel: &str, level: u8) {
             t.ink = col(DIM);
         }
     }
-    let percent = f.text(x + 461, y, 55, 30, format!("{level}%"), 14, CYAN);
+    let percent = f.text(x + width - 108, y, 63, 30, format!("{level}%"), 14, CYAN);
     percent.align = 1;
     percent.bold = true;
 }
@@ -50,70 +53,102 @@ fn motor(f: &mut Frame, x: i32, y: i32, label: &str, channel: &str, level: u8) {
 impl Desk {
     pub(super) fn rumble_panel(&self, f: &mut Frame, u: &Studio) {
         let cfg = crate::rumble::settings();
-        let (x, y) = f.dialog(600, 486, "手柄振动");
-        let left = x + 20;
-        f.text(left, y + 42, 560, 22, crate::rumble::status(), 13, CYAN);
+        let left = ((f.w + 189 - 960) / 2).max(209);
+        let width = (f.w - left - 20).min(960);
+        f.text(left, 58, 370, 30, "手柄振动", 20, WHITE).bold = true;
+        f.text(left, 87, width - 136, 22, crate::rumble::status(), 12, CYAN);
+        f.btn(
+            left + width - 110,
+            68,
+            110,
+            30,
+            "测试振动",
+            "rumb:test",
+            BLUE,
+        );
+        f.tile(189, 119, f.w - 189, 1, EDGE);
+        f.text(left, 130, 170, 25, "振动来源", 11, DIM).bold = true;
+        f.text(left + width - 188, 130, 188, 25, "更改自动保存", 12, DIM)
+            .align = 2;
         let game_detail = if u.get_game_mode() {
             "仅全局模式生效。当前振动由游戏自行控制"
         } else {
             "在全局模式下，将虚拟手柄的振动传给实体手柄"
         };
-        for (offset, title, detail, id, enabled) in [
-            (76, "游戏振动", game_detail, "rumb:game", cfg.game),
+        for (top, title, detail, id, enabled) in [
+            (160, "游戏振动", game_detail, "rumb:game", cfg.game),
             (
-                132,
+                224,
                 "切换操作集",
                 "切换操作集时，Studio 在本地振动提示",
                 "rumb:sets",
                 cfg.sets,
             ),
             (
-                188,
+                288,
                 "按键反馈",
                 "按下已映射的手柄按键时振动",
                 "rumb:buttons",
                 cfg.buttons,
             ),
         ] {
-            let top = y + offset;
-            f.boxy(left, top, 560, 50, ROW).action = id.into();
-            f.text(left + 14, top, 112, 50, title, 14, WHITE).bold = true;
-            f.text(left + 126, top, 366, 50, detail, 13, DIM);
-            f.toggle(left + 504, top + 15, enabled, id);
+            f.boxy(left, top, width, 56, SURF).action = id.into();
+            f.text(left + 17, top, 105, 56, title, 14, WHITE).bold = true;
+            f.text(left + 131, top, width - 211, 56, detail, 13, DIM);
+            f.toggle(left + width - 57, top + 18, enabled, id);
         }
 
-        f.text(left, y + 252, 190, 28, "马达强度", 15, WHITE).bold = true;
+        f.text(left, 364, 190, 28, "马达强度", 11, DIM).bold = true;
         f.btn(
-            left + 444,
-            y + 252,
+            left + width - 116,
+            364,
             116,
             28,
             "恢复到 100%",
             "rumb:reset",
             KEY,
         );
-        f.boxy(left, y + 288, 560, 102, ROW);
-        motor(f, left, y + 300, "左马达", "left", cfg.left);
-        motor(f, left, y + 346, "右马达", "right", cfg.right);
+        f.boxy(left, 402, width, 114, SURF);
+        f.tile(left + 17, 459, width - 34, 1, EDGE);
+        motor(f, left, 415, width, "左马达", "left", cfg.left);
+        motor(f, left, 473, width, "右马达", "right", cfg.right);
         f.text(
             left,
-            y + 394,
-            560,
+            528,
+            width,
             23,
             "调节提示振动与全局模式回传强度。游戏原生振动由游戏和 Steam 控制。",
             12,
             DIM,
         );
-        f.btn(left, y + 434, 110, 34, "测试振动", "rumb:test", KEY);
-        f.text(left + 125, y + 434, 310, 34, "更改自动保存", 12, DIM);
-        f.btn(left + 450, y + 434, 110, 34, "完成", "dismiss", BLUE);
+        let relay = if u.get_game_mode() {
+            "游戏模式 · 由 Steam 和游戏直接控制原生振动"
+        } else if !cfg.game {
+            "全局模式 · 游戏振动回传已关闭"
+        } else if !u.get_running() || u.get_paused() || u.get_stopping() {
+            "全局模式 · 输出已暂停，仍可测试实体手柄振动"
+        } else if u.get_output_stage() != 4 {
+            "全局模式 · 等待虚拟手柄连接，仍可测试实体手柄振动"
+        } else {
+            "全局模式 · 虚拟手柄已连接，游戏需支持振动"
+        };
+        f.text(left, 590, width, 28, relay, 13, CYAN);
+        f.text(left,620,width,24,"DualSense 系列可回传自适应扳机指令。高清触觉音频尚未接入。",12,DIM);
+        f.text(
+            left,
+            551,
+            width,
+            23,
+            "0% 关闭该马达，100% 为原始强度，最高可调至 200%。实际强度受手柄限制。",
+            12,
+            DIM,
+        );
     }
 
     pub(super) fn rumble_action(&mut self, u: &Studio, k: &str, v: &str) -> Result<(), String> {
         if k != "rumb" {
             return Ok(());
         }
-        self.popup = "rumble".into();
         let mut cfg = crate::rumble::settings();
         match v.split_once(':').unwrap_or((v, "")) {
             ("game", "") => cfg.game = !cfg.game,

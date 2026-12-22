@@ -11,11 +11,15 @@ const TAGS: &[&str] = &[
     "PS",
     "PS4",
     "PS5",
+    "PS5 Edge",
+    "PS5_Edge",
     "DS4",
     "DS5",
     "DualShock4",
     "DualShock 4",
     "DualSense",
+    "DualSense Edge",
+    "DualSenseEdge",
     "NS",
     "NS2",
     "Switch",
@@ -72,10 +76,21 @@ pub(super) fn canonical(stem: &str) -> Option<i32> {
     if prefix.is_empty() || prefix.trim() != prefix || base(stem) != prefix {
         return None;
     }
-    ["Xbox", "PS4", "NS"]
+    ["Xbox", "PS", "NS"]
         .iter()
         .position(|label| suffix.eq_ignore_ascii_case(label))
         .map(|n| n as i32)
+}
+
+// Recognize old Studio filenames in menus without treating them as canonical.
+// Startup must still visit the old file even if a new PS sibling already exists.
+pub(super) fn legacy_ps(stem: &str) -> bool {
+    stem.rsplit_once("__").is_some_and(|(prefix, suffix)| {
+        suffix.eq_ignore_ascii_case("PS4")
+            && !prefix.is_empty()
+            && prefix.trim() == prefix
+            && base(stem) == prefix
+    })
 }
 
 fn controller_mode(kind: &str) -> Option<i32> {
@@ -99,12 +114,13 @@ pub fn visible_for_mode(path: &std::path::Path, mode: i32) -> bool {
     {
         return false;
     }
-    if let Some(kind) = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .and_then(canonical)
-    {
-        return kind == mode;
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if let Some(kind) = canonical(stem) {
+            return kind == mode;
+        }
+        if legacy_ps(stem) {
+            return mode == 1;
+        }
     }
     // Legacy names and autosaves may be arbitrary. Only trust a top-level
     // controller_type, never a label, a comment or a nested command.
@@ -130,12 +146,16 @@ mod tests {
     #[test]
     fn only_complete_normalized_family_names_override_the_document_type() {
         assert_eq!(canonical("竞技__xBox"), Some(0));
-        assert_eq!(canonical("FPS__训练__PS4"), Some(1));
+        assert_eq!(canonical("FPS__训练__pS"), Some(1));
+        assert!(legacy_ps("FPS__训练__pS4"));
+        assert!(!legacy_ps("__PS4") && !legacy_ps("训练__PS4__PS4"));
+        assert!(visible_for_mode(std::path::Path::new("训练__PS4.vdf"), 1));
+        assert!(!visible_for_mode(std::path::Path::new("训练__PS4.vdf"), 2));
         assert_eq!(canonical("训练__NS"), Some(2));
         for stem in [
             "__NS",
             "训练_NS",
-            "训练__PS",
+            "训练__PS4",
             "训练__PS5",
             "训练__NS_2",
             "训练__PS4__NS",
@@ -213,6 +233,8 @@ mod tests {
             "训练_ps4-Ns.xBoX",
             "训练 - Xbox 360 （ PS4 ）【NS】",
             "训练[PS5] (DS4) · Switch 2 Pro",
+            "训练__DualSense Edge",
+            "训练__PS5_Edge",
             "训练—DualShock 4＿PS－NS2",
             "训练  Xbox One  ",
         ] {
@@ -233,6 +255,7 @@ mod tests {
             "- PS4",
             "【PS4】",
             "controller_ps4",
+            "controller_ps5_edge",
             "controller_xbox360",
             "FPS",
             "SENS",

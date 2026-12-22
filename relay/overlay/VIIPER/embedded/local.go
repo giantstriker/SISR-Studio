@@ -45,7 +45,7 @@ func (e *endpoint) Call(ctx context.Context, path, body string) (string, error) 
 				return "", fmt.Errorf("invalid controller request")
 			}
 			switch *req.Type {
-			case "ns2pro", "dualshock4", "xbox360":
+			case "ns2pro", "dualshock4", "xbox360", "dualsense", "dualsenseedge":
 			default:
 				return "", fmt.Errorf("unsupported Studio output")
 			}

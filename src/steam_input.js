@@ -27,16 +27,19 @@ async (app, choice, target = null) => {
         }
         return {ok:false};
     }
-    const virtual = ["020bf619a500", "1111020bf619a500", "viiperns2pro", "45e-28e-9e782ab", "296013f"];
+
     // Global layouts belong to one local output, even when a real pad has the same VID/PID.
     const profiles = [
         [0x045e, 0x028e, ["45e-28e-9e782ab", "296013f"]],
         [0x054c, 0x09cc, ["020bf619a500", "1111020bf619a500"]],
-        [0x057e, 0x2069, ["viiperns2pro"]]
+        [0x057e, 0x2069, ["viiperns2pro"]],
+        [0x054c, 0x0ce6, ["dsa5fa9ccf9200","a5fa9ccf9200","0092cf9cfaa5","e55701gtd1190a500","e55700gtd1190a500"]],
+        [0x054c, 0x0df2, ["dsea5fe9ccf9200","a5fe9ccf9200","0092cf9cfea5","e55e01gtd1190a500","e55e00gtd1190a500"]]
     ];
+    const virtual = profiles.flatMap(p => p[2]);
     const serialOf = c => {
         const serial = String(c.strSerialNumber ?? "").trim().toLowerCase();
-        if (serial === "02-0b-f6-19-a5-00") return "020bf619a500";
+        if (/^(?:[a-f0-9]{2}[:-]){5}[a-f0-9]{2}$/.test(serial)) return serial.replace(/[:-]/g,"");
         if (/^viiper-ns2pro-0[0-9a-f]$/.test(serial)) return "viiperns2pro";
         return serial;
     };
@@ -44,7 +47,7 @@ async (app, choice, target = null) => {
         const mode = choice.rename;
         const profile = profiles[mode];
         if (!profile) return {renamed:false};
-        const label = ["Studio Virtual Xbox","Studio Virtual PS4","Studio Virtual NS"][mode];
+        const label = ["Studio Virtual Xbox","Studio Virtual PS4","Studio Virtual NS","Studio Virtual DualSense","Studio Virtual DualSense Edge"][mode];
         const candidate = () => {
             const same = Array.from(store.GetControllers?.() ?? store.m_controllerList ?? [])
                 .filter(p => !p.bRemoteDevice && p.unVendorID === profile[0] && p.unProductID === profile[1]);
@@ -59,7 +62,9 @@ async (app, choice, target = null) => {
         const defaults = [
             /^(Xbox (360 )?(Controller|手柄|控制器)|Studio 虚拟 Xbox)$/i,
             /^(PS4 (Controller|手柄|控制器)|DualShock 4|Wireless Controller|Studio 虚拟 PS4)$/i,
-            /^((Nintendo )?Switch (2 )?Pro (Controller|手柄|控制器)|Studio 虚拟 NS)$/i
+            /^((Nintendo )?Switch (2 )?Pro (Controller|手柄|控制器)|Studio 虚拟 NS)$/i,
+            /^(DualSense( Wireless)?( Controller| 手柄| 控制器)?|PS5 (Controller|手柄|控制器)|Wireless Controller)$/i,
+            /^(DualSense Edge( Wireless)?( Controller| 手柄| 控制器)?|PS5 Edge (Controller|手柄|控制器)|Wireless Controller)$/i
         ];
         if (!p.strName) return {renamed:false};
         if (!defaults[mode].test(p.strName.trim())) return {renamed:false,custom:true};

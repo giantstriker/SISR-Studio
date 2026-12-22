@@ -81,7 +81,7 @@ impl Dialog {
             y + 229,
             480,
             22,
-            "自动创建 __PS4、__NS、__Xbox 三份同步布局，无需手动添加后缀。",
+            "自动创建 __PS、__NS、__Xbox 三份同步布局，无需手动添加后缀。",
             12,
             CYAN,
         );
@@ -221,7 +221,7 @@ mod tests {
             .iter()
             .find(|t| t.label.contains("三份同步布局"))
             .unwrap();
-        for suffix in ["__PS4", "__NS", "__Xbox"] {
+        for suffix in ["__PS、", "__NS、", "__Xbox "] {
             assert!(hint.label.contains(suffix));
         }
         let field = frame.v.iter().find(|t| t.kind == 3).unwrap();

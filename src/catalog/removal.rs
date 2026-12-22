@@ -13,13 +13,26 @@ impl Plan {
             .and_then(|s| s.to_str())
             .ok_or("布局名称无效")?;
         let mut entries = vec![(path.to_owned(), mapped(path)?.base)];
-        if !snapshot && let Some(selected) = family_name::canonical(stem) {
+        let canonical = family_name::canonical(stem);
+        if !snapshot && (canonical.is_some() || family_name::legacy_ps(stem)) {
             let dir = path.parent().ok_or("布局目录无效")?;
+            let base = family_name::base(stem);
+            let ps = output::path_for(dir, base, 1)?;
+            let old_ps = dir.join(format!("{base}__PS4.vdf"));
+            let selected = match canonical {
+                Some(mode) => mode,
+                None if family_name::legacy_ps(stem) && !ps.try_exists().map_err(|e| e.to_string())? => 1,
+                _ => return Ok(Self { entries }),
+            };
             for mode in 0..3 {
                 if mode == selected {
                     continue;
                 }
-                let sibling = output::path_for(dir, family_name::base(stem), mode)?;
+                let sibling = if mode == 1 && !ps.try_exists().map_err(|e| e.to_string())? {
+                    old_ps.clone()
+                } else {
+                    output::path_for(dir, base, mode)?
+                };
                 if sibling.try_exists().map_err(|e| e.to_string())? {
                     let original = mapped(&sibling)?.base;
                     entries.push((sibling, original));
@@ -33,7 +46,13 @@ impl Plan {
             .iter()
             .any(|(p, _)| p.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
     }
-    pub fn execute(&self, root: &Path, backups: &Path, snap: Option<&Path>) -> Result<(), String> {
+    pub fn execute(
+        &self,
+        root: &Path,
+        backups: &Path,
+        snap: Option<&Path>,
+        keep: i32,
+    ) -> Result<Option<String>, String> {
         let path = &self.entries.first().ok_or("未选中布局")?.0;
         let dir = path.parent().ok_or("无效布局目录")?;
         if self != &Self::prepare(path, snap.is_some())? {
@@ -41,7 +60,7 @@ impl Plan {
         }
         if snap.is_some() {
             snapshot::trash(root, backups, snap, path)?;
-            return Ok(());
+            return Ok(None);
         }
         if dir.parent() != Some(root)
             || is_link(dir)
@@ -63,7 +82,14 @@ impl Plan {
         let dest = folder.join(dir.file_name().ok_or("应用目录无效")?);
         let meta = serde_json::json!({"format":1,"files":self.entries.len(),"source":crate::PRODUCT_NAME,"account":account,"created_ms":ms,"deleted":true});
         snapshot::write_new(&folder.join("meta.json"), &meta.to_string())?;
-        batch::archive_group(&self.entries, &dest)
+        batch::archive_group(&self.entries, &dest)?;
+        // The deletion has committed. A rotation failure must not leave the
+        // editor believing the live layout still exists.
+        Ok(
+            snapshot::retain(backups, account, keep, snapshot::Category::Deleted)
+                .err()
+                .map(|e| format!("布局已删除，旧删除备份未能全部归档 · {e}")),
+        )
     }
 }
 
@@ -93,11 +119,16 @@ pub(super) fn already_deleted(src: &Path, text: &str, backups: &Path) -> bool {
     let Ok(age) = modified.duration_since(std::time::UNIX_EPOCH) else {
         return false;
     };
-    let deleted = backups.join("Deleted");
-    if is_link(&deleted) {
+    if backups.ancestors().any(is_link) {
         return false;
     }
-    super::children(&deleted).into_iter().any(|snap| {
+    // A retention rollover must not resurrect an old copy at startup.
+    // Consult archived deletions only if the active list had no match.
+    let mut snapshots = [backups.join("Deleted"), backups.join("Archive/Deleted")]
+        .into_iter()
+        .filter(|dir| !dir.ancestors().any(is_link))
+        .flat_map(|dir| super::children(&dir));
+    snapshots.any(|snap| {
         let Some(meta) = snapshot::manifest(&snap) else {
             return false;
         };
@@ -115,7 +146,11 @@ pub(super) fn already_deleted(src: &Path, text: &str, backups: &Path) -> bool {
             let Ok(dest) = output::path_for(dir, family_name::base(stem), mode) else {
                 return false;
             };
-            let Ok(doc) = mapped(&archived.join(dest.file_name().unwrap())) else {
+            let mut file = archived.join(dest.file_name().unwrap());
+            if mode == 1 && !file.exists() {
+                file = archived.join(format!("{}__PS4.vdf", family_name::base(stem)));
+            }
+            let Ok(doc) = mapped(&file) else {
                 return false;
             };
             let kind = output::TYPES[mode as usize].1;
@@ -129,6 +164,25 @@ pub(super) fn already_deleted(src: &Path, text: &str, backups: &Path) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn legacy_ps_is_a_sibling_only_until_canonical_ps_exists() {
+        let dir = std::env::temp_dir().join(format!(
+            "studio-ps-delete-{}-{}", std::process::id(), crate::version()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let xbox = dir.join("Test__Xbox.vdf");
+        let ps = dir.join("Test__PS.vdf");
+        let old = dir.join("Test__PS4.vdf");
+        let raw = include_str!("../../templates/gamepad.vdf");
+        fs::write(&xbox, raw).unwrap();
+        fs::write(&old, raw).unwrap();
+        assert!(Plan::prepare(&xbox, false).unwrap().contains(&old));
+        assert!(Plan::prepare(&old, false).unwrap().contains(&xbox));
+        fs::write(&ps, raw).unwrap();
+        assert!(!Plan::prepare(&xbox, false).unwrap().contains(&old));
+        assert_eq!(Plan::prepare(&old, false).unwrap().entries.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn delete_only_exact_group_then_restore() {
         let tmp = std::env::temp_dir().join(format!(
@@ -151,7 +205,7 @@ mod tests {
         for p in &untouched {
             fs::write(p, raw).unwrap()
         }
-        let ps = dir.join("练习__PS4.vdf");
+        let ps = dir.join("练习__PS.vdf");
         fs::write(&ps, raw).unwrap();
         let stale = Plan::prepare(&ps, false).unwrap();
         for mode in [0, 2] {
@@ -162,14 +216,14 @@ mod tests {
             )
             .unwrap();
         }
-        assert!(stale.execute(&root, &backups, None).is_err());
+        assert!(stale.execute(&root, &backups, None, 30).is_err());
         let plan = Plan::prepare(&ps, false).unwrap();
         assert_eq!(plan.entries.len(), 3);
         assert_eq!(Plan::prepare(&ps, true).unwrap().entries.len(), 1);
         fs::write(&ps, format!("{raw}\n")).unwrap();
-        assert!(plan.execute(&root, &backups, None).is_err());
+        assert!(plan.execute(&root, &backups, None, 30).is_err());
         fs::write(&ps, raw).unwrap();
-        plan.execute(&root, &backups, None).unwrap();
+        assert_eq!(plan.execute(&root, &backups, None, 30).unwrap(), None);
         assert!(plan.entries.iter().all(|(p, _)| !p.exists()));
         assert!(untouched.iter().all(|p| p.exists()));
         assert!(already_deleted(&untouched[1], raw, &backups));
@@ -181,6 +235,21 @@ mod tests {
         let snapshots = snapshot::list(&backups, None);
         assert_eq!(snapshots.len(), 1);
         let snap = &snapshots[0].dir;
+        let files = snapshot::files(snap);
+        assert_eq!(files.len(), 3);
+        // Archiving an expired group must not let a leftover legacy VDF
+        // automatically recreate its siblings on the next startup.
+        let new = dir.join("其他__PS.vdf");
+        fs::write(&new, raw).unwrap();
+        let recent = Plan::prepare(&new, false).unwrap();
+        assert_eq!(recent.execute(&root, &backups, None, 1).unwrap(), None);
+        assert!(!snap.exists());
+        assert!(already_deleted(&untouched[1], raw, &backups));
+        assert_eq!(snapshot::list(&backups, None).len(), 1);
+        let archived = backups
+            .join("Archive/Deleted")
+            .join(snap.file_name().unwrap());
+        let snap = &archived;
         let files = snapshot::files(snap);
         assert_eq!(files.len(), 3);
         for (p, doc) in crate::catalog::stage_restore(snap, &files, &root).unwrap() {

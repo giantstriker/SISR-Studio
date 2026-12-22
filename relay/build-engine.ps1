@@ -71,7 +71,7 @@ try {
     Set-Location "$stage\VIIPER"
     go test @opts -run '^TestStudioFirstInputReport$' -count=1 ./internal/server/api
     if ($LASTEXITCODE) { throw 'Input stream test failed' }
-    go test @opts -count=1 ./device/ns2pro ./device/dualshock4 ./device/xbox360 ./embedded
+    go test @opts -count=1 ./device/ns2pro ./device/dualshock4 ./device/xbox360 ./device/dualsense ./embedded
     if ($LASTEXITCODE) { throw 'Controller tests failed' }
     Set-Location "$stage\SISR"
     if ($BuildRumbleProbe) {
@@ -79,7 +79,7 @@ try {
         if ($LASTEXITCODE) { throw 'USB/IP feedback diagnostic build failed' }
         Write-Host "Staged diagnostic $target\studio-rumble-probe.exe (not run or packaged)"
     }
-    go test @opts -count=1 ./input ./input/viiperdevice ./cli/cmd/sisr
+    go test @opts -count=1 ./input ./input/viiperdevice ./cli/cmd/sisr ./cmd/sisrcore ./event/handler/gamepadupdated
     if ($LASTEXITCODE) { throw 'Output tests failed' }
     # Local build IDs depend on the compiler path. Retain the explicit source revision instead.
     $flags = '-s -w -buildid= -X github.com/Alia5/SISR/meta.Version=v0.6.2 -X github.com/Alia5/SISR/meta.Commit=1bf4c6f -X github.com/Alia5/VIIPER/internal/codegen/common.Version=v0.9.0'

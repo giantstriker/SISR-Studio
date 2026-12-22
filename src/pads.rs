@@ -154,8 +154,11 @@ pub struct Pads {
     connected: unsafe extern "C" fn(Pad) -> bool,
     instance: unsafe extern "C" fn(Pad) -> u32,
     is_virtual: unsafe extern "C" fn(u32) -> bool,
-    steam_handle: unsafe extern "C" fn(Pad) -> u64,
+    wired: Option<String>,
+    pulse: Option<std::sync::mpsc::Sender<()>>,
     rumble: unsafe extern "C" fn(Pad, u16, u16, u32) -> bool,
+    effect: unsafe extern "C" fn(Pad, *const c_void, i32) -> bool,
+    sent: Option<(u32, [u8; 32])>,
     rumble_target: Option<RumbleTarget>,
     has_sensor: Option<HasSensor>,
     has_button: unsafe extern "C" fn(Pad, i32) -> bool,
@@ -203,8 +206,11 @@ impl Pads {
                 connected: sym!("GamepadConnected"),
                 instance: sym!("GetGamepadID"),
                 is_virtual: sym!("IsJoystickVirtual"),
-                steam_handle: sym!("GetGamepadSteamHandle"),
+                wired: None,
+                pulse: None,
                 rumble: sym!("RumbleGamepad"),
+                effect: sym!("SendGamepadEffect"),
+                sent: None,
                 rumble_target: None,
                 has_sensor: l
                     .get::<HasSensor>(b"SDL_GamepadHasSensor\0")
@@ -246,7 +252,7 @@ impl Pads {
             .find(|d| d.physical && d.id == target.id)?;
         let p = dev.handle;
         unsafe {
-            if !(self.connected)(p) || (self.is_virtual)(dev.id) || (self.steam_handle)(p) != 0 {
+            if !(self.connected)(p) || (self.is_virtual)(dev.id) {
                 return None;
             }
             let serial = (self.serial)(p);
@@ -269,21 +275,88 @@ impl Pads {
         }
     }
 
+    // Steam can expose the physical DS4 through HID but only virtual slots through SDL.
+    // Only touch the two motor bytes of a verified Sony USB device. Never use a Bluetooth report here.
+    pub(crate) fn wired_pulse(&mut self, left: u16, right: u16, ms: u32) -> Result<(), String> {
+        use std::{io::Write, os::windows::fs::OpenOptionsExt};
+        let path = self.wired.as_deref().ok_or("没有可用的实体手柄振动通道")?;
+        let (l, r, ms) = rumble_pulse(left, right, ms);
+        if ms == 0 {
+            self.pulse.take();
+            return Ok(());
+        }
+        if !crate::hid::wired_ds4(path) {
+            return Err("实体手柄连接已变化".into());
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(3)
+            .open(path)
+            .map_err(|e| format!("无法打开实体 PS4 振动通道 · {e}"))?;
+        let mut report = [0u8; 32];
+        report[..6].copy_from_slice(&[5, 1, 0, 0, (r >> 8) as u8, (l >> 8) as u8]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        file.write_all(&report)
+            .map_err(|e| format!("实体 PS4 振动写入失败 · {e}"))?;
+        if let Some(old) = self.pulse.take() {
+            let _ = old.send(());
+        }
+        self.pulse = Some(tx);
+        std::thread::spawn(move || {
+            if rx
+                .recv_timeout(std::time::Duration::from_millis(ms as u64))
+                .is_err()
+            {
+                report[4..6].fill(0);
+                let _ = file.write_all(&report);
+            }
+        });
+        Ok(())
+    }
+
+    pub fn triggers(&mut self, frame: [u8; 32]) -> bool {
+        let Some(dev) = self.rumble_pad() else {
+            return true;
+        };
+        if !self
+            .rumble_target
+            .as_ref()
+            .is_some_and(|t| crate::hid::ps5_path(&t.path))
+        {
+            return true;
+        }
+        let id = dev.id;
+        let (next, body) = match crate::ps::trigger_body(&frame) {
+            Some(body) => (Some((id, frame)), body),
+            None if self.sent.is_some_and(|s| s.0 == id) => (None, crate::ps::release()),
+            None => return true,
+        };
+        if self.sent == next {
+            return true;
+        }
+        if !unsafe { (self.effect)(dev.handle, body.as_ptr().cast(), body.len() as i32) } {
+            return false;
+        }
+        self.sent = next;
+        true
+    }
     pub fn rumble_id(&self) -> Option<u32> {
-        self.rumble_pad().map(|dev| dev.id)
+        self.rumble_pad()
+            .map(|dev| dev.id)
+            .or_else(|| self.wired.as_ref().map(|_| 0))
     }
 
     pub fn rumble_physical(&mut self, left: u16, right: u16, ms: u32) -> Result<(), String> {
-        let dev = self
-            .rumble_pad()
-            .ok_or("无法确认唯一在线的 SDL 实体手柄，已暂停振动")?;
+        let Some(dev) = self.rumble_pad() else {
+            return self.wired_pulse(left, right, ms);
+        };
         let (left, right, ms) = rumble_pulse(left, right, ms);
         // The normal 16 ms poll calls SDL_UpdateGamepads, including expiration
         // of a pulse if the relay goes silent. Never retry on another handle.
         if unsafe { (self.rumble)(dev.handle, left, right, ms) } {
             Ok(())
         } else {
-            Err("实体手柄不支持振动或已断开".into())
+            self.wired_pulse(left, right, ms)
         }
     }
 
@@ -521,8 +594,18 @@ impl Pads {
                 true
             });
             if rescan {
+                let inventory = crate::hid::pads();
+                crate::ps::observe(&inventory);
+                let wired = match inventory.as_slice() {
+                    [(_, path)] if crate::hid::wired_ds4(path) => Some(path.clone()),
+                    _ => None,
+                };
+                if wired != self.wired {
+                    self.pulse.take();
+                    self.wired = wired;
+                }
                 self.rumble_target = if enumerated {
-                    RumbleTarget::discover(&self.devices, crate::hid::pads)
+                    RumbleTarget::discover(&self.devices, || inventory)
                 } else {
                     None
                 };
@@ -583,6 +666,7 @@ impl Pads {
 }
 impl Drop for Pads {
     fn drop(&mut self) {
+        self.triggers([0; 32]);
         unsafe {
             if let Some((_, p, _)) = self.display_only.take() {
                 (self.close)(p)
@@ -623,6 +707,9 @@ pub const NAMES: [&str; stick::COUNT] = [
     stick::DIRECTIONS[7],
 ];
 fn studio_mode(serial: &str) -> Option<i32> {
+    if crate::ps::serial(serial) {
+        return Some(1);
+    }
     match serial.trim().to_ascii_lowercase().as_str() {
         // SDL's wired DS4 feature report uses hyphen-separated bytes.
         "020bf619a500" | "02-0b-f6-19-a5-00" | "1111020bf619a500" => Some(1),

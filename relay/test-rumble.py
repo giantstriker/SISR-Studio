@@ -23,8 +23,16 @@ MODELS = {
     "ns2pro": "VID_057E&PID_2069",
     "dualshock4": "VID_054C&PID_09CC",
     "xbox360": "VID_045E&PID_028E",
+    "dualsense": "VID_054C&PID_0CE6",
+    "dualsenseedge": "VID_054C&PID_0DF2",
+}
+DUALSENSE_IDS = {
+    "dualsense": ("A5:FA:9C:CF:92:00", "E55701GTD1190A500"),
+    "dualsenseedge": ("A5:FE:9C:CF:92:00", "E55E01GTD1190A500"),
 }
 PULSES = [(102, 51), (0, 0), (35, 157), (0, 0)]
+TRIGGERS = [(bytes([1, 32, 64]) + bytes(8), bytes([1, 52, 84]) + bytes(8)),
+            (bytes([5]) + bytes(10), bytes([5]) + bytes(10))]
 
 
 def interfaces():
@@ -80,9 +88,45 @@ def xbox_slots():
     return slots
 
 
+def check_dualsense(mode, path):
+    if endpoints(mode) != {path}:
+        raise RuntimeError("USB/IP output changed")
+    handle = kernel.CreateFileW(path, 0xC0000000, 3, None, 3, 0, None)
+    if handle == ct.c_void_p(-1).value:
+        raise ct.WinError(ct.get_last_error())
+    device = ct.c_void_p(handle)
+
+    def get(report_id):
+        buf = (ct.c_ubyte * 64)(report_id)
+        if not hid.HidD_GetFeature(device, buf, len(buf)) or buf[0] != report_id:
+            raise RuntimeError(f"{mode}: feature read failed for {report_id:#x}")
+        return bytes(buf)
+
+    try:
+        pairing = get(0x09)
+        mac = pairing[1:7][::-1].hex(":").upper()
+        request = (ct.c_ubyte * 64)(0x80, 1)
+        if not hid.HidD_SetFeature(device, request, len(request)):
+            raise RuntimeError(f"{mode}: serial feature request failed")
+        serial = get(0x81)[3:21].rstrip(b"\0").decode("ascii")
+        print(f"feature mode={mode} pairing={pairing[:20].hex()} mac={mac} serial={serial}", flush=True)
+        if (mac, serial) != DUALSENSE_IDS[mode]:
+            raise RuntimeError(f"{mode}: unexpected DualSense identity")
+    finally:
+        kernel.CloseHandle(device)
+
+
 def report(mode, strong, weak, seq):
     if mode == "dualshock4":
         return bytes([5, 1, 0, 0, weak, strong]) + bytes(26)
+    if mode in DUALSENSE_IDS:
+        packet = bytearray(64)
+        packet[0] = 2
+        if strong or weak:
+            packet[1] = 3 if seq == 1 else 2
+            packet[3:5] = bytes([weak, strong])
+            packet[39] = 0 if seq == 1 else 4
+        return bytes(packet)
     # SDL Switch 2 Pro, one five-byte HD rumble sample per side.
     lo, hi = strong * 29000 // 255, weak * 29000 // 255
     side = bytes([0x50 | seq, 0x87, ((hi >> 4) & 252) | 1, (hi >> 12) | 0x20,
@@ -90,7 +134,7 @@ def report(mode, strong, weak, seq):
     return bytes([2]) + side + side + bytes(31)
 
 
-def transmit(mode, path, slot, strong, weak, seq):
+def transmit(mode, path, slot, strong, weak, seq, triggers=None):
     if endpoints(mode) != {path}:
         raise RuntimeError("USB/IP output changed")
     if mode == "xbox360":
@@ -104,6 +148,11 @@ def transmit(mode, path, slot, strong, weak, seq):
             raise ct.WinError(rc)
     else:
         packet = report(mode, strong, weak, seq)
+        if triggers is not None:
+            packet = bytearray(packet)
+            packet[1] = 0x0C
+            packet[11:22], packet[22:33] = triggers
+            packet = bytes(packet)
         handle = kernel.CreateFileW(path, 0x40000000, 3, None, 3, 0, None)
         if handle == ct.c_void_p(-1).value:
             raise ct.WinError(ct.get_last_error())
@@ -118,7 +167,7 @@ def transmit(mode, path, slot, strong, weak, seq):
     print(f"tx mode={mode} strong={strong} weak={weak}", flush=True)
 
 
-def send(mode):
+def send(mode, isolated=False):
     for _ in range(50):
         paths = endpoints(mode)
         if len(paths) == 1:
@@ -135,6 +184,8 @@ def send(mode):
             raise RuntimeError("Cannot uniquely identify Xbox slot")
         slot = next(iter(slots))
     print(f"verified mode={mode} model={MODELS[mode]} USB/IP slot={slot}", flush=True)
+    if isolated and mode in DUALSENSE_IDS:
+        check_dualsense(mode, path)
     for seq, (strong, weak) in enumerate(PULSES[::2], 1):
         try:
             transmit(mode, path, slot, strong, weak, 2 * seq - 1)
@@ -142,6 +193,11 @@ def send(mode):
         finally:
             transmit(mode, path, slot, 0, 0, 2 * seq)
         time.sleep(0.28)
+    if isolated and mode in DUALSENSE_IDS:
+        # Only in the idle probe. Never forward test trigger effects to a physical pad.
+        for pair in TRIGGERS:
+            transmit(mode, path, slot, 0, 0, 0, pair)
+            time.sleep(0.2)
 
 
 def probe():
@@ -149,6 +205,7 @@ def probe():
     if any(endpoints(mode) for mode in MODELS) or xbox_slots():
         raise RuntimeError("Turn off Studio output and other matching Xbox controllers first")
     events = {mode: [] for mode in MODELS}
+    trigger_events = {mode: [] for mode in DUALSENSE_IDS}
     serial = 0
     errors = []
     with subprocess.Popen([str(runner), "-attach"], stdout=subprocess.PIPE, text=True,
@@ -158,7 +215,7 @@ def probe():
             begin = re.match(r"mode=(\w+) begin ", line)
             if begin:
                 try:
-                    send(begin.group(1))
+                    send(begin.group(1), isolated=True)
                 except Exception as exc:
                     # Keep draining stdout until the runner has removed all devices.
                     errors.append(str(exc))
@@ -169,28 +226,32 @@ def probe():
                     errors.append("Non-monotonic sequence")
                 serial = int(current)
                 events[mode].append((int(strong), int(weak)))
+            effects = re.match(r"mode=(\w+) effects=\d+ sides=12 right=(\w+) left=(\w+)", line)
+            if effects and effects.group(1) in trigger_events:
+                trigger_events[effects.group(1)].append(tuple(bytes.fromhex(x) for x in effects.groups()[1:]))
     time.sleep(1)
     for mode, received in events.items():
         if endpoints(mode):
             errors.append(f"{mode} still attached")
-        progress = 0
-        for sample in received:
-            if progress < len(PULSES) and sample == PULSES[progress]:
-                progress += 1
-        if progress != len(PULSES):
+        progress = iter(received)
+        if not all(sample in progress for sample in PULSES):
             errors.append(f"{mode} incomplete response")
+    for mode, received in trigger_events.items():
+        progress = iter(received)
+        if not all(pair in progress for pair in TRIGGERS):
+            errors.append(f"{mode} incomplete trigger effects")
     if app.returncode or xbox_slots():
         errors.append("Runner failed or Xbox device still present")
     if errors:
         raise RuntimeError(", ".join(errors))
-    print("PASS all three modes, ordered motor events and USB/IP teardown")
+    print("PASS all five modes, ordered motor events, DualSense identities and triggers, USB/IP teardown")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--mode", choices=list(MODELS), help="send to existing Studio virtual pad")
-    action.add_argument("--probe", action="store_true", help="temporarily attach three test pads")
+    action.add_argument("--probe", action="store_true", help="temporarily attach five test pads in sequence")
     args = parser.parse_args()
     if args.probe:
         probe()

@@ -79,6 +79,7 @@ def package():
             records[name]['pe']=pe_check(data)
     assert records['SISR Studio.exe']['sha256']==digest((root/'target/release/sisr-studio.exe').read_bytes())
     assert records['Drivers/USBip-0.9.8.1-x64.exe']['sha256']=='38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a'
+    assert records['Licenses/USBip.txt']['sha256']==digest((root/'tools/installer/USBip.txt').read_bytes())
     notice='Licenses/Gamepad-HidHide.txt'
     assert records[notice]['sha256']==digest((root/notice).read_bytes())
     # Copied assets can retain an old mtime and leave a stale windres object.

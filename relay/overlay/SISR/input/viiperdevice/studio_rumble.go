@@ -6,6 +6,7 @@ import (
 	"encoding"
 	"sync/atomic"
 
+	"github.com/Alia5/VIIPER/device/dualsense"
 	"github.com/Alia5/VIIPER/device/dualshock4"
 	"github.com/Alia5/VIIPER/device/ns2pro"
 	"github.com/Alia5/VIIPER/device/xbox360"
@@ -21,6 +22,7 @@ func (d *Device) CaptureRumble(frame encoding.BinaryUnmarshaler) uint64 {
 	if d == nil || d.IsClosed() {
 		return 0
 	}
+	d.captureEffects(frame)
 	strong, weak, ok := motors(frame)
 	if !ok {
 		return 0
@@ -50,6 +52,10 @@ func motors(frame encoding.BinaryUnmarshaler) (strong, weak uint8, ok bool) {
 		}
 	case *dualshock4.OutputState:
 		if x != nil && x.UpdateFlags&dualshock4.UpdateFlagRumble != 0 {
+			return x.RumbleLarge, x.RumbleSmall, true
+		}
+	case *dualsense.OutputState:
+		if x != nil && x.UpdateFlags&dualsense.UpdateFlagRumble != 0 {
 			return x.RumbleLarge, x.RumbleSmall, true
 		}
 	case *ns2pro.OutputState:

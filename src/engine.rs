@@ -8,8 +8,8 @@ use std::{
     thread::{self, JoinHandle},
 };
 const SDL: &str = "8B2FA39BB73EB72431AFE9DD3599D1E36CCB95973CDB9DBBA8450464CC6DA9D1";
-const CORE: &str = "9985708D6CB97A4BEF4B1A97FCB3A468299144DCBFB822389518793BD2BDD3F7";
-const MODES: [&str; 3] = ["xbox360", "dualshock4", "ns2pro"];
+const CORE: &str = "E814EA20D87623D069B70E1572518F85654756025C058A70AEBC4F7CACAE7827";
+const MODES: [&str; 5] = ["xbox360", "dualshock4", "ns2pro","dualsense","dualsenseedge"];
 #[link(name = "crypt32")]
 unsafe extern "system" {
     fn CryptHashCertificate2(
@@ -111,8 +111,13 @@ struct Api {
     active: unsafe extern "C" fn() -> i32,
     stage: unsafe extern "C" fn() -> i32,
     switch: Invoke,
+    effects: unsafe extern "C" fn(*mut u8,i32)->i32,
     rumble: unsafe extern "C" fn()->u64,
     snapshot: unsafe extern "C" fn(*mut u8, i32) -> i32,
+}
+pub fn effects()->[u8;32]{
+    let mut bytes=[0;32];
+    if let Ok(api)=load() && unsafe{(api.effects)(bytes.as_mut_ptr(),32)}==1 {bytes} else {[0;32]}
 }
 pub fn rumble() -> u64 { load().map(|a|unsafe{(a.rumble)()}).unwrap_or(0) }
 fn load() -> Result<&'static Api, String> {
@@ -130,6 +135,7 @@ fn load() -> Result<&'static Api, String> {
                 stage: *lib.get(b"SisrOutputStage").map_err(|e| e.to_string())?,
                 active: *lib.get(b"SisrOutputActive").map_err(|e| e.to_string())?,
                 switch: *lib.get(b"SisrSwitchOutput").map_err(|e| e.to_string())?,
+                effects: *lib.get(b"StudioEffects").map_err(|e|e.to_string())?,
                 rumble: *lib.get(b"StudioRumble").map_err(|e|e.to_string())?,
                 snapshot: *lib.get(b"SisrSnapshot").map_err(|e| e.to_string())?,
             })
@@ -209,7 +215,7 @@ fn exclusive() {
 #[derive(Default)]
 pub struct Engine {
     run: Option<JoinHandle<i32>>,
-    switch: Option<(i32, JoinHandle<i32>)>,
+    switch: Option<(i32,i32, JoinHandle<i32>)>,
     stopping: bool,
     token: Option<Token>,
 }
@@ -253,12 +259,14 @@ impl Engine {
             return Err("手柄输出端口已被占用，请关闭其他正在提供手柄输出的程序后重试。".into());
         }
         let api = load()?;
-        let mode = MODES[w.get_mode() as usize];
+        let device=crate::ps::wanted(w.get_mode());
+        crate::ps::commit(device);
+        let mode = MODES[device as usize];
         let args = serde_json::json!([
             format!("--default-controller-type={mode}"),
             format!("--gyro-passthrough={}", w.get_passthrough()),
             "--touchpad-passthrough=true",
-            "--back-button-passthrough=false",
+            "--back-button-passthrough=true",
             "--allow-steam-desktop-layout=false",
             "--immediate-sensor-updates=true",
             "--keyboard-mouse-emulation=false",
@@ -278,18 +286,20 @@ impl Engine {
     }
     pub fn changing(&self) -> bool { self.switch.is_some() }
     pub fn mode(&mut self, w: &Studio, i: i32) -> Result<(), String> {
-        let mode = MODES.get(i as usize).ok_or("未知手柄")?;
+        let device=crate::ps::target(i,w.get_game_mode());
+        let mode = MODES.get(device as usize).ok_or("未知手柄")?;
         if self.switch.is_some() || self.stopping {
             return Err("请等待上次操作完成".into());
         }
         if self.run.is_none() {
+            crate::ps::commit(device);
             w.set_mode(i);
             return Ok(());
         }
         let api = load()?;
         let arg = CString::new(*mode).unwrap();
         self.switch = Some((
-            i,
+            i,device,
             thread::spawn(move || unsafe { (api.switch)(arg.as_ptr()) }),
         ));
         w.set_status("正在切换输出".into());
@@ -320,9 +330,10 @@ impl Engine {
                 unsafe { (api.stop)() }
             }
         }
-        if self.switch.as_ref().is_some_and(|(_, t)| t.is_finished()) {
-            let (i, t) = self.switch.take().unwrap();
+        if self.switch.as_ref().is_some_and(|(_, _, t)| t.is_finished()) {
+            let (i,device,t) = self.switch.take().unwrap();
             let result = t.join().unwrap_or(-99);
+            if matches!(result,-4|0|1){crate::ps::commit(device);}
             if result == 0 || result == -4 {
                 w.set_mode(i);
                 w.set_status("已选择手柄类型，正在等待 Steam 手柄映射".into())

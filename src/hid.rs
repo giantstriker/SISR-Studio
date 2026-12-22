@@ -1,6 +1,7 @@
 //! Physical HID interfaces for raw input, plus optional GamepadHidHide v2 leases.
 mod compat;
 mod devices;
+pub(crate) fn product(id:&str)->Option<(u16,u16)>{devices::product_id(id)}
 mod output;
 mod preferences;
 mod session;
@@ -198,6 +199,10 @@ pub fn pads() -> Vec<(String, String)> {
 
 // Match the exact interface (including the collection on composite USB devices).
 // Never authorize a path merely because a different physical controller is present.
+pub(crate) fn wired_ds4(path:&str)->bool{
+ let Some(id)=interface_id(path) else{return false};
+ Sony::model(&id)==Some(Sony::Ps4) && inspect(&id).is_some_and(|ancestors| ancestors.iter().any(|a|a.starts_with(r"USB\VID_054C&PID_09CC")||a.starts_with(r"USB\VID_054C&PID_05C4")))
+}
 pub fn verified_source(path: &str) -> bool {
     let Some(id) = interface_id(path) else {
         return false;
@@ -225,7 +230,7 @@ fn origin(id: &str, parents: &[String], usbip: bool) -> Origin {
     }
     match devices::product_id(id) {
         Some((0x045e, 0x028e)) => Origin::UsbIp(0),
-        Some((0x054c, 0x09cc)) => Origin::UsbIp(1),
+        Some((0x054c, 0x09cc | 0x0ce6 | 0x0df2)) => Origin::UsbIp(1),
         Some((0x057e, 0x2069)) => Origin::UsbIp(2),
         _ => Origin::Unknown,
     }
@@ -733,4 +738,8 @@ fn ds4_sticks_and_clicks() {
         assert!(!center.iter().any(|v| *v));
         assert_eq!(axes, [0; 4]);
     }
+}
+
+pub fn ps5_path(path:&str)->bool{
+ matches!(interface_id(path).and_then(|id|product(&id)),Some((0x054c,0x0ce6|0x0df2)))
 }

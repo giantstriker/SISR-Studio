@@ -41,6 +41,7 @@ type Device struct {
 	FeedbackCh    <-chan encoding.BinaryUnmarshaler
 	FeedbackErrCh <-chan error
 	rumble        atomic.Uint64
+	effects       atomic.Pointer[Effects]
 
 	state     encoding.BinaryMarshaler
 	stateChan chan []byte
@@ -141,9 +142,18 @@ func (d *Device) QueueStateSend() {
 	case d.stateChan <- data:
 		return
 	default:
-		// Buffer full: keep freshest state (drop oldest pending packet).
+		// Never lose a final paddle release when USB/IP is briefly busy.
+		// Only the SDL thread produces these reports. The consumer may
+		// already have made space since the first send attempt.
+		select {
+		case <-d.stateChan:
+		default:
+		}
+		select {
+		case <-d.done:
+		case d.stateChan <- data:
+		}
 	}
-
 }
 
 func (d *Device) handleState() {

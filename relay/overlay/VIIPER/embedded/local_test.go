@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Alia5/VIIPER/device/dualsense"
 	"github.com/Alia5/VIIPER/device/dualshock4"
 	"github.com/Alia5/VIIPER/device/ns2pro"
 	"github.com/Alia5/VIIPER/device/xbox360"
@@ -30,7 +31,7 @@ func TestLocalSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{"keyboard", "mouse", "unknown", "dualsense"} {
+	for _, kind := range []string{"keyboard", "mouse", "unknown", "dualsensepro"} {
 		if _, err := client.DeviceAddCtx(ctx, bus.BusID, kind, nil); err == nil {
 			t.Fatalf("unexpected output allowed: %s", kind)
 		}
@@ -44,6 +45,7 @@ func TestLocalSwitch(t *testing.T) {
 		input encoding.BinaryMarshaler
 	}{
 		{"ns2pro", &ns2pro.InputState{}}, {"dualshock4", &dualshock4.InputState{}}, {"xbox360", &xbox360.InputState{}},
+		{"dualsense", dualsense.NewInputState()}, {"dualsenseedge", dualsense.NewInputState()},
 	} {
 		s, d, err := client.AddDeviceAndConnect(ctx, bus.BusID, m.kind, nil)
 		if err != nil {
@@ -83,7 +85,7 @@ func TestLocalSwitch(t *testing.T) {
 // driver is attached. Keep both the control pipe and the imported device open
 // while shutting down, as happens when switching from global to game mode.
 func TestShutdownReleasesImportedGamepad(t *testing.T) {
-	for _, kind := range []string{"dualshock4", "ns2pro", "xbox360"} {
+	for _, kind := range []string{"dualshock4", "ns2pro", "xbox360", "dualsense", "dualsenseedge"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()

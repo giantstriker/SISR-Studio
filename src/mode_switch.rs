@@ -40,9 +40,10 @@ pub fn wire(
         let Some(ui) = weak.upgrade() else { return };
         let Ok(ed) = session.try_borrow() else { return };
         if !(0..=2).contains(&mode)
-            || queue
-                .get()
-                .map_or(ui.get_mode() == mode, |(target, _)| target == mode)
+            || queue.get().map_or(
+                ui.get_mode() == mode && !(mode == 1 && crate::ps::changed(ui.get_game_mode())),
+                |(target, _)| target == mode,
+            )
         {
             return;
         }
@@ -79,6 +80,7 @@ pub fn wire(
     let weak = w.as_weak();
     let timer = slint::Timer::default();
     let mut job: Option<Job> = None;
+    let mut last_ps = crate::ps::wanted(1);
     let mut dispatched = None;
     let mut prepared: Option<(Editor, bool)> = None;
     timer.start(
@@ -87,6 +89,21 @@ pub fn wire(
         move || {
             let Some(ui) = weak.upgrade() else { return };
             let Some((mode, version)) = request.get() else {
+                let wanted = crate::ps::target(1, ui.get_game_mode());
+                if regular
+                    && last_ps != wanted
+                    && ui.get_startup_check().is_empty()
+                    && !ui.get_dirty()
+                    && !ui.get_timeline()
+                    && !ui.get_stopping()
+                    && !ui.get_modal()
+                {
+                    last_ps = wanted;
+                    if ui.get_mode() == 1 && crate::ps::changed(ui.get_game_mode()) {
+                        ui.invoke_change_mode(1);
+                        return;
+                    }
+                }
                 let due = live.borrow().needs_fast_tick();
                 if due
                     && !ui.get_modal()
@@ -150,7 +167,7 @@ pub fn wire(
                     prepared = None;
                     return;
                 }
-                if ui.get_mode() != mode {
+                if ui.get_mode() != mode || (mode == 1 && crate::ps::changed(ui.get_game_mode())) {
                     prepared = None;
                     fail("虚拟手柄未完成切换，请重试".into());
                     return;
@@ -179,7 +196,7 @@ pub fn wire(
                     });
                     return;
                 }
-                if ui.get_mode() != mode {
+                if ui.get_mode() != mode || (mode == 1 && crate::ps::changed(ui.get_game_mode())) {
                     if let Err(e) = engine.borrow_mut().mode(&ui, mode) {
                         prepared = None;
                         fail(e);

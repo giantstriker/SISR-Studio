@@ -97,7 +97,7 @@ impl Mixer {
             if self.session.is_some() {
                 *self = Self::default();
             }
-            report("未识别到唯一可振动的实体手柄");
+            report("未找到可振动的实体手柄，请仅连接一只手柄并检查手柄访问权限");
             return;
         };
         let native = w.get_game_mode();
@@ -146,7 +146,9 @@ impl Mixer {
         self.set = set;
         self.file = w.get_file();
         self.down = down;
-        if test {
+        if test && c.left == 0 && c.right == 0 {
+            report("左右马达强度均为 0%，请先调高强度");
+        } else if test {
             self.cue = Some((now, (32000, 32000), 190));
         }
         let packet = if !native
@@ -159,7 +161,11 @@ impl Mixer {
         } else {
             0
         };
+        let relay = c.game && !native && w.get_running() && !w.get_stopping() && !w.get_paused()
+            && w.get_target_mode()<0 && matches!(crate::ps::active(w.get_mode()),3|4);
+        let ok=p.triggers(if relay {engine::effects()} else {[0;32]});
         self.dispatch(p, native, now, c, packet);
+        if !ok {report("自适应扳机反馈发送失败，请检查实体手柄连接");}
     }
     fn dispatch(&mut self, p: &mut Pads, native: bool, now: Instant, c: Settings, packet: u64) {
         let game = self.feedback(now, if native { 0 } else { packet });
@@ -224,6 +230,9 @@ pub fn check(w: &Studio, p: &mut Pads) -> String {
             std::thread::sleep(Duration::from_millis(16));
         }
     }
+    let direct = p.wired_pulse(15000, 17000, 150);
+    std::thread::sleep(Duration::from_millis(210));
+    result += &format!("wired={direct:?}");
     result
 }
 #[cfg(test)]

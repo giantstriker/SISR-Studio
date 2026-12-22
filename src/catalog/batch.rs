@@ -200,6 +200,50 @@ fn checked_source(path: &Path, expected: &str) -> io::Result<File> {
     Ok(file)
 }
 
+/// Rotate a complete snapshot as one directory, never replacing an older
+/// archive with the same name. Pin both parents and the source directory
+/// while rechecking its manifest and moving it on the backup volume.
+pub(super) fn archive_snapshot(
+    source: &Path,
+    archive: &Path,
+    verify: impl FnOnce() -> bool,
+) -> io::Result<()> {
+    let source = std::path::absolute(source)?;
+    let archive = std::path::absolute(archive)?;
+    let parent = source
+        .parent()
+        .ok_or_else(|| io::Error::other("快照路径无效"))?;
+    let _src = directories(parent, false)?;
+    let _dest = directories(&archive, true)?;
+    let handle = OpenOptions::new()
+        .read(true)
+        .access_mode(0x81 | DELETE)
+        .share_mode(3)
+        .custom_flags(0x0200_0000 | OPEN_REPARSE_POINT)
+        .open(&source)?;
+    let meta = handle.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & REPARSE_POINT != 0 || !verify() {
+        return Err(io::Error::other("快照已改变，已停止归档"));
+    }
+    let name = source
+        .file_name()
+        .ok_or_else(|| io::Error::other("快照名称无效"))?;
+    for n in 1..=999 {
+        let mut dest = archive.join(name);
+        if n > 1 {
+            dest.as_mut_os_string().push(format!(" ({n})"));
+        }
+        if dest.try_exists()? || super::is_link(&dest) {
+            continue;
+        }
+        match move_new(&handle, &dest) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => return result,
+        }
+    }
+    Err(io::Error::other("没有可用的归档目录名"))
+}
+
 /// Publish the verified copy on its own volume before removing the original.
 /// Keep the destination open through deletion so neither path can be swapped.
 pub(super) fn archive(path: &Path, expected: &str, dest: &Path) -> Result<(), String> {
@@ -336,9 +380,31 @@ struct Job {
     displaced: bool,
 }
 pub(super) fn commit(files: Vec<Change>, backups: &Path) -> Result<(), String> {
-    run(files, backups, || {}).map_err(|e| format!("批量保存布局失败 · {e}"))
+    run(files, backups, true, || {}).map_err(|e| format!("批量保存布局失败 · {e}"))
 }
-fn run(files: Vec<Change>, backups: &Path, before_publish: impl FnOnce()) -> io::Result<()> {
+pub(super) fn commit_transient(files: Vec<Change>, backups: &Path) -> Result<(), String> {
+    run(files, backups, false, || {}).map_err(|e| format!("切换手柄型号失败 · {e}"))
+}
+
+// The fingerprint only locates a candidate. Pin and compare every original
+// byte before relying on it for recovery. Never alias writable VDF files.
+fn reuse(dir: &Path, originals: &[(&Path, &str)]) -> io::Result<Vec<File>> {
+    let mut guards = directories(dir, false)?;
+    if fs::read_dir(dir)?.count() != originals.len() {
+        return Err(io::Error::other("备份数量不同"));
+    }
+    for (path, data) in originals {
+        guards.push(checked_source(&dir.join(path.file_name().unwrap()), data)?);
+    }
+    Ok(guards)
+}
+
+fn run(
+    files: Vec<Change>,
+    backups: &Path,
+    permanent: bool,
+    before_publish: impl FnOnce(),
+) -> io::Result<()> {
     let Some((first, _, _)) = files.first() else {
         return Ok(());
     };
@@ -402,22 +468,41 @@ fn run(files: Vec<Change>, backups: &Path, before_publish: impl FnOnce()) -> io:
             next: stage(&dir.join(format!(".{token}-{i}.tmp")), data)?,
         });
     }
-    let backup_dir = std::path::absolute(backups)?.join(format!("Batch-{token}"));
+    let mut originals: Vec<_> = checked
+        .iter()
+        .filter_map(|(path, _, old, _)| old.as_deref().map(|data| (path.as_path(), data)))
+        .collect();
+    originals.sort_unstable_by_key(|(path, _)| *path);
+    let root = std::path::absolute(backups)?;
+    let mut backup_dir = root.join(format!("Batch-{token}"));
     let mut copies = vec![];
     let mut backup_guards = vec![];
-    if checked.iter().any(|(_, _, old, _)| old.is_some()) {
-        backup_guards = directories(backup_dir.parent().unwrap(), true)?;
-        fs::create_dir(&backup_dir)?;
-        backup_guards.extend(directories(&backup_dir, false)?);
-        for (path, _, old, _) in &checked {
-            if let Some(text) = old {
+    if permanent && !originals.is_empty() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        backup_guards = directories(&root, true)?;
+        let mut hash = DefaultHasher::new();
+        originals.hash(&mut hash);
+        let candidate = root.join(format!("Batch-{:016x}", hash.finish()));
+        if let Ok(verified) = reuse(&candidate, &originals) {
+            backup_guards.extend(verified);
+            backup_dir = candidate;
+        } else {
+            match fs::create_dir(&candidate) {
+                Ok(()) => backup_dir = candidate,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => fs::create_dir(&backup_dir)?,
+                Err(e) => return Err(e),
+            }
+            backup_guards.extend(directories(&backup_dir, false)?);
+            for (path, text) in originals {
                 copies.push(stage(&backup_dir.join(path.file_name().unwrap()), text)?);
             }
-        }
-        for backup in &mut copies {
-            backup.keep = true;
+            for backup in &mut copies {
+                backup.keep = true;
+            }
         }
     }
+    // Model-only changes keep the original open under .old until every
+    // replacement succeeds. Rollback uses that handle, never a fresh copy.
     before_publish();
     for i in 0..jobs.len() {
         let job = &mut jobs[i];
@@ -439,6 +524,12 @@ fn run(files: Vec<Change>, backups: &Path, before_publish: impl FnOnce()) -> io:
                 {
                     incomplete = true;
                 }
+            }
+            if incomplete && !permanent {
+                return Err(io::Error::other(format!(
+                    "回滚时目标被占用，原件保留在 {} 下的 .{token}-*.old · {err}",
+                    dir.display()
+                )));
             }
             if incomplete {
                 return Err(io::Error::other(format!(
@@ -586,6 +677,53 @@ mod tests {
         assert!(files.iter().all(|(p, _)| p.exists()));
     }
     #[test]
+    fn model_switch_rolls_back_without_session_copies() {
+        let t = Fixture::new();
+        let a = t.0.join("布局__PS.vdf");
+        let b = t.0.join("布局__NS.vdf");
+        fs::write(&a, "ps4").unwrap();
+        let changes = vec![
+            (a.clone(), Some("ps4".into()), "ps5".into()),
+            (b.clone(), None, "ns".into()),
+        ];
+        assert!(
+            run(changes, &t.backups(), false, || fs::write(&b, "other")
+                .unwrap())
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(a).unwrap(), "ps4");
+        assert_eq!(fs::read_to_string(b).unwrap(), "other");
+        assert!(!t.backups().exists());
+        t.assert_clean();
+    }
+    #[test]
+    fn repeated_backup_checks_bytes_and_name_before_reuse() {
+        let t = Fixture::new();
+        let a = t.0.join("布局__PS.vdf");
+        let save = || {
+            fs::write(&a, "before").unwrap();
+            commit(
+                vec![(a.clone(), Some("before".into()), "after".into())],
+                &t.backups(),
+            )
+            .unwrap();
+        };
+        save();
+        save();
+        let dirs = || {
+            fs::read_dir(t.backups())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(dirs().len(), 1);
+        let copy = dirs()[0].join(a.file_name().unwrap());
+        fs::write(&copy, "tamper").unwrap();
+        save();
+        assert_eq!(dirs().len(), 2);
+        assert_eq!(fs::read_to_string(copy).unwrap(), "tamper");
+    }
+    #[test]
     fn batch_saves_only_changed_originals_and_preserves_names() {
         let t = Fixture::new();
         let a = t.0.join("训练.vdf");
@@ -673,6 +811,7 @@ mod tests {
                 (c.clone(), None, "new".into()),
             ],
             &t.backups(),
+            true,
             || {
                 assert!(fs::write(&a, "other").is_err());
                 fs::write(&c, "raced").unwrap();

@@ -150,6 +150,29 @@ func StudioRumble() C.uint64_t {
 	return C.uint64_t(sisrcmd.RumblePacket())
 }
 
+// StudioEffects copies the current device's complete advanced feedback frame.
+// Clear a valid destination even when output stops or the device changes.
+//
+//export StudioEffects
+func StudioEffects(dst *C.uint8_t, capacity C.int) C.int {
+	if dst == nil || capacity < 32 {
+		return 0
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	out := unsafe.Slice((*byte)(unsafe.Pointer(dst)), 32)
+	if session == nil || session.Err() != nil {
+		clear(out)
+		return 0
+	}
+	packet := sisrcmd.EffectsPacket()
+	copy(out, packet[:])
+	if packet == [32]byte{} {
+		return 0
+	}
+	return 1
+}
+
 //export SisrOutputActive
 func SisrOutputActive() C.int {
 	if sisrcmd.OutputActive() {

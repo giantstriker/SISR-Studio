@@ -9,6 +9,7 @@ import (
 	"encoding"
 	"testing"
 
+	"github.com/Alia5/VIIPER/device/dualsense"
 	"github.com/Alia5/VIIPER/device/dualshock4"
 	"github.com/Alia5/VIIPER/device/ns2pro"
 	"github.com/Alia5/VIIPER/device/xbox360"
@@ -21,6 +22,28 @@ func testPad(t *testing.T) *Device {
 	d := &Device{DeviceCtx: ctx, deviceCtxCancel: cancel, done: make(chan struct{})}
 	t.Cleanup(func() { _ = d.Close() })
 	return d
+}
+
+func TestEdgeFinalReleaseSurvivesBackpressure(t *testing.T) {
+	d := testPad(t)
+	d.stateChan = make(chan []byte, 2)
+	s := dualsense.NewInputState()
+	d.state = s
+	s.Buttons = dualsense.ButtonEdgeL4
+	d.QueueStateSend()
+	s.Buttons |= dualsense.ButtonEdgeRFn
+	d.QueueStateSend()
+	s.Buttons = 0
+	d.QueueStateSend()
+	if len(d.stateChan) != cap(d.stateChan) {
+		t.Fatal("expected bounded output queue")
+	}
+	for _, want := range []uint32{dualsense.ButtonEdgeL4 | dualsense.ButtonEdgeRFn, 0} {
+		var got dualsense.InputState
+		if err := got.UnmarshalBinary(<-d.stateChan); err != nil || got.Buttons != want {
+			t.Fatalf("pending Edge report = %x, want %x: %v", got.Buttons, want, err)
+		}
+	}
 }
 
 func TestStudioRumbleTransfers(t *testing.T) {
@@ -77,6 +100,28 @@ func TestStudioRumbleTransfers(t *testing.T) {
 	ps.HandleTransfer(ctx, 3, usbip.DirOut, []byte{5, 2, 0, 0, 56, 65, 1, 2, 3, 0, 0})
 	if last != 0 || d.RumblePacket() != prev {
 		t.Fatal("DS4 LED-only message changed motors")
+	}
+	for _, factory := range []func() (*dualsense.DualSense, error){
+		func() (*dualsense.DualSense, error) { return dualsense.New(nil) },
+		func() (*dualsense.DualSense, error) { return dualsense.NewEdge(nil) },
+	} {
+		pad, err := factory()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pad.SetOutputCallback(func(v dualsense.OutputState) { receive(&v, readDualSenseFeedback) })
+		for _, flags := range [][2]byte{{3, 0}, {2, 4}} {
+			out := make([]byte, 48)
+			out[0], out[1], out[39] = 2, flags[0], flags[1]
+			out[3], out[4] = 17, 169
+			pad.HandleTransfer(ctx, 3, usbip.DirOut, out)
+			check(169, 17, prev)
+			prev = last
+			out[3], out[4] = 0, 0
+			pad.HandleTransfer(ctx, 3, usbip.DirOut, out)
+			check(0, 0, prev)
+			prev = last
+		}
 	}
 	nsPacket := make([]byte, 64)
 	nsPacket[0] = 2

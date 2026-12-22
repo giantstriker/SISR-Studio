@@ -42,13 +42,20 @@ func eligible(gp *sdl.Gamepad) bool {
 		!studioOutput(gp.Name(), gp.Serial())
 }
 
+var serialSeparators = strings.NewReplacer(":", "", "-", "")
+
 func studioOutput(name, serial string) bool {
 	serial = strings.ToLower(strings.TrimSpace(serial))
 	if strings.HasPrefix(serial, "viiper-ns2pro-") {
 		return true
 	}
-	switch serial {
-	case "1111020bf619a500", "020bf619a500", "viiperns2pro", "296013f":
+	// SDL can use the HID serial, the pairing MAC, or the little-endian
+	// bytes of that MAC. Reject all representations before source pairing.
+	switch serialSeparators.Replace(serial) {
+	case "1111020bf619a500", "020bf619a500", "viiperns2pro", "296013f",
+		"e55700gtd1190a500", "e55701gtd1190a500", "e55e00gtd1190a500", "e55e01gtd1190a500",
+		"a5fa9ccf9200", "0092cf9cfaa5", "a5fe9ccf9200", "0092cf9cfea5",
+		"dsa5fa9ccf9200", "dsea5fe9ccf9200":
 		return true
 	}
 	name = strings.ToLower(name)

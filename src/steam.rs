@@ -553,7 +553,7 @@ impl VirtualName {
     pub fn poll(&mut self, u: &Studio) {
         let mode = (!u.get_game_mode() && u.get_target_mode() < 0
             && output_ready(u.get_running(), u.get_stopping(), u.get_output_stage()))
-            .then(|| u.get_mode());
+            .then(|| crate::ps::active(u.get_mode()));
         if mode != self.mode {
             *self = Self { mode, ..Default::default() };
         }
@@ -662,7 +662,7 @@ impl Sync {
         }
     }
     fn track_target(&mut self, u: &Studio) -> Option<i32> {
-        let target = (!u.get_game_mode()).then(|| u.get_mode());
+        let target = (!u.get_game_mode()).then(|| crate::ps::active(u.get_mode()));
         let key = (
             target,
             if u.get_game_mode() {
@@ -1122,6 +1122,17 @@ fn game_url(url: &str, id: u32, base: &Path) -> bool {
                 "autosave://{}",
                 base.to_string_lossy().replace('\\', "/").to_lowercase()
             )
+}
+
+#[test]
+fn steam_confirms_the_exact_ps_path_even_when_a_legacy_layout_exists() {
+    for (stem, other) in [("demo__PS", "demo__PS4"), ("demo__PS4", "demo__PS")] {
+        let lines = format!(
+            "SetSelectedConfigForApp - idx 1 app: test, 0 CLOUD_824270/{stem} 0 0\nHID: Add to Config Cache - modify active mapping in-place 1 824270"
+        );
+        assert!(activation(&lines, 824270, 1, &format!("usercloud://824270/{stem}")));
+        assert!(!activation(&lines, 824270, 1, &format!("usercloud://824270/{other}")));
+    }
 }
 
 #[test]

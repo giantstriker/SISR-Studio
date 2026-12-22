@@ -22,7 +22,7 @@ func TestStudioRefusesAlternateInputModes(t *testing.T) {
 			t.Fatal("input mode guard failed", err)
 		}
 	}
-	for _, mode := range []string{"keyboard", "mouse", "test", "dualsense"} {
+	for _, mode := range []string{"keyboard", "mouse", "test", "dualsensepro"} {
 		if SwitchOutput(mode) != -1 {
 			t.Fatal("unexpected output mode accepted", mode)
 		}

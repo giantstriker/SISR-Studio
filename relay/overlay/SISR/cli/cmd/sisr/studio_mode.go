@@ -30,13 +30,20 @@ func RumblePacket() uint64 {
 	return feedbackOwner.Load().RumblePacket()
 }
 
+func EffectsPacket() [32]byte {
+	if d := feedbackOwner.Load(); outputActive.Load() && d != nil && !d.IsClosed() {
+		return d.EffectsPacket()
+	}
+	return [32]byte{}
+}
+
 func OutputStage() int32 { return outputStage.Load() }
 
 func OutputActive() bool { return outputActive.Load() }
 
 func SwitchOutput(mode string) int {
 	switch mode {
-	case "ns2pro", "dualshock4", "xbox360":
+	case "ns2pro", "dualshock4", "xbox360", "dualsense", "dualsenseedge":
 	default:
 		return -1
 	}

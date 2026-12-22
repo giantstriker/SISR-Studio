@@ -77,7 +77,12 @@ pub(crate) fn manifest(dir: &Path) -> Option<Value> {
 
 const LEGACY: &str = "NonStandard";
 
-pub(super) fn archive_original(src: &Path, expected: &str, backups: &Path) -> Result<(), String> {
+pub(super) fn archive_original(
+    src: &Path,
+    expected: &str,
+    backups: &Path,
+    target: Option<&Path>,
+) -> Result<(), String> {
     let app = src.parent().ok_or("缺少应用目录")?;
     let config = app.parent().ok_or("缺少配置目录")?;
     let account = config
@@ -92,10 +97,196 @@ pub(super) fn archive_original(src: &Path, expected: &str, backups: &Path) -> Re
     let dest = dir
         .join(app.file_name().ok_or("缺少应用名")?)
         .join(src.file_name().ok_or("缺少文件名")?);
-    let meta = serde_json::json!({"format":1,"files":1,"source":crate::PRODUCT_NAME,"account":account,"created_ms":ms,"legacy":true});
+    let mut meta = serde_json::json!({"format":1,"files":1,"source":crate::PRODUCT_NAME,"account":account,"created_ms":ms,"legacy":true});
+    if src.file_stem().and_then(|s| s.to_str()).is_some_and(super::family_name::legacy_ps)
+        && let Some(stem) = target.and_then(Path::file_stem).and_then(|s| s.to_str())
+    {
+        meta["ps_family"] = super::family_name::base(stem).into();
+    }
     write_new(&dir.join("meta.json"), &meta.to_string())?;
     super::batch::archive(src, expected, &dest)
 }
+
+// Only consult this index for an unavailable legacy Steam URL. Do not scan
+// archived files when drawing the list or opening a current layout.
+pub(super) fn ps_target(backups: &Path, dir: &Path, stem: &str) -> Option<String> {
+    let originals = backups.join(LEGACY);
+    if is_link(backups) || is_link(&originals) {
+        return None;
+    }
+    let account = dir.parent()?.parent()?.file_name()?.to_str()?;
+    let app = dir.file_name()?;
+    let base = super::family_name::base(stem).to_lowercase();
+    [originals, backups.join("Archive").join(LEGACY)]
+        .into_iter()
+        .filter(|dir| !dir.ancestors().any(is_link))
+        .flat_map(|dir| children(&dir))
+        .filter_map(|snap| {
+            let folder = snap.join(app);
+            let source = folder.join(format!("{stem}.vdf"));
+            if is_link(&folder) || is_link(&source) || !source.is_file() {
+                return None;
+            }
+            let meta = manifest(&snap)?;
+            if meta["legacy"] != true || meta["account"] != account {
+                return None;
+            }
+            let target = meta["ps_family"].as_str()?;
+            let lower = target.to_lowercase();
+            if lower != base {
+                let number = lower
+                    .strip_prefix(&format!("{base} ("))?
+                    .strip_suffix(')')?;
+                if !(2..=999).contains(&number.parse::<u32>().ok()?) {
+                    return None;
+                }
+            }
+            Some((meta["created_ms"].as_u64()?, snap, target.to_owned()))
+        })
+        .max()
+        .map(|(_, _, name)| name)
+}
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Category {
+    Manual,
+    Deleted,
+}
+
+fn snapshot_name(dir: &Path) -> Option<&str> {
+    let name = dir.file_name()?.to_str()?;
+    (!["Archive", "Deleted", LEGACY, "session"]
+        .iter()
+        .any(|s| name.eq_ignore_ascii_case(s)))
+    .then_some(name)
+}
+
+fn archive_checked(dir: &Path, archive: &Path, meta: &Value) -> Result<(), String> {
+    super::batch::archive_snapshot(dir, archive, || manifest(dir).as_ref() == Some(meta))
+        .map_err(|e| format!("无法归档 {} · {e}", dir.display()))
+}
+
+/// Explicit UI action. NonStandard originals can only move at the user's
+/// request. Never mix them with deletions or rotate them automatically.
+pub fn archive_selected(base: &Path, dir: &Path) -> Result<(), String> {
+    let root = super::apps().ok_or("请先登录 Steam")?;
+    let account = root
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .ok_or("无法确认账号")?;
+    if is_link(&root) || base.starts_with(&root) {
+        return Err("请检查账号和备份目录".into());
+    }
+    archive_for_account(base, dir, account)
+}
+
+fn archive_for_account(base: &Path, dir: &Path, account: &str) -> Result<(), String> {
+    let parent = dir.parent().ok_or("无效快照路径")?;
+    let deleted = parent == base.join("Deleted");
+    let original = parent == base.join(LEGACY);
+    if (parent != base && !deleted && !original)
+        || snapshot_name(dir).is_none()
+        || dir.ancestors().any(is_link)
+        || dir
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || account.parse::<u32>().is_err()
+    {
+        return Err("快照位置已改变或指向链接".into());
+    }
+    let meta = manifest(dir).ok_or("无效快照清单")?;
+    let n = files(dir).len();
+    if meta["account"] != account
+        || n == 0
+        || meta["files"] != n
+        || (meta["deleted"] == true) != deleted
+        || (meta["legacy"] == true) != original
+    {
+        return Err("快照不完整、类别已更改或不属于当前账号".into());
+    }
+    let mut archive = base.join("Archive");
+    if deleted {
+        archive.push("Deleted");
+    }
+    if original {
+        archive.push(LEGACY);
+    }
+    archive_checked(dir, &archive, &meta)
+}
+
+/// Only rotate this account's completed snapshots in one category. Legacy
+/// originals, recovery copies without manifests, and other accounts remain
+/// untouched. Old releases used a millisecond directory name as the date.
+pub(super) fn retain(base: &Path, account: &str, keep: i32, kind: Category) -> Result<(), String> {
+    let (parent, archive) = match kind {
+        Category::Manual => (base.to_owned(), base.join("Archive")),
+        Category::Deleted => (base.join("Deleted"), base.join("Archive/Deleted")),
+    };
+    if account.parse::<u32>().is_err()
+        || base
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || base.ancestors().any(is_link)
+        || is_link(&parent)
+    {
+        return Err("请检查账号和备份目录".into());
+    }
+    let keep = keep.clamp(1, 100) as usize;
+    let mut candidates: Vec<_> = children(&parent)
+        .into_iter()
+        .filter_map(|dir| {
+            let name = snapshot_name(&dir)?;
+            let meta = manifest(&dir)?;
+            if meta["account"] != account
+                || meta["files"].as_u64()? == 0
+                || meta["legacy"] == true
+                || (kind == Category::Deleted) != (meta["deleted"] == true)
+            {
+                return None;
+            }
+            let millis = meta["created_ms"].as_u64().or_else(|| name.parse().ok())?;
+            local_time(millis)?;
+            Some((millis, dir, meta))
+        })
+        .collect();
+    if candidates.len() <= keep {
+        return Ok(());
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut complete = 0;
+    for (_, dir, meta) in candidates {
+        // Partial copies must neither evict an older working backup nor be
+        // archived as if they were restorable.
+        if files(&dir).len() != meta["files"].as_u64().unwrap() as usize {
+            continue;
+        }
+        complete += 1;
+        if complete > keep {
+            archive_checked(&dir, &archive, &meta)?;
+        }
+    }
+    Ok(())
+}
+
+/// Called after saving the shared limit. With no active Steam account there
+/// is no authorized scope to rotate. Future backups use the saved value.
+pub fn enforce_retention(backups: &Path, keep: i32) -> Result<(), String> {
+    let Some(root) = super::apps() else {
+        return Ok(());
+    };
+    let account = root
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .ok_or("无法确认账号")?;
+    if is_link(&root) || backups.starts_with(&root) {
+        return Err("请检查账号和备份目录".into());
+    }
+    let manual = retain(backups, account, keep, Category::Manual);
+    let deleted = retain(backups, account, keep, Category::Deleted);
+    manual.and(deleted)
+}
+
 pub fn list(base: &Path, account: Option<&str>) -> Vec<Snapshot> {
     // Automatic originals never count against regular snapshot retention.
     let originals = base.join(LEGACY);
@@ -313,6 +504,86 @@ mod tests {
         assert!(list(&backups, Some("999")).is_empty());
         assert!(local_time(u64::MAX).is_none());
     }
+    #[test]
+    fn retention_keeps_separate_manual_and_deleted_quotas_per_account() {
+        let f = Fixture::new();
+        let b = f.backups();
+        let make = |name: &str, ms: u64, account: &str, deleted: bool| {
+            let dir = b.join(name);
+            f.sample(&dir, "甲.vdf");
+            f.sample(&dir, "乙.vdf");
+            f.meta(&dir, Some(ms));
+            let mut m = manifest(&dir).unwrap();
+            m["account"] = account.into();
+            m["deleted"] = deleted.into();
+            fs::write(dir.join("meta.json"), m.to_string()).unwrap();
+            dir
+        };
+        let old = make("1000", 1000, "100", false);
+        f.meta(&old, None); // Older numeric timestamps still rotate in order.
+        let manual = make("1001", 1001, "100", false);
+        let old_deleted = make("Deleted/1000", 1000, "100", true);
+        let deleted = make("Deleted/1001", 1001, "100", true);
+        let other = make("1002", 1002, "101", false);
+        let other_deleted = make("Deleted/1002", 1002, "101", true);
+        let original = make("NonStandard/1003", 1003, "100", false);
+        let mut m = manifest(&original).unwrap();
+        m["legacy"] = true.into();
+        fs::write(original.join("meta.json"), m.to_string()).unwrap();
+        let incomplete = make("Deleted/1004", 1004, "100", true);
+        fs::remove_file(incomplete.join("42/甲.vdf")).unwrap();
+        let copy = f.sample(&b.join("Deleted/1005"), "无清单.vdf");
+        let collision = f.sample(&b.join("Archive/Deleted/1000"), "原始.vdf");
+        retain(&b, "100", 1, Category::Manual).unwrap();
+        assert!(!old.exists() && old_deleted.exists());
+        assert_eq!(
+            fs::read_to_string(b.join("Archive/1000/42/甲.vdf")).unwrap(),
+            TEXT
+        );
+        retain(&b, "100", 1, Category::Deleted).unwrap();
+        assert!(!old_deleted.exists());
+        assert_eq!(
+            fs::read_to_string(b.join("Archive/Deleted/1000 (2)/42/甲.vdf")).unwrap(),
+            TEXT
+        );
+        assert_eq!(fs::read_to_string(collision).unwrap(), TEXT);
+        for path in [
+            manual,
+            deleted,
+            other,
+            other_deleted,
+            original,
+            incomplete,
+            copy,
+        ] {
+            assert!(path.exists(), "unexpectedly moved {}", path.display());
+        }
+    }
+
+    #[test]
+    fn explicit_archive_checks_scope_and_preserves_the_original_category() {
+        let f = Fixture::new();
+        let b = f.backups();
+        for (category, flag) in [("", ""), ("Deleted", "deleted"), (LEGACY, "legacy")] {
+            let dir = b.join(category).join("1000");
+            f.sample(&dir, "布局.vdf");
+            f.meta(&dir, None);
+            let mut m = manifest(&dir).unwrap();
+            m["files"] = 1.into();
+            if !flag.is_empty() {
+                m[flag] = true.into();
+            }
+            fs::write(dir.join("meta.json"), m.to_string()).unwrap();
+            assert!(archive_for_account(&b, &dir, "101").is_err());
+            assert!(archive_for_account(&f.0, &dir, "100").is_err());
+            assert!(dir.exists());
+            archive_for_account(&b, &dir, "100").unwrap();
+            let moved = b.join("Archive").join(category).join("1000");
+            assert_eq!(fs::read_to_string(moved.join("42/布局.vdf")).unwrap(), TEXT);
+            assert!(archive_for_account(&b, &moved, "100").is_err());
+        }
+    }
+
     #[test]
     fn live_removal_preserves_siblings_and_recovery_copy() {
         let f = Fixture::new();
