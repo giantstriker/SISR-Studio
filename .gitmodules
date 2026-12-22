@@ -1,6 +1,9 @@
-[submodule "deps/SDL"]
-	path = deps/SDL
-	url = https://github.com/libsdl-org/SDL
-[submodule "deps/PolyHook2"]
-	path = deps/PolyHook2
-	url = https://github.com/stevemk14ebr/polyhook_2_0
+[submodule "SISR-SDL"]
+    path = upstream/SISR/deps/SDL
+    url = https://github.com/libsdl-org/SDL
+[submodule "SISR-PolyHook2"]
+    path = upstream/SISR/deps/PolyHook2
+    url = https://github.com/stevemk14ebr/polyhook_2_0
+[submodule "VIIPER-SDL"]
+    path = upstream/VIIPER/_testing/e2e/deps/SDL
+    url = https://github.com/libsdl-org/SDL
