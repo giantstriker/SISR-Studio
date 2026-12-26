@@ -157,6 +157,17 @@ async (app, choice, target = null) => {
             ?? physical[0];
     };
     const pad = locate();
+    const i = pad?.nControllerIndex;
+    // Profile aliases identify a model, not an individual hot-plug generation.
+    const identity = c => JSON.stringify([c.nControllerIndex,
+        String(c.strSerialNumber ?? "").trim().toLowerCase(),c.unVendorID,c.unProductID,c.eControllerType]);
+    const pinned = pad ? identity(pad) : null;
+    const present = () => {
+        const pads = controllers();
+        const slot = pads.filter(c => c.nControllerIndex === i);
+        return slot.length === 1 && !slot[0].bRemoteDevice && identity(slot[0]) === pinned &&
+            locate(pads)?.nControllerIndex === i;
+    };
     const editor = window.controllerConfiguratorStore;
     // The editor can move between the source and virtual controller during a save.
     // Steam retains the last app ID after a desktop configurator closes.
@@ -174,7 +185,7 @@ async (app, choice, target = null) => {
     };
     const canDetectEditor = () => typeof window.SteamUIStore?.WindowStore?.GetControllerConfiguratorWindowFromAppID === "function"
         || (editor != null && "EditingConfigurationAppId" in editor);
-    const blocked = () => editing() || !!editor?.IsUpdatingEditingConfiguration || unsaved();
+    const blocked = () => editor !== window.controllerConfiguratorStore || editing() || !!editor?.IsUpdatingEditingConfiguration || unsaved();
     const busy = () => ({connected:true, applied:false, editorBusy:true});
     const previewing = () => typeof editor?.BIsPreviewing === "function"
         ? editor.BIsPreviewing() : Boolean(editor?.BIsPreviewing);
@@ -199,24 +210,15 @@ async (app, choice, target = null) => {
             // Only for a user-requested reopen, never during a live editing session.
             await editor.ReloadEditingConfiguration();
         }
+        if (editor !== window.controllerConfiguratorStore) return busy();
+        if (targeted && !present()) return {requested:false,targeted:false,controllerChanged:true};
         const result = await apps.ShowControllerConfigurator(app);
-        return {requested:result !== false, targeted};
+        return {requested:result !== false, targeted:targeted && present()};
     }
     const missing = () => target === null ? {connected:false} : {connected:false,virtualMissing:true};
     if (!pad || !Number.isInteger(pad.nControllerIndex) || pad.nControllerIndex < 0)
         return target !== null && choice?.stem ? {...missing(),notEnumerated:true} : missing();
-    const i = pad.nControllerIndex;
     const serial = serialOf(pad);
-    // Profile aliases identify a model, not an individual hot-plug generation.
-    const identity = c => JSON.stringify([c.nControllerIndex,
-        String(c.strSerialNumber ?? "").trim().toLowerCase(),c.unVendorID,c.unProductID,c.eControllerType]);
-    const pinned = identity(pad);
-    const present = () => {
-        const pads = controllers();
-        const slot = pads.filter(c => c.nControllerIndex === i);
-        return slot.length === 1 && !slot[0].bRemoteDevice && identity(slot[0]) === pinned &&
-            (target === null || locate(pads)?.nControllerIndex === i);
-    };
     if (typeof input.GetConfigForAppAndController !== "function")
         return incompatible("GetConfigForAppAndController");
     if (choice?.stem && typeof input.SetSelectedConfigForApp !== "function")
@@ -241,6 +243,7 @@ async (app, choice, target = null) => {
             for (let n=0; n<6 && !details; ++n) await pause();
         }
         const prior = preference();
+        if (blocked()) return busy();
         if (!present()) return missing();
         if (choice.gameInput) {
             if (![0,1,2].includes(prior)) return {ok:false};
@@ -260,6 +263,7 @@ async (app, choice, target = null) => {
                 try { cfg=await read(); } catch { /* wait for Steam enumeration */ }
                 if (!present()) return missing();
                 if (preference() !== 2) return {ok:false};
+                if (blocked()) return busy();
                 if (cfg?.bConfigurationEnabled === true) {
                     invalidate();
                     return {ok:true,prior,physical:pinned,index:i};
@@ -267,8 +271,6 @@ async (app, choice, target = null) => {
                 // Like the native toggle, re-evaluate the default only if the
                 // explicit override disagrees with this local physical device.
                 if (n===2 && cfg?.bConfigurationEnabled === false && prior===2) {
-                    if (editing() && (unsaved() || editor.IsUpdatingEditingConfiguration))
-                        return {ok:false,editorBusy:true};
                     try {
                         if (await set(1) && present()) await read();
                     } catch { /* restore our override even on a failed query */ }
@@ -288,9 +290,17 @@ async (app, choice, target = null) => {
         let sourceUrl = "";
         if (target !== null) {
             const pads = controllers();
-            const src = pads.find(c => !c.bRemoteDevice && Number.isInteger(c.nControllerIndex) && c.nControllerIndex >= 0 && c.nControllerIndex !== i && isSourceBridge(c));
-            if (src) {
-                try { sourceUrl = (await input.GetConfigForAppAndController(app, src.nControllerIndex))?.URL ?? ""; } catch {}
+            const relay = list => list.filter(c => !c.bRemoteDevice && Number.isInteger(c.nControllerIndex)
+                && c.nControllerIndex >= 0 && c.nControllerIndex !== i && isSourceBridge(c));
+            const sources = relay(pads);
+            if (sources.length === 1) {
+                const src = sources[0], key = identity(src);
+                try {
+                    const candidate = await input.GetConfigForAppAndController(app, src.nControllerIndex);
+                    const fresh = relay(controllers());
+                    if (fresh.length === 1 && identity(fresh[0]) === key)
+                        sourceUrl = candidate?.URL ?? "";
+                } catch { /* relay detached mid-read */ }
             }
         }
         const editorBusy = blocked();
@@ -365,7 +375,7 @@ async (app, choice, target = null) => {
             continue;
         // The Steam UI keeps a second selection per controller and app. A
         // successful native write does not evict this entry for virtual pads.
-        if (target !== null || choice.requireGameInput) {
+        if (target !== null || isMirror || choice.requireGameInput) {
             if (blocked()) return busy();
             invalidate();
             if (typeof editor?.GetActiveConfigForApp === "function") {

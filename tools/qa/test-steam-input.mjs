@@ -685,3 +685,59 @@ test('background mirror checks editor without a pad, write or active selection',
     assert.equal((await bridge(42,{checkEditor:true})).editorBusy,false);
     assert.deepEqual([reads,writes],[[],[]]);
 });
+
+{
+const mirror={protectEditor:true,physicalMirror:true,stem:'_studio_physical',cloud:'usercloud://sisr studio/_studio_physical',controllerType:'controller_ps4'};
+const physical={strSerialNumber:'Real',nControllerIndex:3,eControllerType:34};
+const virtual={unVendorID:0x054c,unProductID:0x09cc,strSerialNumber:'020bf619a500',nControllerIndex:5};
+const source={strSerialNumber:'GIHSRCDS4',nControllerIndex:7,eControllerType:34};
+test('a relay appearing while the old physical slot remains does not target the wrong controller',async()=>{
+ const pads=[physical], editor={EditingConfigurationAppId:0};
+ const {bridge,writes}=setup({editor,controllerList:pads,previous(){pads.push(source);return {eSelectionType:1};},enabled:true});
+ const result=await bridge(42,mirror);
+ assert.equal(writes.length,0,JSON.stringify({result,writes}));
+});
+test('a disconnected relay cannot provide autosave for another controller',async()=>{
+ const pads=[virtual,source],editor={EditingConfigurationAppId:0};
+ const {bridge,window}=setup({editor,controllerList:pads});
+ window.SteamClient.Input.GetConfigForAppAndController=async(app,i)=>{
+  if(i===source.nControllerIndex){pads.pop();return {URL:'autosave://dead-bridge.vdf'};}
+  return {URL:'usercloud://sisr studio/old'};
+ };
+ const result=await bridge(42,null,1);
+ assert.ok(!result.sourceUrl, JSON.stringify(result));
+});
+test('game preference not changed after editor opens during detail registration',async()=>{
+ const editor={EditingConfigurationAppId:0};
+ const {bridge,window}=setup({editor,controllerList:[physical],previous:{bConfigurationEnabled:true}});
+ const calls=[]; let cb;
+ window.SteamClient.Apps={
+  RegisterForAppDetails(app,f){cb=f;editor.EditingConfigurationAppId=42;f({unAppID:42,eEnableThirdPartyControllerConfiguration:0});return{unregister(){}};},
+  SetThirdPartyControllerConfiguration(app,value){calls.push([app,value]);cb({unAppID:42,eEnableThirdPartyControllerConfiguration:value});},
+ };
+ const result=await bridge(42,{gameInput:true,protectEditor:true});
+ assert.equal(calls.length,0,JSON.stringify({result,calls}));
+});
+test('a known-stale active-config response must not be flagged mirror verified',async()=>{
+ const editor={EditingConfigurationAppId:0,GetActiveConfigForApp(){return {URL:'usercloud://stale',bConfigurationEnabled:true,bSelected:true,eSelectionType:0}}};
+ const {bridge}=setup({editor,controllerList:[source],enabled:true});
+ const result=await bridge(42,mirror);
+ assert.notEqual(result.verified,true,JSON.stringify(result));
+});
+test('controller lost while ensuring editing configuration must not be reported as targeted',async()=>{
+ const pads=[virtual];
+ const editor={EditingConfigurationAppId:0,EnsureEditingConfiguration(){pads.pop();}};
+ const {bridge,window}=setup({editor,controllerList:pads});
+ window.SteamClient.Apps={ShowControllerConfigurator:()=>true};
+ const result=await bridge(42,{openEditor:true,refreshSaved:true},1);
+ assert.notEqual(result.targeted,true,JSON.stringify(result));
+});
+test('a stale editor object cannot authorize a mirror after a new live editor appears',async()=>{
+ const editor={EditingConfigurationAppId:0};
+ let window;
+ const mock=setup({editor,controllerList:[source],enabled:true,previous(){window.controllerConfiguratorStore={EditingConfigurationAppId:42,m_nEditNumber:2,m_nLastSavedEditNumber:1};return {eSelectionType:1}}});
+ window=mock.window;
+ const result=await mock.bridge(42,mirror);
+ assert.equal(mock.writes.length,0,JSON.stringify({result,writes:mock.writes}));
+});
+}
