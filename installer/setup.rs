@@ -491,6 +491,22 @@ fn check_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// The uninstaller deliberately keeps these diagnostics. A pending removal
+// of its renamed image must not prevent reinstalling before the next reboot.
+fn retained_runtime_file(name: &OsStr) -> bool {
+    if ["engine.log", "winusb-errors.log", "winusb-errors.log.1", "cycle.log", "native-panic.log"]
+        .iter().any(|s| name.eq_ignore_ascii_case(s))
+    {
+        return true;
+    }
+    let Some((pid, stamp)) = name.to_str()
+        .and_then(|s| s.strip_prefix("SISR-Uninstall-"))
+        .and_then(|s| s.strip_suffix(".tmp"))
+        .and_then(|s| s.split_once('-')) else { return false };
+    pid.parse::<u32>().is_ok_and(|n| n > 0 && n.to_string() == pid)
+        && stamp.parse::<u128>().is_ok_and(|n| n.to_string() == stamp)
+}
+
 fn check_destination(path: &Path) -> Result<bool, String> {
     check_path(path)?;
     if !path.is_dir() {
@@ -504,6 +520,9 @@ fn check_destination(path: &Path) -> Result<bool, String> {
             let entry = entry.map_err(|e| e.to_string())?;
             let item = entry.path();
             let name = entry.file_name();
+            if retained_runtime_file(&name) && existing(&item, false)? {
+                continue;
+            }
             let retained = ["Data", "Backups", "Exports", "Archive"].iter()
                 .any(|s| name.eq_ignore_ascii_case(s));
             let empty = payload::FILES.iter().any(|file| Path::new(file).parent() == Some(Path::new(&name)))
@@ -601,12 +620,44 @@ fn move_new(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// Compare with bounded memory and keep writes blocked until the caller
+// publishes the main executable or moves this particular copy back.
+fn verified_copy(source: &Path, path: &Path, movable: bool) -> Result<File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    check_path(path.parent().ok_or("程序文件目录无效")?)?;
+    if !existing(path, false)? {
+        return Err(format!("程序文件缺失：{}", path.display()));
+    }
+    let verify = || -> std::io::Result<File> {
+        let mut original = File::open(source)?;
+        let mut copy = fs::OpenOptions::new().read(true)
+            .share_mode(if movable { 1 | 4 } else { 1 }) // READ, optionally DELETE
+            .open(path)?;
+        let mut left = original.metadata()?.len();
+        if left == 0 || left != copy.metadata()?.len() {
+            return Err(std::io::Error::other("大小不一致"));
+        }
+        let (mut a, mut b) = ([0u8; 32768], [0u8; 32768]);
+        while left != 0 {
+            let n = left.min(a.len() as u64) as usize;
+            original.read_exact(&mut a[..n])?;
+            copy.read_exact(&mut b[..n])?;
+            if a[..n] != b[..n] {
+                return Err(std::io::Error::other("内容不一致"));
+            }
+            left -= n as u64;
+        }
+        Ok(copy)
+    };
+    verify().map_err(|e| format!("校验程序文件失败：{}（{e}）", path.display()))
+}
+
 /// Copy from the protected stage to the installation volume before replacing
 /// files. Move the old exe first and the new one last so it cannot start in
 /// the middle of the update. Never move Data, layouts or backup directories.
 fn publish(target: &Path, stage: &Path, drivers: impl FnOnce() -> Result<bool, String>) -> Result<bool, String> {
     let create = |dir: &Path| fs::create_dir_all(dir).map_err(|e| format!("无法创建 {}：{e}", dir.display()));
-    check_destination(target)?;
+    let updating = check_destination(target)?;
     check_payload(stage)?;
     create(target)?;
     let work = target.join(unique_name());
@@ -629,7 +680,7 @@ fn publish(target: &Path, stage: &Path, drivers: impl FnOnce() -> Result<bool, S
         let rest = || payload::FILES.iter().copied().filter(|&n| n != APP);
         for name in std::iter::once(APP).chain(rest()) {
             let file = target.join(name);
-            if existing(&file, false)? {
+            if updating && existing(&file, false)? {
                 move_new(&file, &backup.join(name))?;
                 saved.push(name);
             }
@@ -639,6 +690,13 @@ fn publish(target: &Path, stage: &Path, drivers: impl FnOnce() -> Result<bool, S
             installed.push(name);
         }
         let reboot = drivers()?;
+        // A driver prompt can leave the folder exposed for minutes. Recheck
+        // every file before committing and keep the verified files open.
+        let mut verified = Vec::with_capacity(installed.len());
+        for &name in &installed {
+            verified.push(verified_copy(&stage.join(name), &target.join(name), false)?);
+        }
+        let _app = verified_copy(&stage.join(APP), &staged.join(APP), true)?;
         move_new(&staged.join(APP), &target.join(APP))?;
         Ok::<bool, String>(reboot)
     })();
@@ -648,11 +706,14 @@ fn publish(target: &Path, stage: &Path, drivers: impl FnOnce() -> Result<bool, S
             // A file claimed by another writer during a driver prompt must
             // survive rollback. Keep its original in the rollback directory.
             let path = target.join(name);
-            complete &= existing(&path, false).unwrap_or(false)
-                && fs::read(&path).is_ok_and(|now| fs::read(stage.join(name)).is_ok_and(|new| now == new))
-                && move_new(&path, &staged.join(name)).is_ok();
+            complete &= match existing(&path, false) {
+                Ok(false) => true, // Already gone. Restore the original below if there was one.
+                Ok(true) => verified_copy(&stage.join(name), &path, true)
+                    .is_ok_and(|_held| move_new(&path, &staged.join(name)).is_ok()),
+                Err(_) => false,
+            };
         }
-        for name in saved.into_iter().rev() {
+        for &name in saved.iter().rev() {
             complete &= move_new(&backup.join(name), &target.join(name)).is_ok();
         }
         if !complete {
@@ -665,7 +726,15 @@ fn publish(target: &Path, stage: &Path, drivers: impl FnOnce() -> Result<bool, S
         for name in payload::FILES {
             let f = folder.join(name);
             if check_path(f.parent().unwrap()).is_ok() {
-                let _ = fs::remove_file(&f);
+                if folder == &backup {
+                    if outcome.is_ok() && saved.contains(name) {
+                        let _ = fs::remove_file(&f);
+                    }
+                } else if outcome.is_err()
+                    && let Ok(_held) = verified_copy(&stage.join(name), &f, true)
+                {
+                    let _ = fs::remove_file(&f);
+                }
                 let _ = fs::remove_dir(f.parent().unwrap());
             }
         }
@@ -739,7 +808,7 @@ try {{
 }
 
 
-fn set_reg_sz(hkey: HKEY, name: &str, value: &str) {
+fn set_reg_sz(hkey: HKEY, name: &str, value: &str) -> bool {
     let wv = wide(value);
     unsafe {
         RegSetValueExW(
@@ -749,11 +818,11 @@ fn set_reg_sz(hkey: HKEY, name: &str, value: &str) {
             REG_SZ,
             wv.as_ptr() as *const u8,
             (wv.len() * 2) as u32,
-        );
+        ) == 0
     }
 }
 
-fn set_reg_dword(hkey: HKEY, name: &str, value: u32) {
+fn set_reg_dword(hkey: HKEY, name: &str, value: u32) -> bool {
     unsafe {
         RegSetValueExW(
             hkey,
@@ -762,11 +831,11 @@ fn set_reg_dword(hkey: HKEY, name: &str, value: u32) {
             REG_DWORD,
             &value as *const u32 as *const u8,
             4,
-        );
+        ) == 0
     }
 }
 
-fn register_uninstall(install_dir: &Path, exe_path: &Path, uninst_exe: &Path) {
+fn register_uninstall(install_dir: &Path, exe_path: &Path, uninst_exe: &Path) -> bool {
     let mut hkey: HKEY = null_mut();
     let rc = unsafe {
         RegCreateKeyExW(
@@ -781,29 +850,34 @@ fn register_uninstall(install_dir: &Path, exe_path: &Path, uninst_exe: &Path) {
             null_mut(),
         )
     };
-    if rc == 0 {
-        set_reg_sz(hkey, "DisplayName", "SISR Studio (GIH)");
-        let version = include_str!("../Cargo.toml").lines()
-            .find_map(|s| s.strip_prefix("version = \"").and_then(|v| v.strip_suffix('"')))
-            .unwrap_or("0.2.1-alpha");
-        set_reg_sz(hkey, "DisplayVersion", version);
-        set_reg_sz(hkey, "Publisher", "SISR Studio");
-        set_reg_sz(hkey, "InstallLocation", &install_dir.to_string_lossy());
-        set_reg_sz(hkey, "DisplayIcon", &exe_path.to_string_lossy());
-        set_reg_sz(hkey, "UninstallString", &format!("\"{}\"", uninst_exe.display()));
-        set_reg_dword(hkey, "NoModify", 1);
-        set_reg_dword(hkey, "NoRepair", 1);
-        unsafe { RegCloseKey(hkey) };
+    if rc != 0 {
+        return false;
     }
+    let version = include_str!("../Cargo.toml").lines()
+        .find_map(|s| s.strip_prefix("version = \"").and_then(|v| v.strip_suffix('"')))
+        .unwrap_or("0.2.1-alpha");
+    let written = [
+        set_reg_sz(hkey, "InstallLocation", &install_dir.to_string_lossy()),
+        set_reg_sz(hkey, "UninstallString", &format!("\"{}\"", uninst_exe.display())),
+        set_reg_sz(hkey, "DisplayName", "SISR Studio (GIH)"),
+        set_reg_sz(hkey, "DisplayVersion", version),
+        set_reg_sz(hkey, "Publisher", "SISR Studio"),
+        set_reg_sz(hkey, "DisplayIcon", &exe_path.to_string_lossy()),
+        set_reg_dword(hkey, "NoModify", 1),
+        set_reg_dword(hkey, "NoRepair", 1),
+    ];
+    let closed = unsafe { RegCloseKey(hkey) } == 0;
+    closed && written.into_iter().all(|ok| ok)
 }
 
-fn create_shortcut(lnk_path: &Path, target_exe: &Path, work_dir: &Path) {
+fn create_shortcut(lnk_path: &Path, target_exe: &Path, work_dir: &Path) -> bool {
     let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
     let ps = format!(
-        "$s=(New-Object -COM WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.IconLocation='{},0';$s.Save()",
+        "$ErrorActionPreference='Stop';$s=(New-Object -COM WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.IconLocation='{},0';$s.Save()",
         esc(lnk_path), esc(target_exe), esc(work_dir), esc(target_exe)
     );
-    let _ = run_hidden(&powershell(), &["-NoProfile", "-NonInteractive", "-Command", &ps]);
+    run_hidden(&powershell(), &["-NoProfile", "-NonInteractive", "-Command", &ps]) == 0
+        && lnk_path.is_file()
 }
 
 mod payload;
@@ -890,35 +964,38 @@ fn stage_and_update(hwnd: usize, target: &Path, close_running: bool) -> Result<b
 }
 
 fn do_install(hwnd: usize, target_dir: PathBuf, create_desktop: bool, close_running: bool) {
+    let _guard = match payload::installation_guard() {
+        Ok(guard) => guard,
+        Err(e) => return install_error(hwnd, e),
+    };
     let reboot = match stage_and_update(hwnd, &target_dir, close_running) {
         Ok(reboot) => reboot,
         Err(e) => return install_error(hwnd, e),
     };
 
 
-    post_progress(hwnd, 95, "正在创建快捷方式...");
+    post_progress(hwnd, 95, "正在登记卸载信息并创建快捷方式...");
     let exe_path = target_dir.join("SISR Studio.exe");
-    if create_desktop
-        && let Some(desk) = special_dir(CSIDL_DESKTOPDIRECTORY)
-    {
-        create_shortcut(&desk.join("SISR Studio.lnk"), &exe_path, &target_dir);
-    }
-    if let Some(programs) = special_dir(CSIDL_COMMON_PROGRAMS) {
+    let uninst_exe = target_dir.join("Uninstall.exe");
+    let registered = uninst_exe.is_file() && register_uninstall(&target_dir, &exe_path, &uninst_exe);
+    let desktop = !create_desktop || special_dir(CSIDL_DESKTOPDIRECTORY).is_some_and(|desk| {
+        create_shortcut(&desk.join("SISR Studio.lnk"), &exe_path, &target_dir)
+    });
+    let menu = special_dir(CSIDL_COMMON_PROGRAMS).is_some_and(|programs| {
         let start_dir = programs.join("SISR Studio");
-        let _ = fs::create_dir_all(&start_dir);
-        create_shortcut(&start_dir.join("SISR Studio.lnk"), &exe_path, &target_dir);
-        let uninst_exe = target_dir.join("Uninstall.exe");
-        if uninst_exe.is_file() {
-            create_shortcut(&start_dir.join("卸载 SISR Studio.lnk"), &uninst_exe, &target_dir);
-            register_uninstall(&target_dir, &exe_path, &uninst_exe);
+        if fs::create_dir_all(&start_dir).is_err() {
+            return false;
         }
-    }
-
-    post_progress(hwnd, 100, "安装完成！");
+        let app = create_shortcut(&start_dir.join("SISR Studio.lnk"), &exe_path, &target_dir);
+        let remove = create_shortcut(&start_dir.join("卸载 SISR Studio.lnk"), &uninst_exe, &target_dir);
+        app && remove
+    });
+    let flags = (!registered as isize) | ((!desktop || !menu) as isize) << 1;
+    post_progress(hwnd, 100, if flags == 0 { "安装完成！" } else { "程序已安装，部分登记未完成" });
     if let Ok(mut st) = state().lock() {
         st.target_dir = target_dir.to_string_lossy().into_owned();
     }
-    unsafe { PostMessageW(hwnd as HWND, WM_APP_DONE, reboot as usize, 0) };
+    unsafe { PostMessageW(hwnd as HWND, WM_APP_DONE, reboot as usize, flags) };
 }
 
 unsafe fn create_ctrl(
@@ -1102,9 +1179,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let target = state().lock().unwrap().target_dir.clone();
             let next = if wparam != 0 { "驱动安装要求重启 Windows。请重启后再启动 SISR Studio。" }
                 else { "请自行重启 Steam 后再启动 SISR Studio。" };
-            let msg_txt = format!("SISR Studio 已成功安装到：\n{target}\n\n{next}");
+            let mut msg_txt = format!("SISR Studio 已安装到：\n{target}\n\n{next}");
+            if lparam & 1 != 0 {
+                msg_txt.push_str("\nWindows 卸载登记未完成。可在安装目录中运行 Uninstall.exe。");
+            }
+            if lparam & 2 != 0 {
+                msg_txt.push_str("\n部分快捷方式未创建。可从安装目录启动 SISR Studio.exe。");
+            }
+            let icon = if lparam == 0 { MB_ICONINFORMATION } else { MB_ICONWARNING };
             unsafe {
-                MessageBoxW(hwnd, wide(&msg_txt).as_ptr(), wide("安装完成").as_ptr(), MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(hwnd, wide(&msg_txt).as_ptr(), wide("安装完成").as_ptr(), MB_OK | icon);
                 DestroyWindow(hwnd);
             }
             0
@@ -1330,6 +1414,103 @@ mod installer_tests {
             .map(|item| item.path().join("old/templates/gamepad.vdf")).find(|p| p.is_file()).unwrap();
         assert_eq!(fs::read(backup).unwrap(), b"old");
         f.unchanged();
+    }
+
+    #[test]
+    fn reinstall_preserves_only_recognized_diagnostics_and_pending_uninstaller() {
+        let f = Fixture::new(false);
+        fs::create_dir_all(f.target.join("Data")).unwrap();
+        let keep = ["Data/settings.json", "engine.log", "winusb-errors.log", "winusb-errors.log.1",
+            "cycle.log", "native-panic.log", "SISR-Uninstall-42-1798303020590030500.tmp"];
+        for name in keep {
+            fs::write(f.target.join(name), name).unwrap();
+        }
+        assert_eq!(check_destination(&f.target), Ok(false));
+        for name in ["unknown.log", "engine.log.bak", "SISR-Uninstall-abc-1.tmp",
+            "SISR-Uninstall-1-2-3.tmp", "SISR-Uninstall-1-2.tmp.bak"]
+        {
+            let path = f.target.join(name);
+            fs::write(&path, "user").unwrap();
+            assert!(check_destination(&f.target).is_err(), "{name}");
+            fs::remove_file(path).unwrap();
+        }
+        publish(&f.target, &f.stage, || Ok(false)).unwrap();
+        f.installed(b"new");
+        for name in keep {
+            assert_eq!(fs::read_to_string(f.target.join(name)).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn missing_file_during_successful_driver_step_prevents_publish_and_restores_originals() {
+        for update in [true, false] {
+            let f = Fixture::new(update);
+            let result = publish(&f.target, &f.stage, || {
+                fs::remove_file(f.target.join("Engine/sisrcore.dll")).unwrap();
+                Ok(true)
+            });
+            let error = result.unwrap_err();
+            assert!(error.contains("sisrcore.dll") && !error.contains("未全部完成"), "{error}");
+            if update {
+                f.installed(b"old");
+                f.unchanged();
+            } else {
+                assert!(payload::FILES.iter().all(|name| !f.target.join(name).exists()));
+                assert_eq!(check_destination(&f.target), Ok(false));
+            }
+            assert!(!fs::read_dir(&f.target).unwrap().flatten().any(|entry|
+                entry.file_name().to_string_lossy().starts_with(".SISR-Setup-")));
+        }
+    }
+
+    #[test]
+    fn successful_driver_step_cannot_commit_a_same_length_replacement() {
+        let f = Fixture::new(true);
+        let name = "templates/gamepad.vdf";
+        let result = publish(&f.target, &f.stage, || {
+            fs::write(f.target.join(name), b"alt").unwrap();
+            Ok(false)
+        });
+        let error = result.unwrap_err();
+        assert!(error.contains("gamepad.vdf") && error.contains("回退未全部完成"), "{error}");
+        assert_eq!(fs::read(f.target.join(name)).unwrap(), b"alt");
+        let backup = fs::read_dir(&f.target).unwrap().flatten()
+            .map(|item| item.path().join("old").join(name)).find(|p| p.is_file()).unwrap();
+        assert_eq!(fs::read(backup).unwrap(), b"old");
+        f.unchanged();
+    }
+
+    #[test]
+    fn changed_staged_executable_is_neither_launched_nor_deleted() {
+        let f = Fixture::new(true);
+        let mut replacement = PathBuf::new();
+        let result = publish(&f.target, &f.stage, || {
+            replacement = fs::read_dir(&f.target).unwrap().flatten()
+                .map(|e| e.path().join("new").join(APP)).find(|p| p.is_file()).unwrap();
+            fs::write(&replacement, b"alt").unwrap();
+            Ok(false)
+        });
+        assert!(result.unwrap_err().contains(APP));
+        assert_eq!(fs::read(replacement).unwrap(), b"alt");
+        f.installed(b"old");
+        f.unchanged();
+    }
+
+    #[test]
+    fn verified_copy_checks_last_partial_block_and_holds_the_file_until_commit() {
+        let f = Fixture::new(true);
+        let original = f.stage.join(APP);
+        let copy = f.target.join(APP);
+        let mut bytes = vec![b'X'; 65537];
+        fs::write(&original, &bytes).unwrap();
+        fs::write(&copy, &bytes).unwrap();
+        let held = verified_copy(&original, &copy, false).unwrap();
+        assert!(fs::OpenOptions::new().write(true).open(&copy).is_err());
+        assert!(fs::remove_file(&copy).is_err());
+        drop(held);
+        *bytes.last_mut().unwrap() = b'Y';
+        fs::write(&copy, &bytes).unwrap();
+        assert!(verified_copy(&original, &copy, false).is_err());
     }
 
     #[test]

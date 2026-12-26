@@ -401,8 +401,37 @@ fn find_hidhide_product_codes() -> Result<Vec<String>, String> {
 
 fn registration_matches(root: &Path, location: &str, command: &str) -> bool {
     let command = command.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(command);
-    root.as_os_str().eq_ignore_ascii_case(OsStr::new(location))
-        && root.join("Uninstall.exe").as_os_str().eq_ignore_ascii_case(OsStr::new(command))
+    fn same_path(expected: &Path, recorded: &str) -> bool {
+        let actual = Path::new(recorded);
+        expected.is_absolute() && actual.is_absolute()
+            && expected.components().count() == actual.components().count()
+            && expected.components().zip(actual.components()).all(|(left, right)| {
+                !matches!(right, std::path::Component::ParentDir)
+                    && (matches!(left, std::path::Component::RootDir)
+                        && matches!(right, std::path::Component::RootDir)
+                        || left.as_os_str().eq_ignore_ascii_case(right.as_os_str()))
+            })
+    }
+    same_path(root, location)
+        && !command.ends_with(['/', '\\'])
+        && same_path(&root.join("Uninstall.exe"), command)
+}
+
+#[test]
+fn uninstall_registration_handles_legal_separator_variations_but_no_arguments() {
+    let root = Path::new(r"D:\My Studio");
+    for location in [r"D:\My Studio\", "d:/My Studio", "D:/My Studio///", r"D:\MY STUDIO"] {
+        let command = format!("\"{location}\\Uninstall.exe\"");
+        assert!(registration_matches(root, location, &command), "{location}");
+    }
+    for command in [
+        r"D:\My Studio\Uninstall.exe /silent", r#""D:\My Studio\Uninstall.exe" /silent"#,
+        r"D:\Other\Uninstall.exe", r"D:\My Studio\..\My Studio\Uninstall.exe",
+        "Uninstall.exe", r"D:\My Studio\Uninstall.exe\",
+    ] {
+        assert!(!registration_matches(root, r"D:\My Studio", command), "{command}");
+    }
+    assert!(!registration_matches(root, r"D:\Other", r"D:\My Studio\Uninstall.exe"));
 }
 
 fn unregister(root: &Path) -> bool {
@@ -424,6 +453,10 @@ fn unregister(root: &Path) -> bool {
 }
 
 fn do_uninstall(hwnd: usize, app_dir: PathBuf, remove_drivers: bool) {
+    let _guard = match payload::installation_guard() {
+        Ok(guard) => guard,
+        Err(e) => return fail(hwnd, &e),
+    };
     let install = match std::env::current_exe().and_then(|exe| cleanup::Installation::check(&app_dir, &exe)) {
         Ok(install) => install,
         Err(e) => return fail(hwnd, &format!("无法确认安装目录或恢复组件，请修复安装后重试。{e}")),

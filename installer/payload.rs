@@ -56,9 +56,58 @@ pub fn is_hidhide_msi(guid: &str, display: &str, publisher: &str) -> bool {
     matches!(simple, "hidhide" | "hidhide (x64)" | "hidhide (x86)" | "hidhide (arm64)")
 }
 
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+// Keep the object alive (without thread ownership) until the last update,
+// driver operation, registry entry and shortcut change has finished.
+pub fn installation_guard() -> Result<OwnedHandle, String> {
+    reserve(r"Global\SISR.Studio.Install.v1")
+}
+
+fn reserve(name: &str) -> Result<OwnedHandle, String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(attr: *mut std::ffi::c_void, owner: i32, name: *const u16) -> *mut std::ffi::c_void;
+    }
+    let name: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+    let raw = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+    let error = std::io::Error::last_os_error();
+    if raw.is_null() {
+        return Err(format!("无法确认安装程序状态，请稍后重试。{error}"));
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if error.raw_os_error() == Some(183) {
+        return Err("另一个 SISR Studio 安装或卸载任务正在进行，请等待其结束后再试。".into());
+    }
+    Ok(handle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_install_and_uninstall_are_exclusive_across_processes() {
+        use std::os::windows::process::CommandExt;
+        const KEY: &str = "SISR_TEST_SETUP_LOCK_OWNER";
+        if let Ok(parent) = std::env::var(KEY) {
+            let parent: u32 = parent.parse().unwrap();
+            assert!(reserve(&format!(r"Local\SISR.Test.Setup.{parent}")).is_err());
+            return;
+        }
+        let pid = std::process::id();
+        let name = format!(r"Local\SISR.Test.Setup.{pid}");
+        let guard = reserve(&name).unwrap();
+        assert!(reserve(&name).is_err());
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .creation_flags(0x08000000)
+            .args(["--exact", "payload::tests::concurrent_install_and_uninstall_are_exclusive_across_processes"])
+            .env(KEY, pid.to_string()).output().unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}");
+        drop(guard);
+        assert!(reserve(&name).is_ok());
+    }
 
     #[test]
     fn hidhide_has_to_be_the_vendor_driver_and_a_real_product_code() {
