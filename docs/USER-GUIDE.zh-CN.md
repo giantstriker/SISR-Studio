@@ -193,6 +193,7 @@ pwsh -File ./build-rust.ps1 -Online -Tests
 3. 打开仓库根目录或独立工程中与 `Source` 并列的 `Packaging`。**Build.cmd** 编译和测试 Rust 程序，按现有清单更新文件并打包。**Repack.cmd** 复用已准备好的程序。两者都会覆盖 `Release` 下的同名文件。
 4. 在项目根目录运行 `python tools/qa/verify-portable.py`。另行实测实体输入、模式切换与振动。运行 `python tools/source_snapshot.py outputs/SISR-source.zip` 可导出项目维护的源码，文件名须未被占用。
 5. 完整打包后，运行 `python tools/qa/test-offline.py verification/check-20 --rounds 20 --relay-race`。使用新目录。脚本需要 Windows、项目编译工具、.NET 8 SDK、Node.js 和安装了 Pillow 的 Python。可加 `--reference <已审核的界面截图目录>` 逐轮检查便携包并比较画面。通过 `results.json` 核对完成的轮数。工具不会执行真实安装、切换驱动或写入 Steam。
+6. 在 64 位 Windows 上使用 64 位 Python 运行 `python tools/qa/test-engine-abi.py --rounds 20`，检查便携包内 DLL 的离线接口、缓冲区边界与并发停止。每轮会记录测试进程的句柄数。该测试不会创建虚拟手柄。
 
 <a id="notices"></a>
 ## 许可与第三方组件

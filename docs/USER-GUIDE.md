@@ -195,6 +195,7 @@ The engine staging step produces `.build/rust-ui/go/sisrcore.dll`. Compare its S
 3. Open `Packaging` at the repository root or beside `Source`. **Build.cmd** runs the Rust build and tests, updates the existing package file list and builds both archives. **Repack.cmd** reuses the staged program. Both overwrite matching files in `Release`.
 4. Run `python tools/qa/verify-portable.py` from the project root. Test physical input, mode changes and rumble separately. Export maintained source files with `python tools/source_snapshot.py outputs/SISR-source.zip` using a new filename.
 5. After a full packaging build, run `python tools/qa/test-offline.py verification/check-20 --rounds 20 --relay-race` with a new output directory. Use Windows with the project toolchain, .NET 8 SDK, Node.js and Python with Pillow. Add `--reference <reviewed screenshot directory>` to check the portable package and compare every screen in each round. Check completed rounds in `results.json`. The suite leaves installed drivers and Steam settings unchanged.
+6. On 64-bit Windows, run `python tools/qa/test-engine-abi.py --rounds 20` with 64-bit Python to exercise the packaged DLL offline. This checks buffer boundaries and concurrent stop requests and records the test process handle count after each round. It does not create a virtual controller.
 
 <a id="notices"></a>
 ## Third-party software and assets
