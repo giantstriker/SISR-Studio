@@ -39,6 +39,22 @@ def check_captures(folder):
             rgba = image.convert('RGBA').getextrema()
             if not rgba[3][1] or all(lo == hi for lo, hi in rgba[:3]):
                 raise ValueError(f'Blank capture: {name}')
+    # A live WinUSB session used to block the smoke preview: all 15
+    # screenshots still existed but every family showed the same PS pad.
+    # Ignore the top bar, notices and palette when comparing diagrams.
+    for suffix in ('', '-quick', '-palette-0', '-palette-1', '-palette-2'):
+        diagrams = {}
+        for pad in ('xbox', 'ps', 'switch'):
+            name = pad + suffix
+            if name not in images:
+                continue  # subset checks; full runs already require all 15
+            with Image.open(images[name]) as shot:
+                diagram = shot.crop((370, 245, 980, 600)).convert('RGB')
+            for previous, other in diagrams.items():
+                delta = ImageChops.difference(diagram, other).convert('L')
+                if sum(delta.histogram()[8:]) < 500:
+                    raise ValueError(f'Indistinguishable controller diagrams: {previous}, {name}')
+            diagrams[name] = diagram
     return images
 
 

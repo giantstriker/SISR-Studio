@@ -50,6 +50,9 @@ pub fn wire(
     );
     // One timer per window. Restarting it discards the previous desired mode.
     let local = Rc::new(slint::Timer::default());
+    // A separate smoke process has no output session. A physical WinUSB
+    // interface owned by another instance must not freeze its preview.
+    let smoke_preview = !regular && std::env::args_os().nth(1).is_some_and(|s| s == "--smoke");
     w.on_change_mode(move |mode| {
         if !(0..=2).contains(&mode) { return; }
         local.stop();
@@ -86,7 +89,7 @@ pub fn wire(
             });
             return;
         }
-        if crate::hid::switcher::blocks_output() {
+        if !smoke_preview && crate::hid::switcher::blocks_output() {
             notify(&ui, 0, "正在切换 GIH 屏蔽，请稍候");
             return;
         }

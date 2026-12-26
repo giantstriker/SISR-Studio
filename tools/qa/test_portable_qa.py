@@ -134,6 +134,24 @@ class UiChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Blank'):
                 check(self.fresh)
 
+    def test_controller_graph_must_change_even_if_the_header_changes(self):
+        names = ['xbox', 'ps', 'switch']
+        for i, name in enumerate(names):
+            screenshot = Image.new('RGB', (1400, 880))
+            screenshot.paste((i*100, 80, 30), (192, 42, 450, 86))
+            screenshot.paste((0, 80, 30), (550, 300, 800, 500))
+            screenshot.save(self.fresh/f'{name}.png')
+        check = ui['check_captures']
+        with patch.dict(check.__globals__, {'REQUIRED': set(names)}):
+            with self.assertRaisesRegex(ValueError, 'controller diagrams'):
+                check(self.fresh)
+            for i, name in enumerate(names):
+                with Image.open(self.fresh/f'{name}.png') as original:
+                    changed = original.copy()
+                changed.paste((i*100, 80, 30), (550, 300, 800, 500))
+                changed.save(self.fresh/f'{name}.png')
+            self.assertEqual(set(check(self.fresh)), set(names))
+
     def test_single_rgb_or_alpha_change_is_reported(self):
         image = Image.new('RGBA', (4, 4), (0, 0, 0, 255))
         for directory in [self.ref, self.fresh]:

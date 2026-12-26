@@ -76,10 +76,15 @@ pub(super) fn run(
     assert_eq!(w.get_set_index(), 1);
     w.invoke_follow("上方键".into(), false);
     assert_eq!(w.get_set_index(), 0);
+    let preview = |mode| {
+        assert!(!w.get_running() && !w.get_stopping(), "smoke must remain offline");
+        w.invoke_change_mode(mode);
+        assert_eq!(w.get_mode(), mode, "preview did not switch to the requested family");
+    };
     w.set_syncing(true);
-    w.invoke_change_mode(2);
-    w.invoke_change_mode(0);
-    w.invoke_change_mode(1);
+    preview(2);
+    preview(0);
+    preview(1);
     w.invoke_change_set(1);
     assert!(w.get_syncing());
     w.set_syncing(false);
@@ -159,7 +164,7 @@ pub(super) fn run(
         let show = |name: &str| shot(&format!("visual-tests/{name}.png"));
         for (idx, skin) in ["xbox", "ps", "switch"].iter().enumerate() {
             act("closequick");
-            w.invoke_change_mode(idx as i32);
+            preview(idx as i32);
             show(skin)?;
             w.invoke_hot("下方键".into());
             show(&format!("{skin}-quick"))?;
@@ -170,7 +175,7 @@ pub(super) fn run(
             }
             act("keys:0");
         }
-        w.invoke_change_mode(1);
+        preview(1);
         for (j, name) in edit::TRIGGERS.iter().enumerate() {
             act(&format!("trig:{j}"));
             show(&format!("trigger-{name}"))?
@@ -889,13 +894,13 @@ pub(super) fn run(
         assert!(!w.get_dirty());
         assert!(!w.get_timeline());
     }
-    w.invoke_change_mode(2);
+    preview(2);
     shot("switch-test.png")?;
-    w.invoke_change_mode(0);
+    preview(0);
     // Model selection belongs to Global mode. The backup fixture leaves Game mode active.
     w.set_game_mode(false);
     shot("xbox-test.png")?;
-    w.invoke_change_mode(1);
+    preview(1);
     w.invoke_operate("cursor".into(), 0);
     shot("sets-test.png")?;
     w.invoke_operate("dismiss".into(), 0);
