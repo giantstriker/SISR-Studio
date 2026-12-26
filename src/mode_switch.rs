@@ -254,9 +254,11 @@ pub fn wire(
             ];
             if !game && ui.get_mode() == mode {
                 let data_dir = root().join("Data");
-                std::thread::spawn(move || {
-                    let _ = desktop::update_setting(&data_dir, "GlobalOutputMode", mode.into());
-                });
+                // Persist confirmed requests in UI order; a detached worker could
+                // overwrite a later successful selection during rapid switching.
+                if let Err(e) = desktop::update_setting(&data_dir, "GlobalOutputMode", mode.into()) {
+                    ui.set_status(format!("已切换手柄，但未能保存输出偏好 · {e}").into());
+                }
             }
             // Commit only once the final requested device has actually switched.
             if ed.path.is_some() {

@@ -76,39 +76,22 @@ pub fn shield_mode() -> ShieldMode {
     if let Some(m) = *guard {
         return m;
     }
-    let path = crate::root().join("Data").join("settings.json");
-    let mode = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| ShieldMode::from_json(&v))
-        .unwrap_or(ShieldMode::Gih);
+    let mode = ShieldMode::from_json(&crate::desktop::prefs()).unwrap_or(ShieldMode::Gih);
     *guard = Some(mode);
     mode
 }
 
-pub fn set_shield_mode(mode: ShieldMode) {
-    *SHIELD_PREF.lock().unwrap_or_else(|e| e.into_inner()) = Some(mode);
-    thread::spawn(move || {
-        let dir = crate::root().join("Data");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("settings.json");
-        let mut obj = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        obj.insert(
-            "ShieldMode".into(),
-            serde_json::Value::String(mode.as_str().into()),
-        );
-        obj.insert(
-            "GihShieldEnabled".into(),
-            serde_json::Value::Bool(mode != ShieldMode::None),
-        );
-        if let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Object(obj)) {
-            let _ = std::fs::write(&path, text);
-        }
-    });
+fn save_shield_mode(dir: &std::path::Path, mode: ShieldMode) -> Res<()> {
+    crate::desktop::update_settings(dir, |j| {
+        j["ShieldMode"] = mode.as_str().into();
+        j["GihShieldEnabled"] = (mode != ShieldMode::None).into();
+    })
+}
+
+pub fn set_shield_mode(mode: ShieldMode) -> Res<()> {
+    let mut guard = SHIELD_PREF.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(mode);
+    save_shield_mode(&crate::root().join("Data"), mode)
 }
 
 pub fn shield_pref_enabled() -> bool {
@@ -818,6 +801,37 @@ mod tests {
             assert!(attempts >= 2);
             worker.join().unwrap();
         });
+    }
+
+    #[test]
+    fn shield_preferences_share_a_transaction_with_other_settings() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("sisr-pref-{}-{}", std::process::id(), crate::version()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(&path, "\u{feff}{\"LiveSync\":true}").unwrap();
+        thread::scope(|scope| {
+            for i in 0..16 {
+                let dir = &dir;
+                scope.spawn(move || {
+                    crate::desktop::update_setting(dir, &format!("key{i}"), i.into()).unwrap();
+                    save_shield_mode(dir, if i % 2 == 0 { ShieldMode::None } else { ShieldMode::Gih }).unwrap();
+                });
+            }
+        });
+        save_shield_mode(&dir, ShieldMode::HidHide).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(ShieldMode::from_json(&json), Some(ShieldMode::HidHide));
+        assert_eq!(json["GihShieldEnabled"], true);
+        assert_eq!(json["LiveSync"], true);
+        for i in 0..16 { assert_eq!(json[format!("key{i}")], i); }
+        for original in ["broken", "[]"] {
+            fs::write(&path, original).unwrap();
+            assert!(save_shield_mode(&dir, ShieldMode::None).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

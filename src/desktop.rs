@@ -868,10 +868,12 @@ pub fn prefs() -> serde_json::Value {
 }
 fn write_preferences(dir: &Path, value: &serde_json::Value) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let tmp = dir.join("settings.tmp");
-    fs::write(&tmp, value.to_string())
-        .and_then(|_| fs::rename(&tmp, dir.join("settings.json")))
-        .map_err(|e| e.to_string())
+    let tmp = dir.join(format!("settings-{}-{}.tmp", std::process::id(), crate::version()));
+    crate::sync::write_file(&tmp, &value.to_string())?;
+    fs::rename(&tmp, dir.join("settings.json")).map_err(|e| {
+        let _ = fs::remove_file(tmp);
+        e.to_string()
+    })
 }
 
 fn update_flag(dir: &Path, key: &str, enabled: bool) -> Result<(), String> {
@@ -881,6 +883,14 @@ pub(super) fn save_rumble(v: serde_json::Value) -> Result<(), String> {
     update_setting(&root().join("Data"),"Rumble",v)
 }
 pub(crate) fn update_setting(dir: &Path, key: &str, enabled: serde_json::Value) -> Result<(), String> {
+    update_settings(dir, |value| value[key] = enabled)
+}
+
+// Hold one lock across read, merge and atomic replace, including related legacy keys.
+pub(crate) fn update_settings(
+    dir: &Path,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> Result<(), String> {
     let _g = PREFS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut j = match fs::read_to_string(dir.join("settings.json")) {
         Ok(text) => serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
@@ -891,7 +901,7 @@ pub(crate) fn update_setting(dir: &Path, key: &str, enabled: serde_json::Value) 
     if !j.is_object() {
         return Err("设置文件格式错误，已保留原文件".into());
     }
-    j[key] = enabled;
+    edit(&mut j);
     write_preferences(dir, &j)
 }
 
@@ -939,16 +949,12 @@ impl Preferences {
         }
     }
     fn save(&self) -> Result<(), String> {
-        let _g = PREFS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut j = fs::read_to_string(root().join("Data/settings.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-        j["SteamDir"] = self.steam.clone().into();
-        j["BackupDirectory"] = self.dir.clone().into();
-        j["Retention"] = self.keep.into();
-        j["Confirm"] = self.confirm.into();
-        write_preferences(&root().join("Data"), &j)
+        update_settings(&root().join("Data"), |j| {
+            j["SteamDir"] = self.steam.clone().into();
+            j["BackupDirectory"] = self.dir.clone().into();
+            j["Retention"] = self.keep.into();
+            j["Confirm"] = self.confirm.into();
+        })
     }
     fn backup(&self) -> PathBuf {
         PathBuf::from(&self.dir)

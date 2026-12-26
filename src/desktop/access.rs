@@ -178,7 +178,9 @@ impl Panel {
         if !u.get_game_mode() {
             self.manual_native_override = target == switcher::ShieldMode::None;
             self.auto_shield_attempted = true;
-            switcher::set_shield_mode(target);
+            if let Err(e) = switcher::set_shield_mode(target) {
+                u.set_status(format!("本次仍将切换，但未能保存屏蔽偏好 · {e}").into());
+            }
         }
         let _ = self.release_all();
         self.source_cloaked = false;
