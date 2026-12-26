@@ -62,7 +62,7 @@ var hidReportDescriptor = []byte{
 	0x75, 0x10, //     Report Size (16)
 	0x95, 0x04, //     Report Count (4)
 	0x81, 0x02, //     Input (Data,Var,Abs)
-	0xC0,       //   End Collection
+	0xC0,                         //   End Collection
 	0x0B, 0x39, 0x00, 0x01, 0x00, // Usage (Hat Switch)
 	0x15, 0x00, //   Logical Minimum (0)
 	0x25, 0x07, //   Logical Maximum (7)
@@ -306,6 +306,9 @@ func (d *NS1Pro) enqueueReply(pkt []byte) {
 
 func (d *NS1Pro) buildInputReport(reportID byte) []byte {
 	d.mtx.Lock()
+	if reportID == 0x30 {
+		d.lastReport = time.Now()
+	}
 	is := *d.inputState
 	d.timer = (d.timer + 1) & 0xFF
 	t := d.timer
@@ -525,8 +528,11 @@ func (d *NS1Pro) HandleTransfer(ctx context.Context, ep uint32, dir uint32, out 
 			return pkt
 		case <-d.inputCh:
 			const minInterval = 1 * time.Millisecond
-			if !d.lastReport.IsZero() {
-				if wait := minInterval - time.Since(d.lastReport); wait > 0 {
+			d.mtx.Lock()
+			lastReport := d.lastReport
+			d.mtx.Unlock()
+			if !lastReport.IsZero() {
+				if wait := minInterval - time.Since(lastReport); wait > 0 {
 					t := time.NewTimer(wait)
 					select {
 					case <-ctx.Done():
@@ -536,11 +542,9 @@ func (d *NS1Pro) HandleTransfer(ctx context.Context, ep uint32, dir uint32, out 
 					}
 				}
 			}
-			d.lastReport = time.Now()
 			return d.buildInputReport(0x30)
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				d.lastReport = time.Now()
 				return d.buildInputReport(0x30)
 			}
 			return nil

@@ -4,11 +4,14 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/Alia5/SISR/cli"
+	"github.com/Alia5/SISR/input"
 	"github.com/alecthomas/kong"
 )
 
@@ -56,5 +59,30 @@ func TestStopIsIdempotentWithoutHoldingSharedMutex(t *testing.T) {
 	group.Wait()
 	if calls.Load() != 1 || observedLock.Load() || session.Err() == nil {
 		t.Fatalf("stop calls=%d, under shared mutex=%v", calls.Load(), observedLock.Load())
+	}
+}
+
+func TestRelayReportsRealErrorsEvenDuringStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, test := range []struct {
+		err  error
+		want int
+	}{
+		{nil, 0},
+		{context.Canceled, 0},
+		{fmt.Errorf("start: %w", context.Canceled), 0},
+		{errors.Join(context.Canceled, context.Canceled), 0},
+		{errors.New("relay failed"), 1},
+		{errors.Join(context.Canceled, errors.New("relay failed")), 1},
+		{input.ErrOutputRelease, 4},
+		{errors.Join(context.Canceled, fmt.Errorf("stop: %w", input.ErrOutputRelease)), 4},
+	} {
+		if got := relayResult(ctx, test.err); got != test.want {
+			t.Errorf("relayResult(%v) = %d, want %d", test.err, got, test.want)
+		}
+	}
+	if got := relayResult(context.Background(), context.Canceled); got == 0 {
+		t.Fatal("internal cancellation was reported as a host-requested stop")
 	}
 }

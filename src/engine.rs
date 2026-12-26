@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 const SDL: &str = "8B2FA39BB73EB72431AFE9DD3599D1E36CCB95973CDB9DBBA8450464CC6DA9D1";
-const CORE: &str = "9C3AAB471FA6DF21B967F2AFA9A5AC25570232EA104F0D97554FDED45200F1F3";
+const CORE: &str = "B94BE3D3BE3BB8C91C8C1CCE98A918B1A3B567A93F94FB96A2CFEAF64D7EF0A7";
 const MODES: [&str; 6] = ["xbox360", "dualshock4", "ns2pro", "dualsense", "dualsenseedge", "ns1pro"];
 #[link(name = "crypt32")]
 unsafe extern "system" {
@@ -262,6 +262,7 @@ pub struct Engine {
     stopping: bool,
     switch_failed: bool,
     last_stop: Option<std::time::Instant>,
+    stop_warning_at: Option<Instant>,
     token: Option<Arc<Token>>,
     stop_task: Option<JoinHandle<()>>,
     recovery: Recovery,
@@ -395,6 +396,7 @@ mod lifecycle_tests {
             stopping: false,
             switch_failed: false,
             last_stop: None,
+            stop_warning_at: None,
             token: None,
             stop_task: None,
             recovery: Recovery::default(),
@@ -416,6 +418,36 @@ mod lifecycle_tests {
         assert_eq!(engine.take_switch(true), None);
         assert_eq!(engine.take_exit(), Some(1));
         assert!(!engine.changing());
+    }
+
+    #[test]
+    fn a_concurrent_stop_does_not_hide_a_relay_failure() {
+        for code in [1, 4, -99] {
+            let mut engine = session(thread::spawn(move || code));
+            engine.stopping = true;
+            engine.restarting = true;
+            finished(engine.run.as_ref().unwrap());
+            assert_eq!(engine.take_exit(), Some(code));
+            assert!(!engine.restarting);
+        }
+    }
+
+    #[test]
+    fn slow_stop_warns_once_without_yielding_the_session() {
+        let (tx, rx) = mpsc::channel();
+        let mut engine = session(thread::spawn(move || rx.recv().unwrap()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        engine.stopping = true;
+        engine.stop_warning_at = Some(deadline);
+        assert!(!engine.slow_stop_due(deadline - Duration::from_millis(1)));
+        assert!(engine.slow_stop_due(deadline));
+        assert!(!engine.slow_stop_due(deadline + Duration::from_secs(5)));
+        assert_eq!(engine.take_exit(), None);
+        assert!(engine.stopping && engine.run.is_some());
+        tx.send(0).unwrap();
+        finished(engine.run.as_ref().unwrap());
+        assert_eq!(engine.take_exit(), Some(0));
+        assert!(engine.stop_warning_at.is_none() && !engine.stopping);
     }
 
     #[test]
@@ -566,8 +598,17 @@ impl Engine {
         }
     }
 
+    fn slow_stop_due(&mut self, now: Instant) -> bool {
+        if self.stopping && self.stop_warning_at.is_some_and(|at| at <= now) {
+            self.stop_warning_at = None;
+            return true;
+        }
+        false
+    }
+
     fn begin_stop(&mut self, w: &Studio) {
         self.stopping = true;
+        self.stop_warning_at = Some(Instant::now() + Duration::from_secs(3));
         self.cancel_pending();
         w.set_stopping(true);
         w.set_output_stage(0);
@@ -726,8 +767,14 @@ impl Engine {
         self.cancel_pending();
         self.token = None;
         self.last_stop = None;
-        let was_stopping = std::mem::replace(&mut self.stopping, false);
-        Some(if was_stopping && code == 1 { 0 } else { code })
+        self.stop_warning_at = None;
+        self.stopping = false;
+        // The DLL already returns zero for a normal cancellation. A concurrent
+        // stop must neither hide an error nor immediately restart after one.
+        if code != 0 {
+            self.restarting = false;
+        }
+        Some(code)
     }
 
     pub fn tick(&mut self, w: &Studio) {
@@ -834,15 +881,19 @@ impl Engine {
                 self.startup_stall = preserved_stall;
                 return;
             }
-            if code != 0 {
+            if code == 4 {
+                crate::notify(w, -1, "虚拟手柄释放失败，已取消自动重启，请检查设备和 engine.log");
+            } else if code != 0 {
                 crate::notify(
                     w,
                     -1,
-                    format!("手柄输出启动失败（{code}），请查看程序目录中的 engine.log"),
+                    format!("手柄输出异常退出（{code}），请查看程序目录中的 engine.log"),
                 );
             } else {
                 w.set_status("手柄输出已停止".into())
             }
+        } else if self.slow_stop_due(Instant::now()) {
+            crate::notify(w, 0, "仍在等待虚拟手柄释放，完成后可重新启动输出，也可关闭 Studio");
         }
     }
 

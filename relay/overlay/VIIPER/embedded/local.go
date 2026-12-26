@@ -2,7 +2,6 @@ package embedded
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,7 +15,6 @@ import (
 	"github.com/Alia5/VIIPER/internal/server/api"
 	"github.com/Alia5/VIIPER/internal/server/usb"
 	usbdev "github.com/Alia5/VIIPER/usb"
-	"github.com/Alia5/VIIPER/viiperclient"
 	"github.com/Alia5/VIIPER/virtualbus"
 )
 
@@ -60,15 +58,6 @@ func (e *endpoint) Call(ctx context.Context, path, body string) (string, error) 
 			if adding == nil {
 				return "", fmt.Errorf("missing VIIPER bus %d", id)
 			}
-			var req viiperclient.DeviceCreateRequest
-			if err := json.Unmarshal([]byte(body), &req); err != nil || req.Type == nil {
-				return "", fmt.Errorf("invalid controller request")
-			}
-			switch *req.Type {
-			case "ns1pro", "ns2pro", "dualshock4", "xbox360", "dualsense", "dualsenseedge":
-			default:
-				return "", fmt.Errorf("unsupported Studio output")
-			}
 			for _, id := range e.server.USB().ListBuses() {
 				if bus := e.server.USB().GetBus(id); bus != nil && len(bus.GetAllDeviceMetas()) != 0 {
 					return "", fmt.Errorf("previous controller still attached")
@@ -94,15 +83,6 @@ func (e *endpoint) Call(ctx context.Context, path, body string) (string, error) 
 	var response api.Response
 	err := h(&api.Request{Ctx: reqCtx, Params: params, Payload: body}, &response, e.logger)
 	if adding != nil {
-		// The device handler owns the serial/MAC reservations, even if a
-		// failed or canceled add never reaches Open. Start one pipe for the
-		// registration and let its handler run the normal disconnect path.
-		for _, dev := range adding.Devices() {
-			if life := adding.GetDeviceContext(dev); life != nil {
-				e.pendingFor = life
-				e.pending = e.newPipe(dev, life)
-			}
-		}
 		// Auto-attach can fail after registration, before the caller has
 		// an ID to remove. No device existed on admission, and this call
 		// holds the sole add/remove lock for this specific bus object.
@@ -113,13 +93,14 @@ func (e *endpoint) Call(ctx context.Context, path, body string) (string, error) 
 			err = e.session.Err()
 		}
 		if err != nil {
+			registered := e.pendingFor != nil
 			e.discardPending()
 			for _, dev := range adding.Devices() {
 				if removeErr := adding.Remove(dev); removeErr != nil && adding.GetDeviceContext(dev) != nil {
 					err = errors.Join(err, removeErr)
 				}
 			}
-			if e.outputPort != 0 && e.session.Err() == nil {
+			if registered && e.outputPort != 0 && e.session.Err() == nil {
 				releasePortsForService(e.outputPort, e.logger)
 			}
 			return "", err
@@ -157,11 +138,11 @@ func (e *endpoint) Open(ctx context.Context, id uint32, key string) (net.Conn, e
 		if life == nil || life.Err() != nil {
 			break
 		}
-		if timer := device.GetConnTimer(life); timer != nil {
-			timer.Stop()
-		}
 		if e.pendingFor != life || e.pending == nil {
 			return nil, fmt.Errorf("VIIPER device already opened: %d/%s", id, key)
+		}
+		if timer := device.GetConnTimer(life); timer != nil && !timer.Stop() {
+			return nil, fmt.Errorf("VIIPER device connection expired: %d/%s", id, key)
 		}
 		client := e.pending
 		e.pending, e.pendingFor = nil, nil

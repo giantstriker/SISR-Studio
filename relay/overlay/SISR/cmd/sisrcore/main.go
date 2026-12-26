@@ -16,6 +16,7 @@ import "C"
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -117,16 +118,46 @@ func SisrRunWithSourceCheck(args *C.char, check C.studio_source_check) C.int {
 	}()
 
 	kctx.Bind(c.Config)
-	if err := kctx.Run(); err != nil {
-		if ctx.Err() != nil {
-			slog.Info("Controller relay stopped", "reason", err)
-			return 0
-		}
-		slog.Error("Controller relay exited", "error", err, "cancelled", false)
+	err = kctx.Run()
+	code := relayResult(ctx, err)
+	if code != 0 {
+		slog.Error("Controller relay exited", "error", err, "cancelled", ctx.Err() != nil)
 		fmt.Fprintln(os.Stderr, "sisrcore:", err)
+	}
+	return C.int(code)
+}
+
+// Preserve 1 for session errors, 2 for arguments and 3 for an occupied
+// session. 4 distinguishes a failed release even after the host sent Stop.
+func relayResult(ctx context.Context, err error) int {
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, input.ErrOutputRelease):
+		return 4
+	case ctx.Err() != nil && onlyCanceled(err):
+		return 0
+	default:
 		return 1
 	}
-	return 0
+}
+
+// Kong and the shutdown path can return joined errors. A concurrent cancel
+// must never turn a separate input or shutdown failure into success.
+func onlyCanceled(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := joined.Unwrap()
+		for _, inner := range errs {
+			if !onlyCanceled(inner) {
+				return false
+			}
+		}
+		return len(errs) != 0
+	}
+	if inner := errors.Unwrap(err); inner != nil {
+		return onlyCanceled(inner)
+	}
+	return errors.Is(err, context.Canceled)
 }
 
 // SisrStop asks a running relay to shut down (same as SISR's quit).

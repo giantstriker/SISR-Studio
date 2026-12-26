@@ -5,6 +5,7 @@ package input
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -270,5 +271,86 @@ func TestStudioShutdownJoinsUnclaimedCreate(t *testing.T) {
 	_ = p.peer.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := p.peer.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("shutdown left a pipe open: %v", err)
+	}
+}
+
+func TestShutdownWarningKeepsBothOwnershipBarriers(t *testing.T) {
+	for _, delayBus := range []bool{true, false} {
+		t.Run(map[bool]string{true: "usb", false: "creator"}[delayBus], func(t *testing.T) {
+			bus := make(chan error)
+			owner := make(chan struct{})
+			slow := make(chan time.Time)
+			released := make(chan error, 1)
+			detach := errors.New("late detach failure")
+			v := &viiperBridge{embeddedDone: bus, creationsDone: owner}
+			go func() { released <- v.awaitRelease(slow) }()
+			if !delayBus {
+				// An unbuffered send records that the bus phase has finished.
+				select {
+				case bus <- detach:
+				case <-time.After(time.Second):
+					t.Fatal("bus receipt not consumed")
+				}
+			}
+			select {
+			case slow <- time.Now():
+			case <-time.After(time.Second):
+				t.Fatal("missing shutdown timer")
+			}
+			select {
+			case err := <-released:
+				t.Fatalf("shutdown warning released owner: %v", err)
+			default:
+			}
+			if delayBus {
+				select {
+				case bus <- detach:
+				case <-time.After(time.Second):
+					t.Fatal("late bus receipt not consumed")
+				}
+			}
+			select {
+			case owner <- struct{}{}:
+			case <-time.After(time.Second):
+				t.Fatal("ownership of an outstanding creation was not retained")
+			}
+			select {
+			case err := <-released:
+				if !errors.Is(err, detach) {
+					t.Fatalf("late bus error lost: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("shutdown did not finish with both owners released")
+			}
+		})
+	}
+}
+
+func TestFailedStartAndRepeatedShutdownReleaseOnce(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	detach := errors.New("USB cleanup failed")
+	bus := make(chan error, 1)
+	v := &viiperBridge{embeddedDone: bus, stopEmbedded: cancel, shutdown: ctx.Done()}
+	v.embeddedServer.Store(true)
+	released := make(chan error, 2)
+	for range 2 {
+		go func() { released <- v.WaitForShutdown() }()
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("startup rollback did not cancel its own server")
+	}
+	bus <- detach
+	for range 2 {
+		select {
+		case err := <-released:
+			if !errors.Is(err, detach) || !errors.Is(err, ErrOutputRelease) {
+				t.Fatalf("unexpected shutdown result %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("second observer deadlocked")
+		}
 	}
 }

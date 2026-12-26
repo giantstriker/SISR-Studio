@@ -93,7 +93,6 @@ func startEndpoint(ctx context.Context, logger *slog.Logger, usbAddr string, att
 	r.Register("bus/create", handler.BusCreate(usbSrv))
 	r.Register("bus/remove", handler.BusRemove(usbSrv))
 	r.Register("bus/{id}/list", handler.BusDevicesList(usbSrv))
-	r.Register("bus/{id}/add", handler.BusDeviceAdd(usbSrv, apiSrv))
 	r.Register("bus/{id}/remove", handler.BusDeviceRemove(usbSrv))
 
 	if attach && !api.CheckAutoAttachPrerequisites(apiCfg.AutoAttachWindowsNative, logger) {
@@ -102,6 +101,7 @@ func startEndpoint(ctx context.Context, logger *slog.Logger, usbAddr string, att
 	listenPort := usbSrv.GetListenPort()
 	session, cancel := context.WithCancel(ctx)
 	ep := &endpoint{session: session, server: apiSrv, logger: logger}
+	r.Register("bus/{id}/add", ep.addDevice)
 	ch := make(chan error, 1)
 	go func() {
 		var serveErr error

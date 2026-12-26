@@ -112,13 +112,28 @@ func (d *DualShock4) SetMetaState(meta MetaState) {
 }
 
 func (d *DualShock4) SetOutputCallback(f func(OutputState)) {
+	d.mtx.Lock()
 	d.outputFunc = f
+	d.mtx.Unlock()
+}
+
+func (d *DualShock4) deliverOutput(data []byte) {
+	d.mtx.Lock()
+	callback := d.outputFunc
+	d.mtx.Unlock()
+	// The pipe may block or call back into the device.
+	if callback != nil {
+		callback(parseOutputReport(data))
+	}
 }
 
 func (d *DualShock4) UpdateInputState(state *InputState) {
+	if state == nil {
+		return
+	}
 	d.mtx.Lock()
-	hasGyro := state != nil && (state.GyroX != 0 || state.GyroY != 0 || state.GyroZ != 0)
-	unchanged := !hasGyro && d.inputState != nil && state != nil && *state == *d.inputState && !d.lastReport.IsZero() && time.Since(d.lastReport) < 8*time.Millisecond
+	hasGyro := state.GyroX != 0 || state.GyroY != 0 || state.GyroZ != 0
+	unchanged := !hasGyro && d.inputState != nil && *state == *d.inputState && !d.lastReport.IsZero() && time.Since(d.lastReport) < 8*time.Millisecond
 	d.inputState = state
 	d.mtx.Unlock()
 	if unchanged {
@@ -167,8 +182,11 @@ func (d *DualShock4) HandleTransfer(ctx context.Context, ep uint32, dir uint32, 
 				return nil
 			case is := <-d.inputCh:
 				const minInterval = 1 * time.Millisecond // Follow real controller rate (125/250/500/1000 Hz), capped at 1000 Hz USB FS frame ceiling
-				if !d.lastReport.IsZero() {
-					if wait := minInterval - time.Since(d.lastReport); wait > 0 {
+				d.mtx.Lock()
+				lastReport := d.lastReport
+				d.mtx.Unlock()
+				if !lastReport.IsZero() {
+					if wait := minInterval - time.Since(lastReport); wait > 0 {
 						t := time.NewTimer(wait)
 						select {
 						case <-ctx.Done():
@@ -178,8 +196,8 @@ func (d *DualShock4) HandleTransfer(ctx context.Context, ep uint32, dir uint32, 
 						}
 					}
 				}
-				d.lastReport = time.Now()
 				d.mtx.Lock()
+				d.lastReport = time.Now()
 				latest := d.inputState
 				if latest != nil {
 					is = latest
@@ -195,9 +213,7 @@ func (d *DualShock4) HandleTransfer(ctx context.Context, ep uint32, dir uint32, 
 
 	if dir == usbip.DirOut && ep == 3 {
 		if len(out) >= 11 && out[0] == ReportIDOutput {
-			if d.outputFunc != nil {
-				d.outputFunc(parseOutputReport(out))
-			}
+			d.deliverOutput(out)
 		}
 	}
 
@@ -250,20 +266,20 @@ func (d *DualShock4) HandleControl(bmRequestType, bRequest uint8, wValue, wIndex
 			switch {
 			case reportType == reportTypeFeature && reportID == featureIDSubcommand:
 				if len(data) >= 2 {
+					d.mtx.Lock()
 					d.telemetrySubcommand = data[1]
+					d.mtx.Unlock()
 				}
 				return nil, true
 			case reportType == reportTypeFeature && reportID == featureIDProbe:
 				if len(data) >= 4 {
-					d.probeSelector[0] = data[1]
-					d.probeSelector[1] = data[2]
-					d.probeSelector[2] = data[3]
+					d.mtx.Lock()
+					copy(d.probeSelector[:], data[1:4])
+					d.mtx.Unlock()
 				}
 				return nil, true
 			case reportType == reportTypeOutput && reportID == ReportIDOutput && len(data) >= 11:
-				if d.outputFunc != nil {
-					d.outputFunc(parseOutputReport(data))
-				}
+				d.deliverOutput(data)
 				return nil, true
 			}
 		}
@@ -409,9 +425,9 @@ func (d *DualShock4) featureReportStatus() []byte {
 }
 
 func (d *DualShock4) featureReportProbeResponse() []byte {
-	b1 := d.probeSelector[0]
-	b2 := d.probeSelector[1]
-	b3 := d.probeSelector[2]
+	d.mtx.Lock()
+	b1, b2, b3 := d.probeSelector[0], d.probeSelector[1], d.probeSelector[2]
+	d.mtx.Unlock()
 
 	report := [4]byte{featureIDProbeResponse, b1, b2, b3}
 

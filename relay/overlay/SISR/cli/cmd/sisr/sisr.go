@@ -2,6 +2,7 @@ package sisr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -95,12 +96,16 @@ func (s *SISR) Run(_ config.Global) error {
 	return onRelayThread(s.runSession)
 }
 
-func (s *SISR) runSession(state *relaySDL) error {
+func (s *SISR) runSession(state *relaySDL) (result error) {
 	ctx, stop := signal.NotifyContext(
 		BaseContext,
 		os.Interrupt, syscall.SIGTERM,
 	)
 	defer stop()
+	if err := ctx.Err(); err != nil {
+		// Do not reset a Steam mapping for a session we never entered.
+		return err
+	}
 	defer s.cleanup(&s.Steam)
 
 	if s.MaxFPS == 0 {
@@ -147,6 +152,9 @@ func (s *SISR) runSession(state *relaySDL) error {
 		// Drain stale removal and window events before SDL re-enumerates
 		// currently connected gamepads and builds a fresh verified store.
 		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if _, ok := sdl.PollEvent(); !ok {
 				break
 			}
@@ -198,6 +206,7 @@ func (s *SISR) runSession(state *relaySDL) error {
 		stop()
 		if err := viiperBridge.WaitForShutdown(); err != nil {
 			slog.Error("VIIPER shutdown failed", "error", err)
+			result = errors.Join(result, err)
 		}
 	}()
 	if s.KeyboardMouseEmulation && viiperBridge.IsLoopbackAddress() {
@@ -360,7 +369,8 @@ func (s *SISR) run(
 }
 
 func drainEvents(ctx context.Context, router event.Router) {
-	for {
+	// A continuously replenished SDL queue must not starve stop requests.
+	for ctx.Err() == nil {
 		ev, _ := sdl.PollEvent()
 		if ev == nil {
 			break

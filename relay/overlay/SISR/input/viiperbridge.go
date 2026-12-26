@@ -37,6 +37,7 @@ const defaultDeviceType = "xbox360"
 const defaultAddress = "localhost:3242"
 const startupPingTimeout = 1 * time.Second
 
+var ErrOutputRelease = errors.New("controller output release failed")
 var ErrInvalidViiperServer = errors.New("invalid VIIPER server")
 var ErrUnsupportedViiperVersion = errors.New("unsupported VIIPER version")
 
@@ -57,6 +58,9 @@ func NewViiperBridge(ctx context.Context, dl DeviceStore, cfg *config.Viiper) (V
 type viiperBridge struct {
 	embeddedServer   atomic.Bool
 	embeddedDone     <-chan error
+	stopEmbedded     context.CancelFunc
+	releaseOnce      sync.Once
+	releaseErr       error
 	client           *viiperclient.Client
 	busID            uint32
 	viiperServerInfo *viiperclient.PingResponse
@@ -402,31 +406,47 @@ func (v *viiperBridge) embeddedShutdown() bool {
 	}
 }
 
-// The host may start another output session as soon as SISR returns.
-// Wait for our own exported devices to go away before yielding ownership.
+// The FFI worker owns the output lease. A slow kernel detach must not release
+// it to the next session. The Rust UI observes this worker without joining it
+// synchronously and has a separate, bounded application exit path.
 func (v *viiperBridge) WaitForShutdown() error {
 	if v.embeddedDone == nil {
 		return nil
 	}
-	deadline := time.NewTimer(3 * time.Second)
-	defer deadline.Stop()
-	select {
-	case err := <-v.embeddedDone:
-		// Shutdown rejects new creations. Wait for the last owner to
-		// finish closing any unclaimed device before the DLL returns.
-		v.mtx.Lock()
-		done := v.creationsDone
-		v.mtx.Unlock()
-		if done == nil {
-			return err
+	v.releaseOnce.Do(func() {
+		if v.stopEmbedded != nil {
+			v.stopEmbedded()
 		}
+		slow := time.NewTimer(3 * time.Second)
+		defer slow.Stop()
+		if err := v.awaitRelease(slow.C); err != nil {
+			v.releaseErr = fmt.Errorf("%w: %w", ErrOutputRelease, err)
+		}
+	})
+	return v.releaseErr
+}
+
+func (v *viiperBridge) awaitRelease(slow <-chan time.Time) error {
+	var err error
+	select {
+	case err = <-v.embeddedDone:
+	case <-slow:
+		slog.Warn("Still waiting for embedded USB/IP devices to detach")
+		slow = nil // warn only once across both phases
+		err = <-v.embeddedDone
+	}
+	// The canceled endpoint rejects new creations. Wait for the last
+	// owner to close any unclaimed device, even when the bus reported an error.
+	v.mtx.Lock()
+	done := v.creationsDone
+	v.mtx.Unlock()
+	if done != nil {
 		select {
 		case <-done:
-			return err
-		case <-deadline.C:
-			return errors.Join(err, errors.New("timed out closing pending controller creation"))
+		case <-slow:
+			slog.Warn("Still waiting for pending controller creation to finish")
+			<-done
 		}
-	case <-deadline.C:
-		return errors.New("timed out releasing embedded USB/IP devices")
 	}
+	return err
 }
