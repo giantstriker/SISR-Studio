@@ -64,6 +64,13 @@ class PortableChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Unexpected portable entry'):
                 check(stage)
 
+    def test_setup_and_uninstall_share_the_portable_manifest(self):
+        check = shipping['check_install_manifest']
+        check()
+        with patch.dict(check.__globals__, {'PORTABLE': shipping['PORTABLE'] | {'extra.exe'}}):
+            with self.assertRaisesRegex(ValueError, 'Installer file list'):
+                check()
+
     def test_driver_and_relay_binaries_are_required(self):
         names = sorted(shipping['PORTABLE'])
         check = shipping['check_members']

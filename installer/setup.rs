@@ -6,7 +6,7 @@
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -77,7 +77,7 @@ const CLEARTYPE_QUALITY: u32 = 5;
 const TRANSPARENT: i32 = 1;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
-const PROCESS_TERMINATE: u32 = 0x0001;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
 const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002usize as HKEY;
 const KEY_READ: u32 = 0x20019;
@@ -85,11 +85,7 @@ const KEY_WRITE: u32 = 0x20006;
 const REG_SZ: u32 = 1;
 const REG_DWORD: u32 = 4;
 const CSIDL_DESKTOPDIRECTORY: i32 = 0x0010;
-const CSIDL_COMMON_DESKTOPDIRECTORY: i32 = 0x0019;
 const CSIDL_COMMON_PROGRAMS: i32 = 0x0017;
-const CSIDL_COMMON_APPDATA: i32 = 0x0023;
-const CSIDL_APPDATA: i32 = 0x001A;
-const CSIDL_LOCAL_APPDATA: i32 = 0x001C;
 const CSIDL_PROGRAM_FILES: i32 = 0x0026;
 const ICC_PROGRESS_CLASS: u32 = 0x0000_0020;
 const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
@@ -172,6 +168,10 @@ struct PROCESSENTRY32W {
 
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn EnumWindows(callback: unsafe extern "system" fn(HWND, LPARAM) -> i32, param: LPARAM) -> i32;
+    fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
+    fn IsWindowVisible(hwnd: HWND) -> i32;
+    fn GetWindow(hwnd: HWND, cmd: u32) -> HWND;
     fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
     fn CreateWindowExW(
         ex: u32, cls: *const u16, title: *const u16, style: u32,
@@ -224,7 +224,8 @@ unsafe extern "system" {
     fn Process32FirstW(snap: HANDLE, entry: *mut PROCESSENTRY32W) -> i32;
     fn Process32NextW(snap: HANDLE, entry: *mut PROCESSENTRY32W) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
-    fn TerminateProcess(proc: HANDLE, code: u32) -> i32;
+    fn QueryFullProcessImageNameW(proc: HANDLE, flags: u32, buf: *mut u16, count: *mut u32) -> i32;
+    fn MoveFileW(src: *const u16, dest: *const u16) -> i32;
     fn WaitForSingleObject(handle: HANDLE, ms: u32) -> u32;
     fn CloseHandle(handle: HANDLE) -> i32;
 }
@@ -350,22 +351,52 @@ fn find_processes(name_lower: &str) -> Vec<u32> {
     pids
 }
 
-fn terminate_pids(pids: &[u32]) {
-    for &pid in pids {
-        let h = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
-        if !h.is_null() {
-            unsafe {
-                TerminateProcess(h, 0);
-                WaitForSingleObject(h, 3000);
-                CloseHandle(h);
-            }
+unsafe extern "system" fn close_studio_window(hwnd: HWND, pid: LPARAM) -> i32 {
+    let mut owner = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut owner);
+        if owner == pid as u32 && IsWindowVisible(hwnd) != 0 && GetWindow(hwnd, 4).is_null() {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
     }
+    1
 }
+
+fn stop_existing(target: &Path, confirmed: bool) -> Result<(), String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    let close_first = "请先保存布局并退出正在运行的 SISR Studio，再重试安装。";
+    for pid in find_processes("sisr studio.exe") {
+        if !confirmed {
+            return Err(close_first.into());
+        }
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+        if raw.is_null() {
+            return Err(close_first.into());
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut path = vec![0u16; 32768];
+        let mut count = path.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut count) } == 0 ||
+            !OsString::from_wide(&path[..count as usize]).eq_ignore_ascii_case(target.join(APP).as_os_str()) {
+            return Err("其他目录中的 Studio 正在运行。请先保存布局并正常退出。".into());
+        }
+        unsafe { EnumWindows(close_studio_window, pid as LPARAM); }
+        // A dirty editor can prompt, veto or ignore WM_CLOSE. Never force exit.
+        if unsafe { WaitForSingleObject(process.as_raw_handle(), 30_000) } != 0 {
+            return Err(close_first.into());
+        }
+    }
+    if !find_processes("sisr studio.exe").is_empty() {
+        return Err(close_first.into());
+    }
+    Ok(())
+}
+
 
 fn run_hidden(exe: &Path, args: &[&str]) -> i32 {
     Command::new(exe)
         .args(args)
+        .current_dir(exe.parent().unwrap_or(Path::new(".")))
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .ok()
@@ -415,25 +446,12 @@ fn find_hidhide_product_codes() -> Vec<String> {
             }
             let mut hsub: HKEY = null_mut();
             if unsafe { RegOpenKeyExW(hroot, name_buf.as_ptr(), 0, KEY_READ, &mut hsub) } == 0 {
-                let mut buf = vec![0u8; 512];
-                let mut len = buf.len() as u32;
-                let mut typ = 0u32;
-                if unsafe {
-                    RegQueryValueExW(
-                        hsub, wide("DisplayName").as_ptr(), null_mut(), &mut typ,
-                        buf.as_mut_ptr(), &mut len,
-                    )
-                } == 0 && len >= 2
+                let display = usbip::reg_string(hsub, "DisplayName").unwrap_or_default();
+                let publisher = usbip::reg_string(hsub, "Publisher").unwrap_or_default();
+                if payload::is_hidhide_msi(&sub_name, &display, &publisher)
+                    && !out.iter().any(|c: &String| c.eq_ignore_ascii_case(&sub_name))
                 {
-                    let words: Vec<u16> = buf[..len as usize]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .take_while(|&w| w != 0)
-                        .collect();
-                    let disp = OsString::from_wide(&words).to_string_lossy().to_ascii_lowercase();
-                    if disp.contains("hidhide") {
-                        out.push(sub_name);
-                    }
+                    out.push(sub_name);
                 }
                 unsafe { RegCloseKey(hsub) };
             }
@@ -443,167 +461,283 @@ fn find_hidhide_product_codes() -> Vec<String> {
     out
 }
 
-fn clean_hidhide_data() {
-    for csidl in [CSIDL_COMMON_APPDATA, CSIDL_APPDATA, CSIDL_LOCAL_APPDATA] {
-        if let Some(base) = special_dir(csidl) {
-            let _ = fs::remove_dir_all(base.join("Nefarius Software Solutions e.U.").join("HidHide"));
-        }
+const APP: &str = "SISR Studio.exe";
+const REPARSE_POINT: u32 = 0x400;
+
+fn existing(path: &Path, directory: bool) -> Result<bool, String> {
+    use std::os::windows::fs::MetadataExt;
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_attributes() & REPARSE_POINT == 0 &&
+            if directory { m.is_dir() } else { m.is_file() } => Ok(true),
+        Ok(_) => Err(format!("目标已被其他文件或链接占用：{}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("无法检查 {}：{e}", path.display())),
     }
 }
 
-/// Remove top-level JSON string keys `GihShieldEnabled` and `ShieldMode` from `settings.json`
-/// while preserving every other preference (MsGyroCurve, LiveSync, Rumble, Backups, etc.).
-fn strip_shield_keys_from_settings(settings_path: &Path) {
-    let Ok(raw) = fs::read_to_string(settings_path) else {
-        return;
-    };
-    let s = raw.trim();
-    if !(s.starts_with('{') && s.ends_with('}')) {
-        return;
-    }
-    let bytes = s.as_bytes();
-    let n = bytes.len();
-    let mut i = 1; // right after '{'
-    let mut pairs: Vec<&str> = Vec::new();
-
-    let skip_ws = |idx: &mut usize| {
-        while *idx < n && bytes[*idx].is_ascii_whitespace() {
-            *idx += 1;
-        }
-    };
-    let skip_str = |idx: &mut usize| -> Option<(usize, usize)> {
-        if *idx >= n || bytes[*idx] != b'"' {
-            return None;
-        }
-        let start = *idx;
-        *idx += 1;
-        while *idx < n {
-            match bytes[*idx] {
-                b'\\' => *idx += 2,
-                b'"' => {
-                    *idx += 1;
-                    return Some((start, *idx));
-                }
-                _ => *idx += 1,
-            }
-        }
-        None
-    };
-
-    while i < n - 1 {
-        skip_ws(&mut i);
-        if i >= n - 1 || bytes[i] == b'}' {
-            break;
-        }
-        let pair_start = i;
-        let Some((ks, ke)) = skip_str(&mut i) else {
-            return;
-        };
-        let key_name = &s[ks + 1..ke - 1];
-        skip_ws(&mut i);
-        if i >= n - 1 || bytes[i] != b':' {
-            return;
-        }
-        i += 1;
-        skip_ws(&mut i);
-        // Skip arbitrary JSON value (string / nested object / nested array / primitive)
-        let mut depth = 0i32;
-        while i < n - 1 {
-            match bytes[i] {
-                b'"' => {
-                    if skip_str(&mut i).is_none() {
-                        return;
-                    }
-                }
-                b'{' | b'[' => {
-                    depth += 1;
-                    i += 1;
-                }
-                b'}' | b']' => {
-                    if depth == 0 {
-                        break;
-                    }
-                    depth -= 1;
-                    i += 1;
-                }
-                b',' if depth == 0 => break,
-                _ => i += 1,
-            }
-        }
-        let pair_end = i;
-        if key_name != "GihShieldEnabled" && key_name != "ShieldMode" {
-            pairs.push(s[pair_start..pair_end].trim());
-        }
-        if i < n - 1 && bytes[i] == b',' {
-            i += 1;
-        }
-    }
-    let out = format!("{{{}}}", pairs.join(","));
-    let _ = fs::write(settings_path, out);
-}
-
-fn extract_payload(target_dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(target_dir).map_err(|e| format!("无法创建安装目录：{e}"))?;
-    let exe = std::env::current_exe().map_err(|e| format!("无法定位安装包：{e}"))?;
-    let mut f = File::open(&exe).map_err(|e| format!("无法读取安装包：{e}"))?;
-    let total_len = f.metadata().map_err(|e| e.to_string())?.len();
-    if total_len < 32 {
-        return Err("安装包内缺少程序载荷。".into());
-    }
-    f.seek(SeekFrom::End(-16)).map_err(|e| e.to_string())?;
-    let mut footer = [0u8; 16];
-    f.read_exact(&mut footer).map_err(|e| e.to_string())?;
-    if &footer[..8] != PAYLOAD_MAGIC {
-        return Err("安装包载荷校验失败（未找到内置压缩包标记）。".into());
-    }
-    let offset = u64::from_le_bytes(footer[8..16].try_into().unwrap());
-    let payload_end = total_len - 16;
-    if offset >= payload_end {
-        return Err("安装包载荷偏移量无效。".into());
-    }
-    let mut remaining = payload_end - offset;
-    let tmp_zip = std::env::temp_dir().join(format!("sisr-setup-payload-{}.zip", std::process::id()));
+fn check_path(path: &Path) -> Result<(), String> {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    if !matches!(parts.next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
+        || !matches!(parts.next(), Some(Component::RootDir)) || path.file_name().is_none()
+        || parts.any(|c| !matches!(c, Component::Normal(name) if name.to_str().is_some_and(|s|
+            !s.ends_with([' ', '.']) && !s.contains([':', '*', '?', '"', '<', '>', '|']))))
     {
-        f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-        let mut out = File::create(&tmp_zip).map_err(|e| format!("无法写入临时压缩包：{e}"))?;
-        let mut buf = vec![0u8; 256 * 1024];
-        while remaining > 0 {
-            let chunk = remaining.min(buf.len() as u64) as usize;
-            let n = f.read(&mut buf[..chunk]).map_err(|e| format!("读取载荷失败：{e}"))?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n]).map_err(|e| format!("写入临时文件失败：{e}"))?;
-            remaining -= n as u64;
-        }
+        return Err("请选择本机磁盘上的独立安装目录，不能使用盘符根目录或相对路径。".into());
     }
-
-    // Extract via Windows built-in tar.exe (libarchive, supports UTF-8 zip natively); fallback to PowerShell.
-    let tar_exe = system_dir().join("tar.exe");
-    let zip_str = tmp_zip.to_string_lossy().into_owned();
-    let dst_str = target_dir.to_string_lossy().into_owned();
-    let mut ok = tar_exe.is_file() && run_hidden(&tar_exe, &["-xf", &zip_str, "-C", &dst_str]) == 0;
-    if !ok {
-        let ps_cmd = format!(
-            "Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead('{}'); foreach($e in $z.Entries){{$p=Join-Path '{}' $e.FullName; if([string]::IsNullOrEmpty($e.Name)){{New-Item -ItemType Directory -Force -Path $p|Out-Null}}else{{New-Item -ItemType Directory -Force -Path (Split-Path $p)|Out-Null; [IO.Compression.ZipFileExtensions]::ExtractToFile($e,$p,$true)}}}}; $z.Dispose()",
-            zip_str.replace('\'', "''"),
-            dst_str.replace('\'', "''")
-        );
-        ok = run_hidden(Path::new("powershell.exe"), &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd]) == 0;
+    for part in path.ancestors() {
+        existing(part, true)?;
     }
-    let _ = fs::remove_file(&tmp_zip);
-    if !ok {
-        return Err("解压安装包文件失败，请检查目标目录写入权限或关闭占用程序。".into());
-    }
-
-    let data_dir = target_dir.join("Data");
-    let _ = fs::create_dir_all(&data_dir);
-    for stale in ["gih_known_devices.json", "gih_state.json"] {
-        let _ = fs::remove_file(data_dir.join(stale));
-    }
-    strip_shield_keys_from_settings(&data_dir.join("settings.json"));
     Ok(())
 }
+
+fn check_destination(path: &Path) -> Result<bool, String> {
+    check_path(path)?;
+    if !path.is_dir() {
+        return Ok(false);
+    }
+    existing(&path.join("Data"), true)?;
+    let updating = existing(&path.join(APP), false)? ||
+        (existing(&path.join("GIH.Switch.exe"), false)? && existing(&path.join("Uninstall.exe"), false)?);
+    if !updating {
+        for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let item = entry.path();
+            let name = entry.file_name();
+            let retained = ["Data", "Backups", "Exports", "Archive"].iter()
+                .any(|s| name.eq_ignore_ascii_case(s));
+            let empty = payload::FILES.iter().any(|file| Path::new(file).parent() == Some(Path::new(&name)))
+                && existing(&item, true)? && fs::read_dir(&item).map_err(|e| e.to_string())?.next().is_none();
+            if (!retained && !empty) || !existing(&item, true)? {
+                return Err("目录已有其他文件，请选择空文件夹或已有的 SISR Studio 安装目录。".into());
+            }
+        }
+    }
+    for name in payload::FILES {
+        let file = path.join(name);
+        existing(file.parent().unwrap(), true)?;
+        existing(&file, false)?;
+    }
+    Ok(updating)
+}
+
+fn check_payload(stage: &Path) -> Result<(), String> {
+    for name in payload::FILES {
+        let file = stage.join(name);
+        if !existing(file.parent().unwrap(), true)? || !existing(&file, false)?
+            || fs::metadata(&file).map_err(|e| e.to_string())?.len() == 0
+        {
+            return Err(format!("安装包缺少有效文件：{name}"));
+        }
+    }
+    Ok(())
+}
+
+// The private extraction tree lives under Program Files even for installs on
+// other volumes. Only the new distribution's helpers run from this directory.
+struct Stage(PathBuf);
+impl Stage {
+    fn create() -> Result<Self, String> {
+        let base = special_dir(CSIDL_PROGRAM_FILES).ok_or("找不到 Program Files")?;
+        check_path(&base)?;
+        let path = base.join(unique_name());
+        fs::create_dir(&path).map_err(|e| format!("无法准备安装临时目录：{e}"))?;
+        Ok(Self(path))
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if check_path(&self.0).is_ok()
+            && special_dir(CSIDL_PROGRAM_FILES).as_deref() == self.0.parent()
+            && self.0.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".SISR-Setup-"))
+        {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+fn unique_name() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_nanos();
+    format!(".SISR-Setup-{}-{now}", std::process::id())
+}
+
+fn copy_exclusive(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut input = File::open(src).map_err(|e| format!("无法读取 {}：{e}", src.display()))?;
+    let mut output = File::create_new(dst).map_err(|e| format!("无法创建 {}：{e}", dst.display()))?;
+    std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all())
+        .map_err(|e| format!("复制 {} 失败：{e}", src.display()))
+}
+
+fn recover_existing(target: &Path, stage: &Path, restore: impl FnOnce(&Path) -> i32) -> Result<(), String> {
+    // GIH.Switch uses AppContext.BaseDirectory/Data and the machine HKLM
+    // journal. Only copy the existing device information, never remove it.
+    let data = target.join("Data");
+    if existing(&data, true)? {
+        let scratch = stage.join("Data");
+        if !existing(&scratch, true)? {
+            fs::create_dir(&scratch).map_err(|e| format!("无法准备恢复信息：{e}"))?;
+        }
+        for name in ["gih_known_devices.json", "gih_state.json"] {
+            let src = data.join(name);
+            if existing(&src, false)? {
+                copy_exclusive(&src, &scratch.join(name))?;
+            }
+        }
+    }
+    let code = restore(&stage.join("GIH.Switch.exe"));
+    if code != 0 {
+        return Err(format!("手柄恢复尚未确认（退出码 {code}），已保留原版程序和恢复资料。请检查设备后重试。"));
+    }
+    Ok(())
+}
+
+// std::fs::rename replaces an existing Windows file. MoveFileW instead fails
+// if another writer took the destination or a previous rollback is pending.
+fn move_new(from: &Path, to: &Path) -> Result<(), String> {
+    let wide_path = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    if unsafe { MoveFileW(wide_path(from).as_ptr(), wide_path(to).as_ptr()) } == 0 {
+        return Err(format!("无法移动 {}：{}", from.display(), std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Copy from the protected stage to the installation volume before replacing
+/// files. Move the old exe first and the new one last so it cannot start in
+/// the middle of the update. Never move Data, layouts or backup directories.
+fn publish(target: &Path, stage: &Path, drivers: impl FnOnce() -> Result<bool, String>) -> Result<bool, String> {
+    let create = |dir: &Path| fs::create_dir_all(dir).map_err(|e| format!("无法创建 {}：{e}", dir.display()));
+    check_destination(target)?;
+    check_payload(stage)?;
+    create(target)?;
+    let work = target.join(unique_name());
+    fs::create_dir(&work).map_err(|e| format!("无法暂存原版文件：{e}"))?;
+    let backup = work.join("old");
+    let staged = work.join("new");
+    let mut saved = Vec::new();
+    let mut installed = Vec::new();
+    let outcome = (|| {
+        create(&target.join("Data"))?;
+        for &name in payload::FILES {
+            let file = target.join(name);
+            check_path(file.parent().unwrap())?;
+            create(file.parent().unwrap())?;
+            create(backup.join(name).parent().unwrap())?;
+            let temp = staged.join(name);
+            create(temp.parent().unwrap())?;
+            copy_exclusive(&stage.join(name), &temp)?;
+        }
+        let rest = || payload::FILES.iter().copied().filter(|&n| n != APP);
+        for name in std::iter::once(APP).chain(rest()) {
+            let file = target.join(name);
+            if existing(&file, false)? {
+                move_new(&file, &backup.join(name))?;
+                saved.push(name);
+            }
+        }
+        for name in rest() {
+            move_new(&staged.join(name), &target.join(name))?;
+            installed.push(name);
+        }
+        let reboot = drivers()?;
+        move_new(&staged.join(APP), &target.join(APP))?;
+        Ok::<bool, String>(reboot)
+    })();
+    if let Err(reason) = &outcome {
+        let mut complete = true;
+        for name in installed.into_iter().rev() {
+            // A file claimed by another writer during a driver prompt must
+            // survive rollback. Keep its original in the rollback directory.
+            let path = target.join(name);
+            complete &= existing(&path, false).unwrap_or(false)
+                && fs::read(&path).is_ok_and(|now| fs::read(stage.join(name)).is_ok_and(|new| now == new))
+                && move_new(&path, &staged.join(name)).is_ok();
+        }
+        for name in saved.into_iter().rev() {
+            complete &= move_new(&backup.join(name), &target.join(name)).is_ok();
+        }
+        if !complete {
+            return Err(format!("{reason}\n回退未全部完成，原文件保存在 {}。请勿删除该目录。", backup.display()));
+        }
+    }
+    // The rollback directory can be inside a user-selected path. Never remove
+    // it recursively. Leave any unrecognized entries intact.
+    for folder in [&staged, &backup] {
+        for name in payload::FILES {
+            let f = folder.join(name);
+            if check_path(f.parent().unwrap()).is_ok() {
+                let _ = fs::remove_file(&f);
+                let _ = fs::remove_dir(f.parent().unwrap());
+            }
+        }
+        let _ = fs::remove_dir(folder);
+    }
+    let _ = fs::remove_dir(work);
+    outcome
+}
+
+
+fn powershell() -> PathBuf {
+    system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe")
+}
+
+// No extraction into the live install. Do not trust an existing executable
+// in the user-chosen folder when running recovery or installing drivers.
+fn extract_payload(staging: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位安装包：{e}"))?;
+    let mut f = File::open(&exe).map_err(|e| format!("无法读取安装包：{e}"))?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut footer = [0u8; 16];
+    f.seek(SeekFrom::End(-16)).and_then(|_| f.read_exact(&mut footer))
+        .map_err(|e| format!("安装包载荷不完整：{e}"))?;
+    let offset = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+    if &footer[..8] != PAYLOAD_MAGIC || offset < 64 || offset >= len - 16 {
+        return Err("安装包载荷或偏移量无效。".into());
+    }
+    let zip = staging.join("payload.zip");
+    let save = || -> std::io::Result<()> {
+        let mut out = File::create_new(&zip)?;
+        let mut data = f;
+        data.seek(SeekFrom::Start(offset))?;
+        let count = len - 16 - offset;
+        if std::io::copy(&mut data.take(count), &mut out)? != count {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        }
+        out.sync_all()
+    };
+    save().map_err(|e| format!("写入临时压缩包失败：{e}"))?;
+
+    // Extract only literal manifest entries. A failed tar extraction can leave
+    // partial files, so the PowerShell fallback re-extracts every known entry.
+    let tar = system_dir().join("tar.exe");
+    let extracted = tar.is_file() && Command::new(&tar)
+        .arg("-xf").arg(&zip).arg("-C").arg(staging)
+        .args(payload::FILES).creation_flags(CREATE_NO_WINDOW)
+        .status().is_ok_and(|s| s.success());
+    if !extracted {
+        let ps = format!(
+            r#"$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$z=[IO.Compression.ZipFile]::OpenRead('{}')
+try {{
+    foreach($name in @('{}')) {{
+        $e=$z.GetEntry($name)
+        if(!$e) {{throw $name}}
+        $p=[IO.Path]::Combine('{}',$name)
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($p))
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($e,$p,$true)
+    }}
+}} finally {{$z.Dispose()}}"#,
+            zip.to_string_lossy().replace('\'',"''"),
+            payload::FILES.join("','"),
+            staging.to_string_lossy().replace('\'',"''")
+        );
+        if run_hidden(&powershell(), &["-NoProfile", "-NonInteractive", "-Command", &ps]) != 0 {
+            return Err("解压安装包失败，尚未更新程序文件。".into());
+        }
+    }
+    check_payload(staging)
+}
+
 
 fn set_reg_sz(hkey: HKEY, name: &str, value: &str) {
     let wv = wide(value);
@@ -649,7 +783,10 @@ fn register_uninstall(install_dir: &Path, exe_path: &Path, uninst_exe: &Path) {
     };
     if rc == 0 {
         set_reg_sz(hkey, "DisplayName", "SISR Studio (GIH)");
-        set_reg_sz(hkey, "DisplayVersion", "1.0.0");
+        let version = include_str!("../Cargo.toml").lines()
+            .find_map(|s| s.strip_prefix("version = \"").and_then(|v| v.strip_suffix('"')))
+            .unwrap_or("0.2.1-alpha");
+        set_reg_sz(hkey, "DisplayVersion", version);
         set_reg_sz(hkey, "Publisher", "SISR Studio");
         set_reg_sz(hkey, "InstallLocation", &install_dir.to_string_lossy());
         set_reg_sz(hkey, "DisplayIcon", &exe_path.to_string_lossy());
@@ -666,9 +803,10 @@ fn create_shortcut(lnk_path: &Path, target_exe: &Path, work_dir: &Path) {
         "$s=(New-Object -COM WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.IconLocation='{},0';$s.Save()",
         esc(lnk_path), esc(target_exe), esc(work_dir), esc(target_exe)
     );
-    let _ = run_hidden(Path::new("powershell.exe"), &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps]);
+    let _ = run_hidden(&powershell(), &["-NoProfile", "-NonInteractive", "-Command", &ps]);
 }
 
+mod payload;
 mod usbip;
 
 fn install_error(hwnd: usize, message: String) {
@@ -676,104 +814,87 @@ fn install_error(hwnd: usize, message: String) {
     unsafe { PostMessageW(hwnd as HWND, WM_APP_ERROR, 0, 0) };
 }
 
-fn do_install(hwnd: usize, target_dir: PathBuf, create_desktop: bool, close_running: bool) {
-    if close_running {
-        post_progress(hwnd, 5, "正在关闭正在运行的 SISR Studio...");
-        let pids = find_processes("sisr studio.exe");
-        terminate_pids(&pids);
-        std::thread::sleep(std::time::Duration::from_millis(500));
+fn driver_exit(label: &str, code: i32, msi: bool) -> Result<bool, String> {
+    match code {
+        0 => Ok(false),
+        3010 | 1641 if msi => Ok(true),
+        n => Err(format!("{label}失败（退出码 {n}）。请在 Windows 中检查驱动，程序文件会尝试回退。")),
     }
+}
 
-    post_progress(hwnd, 15, "正在解压程序文件到安装目录...");
-    if let Err(err) = extract_payload(&target_dir) {
-        if let Ok(mut st) = state().lock() {
-            st.error_text = err;
-        }
-        unsafe { PostMessageW(hwnd as HWND, WM_APP_ERROR, 0, 0) };
-        return;
-    }
-
-    // HidHide driver check & install
+fn install_drivers(hwnd: usize, stage: &Path) -> Result<bool, String> {
+    let mut reboot = false;
     post_progress(hwnd, 55, "正在检查 HidHide 驱动状态...");
-    let existing_codes = find_hidhide_product_codes();
-    let hidhide_sys = system_dir().join("drivers").join("HidHide.sys").is_file();
-    let hidhide_exe = target_dir.join("Drivers").join("HidHide-1.5.230-x64.exe");
-    if hidhide_exe.is_file() {
-        if !existing_codes.is_empty() || hidhide_sys {
-            let ans = unsafe {
-                MessageBoxW(
-                    hwnd as HWND,
-                    wide("检测到系统已安装 HidHide。\n\n点击「是」将删除原有 HidHide 配置数据并重新安装内置版本（1.5.230）；\n点击「否」跳过 HidHide 安装。").as_ptr(),
-                    wide("检测到已有 HidHide").as_ptr(),
-                    MB_YESNO | MB_ICONWARNING,
-                )
-            };
-            if ans == IDYES {
-                post_progress(hwnd, 65, "正在卸载旧版 HidHide 并清理配置数据...");
-                for code in existing_codes {
-                    run_hidden(Path::new("msiexec.exe"), &["/x", &code, "/qn", "/norestart"]);
-                }
-                clean_hidhide_data();
-                post_progress(hwnd, 78, "正在重新安装内置 HidHide 驱动...");
-                run_hidden(&hidhide_exe, &["/exenoui", "/qn", "/norestart"]);
-            }
-        } else {
-            post_progress(hwnd, 75, "正在安装内置 HidHide 驱动...");
-            run_hidden(&hidhide_exe, &["/exenoui", "/qn", "/norestart"]);
-        }
-    }
-
-    // USB/IP driver check & overwrite/skip prompt
-    let usbip_exe = target_dir.join("Drivers").join("USBip-0.9.8.1-x64.exe");
+    let codes = find_hidhide_product_codes();
     let sys_drivers = system_dir().join("drivers");
+    let installed = !codes.is_empty() || sys_drivers.join("HidHide.sys").is_file()
+        || hklm_key_exists(r"SYSTEM\CurrentControlSet\Services\HidHide");
+    let proceed = !installed || unsafe {
+        MessageBoxW(hwnd as HWND,
+            wide("检测到系统已安装 HidHide。\n\n点击「是」将卸载旧版并重新安装内置版本（1.5.230）。\n点击「否」将沿用当前驱动。").as_ptr(),
+            wide("检测到已有 HidHide").as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES
+    };
+    if proceed {
+        if installed && codes.is_empty() {
+            return Err("未能确认 HidHide 安装记录，已停止重装。请保留现有驱动或通过 Windows 设置卸载。".into());
+        }
+        for code in codes {
+            post_progress(hwnd, 65, "正在卸载旧版 HidHide...");
+            reboot |= driver_exit("旧版 HidHide 卸载", run_hidden(&system_dir().join("msiexec.exe"),
+                &["/x", &code, "/qn", "/norestart"]), true)?;
+        }
+        post_progress(hwnd, 76, "正在安装内置 HidHide 驱动...");
+        reboot |= driver_exit("HidHide 安装", run_hidden(&stage.join("Drivers/HidHide-1.5.230-x64.exe"),
+            &["/exenoui", "/qn", "/norestart"]), true)?;
+    }
     let usbip_uninst = usbip::usbip_uninstaller();
-    let usbip_exists = sys_drivers.join("mausbip.sys").is_file()
+    let installed = sys_drivers.join("mausbip.sys").is_file()
         || sys_drivers.join("usbip2_ude.sys").is_file()
         || !matches!(&usbip_uninst, Ok(None))
         || hklm_key_exists(r"SYSTEM\CurrentControlSet\Services\usbip2_ude")
         || hklm_key_exists(r"SYSTEM\CurrentControlSet\Services\mausbip");
-    if usbip_exe.is_file() {
-        let mut do_usbip = true;
-        let mut uninstall_first = false;
-        if usbip_exists {
-            let ans = unsafe {
-                MessageBoxW(
-                    hwnd as HWND,
-                    wide("检测到系统已安装 USB/IP 虚拟总线驱动。\n\n点击「是」将卸载旧版并重新安装内置版本（0.9.8.1）；\n点击「否」跳过安装，直接沿用当前驱动。").as_ptr(),
-                    wide("检测到已有 USB/IP").as_ptr(),
-                    MB_YESNO | MB_ICONQUESTION,
-                )
-            };
-            do_usbip = ans == IDYES;
-            uninstall_first = do_usbip;
+    let proceed = !installed || unsafe {
+        MessageBoxW(hwnd as HWND,
+            wide("检测到系统已安装 USB/IP 虚拟总线驱动。\n\n点击「是」将卸载旧版并重新安装内置版本（0.9.8.1）。\n点击「否」将沿用当前驱动。").as_ptr(),
+            wide("检测到已有 USB/IP").as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES
+    };
+    if proceed {
+        if installed {
+            let old = usbip_uninst?.ok_or("未找到匹配的 USBip 卸载程序，请保留现有驱动或通过 Windows 设置卸载。")?;
+            post_progress(hwnd, 84, "正在卸载旧版 USB/IP 驱动...");
+            driver_exit("旧版 USBip 卸载", run_hidden(&old, &["/VERYSILENT", "/NORESTART"]), false)?;
         }
-        if do_usbip {
-            if uninstall_first {
-                let old = match usbip_uninst {
-                    Ok(Some(path)) => path,
-                    Ok(None) => return install_error(hwnd, "未找到匹配的 USBip 卸载程序，请保留现有驱动或通过 Windows 设置卸载。".into()),
-                    Err(e) => return install_error(hwnd, e),
-                };
-                post_progress(hwnd, 84, "正在卸载旧版 USB/IP 驱动...");
-                let code = run_hidden(&old, &["/VERYSILENT", "/NORESTART"]);
-                if code != 0 {
-                    return install_error(hwnd, format!("旧版 USBip 卸载失败（退出码 {code}），已停止重装。"));
-                }
-            }
-            post_progress(hwnd, 88, "正在安装内置 USB/IP 虚拟总线驱动...");
-            let code = run_hidden(&usbip_exe, &["/VERYSILENT", "/NORESTART"]);
-            if code != 0 {
-                return install_error(hwnd, format!("USBip 安装失败（退出码 {code}）。"));
-            }
-        }
+        post_progress(hwnd, 88, "正在安装内置 USB/IP 虚拟总线驱动...");
+        driver_exit("USBip 安装", run_hidden(&stage.join("Drivers/USBip-0.9.8.1-x64.exe"),
+            &["/VERYSILENT", "/NORESTART"]), false)?;
     }
+    Ok(reboot)
+}
 
-    // Clean extra desktop shortcuts created by driver installers
-    if let Some(pub_desk) = special_dir(CSIDL_COMMON_DESKTOPDIRECTORY) {
-        for extra in ["HidHide Configuration Client.lnk", "USBip.lnk"] {
-            let _ = fs::remove_file(pub_desk.join(extra));
-        }
+fn stage_and_update(hwnd: usize, target: &Path, close_running: bool) -> Result<bool, String> {
+    let updating = check_destination(target)?;
+    post_progress(hwnd, 5, "正在校验和解压安装包...");
+    let stage = Stage::create()?;
+    extract_payload(&stage.0)?;
+    post_progress(hwnd, 25, "正在等待 SISR Studio 正常关闭...");
+    stop_existing(target, close_running)?;
+    if check_destination(target)? != updating {
+        return Err("安装目录已变化，请重新检查后重试。".into());
     }
+    if updating || close_running {
+        post_progress(hwnd, 31, "正在确认旧版驱动和手柄屏蔽已恢复...");
+        recover_existing(target, &stage.0, |helper| run_hidden(helper, &["--restore"]))?;
+    }
+    post_progress(hwnd, 39, "正在更新程序文件...");
+    publish(target, &stage.0, || install_drivers(hwnd, &stage.0))
+}
+
+fn do_install(hwnd: usize, target_dir: PathBuf, create_desktop: bool, close_running: bool) {
+    let reboot = match stage_and_update(hwnd, &target_dir, close_running) {
+        Ok(reboot) => reboot,
+        Err(e) => return install_error(hwnd, e),
+    };
+
 
     post_progress(hwnd, 95, "正在创建快捷方式...");
     let exe_path = target_dir.join("SISR Studio.exe");
@@ -797,7 +918,7 @@ fn do_install(hwnd: usize, target_dir: PathBuf, create_desktop: bool, close_runn
     if let Ok(mut st) = state().lock() {
         st.target_dir = target_dir.to_string_lossy().into_owned();
     }
-    unsafe { PostMessageW(hwnd as HWND, WM_APP_DONE, 0, 0) };
+    unsafe { PostMessageW(hwnd as HWND, WM_APP_DONE, reboot as usize, 0) };
 }
 
 unsafe fn create_ctrl(
@@ -930,7 +1051,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     .to_string_lossy()
                     .trim()
                     .to_string();
-                if dir_str.is_empty() {
+                if dir_str.is_empty() || n >= buf.len() as i32 - 1 {
                     unsafe {
                         MessageBoxW(hwnd, wide("请选择有效的安装目录。").as_ptr(), wide("提示").as_ptr(), MB_OK | MB_ICONWARNING);
                     }
@@ -941,7 +1062,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let ans = unsafe {
                         MessageBoxW(
                             hwnd,
-                            wide("检测到 SISR Studio 正在运行。\n\n点击「是」将自动关闭正在运行的 SISR Studio 并继续安装；\n点击「否」取消安装。").as_ptr(),
+                            wide("检测到 SISR Studio 正在运行。\n\n点击「是」将请求当前安装目录的 Studio 正常关闭。请先保存更改，若取消关闭则不会继续安装。\n点击「否」取消安装。").as_ptr(),
                             wide("检测到程序正在运行").as_ptr(),
                             MB_YESNO | MB_ICONWARNING,
                         )
@@ -979,7 +1100,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_APP_DONE => {
             let target = state().lock().unwrap().target_dir.clone();
-            let msg_txt = format!("SISR Studio 已成功安装到：\n{target}\n\n请自行重启 Steam 后再启动 SISR Studio。");
+            let next = if wparam != 0 { "驱动安装要求重启 Windows。请重启后再启动 SISR Studio。" }
+                else { "请自行重启 Steam 后再启动 SISR Studio。" };
+            let msg_txt = format!("SISR Studio 已成功安装到：\n{target}\n\n{next}");
             unsafe {
                 MessageBoxW(hwnd, wide(&msg_txt).as_ptr(), wide("安装完成").as_ptr(), MB_OK | MB_ICONINFORMATION);
                 DestroyWindow(hwnd);
@@ -1063,5 +1186,169 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod installer_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    struct Fixture {
+        root: PathBuf,
+        target: PathBuf,
+        stage: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(update: bool) -> Self {
+            let root = std::env::temp_dir().join(unique_name());
+            fs::create_dir(&root).unwrap();
+            let target = root.join("旧版本 with spaces");
+            let stage = root.join("staged");
+            for file in payload::FILES {
+                let new = stage.join(file);
+                fs::create_dir_all(new.parent().unwrap()).unwrap();
+                fs::write(new, b"new").unwrap();
+                if update {
+                    let old = target.join(file);
+                    fs::create_dir_all(old.parent().unwrap()).unwrap();
+                    fs::write(old, b"old").unwrap();
+                }
+            }
+            let fixture = Self { root, target, stage };
+            if update {
+                for file in Self::PERSONAL {
+                    let path = fixture.target.join(file);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, file).unwrap();
+                }
+            }
+            fixture
+        }
+
+        const PERSONAL: [&'static str; 6] = ["Data/settings.json", "Data/gih_known_devices.json",
+            "Data/gih_state.json", "Backups/key.vdf", "templates/personal.vdf", "other.txt"];
+
+        fn unchanged(&self) {
+            for file in Self::PERSONAL {
+                assert_eq!(fs::read_to_string(self.target.join(file)).unwrap(), file);
+            }
+        }
+        fn installed(&self, value: &[u8]) {
+            for file in payload::FILES {
+                assert_eq!(fs::read(self.target.join(file)).unwrap(), value, "{file}");
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            assert_eq!(self.root.parent(), Some(std::env::temp_dir().as_path()));
+            assert!(self.root.file_name().unwrap().to_string_lossy().starts_with(".SISR-Setup-"));
+            fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn detect_only_explicit_local_install_directories() {
+        for invalid in [r"C:\", "relative", r"C:\parent\..\other", r"\\server\share\folder", "X:relative"] {
+            assert!(check_path(Path::new(invalid)).is_err(), "{invalid}");
+        }
+        let f = Fixture::new(false);
+        assert!(!check_destination(&f.target).unwrap());
+        fs::create_dir_all(f.target.join("Data")).unwrap();
+        fs::write(f.target.join("Data/settings.json"), b"old").unwrap();
+        assert!(!check_destination(&f.target).unwrap());
+        fs::write(f.target.join("someone-else.txt"), b"user").unwrap();
+        assert!(check_destination(&f.target).is_err());
+    }
+
+    #[test]
+    fn both_installs_preserve_data_and_only_publish_after_driver_success() {
+        for update in [false, true] {
+            let f = Fixture::new(update);
+            assert_eq!(check_destination(&f.target).unwrap(), update);
+            assert!(publish(&f.target, &f.stage, || {
+                assert!(!f.target.join(APP).exists());
+                Ok(true)
+            }).unwrap());
+            f.installed(b"new");
+            assert!(f.target.join("Data").is_dir());
+            if update { f.unchanged(); }
+        }
+    }
+
+    #[test]
+    fn a_failed_recovery_uses_the_trusted_stage_and_leaves_old_files() {
+        let f = Fixture::new(true);
+        let result = recover_existing(&f.target, &f.stage, |helper| {
+            assert_eq!(helper, f.stage.join("GIH.Switch.exe"));
+            for name in ["Data/gih_known_devices.json","Data/gih_state.json"] {
+                assert_eq!(fs::read_to_string(f.stage.join(name)).unwrap(), name);
+            }
+            assert!(!f.stage.join("Data/settings.json").exists());
+            3
+        });
+        assert!(result.is_err());
+        f.installed(b"old");
+        f.unchanged();
+    }
+
+    #[test]
+    fn failed_driver_update_rolls_back_the_program_but_never_the_data() {
+        let f = Fixture::new(true);
+        let result = publish(&f.target, &f.stage, || driver_exit("HidHide", 1603, true));
+        assert!(result.unwrap_err().contains("1603"));
+        f.installed(b"old");
+        f.unchanged();
+        assert!(!fs::read_dir(&f.target).unwrap().any(|item|
+            item.unwrap().file_name().to_string_lossy().starts_with(".SISR-Setup-")));
+    }
+
+    #[test]
+    fn failure_while_moving_in_use_files_restores_all_prior_files() {
+        let f = Fixture::new(true);
+        let _lock = fs::OpenOptions::new().read(true).share_mode(1)
+            .open(f.target.join("Uninstall.exe")).unwrap();
+        let result = publish(&f.target, &f.stage, || panic!("driver action cannot start"));
+        assert!(result.is_err());
+        f.installed(b"old");
+        f.unchanged();
+    }
+
+    #[test]
+    fn unrecognized_replacement_is_not_destroyed_by_rollback() {
+        let f = Fixture::new(true);
+        let result = publish(&f.target, &f.stage, || {
+            fs::write(f.target.join("templates/gamepad.vdf"), b"concurrent edit").unwrap();
+            Err("cancel".into())
+        });
+        assert!(result.unwrap_err().contains("回退未全部完成"));
+        assert_eq!(fs::read(f.target.join("templates/gamepad.vdf")).unwrap(), b"concurrent edit");
+        let backup = fs::read_dir(&f.target).unwrap().flatten()
+            .map(|item| item.path().join("old/templates/gamepad.vdf")).find(|p| p.is_file()).unwrap();
+        assert_eq!(fs::read(backup).unwrap(), b"old");
+        f.unchanged();
+    }
+
+    #[test]
+    fn incomplete_payload_cannot_enter_the_update_phase() {
+        let f = Fixture::new(true);
+        fs::remove_file(f.stage.join("Engine/sisrcore.dll")).unwrap();
+        assert!(publish(&f.target, &f.stage, || panic!("must not install")).is_err());
+        f.installed(b"old");
+        f.unchanged();
+    }
+
+    #[test]
+    fn driver_success_and_reboot_are_distinct() {
+        assert_eq!(driver_exit("MSI", 0, true), Ok(false));
+        assert_eq!(driver_exit("MSI", 3010, true), Ok(true));
+        for code in [-1, 1, 2, 3, 4, 1603] {
+            assert!(driver_exit("MSI", code, true).is_err());
+            assert!(driver_exit("USBip", code, false).is_err());
+        }
+        assert!(driver_exit("USBip", 3010, false).is_err());
     }
 }

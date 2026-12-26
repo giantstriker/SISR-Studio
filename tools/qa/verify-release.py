@@ -4,6 +4,7 @@ from pathlib import Path
 from hashlib import sha256
 import json
 import struct
+import re
 import subprocess
 import zipfile
 
@@ -92,6 +93,14 @@ PORTABLE = PINNED | ASSETS | NOTICES | {APP, 'Uninstall.exe', 'assets/app.ico',
                                        'templates/gamepad.vdf', 'templates/keyboard-mouse-fps.vdf'}
 
 
+def check_install_manifest():
+    source = (root/'installer/payload.rs').read_text(encoding='utf-8')
+    block = source.split('pub const FILES:', 1)[-1].split('];', 1)[0]
+    entries = re.findall(r'^\s*"([^"]+)",\s*$', block, flags=re.M)
+    if len(entries) != len(PORTABLE) or set(entries) != PORTABLE:
+        raise ValueError('Installer file list does not match the portable manifest')
+
+
 def check_members(names):
     if len(names) != len({n.casefold() for n in names}):
         raise ValueError('Duplicate archive entries')
@@ -116,6 +125,7 @@ def check_asset(name, data):
 def check_stage(stage, preparing=False):
     # Reject junctions and links before either copying or zipping. Never walk
     # through an unrecognized folder to discover its contents.
+    check_install_manifest()
     names = []
     allowed = {name.split('/')[0] for name in PORTABLE if '/' in name} | {'Data'}
     def scan(folder):
@@ -152,6 +162,7 @@ def check_portable(directory, require_staging=False):
     """Read-only shipping validation, without launching the installer or drivers."""
     if not __debug__:
         raise RuntimeError('Run without -O')
+    check_install_manifest()
     release = directory/ZIP
     setup = (directory/SETUP).read_bytes()
     payload = release.read_bytes()

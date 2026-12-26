@@ -1,5 +1,5 @@
 use super::*;
-fn reg_string(key: HKEY, name: &str) -> Option<String> {
+pub(super) fn reg_string(key: HKEY, name: &str) -> Option<String> {
     let mut buf = vec![0u16; 32768];
     let mut len = (buf.len() * 2) as u32;
     let mut typ = 0;
