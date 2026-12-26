@@ -2,7 +2,11 @@ using Microsoft.Win32;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
-internal sealed record Cloak(bool Active, bool Inverse, string[] Blocked, string[] Allowed)
+internal sealed record Cloak(
+    [property: JsonRequired] bool Active,
+    [property: JsonRequired] bool Inverse,
+    [property: JsonRequired] string[] Blocked,
+    [property: JsonRequired] string[] Allowed)
 {
     internal static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
     internal bool Same(Cloak other) => Active == other.Active && Inverse == other.Inverse
@@ -93,6 +97,8 @@ internal sealed class HidHideSession : IDisposable
     readonly object _sync = new();
     readonly Func<ICloakDriver> _open;
     readonly ICloakJournal _journal;
+    // Intent survives a failed readback. Only confirmed IDs may skip another attempt.
+    readonly HashSet<string> _confirmed;
     CloakChange? _change;
 
     HidHideSession(Func<ICloakDriver> open, ICloakJournal journal, CloakChange change)
@@ -100,6 +106,7 @@ internal sealed class HidHideSession : IDisposable
         _open = open;
         _journal = journal;
         _change = change;
+        _confirmed = change.Owned.Blocked.ToHashSet(Cloak.Names);
     }
 
     static void Verify(ICloakDriver driver, Cloak expected)
@@ -180,19 +187,28 @@ internal sealed class HidHideSession : IDisposable
         lock (_sync)
         {
             if (_change is not { } change) return 0;
-            var added = Hids(hids).Except(change.Owned.Blocked, Cloak.Names).ToArray();
+            var added = Hids(hids).Except(_confirmed, Cloak.Names).ToArray();
             if (added.Length == 0) return 0;
             using var driver = _open();
             var current = driver.Read();
-            var target = current with { Blocked = current.Blocked.Union(added, Cloak.Names).ToArray() };
-            var next = change with { Owned = change.Owned with {
-                Blocked = change.Owned.Blocked.Union(added, Cloak.Names).ToArray()
-            }};
-            _journal.Save(next);
-            driver.Block(target.Blocked);
-            Verify(driver, target);
-            _change = next;
-            return added.Length;
+            if (!current.Active || current.Inverse)
+                throw new IOException("HidHide 运行设置已被外部修改，无法确认屏蔽");
+            var missing = added.Except(current.Blocked, Cloak.Names).ToArray();
+            if (missing.Length > 0)
+            {
+                // Never claim a device another client already added. If the previous
+                // readback failed, retain its rollback intent across unrelated batches.
+                var target = current with { Blocked = [.. current.Blocked, .. missing] };
+                var next = change with { Owned = change.Owned with {
+                    Blocked = change.Owned.Blocked.Union(missing, Cloak.Names).ToArray()
+                }};
+                _journal.Save(next);
+                _change = next;
+                driver.Block(target.Blocked);
+                Verify(driver, target);
+            }
+            _confirmed.UnionWith(added);
+            return missing.Length;
         }
     }
 
@@ -201,7 +217,10 @@ internal sealed class HidHideSession : IDisposable
         lock (_sync)
         {
             if (_change == null) return;
-            Recover(_open, _journal);
+            using var driver = _open();
+            var current = driver.Read();
+            Replace(driver, current, _change.Undo(current));
+            _journal.Clear();
             _change = null;
         }
     }

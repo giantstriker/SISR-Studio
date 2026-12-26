@@ -14,13 +14,21 @@ sealed class Device : ICloakDriver, ICloakJournal
         return this;
     }
     public void Dispose() => Busy = false;
-    public Cloak Read() => Busy ? State : throw new InvalidOperationException();
+    public bool FailReadback;
+    bool failNext;
+    public Cloak Read()
+    {
+        if (!Busy) throw new InvalidOperationException();
+        if (failNext) { failNext = false; throw new IOException("interrupted readback"); }
+        return State;
+    }
     void Set(Cloak next)
     {
         if (!Busy) throw new InvalidOperationException();
         Writes++;
         if (Writes == FailAt) throw new IOException("write failed");
         if (Writes != DropAt) State = next;
+        if (FailReadback) { failNext = true; FailReadback = false; }
     }
     public void Active(bool value) => Set(State with { Active = value });
     public void Inverse(bool value) => Set(State with { Inverse = value });
@@ -95,6 +103,35 @@ static class Tests
         d.Recover();
         Check(d.State.Same(new(true, true, [@"HID\A", @"HID\B", @"HID\FOREIGN"], ["one", "two", "other"])),
               "foreign edits survive restart");
+        d = new Device();
+        using (var lease = d.Start())
+        {
+            d.FailAt = d.Writes + 1;
+            Fails(() => lease.AddCloakedHids([@"HID\NEW"]));
+            Check(lease.AddCloakedHids([@"hid\new", @"HID\NEW", ""]) == 1, "retry failed write");
+            Check(lease.AddCloakedHids([@"HID\NEW"]) == 0, "idempotent");
+            d.DropAt = d.Writes + 1;
+            Fails(() => lease.AddCloakedHids([@"HID\RETRY"]));
+            Check(lease.AddCloakedHids([@"HID\RETRY"]) == 1, "retry dropped write");
+            d.State = d.State with { Blocked = [..d.State.Blocked, @"HID\THIRD"] };
+            lease.AddCloakedHids([@"HID\THIRD"]);
+            d.FailReadback = true;
+            Fails(() => lease.AddCloakedHids([@"HID\AMBIGUOUS"]));
+            Check(lease.AddCloakedHids([@"HID\DIFFERENT"]) == 1, "distinct next batch");
+        }
+        Check(d.State.Same(Device.Original with { Blocked = [@"HID\A", @"HID\B", @"HID\THIRD"] }),
+              "unconfirmed write reverted and preexisting hotplug kept");
+        d = new Device();
+        using (var lease = d.Start())
+        {
+            d.Busy = true;
+            Fails(() => lease.AddCloakedHids([@"HID\NEW"]));
+            d.Busy = false;
+            int total = 0;
+            Parallel.For(0, 100, i => Interlocked.Add(ref total, lease.AddCloakedHids([@"HID\NEW"])));
+            Check(total == 1, "exclusive port failure retry, concurrent duplicate");
+        }
+        Check(d.State.Same(Device.Original), "no leaked hotplug devices");
         Console.WriteLine($"Switcher recovery passed {count} checks");
     }
 }
