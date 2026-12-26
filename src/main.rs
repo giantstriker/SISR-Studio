@@ -802,9 +802,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let folders = Rc::new(RefCell::new(Vec::new()));
     let update_folders = folders.clone();
     let weak = w.as_weak();
+    let test_catalog = args.first().is_some_and(|arg| arg == "--smoke")
+        .then(smoke::TestCatalog::new).transpose()?;
     w.on_refresh(move || {
         let Some(ui) = weak.upgrade() else { return };
-        let (dest, mut list) = catalog::inventory();
+        let (dest, mut list) = match &test_catalog {
+            Some(fixture) => catalog::smoke_inventory(&fixture.0),
+            None => catalog::inventory(),
+        };
         ui.set_folders(ModelRc::from(
             dest.iter()
                 .map(|(n, _)| SharedString::from(n))
@@ -813,7 +818,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
         *update_folders.borrow_mut() = dest;
 
-        let target = if ui.get_game_mode() {
+        let target = if test_catalog.is_some() {
+            PRODUCT_NAME.to_owned()
+        } else if ui.get_game_mode() {
             catalog::selected_game().unwrap_or(0).to_string()
         } else {
             shortcut::layout_folder()

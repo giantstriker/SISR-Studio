@@ -3,6 +3,57 @@ use super::*;
 
 type LayoutList = Rc<RefCell<Vec<(String, PathBuf)>>>;
 
+// Keep all refreshes, including menu actions, on a deterministic catalogue.
+// No live Steam layout names should appear in portable UI captures.
+pub(super) struct TestCatalog(pub PathBuf);
+
+const SAMPLE_LAYOUTS: [(&str, &str); 2] = [
+    ("gamepad.vdf", include_str!("../templates/gamepad.vdf")),
+    ("keyboard-mouse-fps.vdf", include_str!("../templates/keyboard-mouse-fps.vdf")),
+];
+
+impl TestCatalog {
+    pub(super) fn new() -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("sisr-qa-{}-{}", std::process::id(), version()));
+        fs::create_dir(&path)?;
+        let fixture = Self(path);
+        let folder = fixture.0.join(PRODUCT_NAME);
+        fs::create_dir(&folder)?;
+        for (name, contents) in SAMPLE_LAYOUTS {
+            fs::write(folder.join(name), contents)?;
+        }
+        Ok(fixture)
+    }
+}
+
+impl Drop for TestCatalog {
+    fn drop(&mut self) {
+        let folder = self.0.join(PRODUCT_NAME);
+        for (name, _) in SAMPLE_LAYOUTS {
+            let _ = fs::remove_file(folder.join(name));
+        }
+        let _ = fs::remove_dir(folder);
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+#[test]
+fn smoke_uses_an_isolated_catalogue_on_every_refresh() {
+    let fixture = TestCatalog::new().unwrap();
+    for _ in 0..2 {
+        let (dirs, layouts) = catalog::smoke_inventory(&fixture.0);
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(layouts.len(), 2);
+        for ((label, path), (name, _)) in layouts.iter().zip(SAMPLE_LAYOUTS) {
+            assert_eq!(label, &format!("{PRODUCT_NAME}   /   {name}"));
+            assert_eq!(*path, fixture.0.join(PRODUCT_NAME).join(name));
+        }
+    }
+    let path = fixture.0.clone();
+    drop(fixture);
+    assert!(!path.exists());
+}
+
 pub(super) fn run(
     w: Studio,
     args: &[std::ffi::OsString],

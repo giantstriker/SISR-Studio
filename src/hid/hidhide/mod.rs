@@ -308,7 +308,7 @@ mod tests {
     }
     #[test]
     fn fresh_session_requires_empty_v2_rules_and_private_handle() {
-        let private = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+        let private = File::open("Cargo.toml").unwrap();
         check_private(&private).unwrap();
         assert!(initial(&Fake(RefCell::default(), false)).is_err());
         assert!(initial(&Fake(RefCell::new(wire::sample()), false)).is_err());

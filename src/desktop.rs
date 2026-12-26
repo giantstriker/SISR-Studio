@@ -1093,8 +1093,8 @@ fn detach_preview(mut doc: Editor) -> Editor {
 
 #[test]
 fn preview_detaches_the_writable_path_but_keeps_the_original_mapping() {
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/demo.vdf");
-    let original = Editor::load(&file).unwrap();
+    let file = Path::new("examples/demo.vdf");
+    let original = Editor::load(file).unwrap();
     let text = original.profile.text.clone();
     let preview = detach_preview(original);
     assert!(preview.path.is_none());

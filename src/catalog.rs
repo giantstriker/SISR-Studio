@@ -420,6 +420,10 @@ pub fn inventory() -> (Entries, Entries) {
     };
     inventory_rows(live_folders(&root))
 }
+pub(crate) fn smoke_inventory(root: &Path) -> (Entries, Entries) {
+    inventory_rows(folders(root, &[], None, crate::PRODUCT_NAME, str::to_owned))
+}
+
 fn inventory_rows(rows: Vec<Folder>) -> (Entries, Entries) {
     let mut destinations = Vec::with_capacity(rows.len());
     let mut files = vec![];

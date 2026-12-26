@@ -108,11 +108,11 @@ mod tests {
             crate::version()
         ));
         fs::create_dir(&path).unwrap();
-        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let assets = Path::new("assets");
         let custom = path.join("2147483690_hero.JPG");
         fs::write(&custom, b"own").unwrap();
-        assert_eq!(fill(&path, &assets, 2147483690).unwrap(), 3);
-        assert_eq!(fill(&path, &assets, 2147483690).unwrap(), 0);
+        assert_eq!(fill(&path, assets, 2147483690).unwrap(), 3);
+        assert_eq!(fill(&path, assets, 2147483690).unwrap(), 0);
         assert_eq!(fs::read(custom).unwrap(), b"own");
         assert_eq!(fs::read_dir(&path).unwrap().count(), 4);
         for suffix in ["", "p", "_logo"] {
