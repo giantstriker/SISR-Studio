@@ -4,7 +4,9 @@ use std::{
     ffi::{CStr, CString, c_char, c_void},
     fs,
     path::PathBuf,
-    sync::OnceLock,
+    os::windows::io::{FromRawHandle, OwnedHandle},
+    sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}},
+    time::{Duration, Instant},
     thread::{self, JoinHandle},
 };
 const SDL: &str = "8B2FA39BB73EB72431AFE9DD3599D1E36CCB95973CDB9DBBA8450464CC6DA9D1";
@@ -191,40 +193,47 @@ unsafe extern "system" {
         state: i32,
         name: *const u16,
     ) -> *mut c_void;
-    fn CloseHandle(handle: *mut c_void) -> i32;
     fn GetLastError() -> u32;
 }
-pub(crate) struct Token(*mut c_void);
+// Hold the named event for the full lifetime of every FFI worker. Even a
+// timed-out window shutdown cannot lend the next relay a delayed stop/switch.
+struct Token {
+    _event: OwnedHandle,
+    cancelled: AtomicBool,
+}
 impl Token {
     fn take() -> Result<Self, String> {
         // Shared with earlier releases to prevent duplicate virtual outputs during upgrades.
-        let key = "Local\\SteamInputStudio.Rust.Output\0";
-        let name: Vec<u16> = key.encode_utf16().collect();
+        let key = "Local\\SteamInputStudio.Rust.Output";
         #[cfg(test)]
-        let name: Vec<u16> = name
-            .into_iter()
-            .take_while(|&c| c != 0)
-            .chain(format!(".test.{}\0", std::process::id()).encode_utf16())
-            .collect();
+        let key = &format!("{key}.test.{}.{:?}", std::process::id(), thread::current().id());
+        let name: Vec<u16> = key.encode_utf16().chain([0]).collect();
         // Atomic named event prevents two Rust instances opening the same virtual output.
         unsafe {
             let h = CreateEventW(std::ptr::null_mut(), 1, 0, name.as_ptr());
             if h.is_null() {
                 return Err("暂时无法使用手柄输出".into());
             }
-            let token = Self(h);
-            if GetLastError() == 183 {
+            let already_exists = GetLastError() == 183;
+            // The event is non-null, uniquely owned and closed by OwnedHandle.
+            let event = OwnedHandle::from_raw_handle(h);
+            if already_exists {
                 return Err("另一个应用窗口正在使用手柄输出，请先停止该窗口的输出".into());
             }
-            Ok(token)
+            Ok(Self { _event: event, cancelled: AtomicBool::new(false) })
         }
     }
-}
-impl Drop for Token {
-    fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.0);
-        }
+
+    fn spawn<T: Send + 'static>(
+        self: &Arc<Self>,
+        name: &str,
+        work: impl FnOnce(&Token) -> T + Send + 'static,
+    ) -> Result<JoinHandle<T>, String> {
+        let lease = Arc::clone(self);
+        thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || work(&lease))
+            .map_err(|e| format!("无法启动输出线程 {name} · {e}"))
     }
 }
 #[test]
@@ -242,7 +251,8 @@ pub struct Engine {
     stopping: bool,
     switch_failed: bool,
     last_stop: Option<std::time::Instant>,
-    token: Option<Token>,
+    token: Option<Arc<Token>>,
+    stop_task: Option<JoinHandle<()>>,
     recovery: Recovery,
     startup_stall: StartupWatchdog,
     restarting: bool,
@@ -337,6 +347,9 @@ fn only_one_restart_after_stalled_replug() {
 }
 
 #[cfg(test)]
+mod teardown_tests;
+
+#[cfg(test)]
 mod lifecycle_tests {
     use super::*;
     use std::{sync::mpsc, time::{Duration, Instant}};
@@ -370,6 +383,7 @@ mod lifecycle_tests {
             switch_failed: false,
             last_stop: None,
             token: None,
+            stop_task: None,
             recovery: Recovery::default(),
             startup_stall: StartupWatchdog::default(),
             restarting: false,
@@ -386,7 +400,7 @@ mod lifecycle_tests {
         assert!(engine.changing());
         tx.send(-4).unwrap();
         finished(&engine.switch.as_ref().unwrap().2);
-        assert_eq!(engine.take_switch(), None);
+        assert_eq!(engine.take_switch(true), None);
         assert_eq!(engine.take_exit(), Some(1));
         assert!(!engine.changing());
     }
@@ -400,7 +414,7 @@ mod lifecycle_tests {
             for result in [-4, 0, 1] {
                 engine.switch = Some((1, 4, thread::spawn(move || result)));
                 finished(&engine.switch.as_ref().unwrap().2);
-                assert_eq!(engine.take_switch(), (!stopping).then_some((1, 4, result)));
+                assert_eq!(engine.take_switch(true), (!stopping).then_some((1, 4, result)));
                 assert!(!engine.changing());
             }
         }
@@ -449,13 +463,16 @@ fn switching_rejects_stale_duplicate_and_missing_devices() {
     assert!(!matches_output(3,4,Some(&[])));
 }
 
-fn switch_verified(api: &'static Api, arg: CString, device: i32) -> i32 {
+fn switch_verified(api: &'static Api, arg: CString, device: i32, lease: &Token) -> i32 {
+    if lease.cancelled.load(Ordering::Acquire) { return -4; }
     let code = unsafe { (api.switch)(arg.as_ptr()) };
     if code < 0 { return code; }
     let start = std::time::Instant::now();
     let mut stable = 0;
     loop {
+        if lease.cancelled.load(Ordering::Acquire) { return -4; }
         let relay = connected_virtual();
+        if lease.cancelled.load(Ordering::Acquire) { return -4; }
         let windows = crate::hid::windows_outputs();
         if matches_output(device, relay, windows.as_deref()) {
             stable += 1;
@@ -475,20 +492,59 @@ fn switch_verified(api: &'static Api, arg: CString, device: i32) -> i32 {
 }
 
 impl Engine {
+    fn cancel_pending(&mut self) {
+        if let Some(token) = &self.token {
+            token.cancelled.store(true, Ordering::Release);
+        }
+        if self.changing() {
+            self.switch_failed = true;
+            self.queued_mode = None;
+        }
+    }
+
+    fn stop_idle(&mut self) -> bool {
+        if self.stop_task.as_ref().is_some_and(|h| h.is_finished())
+            && let Some(task) = self.stop_task.take()
+        {
+            let _ = task.join();
+        }
+        self.stop_task.is_none()
+    }
+
+    // SisrStop is a synchronous DLL call. Do not block the UI or the shutdown
+    // deadline on the Go mutex. Only retry when the prior call has returned.
+    fn poll_stop(&mut self) {
+        if !self.stopping || !self.stop_idle()
+            || self.run.as_ref().is_none_or(|r| r.is_finished())
+        {
+            return;
+        }
+        if let Some(token) = &self.token
+            && stop_due(&mut self.last_stop, Instant::now())
+            && let Ok(api) = load()
+        {
+            match token.spawn("relay-stop", move |_| unsafe { (api.stop)() }) {
+                Ok(task) => self.stop_task = Some(task),
+                Err(error) => log_shutdown(&error),
+            }
+        }
+    }
+
+    fn begin_stop(&mut self, w: &Studio) {
+        self.stopping = true;
+        self.cancel_pending();
+        w.set_stopping(true);
+        w.set_output_stage(0);
+        w.set_output_active(false);
+        self.poll_stop();
+    }
+
     fn request_auto_restart(&mut self, w: &Studio, status: &'static str) -> bool {
         if self.run.is_none() || self.stopping {
             return false;
         }
-        let Ok(api) = load() else {
-            return false;
-        };
-        self.stopping = true;
         self.restarting = true;
-        w.set_stopping(true);
-        w.set_output_stage(0);
-        w.set_output_active(false);
-        self.last_stop = Some(std::time::Instant::now());
-        unsafe { (api.stop)() };
+        self.begin_stop(w);
         w.set_status(status.into());
         true
     }
@@ -501,13 +557,7 @@ impl Engine {
             if self.stopping {
                 return Ok(());
             }
-            let api = load()?;
-            self.stopping = true;
-            w.set_stopping(true);
-            w.set_output_stage(0);
-            w.set_output_active(false);
-            self.last_stop = Some(std::time::Instant::now());
-            unsafe { (api.stop)() };
+            self.begin_stop(w);
             w.set_status("正在停止输出".into());
             return Ok(());
         }
@@ -523,7 +573,7 @@ impl Engine {
         {
             return Err("请先通过 Steam 启动本应用，再开启手柄输出。".into());
         }
-        let token = Token::take()?;
+        let token = Arc::new(Token::take()?);
         if std::net::TcpStream::connect_timeout(
             &"127.0.0.1:1900".parse().unwrap(),
             std::time::Duration::from_millis(150),
@@ -535,7 +585,6 @@ impl Engine {
         let api = load()?;
         let device=crate::ps::wanted(w.get_mode());
         let mode = MODES.get(device as usize).ok_or("未知手柄")?;
-        crate::ps::commit(device);
         let args = serde_json::json!([
             format!("--default-controller-type={mode}"),
             format!("--gyro-passthrough={}", w.get_passthrough()),
@@ -550,10 +599,14 @@ impl Engine {
             format!("--log.file={}", writable_engine_log().display())
         ]);
         let json = CString::new(args.to_string()).map_err(|e| e.to_string())?;
+        let run = token.spawn("relay-run", move |lease| {
+            if lease.cancelled.load(Ordering::Acquire) { return 0; }
+            unsafe { (api.run)(json.as_ptr(), verify_controller) }
+        })?;
         self.token = Some(token);
-        self.run = Some(thread::spawn(move || unsafe {
-            (api.run)(json.as_ptr(), verify_controller)
-        }));
+        self.run = Some(run);
+        self.switch_failed = false;
+        crate::ps::commit(device);
         w.set_running(true);
         w.set_status("正在等待 Steam 手柄映射".into());
         Ok(())
@@ -562,7 +615,7 @@ impl Engine {
     pub fn changing(&self) -> bool { self.switch.is_some() || self.queued_mode.is_some() }
     pub fn mode(&mut self, w: &Studio, i: i32) -> Result<(), String> {
         let device = crate::ps::target(i, w.get_game_mode());
-        let mode = MODES.get(device as usize).ok_or("未知手柄")?;
+        MODES.get(device as usize).ok_or("未知手柄")?;
         if self.stopping || self.run.as_ref().is_some_and(|t| t.is_finished()) {
             self.queued_mode = None;
             return Err("输出正在停止，请稍后再切换".into());
@@ -581,25 +634,35 @@ impl Engine {
             w.set_status("正在切换输出".into());
             return Ok(());
         }
-        let api = load()?;
-        let arg = CString::new(*mode).unwrap();
-        self.switch = Some((
-            i,
-            device,
-            thread::spawn(move || switch_verified(api, arg, device)),
-        ));
+        if let Err(e) = self.start_switch(i, device) {
+            self.switch_failed = true;
+            return Err(e);
+        }
         w.set_status("正在切换输出".into());
         Ok(())
     }
+
+    fn start_switch(&mut self, family: i32, device: i32) -> Result<(), String> {
+        let api = load()?;
+        let name = MODES.get(device as usize).ok_or("未知手柄")?;
+        let arg = CString::new(*name).map_err(|_| "未知手柄")?;
+        let lease = self.token.as_ref().ok_or("输出会话已结束")?;
+        let task = lease.spawn("relay-switch", move |token| switch_verified(api, arg, device, token))?;
+        self.switch = Some((family, device, task));
+        Ok(())
+    }
+
     // Relay teardown returns -4 to pending requests, the same code used by a
     // live session waiting for USB. Never apply a result from a closing run.
-    fn take_switch(&mut self) -> Option<(i32, i32, i32)> {
+    fn take_switch(&mut self, accept: bool) -> Option<(i32, i32, i32)> {
         if !self.switch.as_ref().is_some_and(|(_, _, t)| t.is_finished()) {
             return None;
         }
         let (mode, device, task) = self.switch.take()?;
         let result = task.join().unwrap_or(-99);
-        if self.stopping || self.run.as_ref().is_none_or(|t| t.is_finished()) {
+        if !accept || self.stopping || self.run.as_ref().is_none_or(|t| t.is_finished()) {
+            self.queued_mode = None;
+            self.switch_failed = true;
             return None;
         }
         Some((mode, device, result))
@@ -609,10 +672,11 @@ impl Engine {
         // The Go request channel outlives each relay session. A sender can
         // wait up to two seconds for a receiver. Keep the run and its token
         // until that sender exits so the next session cannot accept it.
-        if self.switch.is_some() || !self.run.as_ref().is_some_and(|t| t.is_finished()) {
+        if !self.stop_idle() || self.switch.is_some() || !self.run.as_ref().is_some_and(|t| t.is_finished()) {
             return None;
         }
         let code = self.run.take()?.join().unwrap_or(-99);
+        self.cancel_pending();
         self.token = None;
         self.last_stop = None;
         let was_stopping = std::mem::replace(&mut self.stopping, false);
@@ -621,8 +685,9 @@ impl Engine {
 
     pub fn tick(&mut self, w: &Studio) {
         let exited = self.run.as_ref().is_some_and(|t| t.is_finished());
-        if exited && self.switch.is_some() && !self.stopping {
-            self.stopping = true;
+        if exited && self.switch.is_some() {
+            self.cancel_pending();
+            // The UI must wait, but an unexpected relay error is not a user stop.
             w.set_stopping(true);
         }
         if self.run.is_some() {
@@ -682,29 +747,21 @@ impl Engine {
                 }
             }
         }
-        if self.stopping && !exited && stop_due(&mut self.last_stop, std::time::Instant::now()) {
-            if let Ok(api) = load() {
-                unsafe { (api.stop)() }
-            }
-        }
-        if let Some((i, device, result)) = self.take_switch()
-            && !w.get_game_mode() && !w.get_paused()
-        {
+        self.poll_stop();
+        if let Some((i, device, result)) = self.take_switch(!w.get_game_mode() && !w.get_paused()) {
             self.switch_failed = !matches!(result,0|1);
             if !self.switch_failed { crate::ps::commit(device); }
-            if let Some((qi, qdev)) = self.queued_mode.take()
-                && !self.stopping
-                && let Some(qmode) = MODES.get(qdev as usize)
-                && let Ok(api) = load()
-            {
-                let arg = CString::new(*qmode).unwrap();
-                self.switch = Some((
-                    qi,
-                    qdev,
-                    thread::spawn(move || switch_verified(api, arg, qdev)),
-                ));
-                w.set_mode(qi);
-                w.set_status("正在切换输出".into());
+            if let Some((qi, qdev)) = self.queued_mode.take() {
+                match self.start_switch(qi, qdev) {
+                    Ok(()) => {
+                        w.set_mode(qi);
+                        w.set_status("正在切换输出".into());
+                    }
+                    Err(e) => {
+                        self.switch_failed = true;
+                        w.set_status(e.into());
+                    }
+                }
             } else if result == 0 {
                 w.set_mode(i);
                 w.set_status("已选择手柄类型，正在等待 Steam 手柄映射".into())
@@ -718,7 +775,6 @@ impl Engine {
             }
         }
         if let Some(code) = self.take_exit() {
-            self.queued_mode = None;
             w.set_stopping(false);
             w.set_output_stage(0);
             w.set_running(false);
@@ -742,25 +798,46 @@ impl Engine {
             }
         }
     }
-}
-impl Drop for Engine {
-    fn drop(&mut self) {
-        if let Some(run) = self.run.take() {
-            if let Ok(api) = load() {
-                for _ in 0..100 {
-                    if run.is_finished() {
-                        break;
-                    }
-                    // Retry if shutdown raced with relay startup. Keep polling at 40 ms.
-                    if stop_due(&mut self.last_stop, std::time::Instant::now()) {
-                        unsafe { (api.stop)() };
-                    }
-                    thread::sleep(std::time::Duration::from_millis(40));
-                }
+
+    fn drain(&mut self, budget: Duration) -> bool {
+        let start = Instant::now();
+        self.stopping = true;
+        self.cancel_pending();
+        loop {
+            self.poll_stop();
+            self.take_switch(false);
+            self.take_exit();
+            if self.run.is_none() && self.switch.is_none() && self.stop_task.is_none() {
+                return true;
             }
+            let remaining = budget.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return false;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(40)));
         }
     }
 }
+
+fn log_shutdown(message: &str) {
+    if !cfg!(test) {
+        crate::runtime_log::append(&crate::root().join("Data/output-switch.log"), message);
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if !self.drain(Duration::from_secs(4)) {
+            log_shutdown(&format!(
+                "relay shutdown unconfirmed: run={} switch={} stop={}",
+                self.run.as_ref().is_some_and(|r| !r.is_finished()),
+                self.switch.as_ref().is_some_and(|(_, _, h)| !h.is_finished()),
+                self.stop_task.as_ref().is_some_and(|h| !h.is_finished())
+            ));
+        }
+    }
+}
+
 fn snapshot() -> Result<serde_json::Value, &'static str> {
     let api = load().map_err(|_| "unavailable")?;
     let mut buf = vec![0u8; 65536];
