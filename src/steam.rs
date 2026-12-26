@@ -10,8 +10,8 @@ use std::{
 mod controller;
 mod mirror;
 mod transport;
-use mirror::{cleanup_stale_internal_files, is_physical_mirror_stem, mirror_to_physical};
 use controller::{controller_type_mismatched, friendly_controller_type, target_controller_type};
+use mirror::{cleanup_stale_internal_files, is_physical_mirror_stem, mirror_to_physical};
 use transport::request_input;
 type Res<T> = Result<T, String>;
 // Compare the saved VDF with the active groups exposed by Steam's configurator.
@@ -169,11 +169,35 @@ fn editor_watch_active() -> bool {
     last != 0 && now_unix_secs().saturating_sub(last) <= 600
 }
 
-pub fn open_editor(app: u32, target: Option<i32>) -> Res<bool> {
+pub fn open_editor(app: u32, target: Option<i32>, saved: Option<(PathBuf, String)>) -> Res<bool> {
     if target.is_some() && crate::shortcut::id() != Some(app) {
         return Err("Steam 快捷方式已更改，请重新选择布局".into());
     }
-    let v = request_input(app, None, None, Some(json!({"openEditor":true})), target)?;
+    let mut refresh = false;
+    if let Some((path, expected)) = saved {
+        let t = Instant::now();
+        let result = guarded_submit(app, &path, target, &expected, true);
+        log_sync(&result, t.elapsed().as_millis() as u64);
+        let r = result?;
+        if r["editorBusy"] == true {
+            return Err(
+                "Steam 仍在编辑，已保留修改。关闭 Steam 布局窗口后将重新核对最新版本".into(),
+            );
+        }
+        if r["preferSteam"] != true && r["virtualMissing"] != true && r["connected"] == true {
+            if r["verified"] != true || r["applied"] != true {
+                return Err("Steam 未确认当前布局，已保留本地文件，请稍后再打开".into());
+            }
+            refresh = true;
+        }
+    }
+    let v = request_input(
+        app,
+        None,
+        None,
+        Some(json!({"openEditor":true,"refreshSaved":refresh})),
+        target,
+    )?;
     if v["editorBusy"] == true {
         return Err("Steam 中有未保存的布局或正在切换手柄，请先完成编辑".into());
     }
@@ -271,7 +295,10 @@ fn submit_layout(id: u32, path: Option<&Path>, target: Option<i32>) -> Res<Value
             cleanup_stale_internal_files(dir);
         }
         let mut res = request_input(id, Some(src), None, None, target);
-        if let Some(Ok(mval)) = mirror_to_physical(id, src)
+        if res
+            .as_ref()
+            .is_ok_and(|v| v["applied"] == true && v["verified"] == true)
+            && let Some(Ok(mval)) = mirror_to_physical(id, src)
             && let Ok(ref mut val) = res
         {
             if mval["applied"] == true && mval["verified"] == true {
@@ -292,8 +319,11 @@ pub fn enable_empty_game(u: &Studio, id: u32) {
     thread::spawn(move || {
         let result = ensure_game_input(id);
         let _ = weak.upgrade_in_event_loop(move |w| {
-            if w.get_game_mode() && w.get_layout_game_id() == id as i32
-                && w.get_sync_result() == 0 && !w.get_dirty() && catalog::still_selected(id)
+            if w.get_game_mode()
+                && w.get_layout_game_id() == id as i32
+                && w.get_sync_result() == 0
+                && !w.get_dirty()
+                && catalog::still_selected(id)
             {
                 match result {
                     Err(e) => crate::notify(&w, -1, e),
@@ -307,14 +337,21 @@ pub fn enable_empty_game(u: &Studio, id: u32) {
 #[test]
 #[ignore = "Changes Steam Input for the explicitly requested running game"]
 fn live_game_input() {
-    let id: u32 = std::env::var("STUDIO_TEST_GAME_ID").unwrap().parse().unwrap();
+    let id: u32 = std::env::var("STUDIO_TEST_GAME_ID")
+        .unwrap()
+        .parse()
+        .unwrap();
     catalog::select_game(id).unwrap();
     assert!(catalog::still_selected(id));
     let path = catalog::preferred(true).unwrap();
     let read = |app| request_input(app, None, None, Some(json!({"gate":"read"})), None).unwrap();
-    let controls = || [824270,413080,413090,2970255736].map(read);
+    let controls = || [824270, 413080, 413090, 2970255736].map(read);
     let before = controls();
-    println!("controls={before:?} game={} file={:?}", read(id), path.file_name());
+    println!(
+        "controls={before:?} game={} file={:?}",
+        read(id),
+        path.file_name()
+    );
     let result = submit_layout(id, Some(&path), None);
     println!("game={} result={result:?}", read(id));
     assert_eq!(controls(), before);
@@ -356,8 +393,13 @@ pub fn probe() -> String {
 enum OutputWait {
     #[default]
     Idle,
-    Source { check: Instant },
-    Steam { start: Instant, next: Instant },
+    Source {
+        check: Instant,
+    },
+    Steam {
+        start: Instant,
+        next: Instant,
+    },
 }
 impl OutputWait {
     fn deferred(&self) -> bool {
@@ -372,13 +414,20 @@ impl OutputWait {
     }
     fn observe(&mut self, ready: bool, now: Instant) {
         if !ready {
-            *self = Self::Source { check: now + Duration::from_millis(150) };
+            *self = Self::Source {
+                check: now + Duration::from_millis(150),
+            };
         } else if !matches!(self, Self::Steam { .. }) {
-            *self = Self::Steam { start: now, next: now };
+            *self = Self::Steam {
+                start: now,
+                next: now,
+            };
         }
     }
     fn retry_unseen(&mut self, reply: &Res<Value>, now: Instant) -> bool {
-        let Self::Steam { start, next } = self else { return false };
+        let Self::Steam { start, next } = self else {
+            return false;
+        };
         let elapsed = now.saturating_duration_since(*start);
         if elapsed >= Duration::from_secs(9)
             || !reply.as_ref().is_ok_and(|v| {
@@ -389,7 +438,12 @@ impl OutputWait {
         }
         // The JS guard returns notEnumerated only before SetSelectedConfigForApp.
         // Never replay a rejected or unverified write during discovery.
-        *next = now + Duration::from_millis(if elapsed < Duration::from_secs(2) { 250 } else { 700 });
+        *next = now
+            + Duration::from_millis(if elapsed < Duration::from_secs(2) {
+                250
+            } else {
+                700
+            });
         true
     }
 }
@@ -406,26 +460,35 @@ pub struct VirtualName {
 }
 impl VirtualName {
     pub fn poll(&mut self, u: &Studio) {
-        let mode = (!u.get_game_mode() && u.get_target_mode() < 0
+        let mode = (!u.get_game_mode()
+            && u.get_target_mode() < 0
             && output_ready(u.get_running(), u.get_stopping(), u.get_output_stage()))
-            .then(|| crate::ps::active(u.get_mode()));
+        .then(|| crate::ps::active(u.get_mode()));
         if mode != self.mode {
-            *self = Self { mode, ..Default::default() };
+            *self = Self {
+                mode,
+                ..Default::default()
+            };
         }
         let Some(mode) = mode else { return };
         if let Some(task) = &self.task {
-            if !task.is_finished() { return; }
+            if !task.is_finished() {
+                return;
+            }
             if self.task.take().unwrap().join().unwrap_or(false) {
                 self.attempts = 0;
                 self.next = Some(Instant::now() + Duration::from_secs(30));
             }
         }
-        if self.next.is_some_and(|t| t > Instant::now()) { return; }
+        if self.next.is_some_and(|t| t > Instant::now()) {
+            return;
+        }
         let delay = [1, 2, 4, 8, 30][self.attempts.min(4)];
         self.attempts += 1;
         self.next = Some(Instant::now() + Duration::from_secs(delay));
         self.task = Some(thread::spawn(move || {
-            app(false).and_then(|id| request_input(id, None, Some(mode), None, None).ok())
+            app(false)
+                .and_then(|id| request_input(id, None, Some(mode), None, None).ok())
                 .is_some_and(|v| v["renamed"] == true || v["custom"] == true)
         }));
     }
@@ -440,16 +503,102 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-fn is_newer_than(candidate: &Path, reference: &Path) -> bool {
-    let Ok(cm) = candidate.metadata().and_then(|m| m.modified()) else {
-        return false;
-    };
-    let Ok(rm) = reference.metadata().and_then(|m| m.modified()) else {
-        return true;
-    };
-    cm > rm + Duration::from_millis(500)
+fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    path.metadata().ok()?.modified().ok()
+}
+pub(crate) fn is_newer_than(candidate: &Path, reference: &Path) -> bool {
+    matches!((modified(candidate),modified(reference)),(Some(a),Some(b)) if a>b)
 }
 
+type Candidate = (PathBuf, String, bool);
+fn newest_peer(
+    source: Option<Candidate>,
+    output: Option<Candidate>,
+) -> Result<(Option<Candidate>, Option<Candidate>), String> {
+    if let (Some((sp, _, _)), Some((vp, _, _))) = (&source, &output)
+        && sp != vp
+    {
+        match (modified(sp), modified(vp)) {
+            (Some(a), Some(b)) if a > b => return Ok((source, None)),
+            (Some(a), Some(b)) if b > a => return Ok((None, output)),
+            _ => return Err("两份 Steam 布局的时间相同或不可用，已暂停自动覆盖".into()),
+        }
+    }
+    Ok((source, output))
+}
+// A delayed Studio save would otherwise give an old draft a new file timestamp.
+fn resume_draft(
+    ed: &mut crate::Editor,
+    candidate: &Candidate,
+    mode: i32,
+    game: bool,
+    backups: &Path,
+) -> Result<bool, String> {
+    let (path, _, auto) = candidate;
+    let cur = ed.path.as_deref().ok_or("缺少当前布局")?;
+    if path.as_os_str().eq_ignore_ascii_case(cur.as_os_str()) {
+        return Ok(false);
+    }
+    let local = ed.edited_at.ok_or("无法确定草稿修改时间")?;
+    let remote = modified(path).ok_or("无法确定 Steam 保存时间")?;
+    let current = modified(cur).ok_or("无法确定当前文件时间")?;
+    if remote < local || remote < current {
+        return Ok(false);
+    }
+    if remote == local || remote == current {
+        return Err("修改时间相同，无法判断最新布局".into());
+    }
+    if !catalog::is_current_layout(path, game) || !catalog::is_current_layout(cur, game) {
+        return Err("Steam 映射目标已切换".into());
+    }
+    let mut next = catalog::mapped(if *auto { cur } else { path })?;
+    if modified(path) != Some(remote) || modified(cur) != Some(current) {
+        return Err("Steam 仍在修改布局".into());
+    }
+    std::fs::create_dir_all(backups).map_err(|e| e.to_string())?;
+    let name = format!(
+        "draft-{}-{}-{}",
+        std::process::id(),
+        crate::version(),
+        ed.file
+    );
+    crate::sync::write_file(&backups.join(name), &ed.profile.text)?;
+    if *auto && !catalog::adopt_autosave(&mut next, path, mode, game, backups)? {
+        return Err("未能确认 Steam 自动保存内容".into());
+    }
+    *ed = next;
+    Ok(true)
+}
+fn guarded_submit(
+    id: u32,
+    path: &Path,
+    target: Option<i32>,
+    expected: &str,
+    automatic: bool,
+) -> Res<Value> {
+    static SUBMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = SUBMIT.lock().map_err(|_| "Steam 同步已中断")?;
+    let active = request_input(id, None, None, None, target)?;
+    if active["editorBusy"] == true {
+        return Ok(active);
+    }
+    let game = target.is_none();
+    for field in ["url", "sourceUrl"] {
+        if let Some((other, _, autosave)) = active[field]
+            .as_str()
+            .and_then(|url| resolve_steam_vdf(url, game, id))
+            && !other.as_os_str().eq_ignore_ascii_case(path.as_os_str())
+            && (autosave || automatic)
+            && !is_newer_than(path, &other)
+        {
+            return Ok(json!({"connected":true,"preferSteam":true}));
+        }
+    }
+    if !std::fs::read_to_string(path).is_ok_and(|text| text == expected) {
+        return Ok(json!({"connected":true,"preferSteam":true}));
+    }
+    submit_layout(id, Some(path), target)
+}
 fn resolve_steam_vdf(url: &str, game: bool, id: u32) -> Option<(PathBuf, String, bool)> {
     let norm = url.trim().replace('\\', "/");
     if norm.is_empty() {
@@ -508,6 +657,13 @@ fn expected_cloud_sig(path: &Path, game: bool, id: u32) -> Option<String> {
 }
 
 fn load_external_named(ed: &mut crate::Editor, u: &Studio, path: &Path) -> bool {
+    if ed
+        .path
+        .as_deref()
+        .is_some_and(|cur| !is_newer_than(path, cur))
+    {
+        return false;
+    }
     let Ok(doc) = crate::Editor::load(path) else {
         return false;
     };
@@ -527,6 +683,8 @@ fn load_external_named(ed: &mut crate::Editor, u: &Studio, path: &Path) -> bool 
 
 #[derive(Default)]
 pub struct Sync {
+    native_seen: Option<Instant>,
+    deferred_save: Option<(PathBuf, u64)>,
     task: Option<thread::JoinHandle<(u32, Option<PathBuf>, Res<Value>, u64)>>,
     peer_sync: Option<thread::JoinHandle<()>>,
     pending: Option<(u32, PathBuf, u64)>,
@@ -543,7 +701,24 @@ pub struct Sync {
     output_wait: OutputWait,
 }
 impl Sync {
+    pub fn protect_native_editor(&mut self) {
+        let saved = self
+            .pending
+            .take()
+            .map(|(_, p, v)| (p, v))
+            .or_else(|| self.deferred_save.take());
+        self.cancel();
+        self.deferred_save = saved;
+        self.native_seen = Some(Instant::now());
+        self.previous.clear();
+        self.previous_source.clear();
+    }
+    pub fn editing_in_steam(&self) -> bool {
+        self.native_seen
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
+    }
     pub fn cancel(&mut self) {
+        self.deferred_save = None;
         self.output_wait = OutputWait::Idle;
         self.automatic = false;
         self.pending = None;
@@ -553,7 +728,8 @@ impl Sync {
     }
     pub fn pending_write(&self) -> bool {
         self.writing.is_some()
-            || (!self.output_wait.deferred() && (self.pending.is_some() || self.switching.is_some()))
+            || (!self.output_wait.deferred()
+                && (self.pending.is_some() || self.switching.is_some()))
     }
     pub fn needs_fast_tick(&self) -> bool {
         if let Some(task) = &self.task {
@@ -564,7 +740,8 @@ impl Sync {
     pub fn busy_with(&self, path: &Path) -> bool {
         let same = |p: &Path| p.as_os_str().eq_ignore_ascii_case(path.as_os_str());
         self.writing.as_deref().is_some_and(same)
-            || (!self.output_wait.deferred() && self.pending.as_ref().is_some_and(|(_, p, _)| same(p)))
+            || (!self.output_wait.deferred()
+                && self.pending.as_ref().is_some_and(|(_, p, _)| same(p)))
     }
     pub fn follow(&mut self) {
         self.cancel();
@@ -635,6 +812,7 @@ impl Sync {
             },
         );
         if self.last_target.replace(key).is_some_and(|old| old != key) {
+            self.native_seen = None;
             self.pending = None;
             self.interrupted(u);
             self.cancel();
@@ -647,6 +825,12 @@ impl Sync {
     }
     pub fn send(&mut self, u: &Studio, p: &Path, version: u64) {
         self.track_target(u);
+        if self.editing_in_steam() {
+            self.deferred_save = Some((p.to_owned(), version));
+            u.set_sync_result(0);
+            u.set_status("Steam 正在编辑，已暂停提交".into());
+            return;
+        }
         self.cancel();
         if p.file_stem()
             .and_then(|s| s.to_str())
@@ -785,6 +969,21 @@ impl Sync {
                         return;
                     }
                 }
+                if r.as_ref()
+                    .is_ok_and(|v| v["preferSteam"] == true || v["editorBusy"] == true)
+                {
+                    self.cancel();
+                    if r.as_ref().is_ok_and(|v| v["editorBusy"] == true) {
+                        self.protect_native_editor();
+                        self.deferred_save = Some((p.clone(), ed.version));
+                    }
+                    self.initial = true;
+                    self.previous.clear();
+                    self.previous_source.clear();
+                    u.set_sync_result(0);
+                    u.set_status("已取消旧的提交，等待 Steam 编辑结束后重新读取布局".into());
+                    return;
+                }
                 self.output_wait = OutputWait::Idle;
                 let activated = r.as_ref().is_ok_and(|v| v["activated"] == true)
                     && ed.base == ed.profile.text
@@ -853,12 +1052,26 @@ impl Sync {
                     return;
                 }
                 if v["editorBusy"] == true {
-                    self.initial |= self.reading;
+                    self.protect_native_editor();
                     return;
                 }
-                let watching =
-                    u.get_syncing() || self.reading || editor_watch_active() || crate::motion_ms::enabled();
-                if !u.get_dirty() && !u.get_timeline() && watching && self.pending.is_none() {
+                if self
+                    .native_seen
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(1200))
+                {
+                    return;
+                }
+                let resumed = self.native_seen.take().is_some();
+                let watching = resumed
+                    || u.get_syncing()
+                    || self.reading
+                    || editor_watch_active()
+                    || crate::motion_ms::enabled();
+                if (!u.get_dirty() || resumed)
+                    && !u.get_timeline()
+                    && watching
+                    && self.pending.is_none()
+                {
                     let raw_url = v["url"].as_str().unwrap_or_default();
                     let raw_stem = raw_url
                         .replace('\\', "/")
@@ -867,16 +1080,6 @@ impl Sync {
                         .unwrap_or("")
                         .trim_end_matches(".vdf")
                         .to_lowercase();
-                    if !raw_stem.is_empty() && is_physical_mirror_stem(&raw_stem) {
-                        if let Some(cur) = ed
-                            .path
-                            .clone()
-                            .filter(|p| catalog::is_current_layout(p, u.get_game_mode()))
-                        {
-                            self.auto_send(u, &cur, ed.version);
-                        }
-                        return;
-                    }
                     let game = u.get_game_mode();
                     let backups = desktop::backup_dir().join("session");
                     let virt = resolve_steam_vdf(raw_url, game, id);
@@ -889,13 +1092,83 @@ impl Sync {
                             )
                         })
                         .flatten();
+                    let (src_pad, virt) = match newest_peer(src_pad, virt) {
+                        Ok(pair) => pair,
+                        Err(msg) => {
+                            if u.get_dirty() {
+                                ed.sync_blocked = true;
+                                u.set_sync_result(-2);
+                            }
+                            u.set_status(msg.into());
+                            return;
+                        }
+                    };
+                    if u.get_dirty() {
+                        if let Some(peer) = src_pad.as_ref().or(virt.as_ref()) {
+                            match resume_draft(ed, peer, u.get_mode(), game, &backups) {
+                                Ok(true) => {
+                                    ed.draw(u, u.get_set_index() as usize);
+                                    u.set_dirty(false);
+                                    u.set_sync_result(0);
+                                    u.set_status("已加载较新的 Steam 布局，原草稿已备份".into());
+                                }
+                                Err(e) => {
+                                    ed.sync_blocked = true;
+                                    u.set_sync_result(-2);
+                                    u.set_status(format!("{e}，已保留草稿并暂停自动同步").into());
+                                }
+                                Ok(false) => {}
+                            }
+                        }
+                        return;
+                    }
+                    if let Some((p, version)) = self.deferred_save.take()
+                        && u.get_syncing()
+                        && ed.version == version
+                        && ed.path.as_ref() == Some(&p)
+                        && ed.profile.text == ed.base
+                        && catalog::is_current_layout(&p, game)
+                        && src_pad
+                            .iter()
+                            .chain(virt.iter())
+                            .all(|(other, _, _)| *other == p || is_newer_than(&p, other))
+                    {
+                        self.auto_send(u, &p, version);
+                        return;
+                    }
+                    if src_pad.is_none() && virt.is_none() && is_physical_mirror_stem(&raw_stem) {
+                        return;
+                    }
+                    // Never push a file notification back into the active virtual editor.
+                    // Its physical peer still needs the new bindings, even on the first poll.
+                    if !game
+                        && u.get_syncing()
+                        && self.peer_sync.is_none()
+                        && let Some((vp, _, _)) = &virt
+                        && ed.path.as_ref() == Some(vp)
+                        && ed.base == ed.profile.text
+                        && catalog::is_current_layout(vp, false)
+                        && mirror::stale(vp, v["sourceUrl"].as_str().unwrap_or_default())
+                    {
+                        let cur = vp.clone();
+                        let expected = ed.base.clone();
+                        self.peer_sync = Some(thread::spawn(move || {
+                            let _ = mirror::repair(id, &cur, &expected);
+                        }));
+                    }
                     let mut handled_src = false;
                     if let Some((sp, ssig, sauto)) = src_pad {
                         let src_dirty_base = crate::motion_ms::vdf_needs_lossless_heal(&sp);
                         let first_src = self.reading || self.previous_source.is_empty();
                         if first_src {
                             self.previous_source = ssig;
-                            if sauto && ed.path.as_deref().is_some_and(|cur| is_newer_than(&sp, cur))
+                            if !sauto && load_external_named(ed, u, &sp) {
+                                handled_src = true;
+                            } else if sauto
+                                && ed
+                                    .path
+                                    .as_deref()
+                                    .is_some_and(|cur| is_newer_than(&sp, cur))
                                 && catalog::adopt_autosave(ed, &sp, u.get_mode(), false, &backups)
                                     .unwrap_or(false)
                             {
@@ -909,14 +1182,24 @@ impl Sync {
                                     let tgt = target;
                                     self.peer_sync = Some(thread::spawn(move || {
                                         let t0 = Instant::now();
-                                        let r = request_input(id, Some(&cur), None, None, tgt);
+                                        let r = std::fs::read_to_string(&cur)
+                                            .map_err(|e| e.to_string())
+                                            .and_then(|text| {
+                                                guarded_submit(id, &cur, tgt, &text, true)
+                                            });
                                         log_sync(&r, t0.elapsed().as_millis() as u64);
                                     }));
                                 }
                                 handled_src = true;
                             } else if u.get_syncing()
-                                && let Some(cur) =
-                                    ed.path.clone().filter(|p| catalog::is_current_layout(p, false))
+                                && ed
+                                    .path
+                                    .as_deref()
+                                    .is_some_and(|cur| is_newer_than(cur, &sp))
+                                && let Some(cur) = ed
+                                    .path
+                                    .clone()
+                                    .filter(|p| catalog::is_current_layout(p, false))
                             {
                                 self.peer_sync = Some(thread::spawn(move || {
                                     let _ = mirror_to_physical(id, &cur);
@@ -943,7 +1226,11 @@ impl Sync {
                                         let tgt = target;
                                         self.peer_sync = Some(thread::spawn(move || {
                                             let t0 = Instant::now();
-                                            let r = request_input(id, Some(&cur), None, None, tgt);
+                                            let r = std::fs::read_to_string(&cur)
+                                                .map_err(|e| e.to_string())
+                                                .and_then(|text| {
+                                                    guarded_submit(id, &cur, tgt, &text, true)
+                                                });
                                             log_sync(&r, t0.elapsed().as_millis() as u64);
                                         }));
                                     }
@@ -957,7 +1244,11 @@ impl Sync {
                                 let tgt = target;
                                 self.peer_sync = Some(thread::spawn(move || {
                                     let t0 = Instant::now();
-                                    let r = request_input(id, Some(&cur), None, None, tgt);
+                                    let r = std::fs::read_to_string(&cur)
+                                        .map_err(|e| e.to_string())
+                                        .and_then(|text| {
+                                            guarded_submit(id, &cur, tgt, &text, true)
+                                        });
                                     log_sync(&r, t0.elapsed().as_millis() as u64);
                                 }));
                             }
@@ -992,7 +1283,10 @@ impl Sync {
                         if first_virt {
                             self.previous = vsig;
                             if vauto {
-                                if ed.path.as_deref().is_some_and(|cur| is_newer_than(&vp, cur))
+                                if ed
+                                    .path
+                                    .as_deref()
+                                    .is_some_and(|cur| is_newer_than(&vp, cur))
                                     && catalog::adopt_autosave(
                                         ed,
                                         &vp,
@@ -1012,8 +1306,7 @@ impl Sync {
                                     }
                                 } else if u.get_syncing()
                                     && let Some(cur) = ed.path.clone().filter(|p| {
-                                        !p.as_os_str().eq_ignore_ascii_case(vp.as_os_str())
-                                            && catalog::is_current_layout(p, game)
+                                        is_newer_than(p, &vp) && catalog::is_current_layout(p, game)
                                     })
                                 {
                                     self.auto_send(u, &cur, ed.version);
@@ -1048,14 +1341,8 @@ impl Sync {
                                     .as_ref()
                                     .is_some_and(|cur| catalog::is_current_layout(cur, game))
                             {
-                                if catalog::adopt_autosave(
-                                    ed,
-                                    &vp,
-                                    u.get_mode(),
-                                    game,
-                                    &backups,
-                                )
-                                .unwrap_or(false)
+                                if catalog::adopt_autosave(ed, &vp, u.get_mode(), game, &backups)
+                                    .unwrap_or(false)
                                 {
                                     u.set_sync_result(0);
                                     ed.draw(u, u.get_set_index() as usize);
@@ -1125,7 +1412,15 @@ impl Sync {
             // inspect Steam's stale entry while the output is being replaced.
             return;
         }
-        let watching = u.get_syncing() || editor_watch_active() || crate::motion_ms::enabled();
+        let watching = self.editing_in_steam()
+            || u.get_syncing()
+            || editor_watch_active()
+            || crate::motion_ms::enabled();
+        if self.editing_in_steam()
+            && let Some((_, p, version)) = self.pending.take()
+        {
+            self.deferred_save = Some((p, version));
+        }
         if self.task.is_some() || (!self.initial && !watching && self.pending.is_none()) {
             return;
         }
@@ -1147,8 +1442,7 @@ impl Sync {
         if item.is_none()
             && (self.peer_sync.is_some()
                 || (!self.initial
-                    && (!watching
-                        || self.last.is_some_and(|t| t.elapsed().as_millis() < 1300))))
+                    && (!watching || self.last.is_some_and(|t| t.elapsed().as_millis() < 1300))))
         {
             return;
         }
@@ -1162,6 +1456,8 @@ impl Sync {
             }
             None => None,
         };
+        let expected = path.as_ref().map(|_| ed.base.clone());
+        let automatic = self.automatic;
         self.writing = path.clone();
         self.generation = ed.version;
         self.reading = self.initial;
@@ -1169,7 +1465,10 @@ impl Sync {
         self.last = Some(std::time::Instant::now());
         self.task = Some(thread::spawn(move || {
             let started = Instant::now();
-            let r = submit_layout(id, path.as_deref(), target);
+            let r = match (path.as_deref(), expected.as_deref()) {
+                (Some(p), Some(text)) => guarded_submit(id, p, target, text, automatic),
+                _ => submit_layout(id, None, target),
+            };
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let _ = slint::invoke_from_event_loop(|| {});
             (id, path, r, elapsed_ms)
@@ -1243,7 +1542,8 @@ fn deferred_selection_does_not_lock_local_files_or_survive_cancel() {
     sync.switching = Some((7, false, Instant::now()));
     assert!(sync.needs_fast_tick());
     assert!(sync.busy_with(&path));
-    sync.output_wait.observe(false, Instant::now() + Duration::from_secs(30));
+    sync.output_wait
+        .observe(false, Instant::now() + Duration::from_secs(30));
     assert!(!sync.needs_fast_tick());
     assert!(!sync.pending_write());
     assert!(!sync.busy_with(&path));
@@ -1302,8 +1602,18 @@ fn steam_confirms_the_exact_ps_path_even_when_a_legacy_layout_exists() {
         let lines = format!(
             "SetSelectedConfigForApp - idx 1 app: test, 0 CLOUD_824270/{stem} 0 0\nHID: Add to Config Cache - modify active mapping in-place 1 824270"
         );
-        assert!(activation(&lines, 824270, 1, &format!("usercloud://824270/{stem}")));
-        assert!(!activation(&lines, 824270, 1, &format!("usercloud://824270/{other}")));
+        assert!(activation(
+            &lines,
+            824270,
+            1,
+            &format!("usercloud://824270/{stem}")
+        ));
+        assert!(!activation(
+            &lines,
+            824270,
+            1,
+            &format!("usercloud://824270/{other}")
+        ));
     }
 }
 
@@ -1353,14 +1663,19 @@ fn selection_feedback(
 }
 
 fn log_sync(result: &Res<Value>, elapsed_ms: u64) {
-    if cfg!(test) { return; }
+    if cfg!(test) {
+        return;
+    }
     let dir = crate::root().join("Data");
     let _ = std::fs::create_dir_all(&dir);
     let detail = match result {
         Ok(v) => format!("ok {v}"),
         Err(e) => format!("err {e}"),
     };
-    crate::runtime_log::append(&dir.join("steam-sync.log"), &format!("elapsed_ms={elapsed_ms} {detail}"));
+    crate::runtime_log::append(
+        &dir.join("steam-sync.log"),
+        &format!("elapsed_ms={elapsed_ms} {detail}"),
+    );
 }
 
 #[cfg(test)]
@@ -1397,9 +1712,10 @@ fn selection_result_timed(result: Res<Value>, elapsed_ms: u64) -> (i32, String) 
             -1,
             "Steam 正在编辑布局，请在 Steam 中完成编辑后再同步".into(),
         ),
-        Ok(v) if v["disabled"] == true => {
-            (-1, "Steam 尚未确认手柄已启用 Steam Input，请稍后重试".into())
-        }
+        Ok(v) if v["disabled"] == true => (
+            -1,
+            "Steam 尚未确认手柄已启用 Steam Input，请稍后重试".into(),
+        ),
         Ok(v) if v["reloadFailed"] == true => (-1, "Steam 未能刷新布局编辑器，请稍后重试".into()),
         Ok(v) if v["modeMismatch"] == true => (
             -1,
@@ -1660,4 +1976,61 @@ pub fn output_gate(pause: bool) -> Res<()> {
         std::fs::remove_file(path).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[test]
+fn newer_peer_wins_regardless_of_controller_index() {
+    let dir = std::env::temp_dir().join(format!(
+        "sisr-newer-{}-{}",
+        std::process::id(),
+        crate::version()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("src.vdf");
+    let b = dir.join("output.vdf");
+    let t = std::time::SystemTime::now();
+    for p in [&a, &b] {
+        std::fs::File::create(p).unwrap().set_modified(t).unwrap();
+    }
+    let candidate = |p: &Path| Some((p.to_owned(), String::new(), true));
+    assert!(newest_peer(candidate(&a), candidate(&b)).is_err());
+    std::fs::File::create(&b)
+        .unwrap()
+        .set_modified(t + Duration::from_millis(10))
+        .unwrap();
+    assert_eq!(
+        newest_peer(candidate(&a), candidate(&b)).unwrap(),
+        (None, candidate(&b))
+    );
+    assert_eq!(
+        newest_peer(candidate(&b), candidate(&a)).unwrap(),
+        (candidate(&b), None)
+    );
+    assert!(!is_newer_than(&a, &dir.join("missing")));
+    std::fs::write(&a, include_str!("../examples/demo.vdf")).unwrap();
+    let mut ed = crate::Editor::load(&a).unwrap();
+    ed.profile = ed.profile.replace(0, 0, "key_press X").unwrap();
+    let newer = modified(&a).unwrap() + Duration::from_secs(1);
+    std::fs::File::create(&b)
+        .unwrap()
+        .set_modified(newer)
+        .unwrap();
+    ed.edited_at = Some(newer);
+    assert!(resume_draft(&mut ed, &candidate(&b).unwrap(), 0, false, &dir).is_err());
+    ed.edited_at = Some(newer + Duration::from_millis(1));
+    assert!(!resume_draft(&mut ed, &candidate(&b).unwrap(), 0, false, &dir).unwrap());
+    assert!(ed.profile.text.contains("key_press X"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn opening_steam_keeps_the_pending_saved_version_until_close() {
+    let mut sync = Sync::default();
+    let path = PathBuf::from("saved-layout.vdf");
+    sync.pending = Some((42, path.clone(), 7));
+    sync.protect_native_editor();
+    sync.protect_native_editor();
+    assert_eq!(sync.deferred_save, Some((path, 7)));
+    sync.cancel();
+    assert!(sync.deferred_save.is_none());
 }

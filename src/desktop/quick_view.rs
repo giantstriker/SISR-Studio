@@ -7,7 +7,24 @@ impl Desk {
         let mode = u.get_mode();
         f.tile(x - 12, 97, 435, f.h - 162, SURF);
         f.tile(x - 12, 97, 1, f.h - 162, EDGE);
-        if let Some(g) = behavior::source(&input) {
+        let mut offset = 0;
+        if input.starts_with("陀螺仪") && input != "陀螺仪" {
+            f.btn(x, 103, 370, 28, "‹ 陀螺仪  ·  十字键设置", "gyro", KEY);
+            f.btn(x + 380, 103, 28, 28, "×", "closequick", ROW);
+            for (j, d) in ["上", "下", "左", "右"].iter().enumerate() {
+                f.btn(
+                    x + j as i32 * 102,
+                    135,
+                    99,
+                    25,
+                    format!("向{d}"),
+                    format!("gyrodir:{d}"),
+                    if input.ends_with(*d) { BLUE } else { ROW },
+                );
+            }
+            offset = 8;
+        } else if let Some(g) = behavior::source(&input) {
+            offset = if g.contains("触控板") { 39 } else { 8 };
             if behavior::header(f, u, profile, x, g) {
                 return;
             }
@@ -25,7 +42,11 @@ impl Desk {
                 134,
                 401,
                 20,
-                if u.get_layout_loaded() {format!("{set}  ·  {}", group_label(&input))} else {group_label(&input).to_string()},
+                if u.get_layout_loaded() {
+                    format!("{set}  ·  {}", group_label(&input))
+                } else {
+                    group_label(&input).to_string()
+                },
                 11,
                 DIM,
             );
@@ -41,9 +62,18 @@ impl Desk {
                 ("未检测到陀螺仪 · 仍可编辑", DIM)
             };
             f.text(x + 135, 161, 269, 24, msg, 12, ink).align = 2;
-            for (i, title) in ["关闭", "陀螺仪转鼠标", "转摇杆视角", "转视角", "鼠标区域", "转摇杆偏移", "十字键", "方向性滑动"]
-                .iter()
-                .enumerate()
+            for (i, title) in [
+                "关闭",
+                "陀螺仪转鼠标",
+                "转摇杆视角",
+                "转视角",
+                "鼠标区域",
+                "转摇杆偏移",
+                "十字键",
+                "方向性滑动",
+            ]
+            .iter()
+            .enumerate()
             {
                 f.btn(
                     x + 3 + 204 * (i as i32 % 2),
@@ -67,6 +97,17 @@ impl Desk {
             )
             .action = "sensor".into();
             if u.get_gyro() > 0 {
+                if u.get_gyro() == 6 {
+                    f.btn(
+                        x + 204,
+                        102,
+                        170,
+                        28,
+                        "编辑十字键方向指令",
+                        "gyrodir:上",
+                        BLUE,
+                    );
+                }
                 let set = u.get_set_index() as usize;
                 gyro::draw(f, profile, set, mode, x + 3, 370, 403);
                 let y = 376 + gyro::HEIGHT;
@@ -78,16 +119,32 @@ impl Desk {
                 };
                 f.btn(x + 3, y + 34, 198, 30, adv_label, "advanced:gyro", KEY);
                 f.icon(x + 36, y + 34, 24, 30, "\u{e713}", "advanced:gyro", CYAN);
-                f.btn(x + 207, y + 34, 199, 30, "Steam 进阶布局  ↗", "native", BLUE);
+                f.btn(
+                    x + 207,
+                    y + 34,
+                    199,
+                    30,
+                    "Steam 进阶布局  ↗",
+                    "native",
+                    BLUE,
+                );
             } else {
-                f.btn(x + 3, 413, 403, 30, "在 Steam 中打开进阶布局  ↗", "native", BLUE);
+                f.btn(
+                    x + 3,
+                    413,
+                    403,
+                    30,
+                    "在 Steam 中打开进阶布局  ↗",
+                    "native",
+                    BLUE,
+                );
             }
             return;
         }
         for (i, s) in edit::LABELS.iter().enumerate() {
             let a = f.btn(
                 x + i as i32 % 3 * 136,
-                156 + i as i32 / 3 * 26,
+                156 + offset + i as i32 / 3 * 26,
                 136,
                 26,
                 s,
@@ -115,51 +172,55 @@ impl Desk {
             })
             .collect::<Vec<_>>();
         let many = slots.len() > 1;
-        let dy = if u.get_trigger_index() == 5 {
-            f.btn(
-                x + 3,
-                215,
-                403,
-                28,
-                format!("组合键修饰键  ·  {}   ▼", CHORD[self.modifier].1),
-                "chord",
-                KEY,
-            );
-            36
-        } else {
-            0
-        };
-        f.boxy(x, 214 + dy, 411, if many { 84 } else { 44 }, BG);
-        f.text(x + 11, 217 + dy, 380, 16, "当前输出", 11, MUTED);
-        let current = u
-            .get_rows()
-            .row_data(u.get_selected() as usize)
-            .map(|r| output(&r.output))
-            .unwrap_or_else(|| "未绑定".into());
-        let key = NAMES
-            .iter()
-            .position(|n| input == *n)
-            .map(|i| glyph(mode, i))
-            .unwrap_or("");
-        f.text(
-            x + 11,
-            232 + dy,
-            388,
-            20,
-            if current == "未绑定" {
-                current
+        let dy = offset
+            + if u.get_trigger_index() == 5 {
+                f.btn(
+                    x + 3,
+                    215 + offset,
+                    403,
+                    28,
+                    format!("组合键修饰键  ·  {}   ▼", CHORD[self.modifier].1),
+                    "chord",
+                    KEY,
+                );
+                36
             } else {
-                format!("{key}   ·   {current}")
-            },
-            13,
-            CYAN,
-        )
-        .bold = true;
+                0
+            };
+        let compact_slots = many && f.h < 810;
+        if !compact_slots {
+            f.boxy(x, 214 + dy, 411, if many { 84 } else { 44 }, BG);
+            f.text(x + 11, 217 + dy, 380, 16, "当前输出", 11, MUTED);
+            let current = u
+                .get_rows()
+                .row_data(u.get_selected() as usize)
+                .map(|r| output(&r.output))
+                .unwrap_or_else(|| "未绑定".into());
+            let key = NAMES
+                .iter()
+                .position(|n| input == *n)
+                .map(|i| glyph(mode, i))
+                .unwrap_or("");
+            f.text(
+                x + 11,
+                232 + dy,
+                388,
+                20,
+                if current == "未绑定" {
+                    current
+                } else {
+                    format!("{key}   ·   {current}")
+                },
+                13,
+                CYAN,
+            )
+            .bold = true;
+        }
         if many {
             for (n, (i, row)) in slots.iter().take(6).enumerate() {
                 f.btn(
                     x + 11 + n as i32 * 65,
-                    263 + dy,
+                    if compact_slots { 214 + dy } else { 263 + dy },
                     62,
                     27,
                     output(&row.output),
@@ -173,7 +234,14 @@ impl Desk {
                 .font = 11;
             }
         }
-        let y = dy + if many { 306 } else { 266 };
+        let y = dy
+            + if compact_slots {
+                246
+            } else if many {
+                306
+            } else {
+                266
+            };
         for (i, name) in ["键盘", "鼠标", "手柄"].iter().enumerate() {
             f.btn(
                 x + 2 + (i as i32 * 409 + 1) / 3,
@@ -193,7 +261,7 @@ impl Desk {
             .command_label(u.get_set_index() as usize, u.get_selected() as usize)
             .0;
         let y = self.palette(f, u, x + 2, y + 36, 409, u.get_category(), false, &current) + 1;
-        let tight = y + 169 > f.h - 65;
+        let tight = y + 172 > f.h - 65;
         let pair = profile
             .held_switch(u.get_set_index() as usize, &input)
             .map(|(_, target, _)| {
@@ -211,23 +279,14 @@ impl Desk {
                 "listen",
             ),
             ("清除当前指令", "clear"),
-            ("添加额外指令（同时触发）", "extra"),
-            (
-                if many {
-                    "编辑宏"
-                } else {
-                    "添加子指令（宏）"
-                },
-                "macro",
-            ),
         ]
         .iter()
         .enumerate()
         {
-            let enabled = i == 0 || i == 3 || u.get_selected() >= 0;
+            let enabled = i == 0 || u.get_selected() >= 0;
             let t = f.btn(
                 x + 3 + (i as i32 % 2) * 204,
-                y + if tight { 40 } else { 46 } + (i as i32 / 2) * if tight { 29 } else { 34 },
+                y + if tight { 40 } else { 46 },
                 198,
                 28,
                 s,
@@ -241,7 +300,20 @@ impl Desk {
         }
         f.btn(
             x + 3,
-            y + if tight { 99 } else { 116 },
+            y + if tight { 69 } else { 80 },
+            403,
+            28,
+            if many {
+                "编辑宏 / 多重绑定"
+            } else {
+                "宏 / 多重绑定"
+            },
+            "macro",
+            KEY,
+        );
+        f.btn(
+            x + 3,
+            y + if tight { 99 } else { 114 },
             403,
             29,
             "在 Steam 中打开进阶布局  ↗",
@@ -253,7 +325,7 @@ impl Desk {
         }
         f.text(
             x + 2,
-            y + 150,
+            y + 149,
             406,
             22,
             if u.get_syncing() {
@@ -297,8 +369,11 @@ impl Desk {
                 }
             }
         }
+        let mut rh = if wide || tab == 0 { 26 } else { 36 };
+        if !wide && width == 409 {
+            rh = rh.min(((f.h - 65 - y - 132) / (rows.len() as i32).max(1)).max(14));
+        }
         for row in rows {
-            let rh = if wide || tab == 0 { 26 } else { 36 };
             let total = row.iter().map(|k| k.2).sum::<i32>();
             let mut start = 0;
             for (name, id, span) in row {

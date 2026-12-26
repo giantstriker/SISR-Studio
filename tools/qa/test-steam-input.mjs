@@ -216,65 +216,26 @@ function editing(props={}) {
     };
 }
 const behaviors={...choice,modes:[[0,3,7,false],[0,3,1,true],[4,11,4,false]]};
-test('reloading the same URL checks stick, mode shift and touchpad in their own sets',async()=>{
-    let reloads=0, polls=0;
-    const editor=editing({
-        EditingConfiguration:{sets:[]},
-        ReloadEditingConfiguration() { ++reloads; },
-    });
-    Object.defineProperty(editor,'IsUpdatingEditingConfiguration',{get(){
-        if (!reloads) return false;
-        if (++polls < 3) return true;
-        this.EditingConfiguration={sets:[
-            {key:'',source_bindings:[{key:3,active_group:{mode:7,mode_shift_source_group:{mode:1}}}]},
-            {key:'4',source_bindings:[{key:11,active_group:{mode:4}}]},
-        ]};
-        return false;
-    }});
-    const {bridge}=setup({editor,previous:{URL:choice.cloud}});
-    const result=await bridge(42,behaviors);
-    assert.equal(result.checked,3);
-    assert.equal(result.verified,true);
-    assert.equal(reloads,1);
-});
-test('disabled sources are accepted as empty or disabled, never as a live binding',async()=>{
-    for(const mode of [undefined,0,20,6]){
-        const editor=editing({
-            EditingConfigurationAppId:'42',
-            ReloadEditingConfiguration(){},
-            EditingConfiguration:{sets:[{key:'0',source_bindings:[
-                {key:12,active_group: mode == null ? undefined : {mode}},
-            ]}]},
-        });
-        const {bridge}=setup({editor});
-        const result=await bridge(42,{...choice,modes:[[0,12,20,false]]});
-        assert.equal(result.applied,mode !== 6);
-    }
-});
-test('unchanged URL does not prove an edited behavior was applied',async()=>{
-    for (const [mode,shift,touch] of [[6,1,4],[7,9,4],[7,1,15]]) {
-        const editor=editing({
-            ReloadEditingConfiguration(){},
-            EditingConfiguration:{sets:[
-                {key:'0',source_bindings:[{key:3,active_group:{mode,mode_shift_source_group:{mode:shift}}}]},
-                {key:'4',source_bindings:[{key:11,active_group:{mode:touch}}]},
-            ]},
-        });
-        const {bridge}=setup({editor,previous:{URL:choice.cloud}});
-        const result=await bridge(42,behaviors);
-        assert.equal(result.modeMismatch,true);
-        assert.equal(result.applied,false);
-    }
-});
-test('other games, other devices and switching away during selection never trigger an editor reload',async()=>{
-    for(const props of [{EditingConfigurationAppId:1},{EditingConfigurationControllerIndex:2},{}]){
-        const editor=editing(props);
-        const {bridge}=setup({editor,readback:()=>{
-            if (!Object.keys(props).length) editor.EditingConfigurationAppId=12;
-            return choice.cloud;
-        }});
+test('an open Steam layout is read-only even between saves and across controller indices',async()=>{
+    for(const index of [2,3]){
+        const editor=editing({EditingConfigurationControllerIndex:index,m_nEditNumber:2,m_nLastSavedEditNumber:2});
+        const {bridge,writes,window}=setup({editor,previous:{URL:choice.cloud}});
+        const input=window.SteamClient.Input;
+        input.StopEditingControllerConfiguration=()=>assert.fail("must not close editor");
+        input.ClearSelectedConfigForApp=()=>assert.fail("must not clear selection");
+        assert.equal((await bridge(42,null)).editorBusy,true);
+        assert.equal((await bridge(42,behaviors)).editorBusy,true);
+        assert.equal(writes.length,0);
+        editor.EditingConfigurationAppId=1;
         assert.equal((await bridge(42,behaviors)).verified,true);
     }
+});
+test('opening editor during clear cancels the remaining write',async()=>{
+    const editor=editing({EditingConfigurationAppId:0});
+    const {bridge,writes,window}=setup({editor});
+    window.SteamClient.Input.ClearSelectedConfigForApp=()=>{editor.EditingConfigurationAppId=42;};
+    assert.equal((await bridge(42,choice)).editorBusy,true);
+    assert.equal(writes.length,0);
 });
 test('busy editors, previews and unsaved changes are preserved',async()=>{
     for(const props of [{BIsPreviewing:true},{IsUpdatingEditingConfiguration:true},
@@ -284,11 +245,11 @@ test('busy editors, previews and unsaved changes are preserved',async()=>{
         assert.equal(writes.length,0);
     }
 });
-test('disabled Steam Input and editor reload failures are reported',async()=>{
+test('disabled Steam Input and open editors are reported',async()=>{
     assert.equal((await setup({enabled:false}).bridge(42,choice)).disabled,true);
     for(const props of [{BEditingConfigurationLoadFailed:true,ReloadEditingConfiguration(){}},
         {ReloadEditingConfiguration(){throw Error('editor unavailable');}}]){
-        assert.equal((await setup({editor:editing(props)}).bridge(42,choice)).reloadFailed,true);
+        assert.equal((await setup({editor:editing(props)}).bridge(42,choice)).editorBusy,true);
     }
 });
 
@@ -629,4 +590,23 @@ test('legacy controller list works when the method is absent', async () => {
     window.ControllerStore.GetControllers=null;
     window.ControllerStore.m_controllerList=[device];
     assert.equal((await bridge(42,choice)).verified,true);
+});
+
+test("closed desktop configurator with cached app ID accepts new T layout, live drafts remain protected",async()=>{
+    let open=true,refreshes=0;
+    const editor=editing({m_nEditNumber:36,m_nLastSavedEditNumber:36,ReloadEditingConfiguration(){refreshes++}});
+    const {window,bridge,writes}=setup({editor,previous:{URL:"autosave://old.vdf"}});
+    window.SteamUIStore.WindowStore={GetControllerConfiguratorWindowFromAppID:()=>open?{}:null};
+    window.SteamClient.Apps={ShowControllerConfigurator:()=>true};
+    assert.equal((await bridge(42,choice)).editorBusy,true);
+    await bridge(42,{openEditor:true,refreshSaved:true});
+    assert.equal(refreshes,0);
+    open=false;
+    editor.m_nEditNumber++;
+    assert.equal((await bridge(42,choice)).editorBusy,true);
+    assert.equal(writes.length,0);
+    editor.m_nLastSavedEditNumber++;
+    assert.equal((await bridge(42,choice)).verified,true);
+    await bridge(42,{openEditor:true,refreshSaved:true});
+    assert.equal(refreshes,1);
 });

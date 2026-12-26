@@ -200,6 +200,7 @@ fn version() -> u64 {
     COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 struct Editor {
+    edited_at: Option<std::time::SystemTime>,
     version: u64,
     redo: Vec<String>,
     profile: Profile,
@@ -217,7 +218,7 @@ impl Editor {
         let text = if !catalog::is_internal_layout(p) && motion_ms::enabled() {
             if let Ok((converted, true)) = motion_ms::enforce_vdf_lossless_base(&raw_text) {
                 if !p.starts_with(desktop::backup_dir()) {
-                    let _ = fs::write(p, &converted);
+                    catalog::replace_gyro_base(p,raw_text,converted.clone())?;
                 }
                 converted
             } else {
@@ -232,6 +233,7 @@ impl Editor {
             file: p.file_name().unwrap_or_default().to_string_lossy().into(),
             history: vec![],
             version: version(),
+            edited_at: None,
             redo: vec![],
             base: text.clone(),
             path: Some(p.to_owned()),
@@ -333,6 +335,7 @@ impl Editor {
                     new
                 };
                 self.version = version();
+                self.edited_at = Some(std::time::SystemTime::now());
                 self.redo.clear();
                 if self.history.len() >= 32 {
                     self.history.remove(0);
@@ -519,6 +522,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 file: "示例 · PS4".into(),
                 history: vec![],
                 version: version(),
+            edited_at: None,
                 redo: vec![],
                 base: text.clone(),
                 path: None,
@@ -660,6 +664,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return;
             }
+            if sync_handle.borrow().editing_in_steam() {
+                // Probe only. Neither heal the file nor publish a local draft during a native edit.
+                sync_handle.borrow_mut().tick(&w,&mut ed);
+                return;
+            }
             if w.get_syncing() && ed.base != ed.profile.text
                 && !catalog::is_current_layout(ed.path.as_deref().unwrap(), w.get_game_mode()) {
                 w.set_status("当前文件不属于锁定的映射目标，已暂停自动写入。请另存或导入布局。".into());
@@ -687,11 +696,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         w.set_trigger_index(trig);
                     }
                     w.set_status("已加载其他应用对布局的更改".into());
-                    if (w.get_syncing() || motion_ms::enabled())
-                        && let Some(p) = &ed.path
-                    {
-                        sync_handle.borrow_mut().auto_send(&w, p, ed.version);
-                    }
+                    // A file notification is not an instruction to re-select Steam's layout.
+                    sync_handle.borrow_mut().cancel();
+                    w.set_dirty(false);
                 }
                 Ok(sync::Change::Written) => {
                     if w.get_file().as_str() != ed.file {
@@ -1015,6 +1022,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ed.history.remove(0);
                 }
                 ed.version = version();
+                ed.edited_at = Some(std::time::SystemTime::now());
                 ed.redo.clear();
                 ed.history.push(old.text);
                 ed.draw(&ui, set);
@@ -1047,6 +1055,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             ed.redo.push(ed.profile.text.clone());
             ed.version = version();
+                ed.edited_at = Some(std::time::SystemTime::now());
             ed.profile = Profile::parse_selected(text.clone(), ed.profile.layer.as_deref())
                 .or_else(|_| Profile::parse(text))
                 .expect("validated history");

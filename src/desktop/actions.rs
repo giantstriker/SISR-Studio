@@ -546,14 +546,21 @@ impl Desk {
                         {
                             return Err("原游戏已退出，请另存布局副本".into());
                         }
-                        catalog::save_family(
+                        if self.live.borrow().editing_in_steam() {
+                            return Err("请先在 Steam 完成编辑，再保存 Studio 草稿".into());
+                        }
+                        let change = catalog::save_family(
                             &mut e,
                             u.get_game_mode(),
                             u.get_mode(),
                             &self.settings.backup().join("session"),
                         )?;
                         u.invoke_refresh();
-                        if apply {
+                        if matches!(change, crate::sync::Change::Read) {
+                            self.live.borrow_mut().cancel();
+                            u.set_sync_result(0);
+                            u.set_status("已加载磁盘上的更新版本，未向 Steam 回写".into());
+                        } else if apply {
                             u.set_status("布局已保存并验证".into());
                             if let Some(p) = &e.path {
                                 self.live.borrow_mut().send(u, p, e.version)
@@ -579,6 +586,7 @@ impl Desk {
                         e.history.clear();
                         e.redo.clear();
                         e.version = version();
+                        e.edited_at = Some(std::time::SystemTime::now());
                     }
                     e.draw(u, i);
                     u.set_status("已重新加载布局".into());
@@ -597,8 +605,34 @@ impl Desk {
                         shortcut::id().ok_or("未在 Steam 库中找到本应用的快捷方式")?
                     };
                     let mode = (!game).then(|| crate::ps::active(u.get_mode()));
-                    self.native_editor =
-                        Some(std::thread::spawn(move || steam::open_editor(app, mode)));
+                    let saved = if u.get_syncing() && (game || u.get_running()) {
+                        let mut ed = state.borrow_mut();
+                        if ed.sync_blocked {
+                            return Err("布局同步已暂停，请先处理冲突".into());
+                        }
+                        if ed.profile.text != ed.base {
+                            if self.live.borrow().editing_in_steam() {
+                                return Err("请先完成 Steam 编辑，当前草稿已保留".into());
+                            }
+                            catalog::save_family(
+                                &mut ed,
+                                game,
+                                u.get_mode(),
+                                &self.settings.backup().join("session"),
+                            )?;
+                            ed.draw(u, i);
+                        }
+                        ed.path
+                            .clone()
+                            .filter(|p| catalog::is_current_layout(p, game))
+                            .map(|p| (p, ed.base.clone()))
+                    } else {
+                        None
+                    };
+                    self.live.borrow_mut().protect_native_editor();
+                    self.native_editor = Some(std::thread::spawn(move || {
+                        steam::open_editor(app, mode, saved)
+                    }));
                     u.set_status("正在请求 Steam 打开控制器布局…".into());
                 }
             }
@@ -767,10 +801,13 @@ impl Desk {
                     }
                 })?;
             }
+            "gyrodir" if u.get_gyro() == 6 => u.invoke_hot(format!("陀螺仪{v}").into()),
             "gmode" => {
                 let quick = u.get_input_name() == "陀螺仪";
                 u.invoke_gyro_mode(n);
-                if quick {
+                if quick && n == 6 && u.get_gyro() == 6 {
+                    u.invoke_hot("陀螺仪上".into());
+                } else if quick {
                     u.set_input_name("陀螺仪".into());
                     u.set_selected(-1);
                 }
@@ -905,20 +942,12 @@ impl Desk {
                 Ok(q)
             })?,
             "flag" => {
-                let val = state.borrow().profile.read_setting(i, row, "", v);
-                apply_change(u, state, i, |p| {
-                    p.write_setting(
-                        i,
-                        row,
-                        "",
-                        v,
-                        if val.as_deref() == Some("1") {
-                            "0"
-                        } else {
-                            "1"
-                        },
-                    )
-                })?;
+                let (key, explicit) = v
+                    .split_once(':')
+                    .map_or((v, None), |(key, val)| (key, Some(val)));
+                let current = state.borrow().profile.command_flag(i, row, key);
+                let value = explicit.unwrap_or(if current { "0" } else { "1" });
+                apply_change(u, state, i, |p| p.write_setting(i, row, "", key, value))?;
                 u.invoke_select_row(row as i32)
             }
             "rawtime" => {
@@ -977,7 +1006,13 @@ impl Desk {
                 self.scroll = 0;
                 u.invoke_macro_action(0, 0)
             }
-            "macroadd" => menu = "picker".into(),
+
+            "laneflag" if u.get_timeline() => {
+                let (lane, key) = v.split_once(':').ok_or("未指定序列")?;
+                let lane = lane.parse::<usize>().map_err(|_| "无效序列")?;
+                self.timeline.borrow_mut().toggle_lane_flag(lane, key)?;
+                u.set_status(format!("已修改序列 {} 的指令设置，保存宏后生效", lane + 1).into());
+            }
             "delayadd" => u.invoke_macro_action(3, 0),
             "delaybase" => self.prompt(u, k, "默认延迟（毫秒）", &u.get_delay()),
             "ma" => {

@@ -1705,14 +1705,7 @@ fn heal_vdf_file_unconditional(path: &std::path::Path) -> bool {
     let Ok((converted, true)) = enforce_vdf_lossless_base(&raw) else {
         return false;
     };
-    let tmp = path.with_extension(format!("ms_heal.{}.tmp", std::process::id()));
-    if fs::write(&tmp, &converted).is_ok() {
-        if fs::rename(&tmp, path).is_ok() {
-            return true;
-        }
-        let _ = fs::remove_file(&tmp);
-    }
-    fs::write(path, &converted).is_ok()
+    crate::catalog::replace_gyro_base(path,raw,converted).is_ok()
 }
 
 /// When MS Gyro Curve mode is enabled, atomically snaps any tampered gyro base

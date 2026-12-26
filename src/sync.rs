@@ -5,7 +5,7 @@ pub enum Change {
     Read,
     Written,
 }
-fn write_file(path: &Path, s: &str) -> Result<(), String> {
+pub(crate) fn write_file(path: &Path, s: &str) -> Result<(), String> {
     let mut f = fs::File::create_new(path).map_err(|e| e.to_string())?;
     f.write_all(s.as_bytes())
         .and_then(|_| f.sync_all())

@@ -159,8 +159,22 @@ async (app, choice, target = null) => {
     };
     const pad = locate();
     const editor = window.controllerConfiguratorStore;
-    const editing = () => String(editor?.EditingConfigurationAppId) === String(app) &&
-        String(editor.EditingConfigurationControllerIndex) === String(i);
+    // The editor can move between the source and virtual controller during a save.
+    // Steam retains the last app ID after a desktop configurator closes.
+    // Require positive window information before treating that ID as stale.
+    const editing = () => {
+        const cached = String(editor?.EditingConfigurationAppId) === String(app);
+        const windows = window.SteamUIStore?.WindowStore;
+        if (typeof windows?.GetControllerConfiguratorWindowFromAppID !== "function") return cached;
+        try {
+            if (windows.GetControllerConfiguratorWindowFromAppID(app)) return true;
+            if (windows.GamepadUIMainWindowInstance || windows.VRGamepadUIMainWindowInstance ||
+                windows.BHasOverlayWindowForApp?.(app)) return cached;
+            return false;
+        } catch { return cached; }
+    };
+    const blocked = () => editing() || !!editor?.IsUpdatingEditingConfiguration || unsaved();
+    const busy = () => ({connected:true, applied:false, editorBusy:true});
     const unsaved = () => Boolean(editor?.BIsPreviewing) ||
         (Number.isInteger(editor?.m_nEditNumber) && Number.isInteger(editor?.m_nLastSavedEditNumber) &&
             editor.m_nEditNumber !== editor.m_nLastSavedEditNumber);
@@ -174,6 +188,10 @@ async (app, choice, target = null) => {
             return {editorBusy:true};
         const targeted = valid && (same || typeof editor?.EnsureEditingConfiguration === "function");
         if (targeted && !same) await editor.EnsureEditingConfiguration(app, pad.nControllerIndex);
+        if (same && choice.refreshSaved && !blocked() && typeof editor.ReloadEditingConfiguration === "function") {
+            // Only for a user-requested reopen, never during a live editing session.
+            await editor.ReloadEditingConfiguration();
+        }
         const result = await apps.ShowControllerConfigurator(app);
         return {requested:result !== false, targeted};
     }
@@ -200,6 +218,7 @@ async (app, choice, target = null) => {
     // Evict only this device's stale UI entry. Steam's global invalidation
     // stops editing every controller, including unrelated games.
     const invalidate = () => editor?.m_mapCurrentSelectedConfigs?.get?.(i)?.delete?.(app);
+    if (choice && blocked()) return busy();
     if (choice?.gameInput || choice?.requireGameInput) {
         const apps = window.SteamClient.Apps;
         if (typeof apps?.RegisterForAppDetails === "function") {
@@ -261,7 +280,7 @@ async (app, choice, target = null) => {
                 try { sourceUrl = (await input.GetConfigForAppAndController(app, src.nControllerIndex))?.URL ?? ""; } catch {}
             }
         }
-        const editorBusy = Boolean(editor && (unsaved() || editor.IsUpdatingEditingConfiguration));
+        const editorBusy = blocked();
         return present() ? {connected:true, url, sourceUrl, editorBusy} : missing();
     }
 
@@ -297,21 +316,19 @@ async (app, choice, target = null) => {
     // ClearSelectedConfigCache stops editing for every controller, even when
     // given one app. Native selection reads don't need that UI cache flushed.
     const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
-    if (editing() && (unsaved() || editor.IsUpdatingEditingConfiguration))
-        return {connected:true, applied:false, editorBusy:true};
+    if (blocked()) return busy();
     if (choice.requireGameInput && (preference() !== 2 || cfg?.bConfigurationEnabled !== true))
         return disabled;
     invalidate();
-    if (!editing() && String(editor?.EditingConfigurationControllerIndex) !== String(i)) {
-        try { await input.StopEditingControllerConfiguration?.(i); } catch {}
-    }
     if (isMirror) {
         try { await input.ClearSelectedConfigForApp?.(app, i, 1); } catch {}
+        if (blocked()) return busy();
         try { await input.ClearSelectedConfigForApp?.(app, i, 0); } catch {}
     } else {
         try { await input.ClearSelectedConfigForApp?.(app, i, selection); } catch {}
     }
     if (!present()) return missing();
+    if (blocked()) return busy();
     const result = await input.SetSelectedConfigForApp(app,i,url,true,selection);
     if (result === false) return {connected:true, applied:false, rejected:true};
     // The Rust bridge submits any explicit physical mirror separately.
@@ -336,6 +353,7 @@ async (app, choice, target = null) => {
         // The Steam UI keeps a second selection per controller and app. A
         // successful native write does not evict this entry for virtual pads.
         if (target !== null || choice.requireGameInput) {
+            if (blocked()) return busy();
             invalidate();
             if (typeof editor?.GetActiveConfigForApp === "function") {
                 let shown;
@@ -347,37 +365,8 @@ async (app, choice, target = null) => {
             }
         }
         const selected = {connected:true, applied:true, verified:true, index:i, selectedURL:url, selected:true, expected:choice.modes?.length??0};
-        if (!editing() || typeof editor.ReloadEditingConfiguration !== "function") return selected;
-        const failed = {connected:true, applied:false, reloadFailed:true};
-        if (unsaved()) return {connected:true, applied:false, editorBusy:true};
-        try {
-            if (!editor.IsUpdatingEditingConfiguration) await editor.ReloadEditingConfiguration();
-            for (let n = 0; n < 5 && editing() && editor.IsUpdatingEditingConfiguration; ++n)
-                await wait(80);
-        } catch { return failed; }
-        if (!present()) return missing();
-        if (!editing()) return selected;
-        if (unsaved()) return {connected:true, applied:false, editorBusy:true};
-        if (editor.IsUpdatingEditingConfiguration || editor.BEditingConfigurationLoadFailed) return failed;
-        const loaded = editor.EditingConfiguration;
-        if (loaded?.url && !matches(loaded.url)) return failed;
-        if (target !== null && loaded?.selection_type != null && loaded.selection_type !== 1) return failed;
-        const sets = loaded?.sets;
-        if (!Array.isArray(sets)) return selected;
-        const allSets = sets.concat(sets.flatMap(s => Array.isArray(s?.layers) ? s.layers : []));
-        const pnames = choice.presetNames ?? {};
-        let checked = 0;
-        for (const [id,source,mode,shifted] of choice.modes ?? []) {
-            const pname = pnames[String(id)];
-            const set = allSets.find(s => (pname && s?.key === pname) || String(s?.key || "0") === String(id));
-            if (!Array.isArray(set?.source_bindings)) continue;
-            const group = set.source_bindings.find(s => s.key === source)?.active_group;
-            const actual = shifted ? group?.mode_shift_source_group : group;
-            if (actual?.mode !== mode && !(mode === 20 && (!actual || actual.mode === 0)))
-                return {connected:true, applied:false, modeMismatch:true};
-            ++checked;
-        }
-        return {...selected, checked};
+        // Never refresh Steam's live draft, including when it opened mid-request.
+        return blocked() ? busy() : selected;
     }
     return {
         connected:true, applied:false, verified:false,

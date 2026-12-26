@@ -44,7 +44,7 @@ Switching models reconnects the virtual device. Wait for it to appear and check 
 
 **Map a face button to Space.** Load an editable layout. In Simple Layout (简易布局), click a face button, choose a regular press and select Space under Keyboard. Click Apply Changes. Focus a text field, place the cursor between two words and press the button once. Check for one space. To test gamepad output instead, bind a different face button under Gamepad and watch the virtual output row.
 
-For simultaneous commands, use **Add extra command** (添加额外指令). Use a macro when the order or timing matters.
+Open **Macro / Multi-binding** (宏 / 多重绑定), click **Add simultaneous keys** (添加同时多键), select the keys and click **Done** (完成多键). Use a macro when the order or timing matters.
 
 ### Action sets
 
@@ -57,6 +57,10 @@ Right-click a set name to delete it. Confirm the displayed name. Studio removes 
 ### Macros
 
 Click a key once to add a press and a release. Drag blocks to reorder them, double-click to edit and insert delays between events. Different keys can overlap. Each press must precede its matching release. The simple editor lets you add up to three parallel sequences. This limit applies only to the simple editor.
+
+Use the horizontal scrollbar to inspect long sequences. Drag from empty space to select blocks, then delete, move them between rows or copy with Ctrl+C. Select a block and press Ctrl+V to paste after it, or select a sequence header to append.
+
+Each row has separate settings. 未设 means the field is absent from the VDF. 混合 means commands have different values. If Invert Input shows 旧值, select On or Off and save to replace the legacy field.
 
 Parallel sequences start together and accumulate delays independently. The start delay is the elapsed time before a press. The end delay is the duration between that press and its release. Each delay can be edited from 0 to 1,000 ms. The preview shows the sequence timing. Steam also takes account of when you release the physical button, so the result can vary with how long you hold it.
 

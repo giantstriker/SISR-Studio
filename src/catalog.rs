@@ -1,9 +1,12 @@
-pub mod removal;
 mod batch;
 mod family_name;
+pub mod removal;
 pub use family_name::visible_for_mode;
 pub use output::save_family;
 mod output;
+pub(crate) fn physical_layout(text: &str, kind: &str) -> Result<String, String> {
+    output::typed(text, kind)
+}
 pub use output::{for_output, for_selection};
 mod named;
 mod running;
@@ -34,9 +37,12 @@ unsafe extern "system" {
 const HKCU: isize = -2147483647;
 const HKLM: isize = -2147483646;
 pub(crate) fn registered_steam_exe() -> Option<PathBuf> {
-    [r"Software\WOW6432Node\Valve\Steam",r"Software\Valve\Steam"].into_iter()
-        .filter_map(|key| reg(HKLM,key,"InstallPath",2))
-        .map(|v| PathBuf::from(String::from_utf16_lossy(&v).trim_end_matches('\0')).join("steam.exe"))
+    [r"Software\WOW6432Node\Valve\Steam", r"Software\Valve\Steam"]
+        .into_iter()
+        .filter_map(|key| reg(HKLM, key, "InstallPath", 2))
+        .map(|v| {
+            PathBuf::from(String::from_utf16_lossy(&v).trim_end_matches('\0')).join("steam.exe")
+        })
         .find(|p| p.is_absolute() && p.is_file())
 }
 fn reg(hive: isize, sub: &str, k: &str, flag: u32) -> Option<Vec<u16>> {
@@ -70,9 +76,13 @@ pub fn active() -> u32 {
     number("", "RunningAppID")
 }
 // Steam 内部应用和非 Steam 快捷方式不应成为游戏模式的写入目标。
-pub(crate) fn input_account() -> u32 { number("\\ActiveProcess", "ActiveUser") }
+pub(crate) fn input_account() -> u32 {
+    number("\\ActiveProcess", "ActiveUser")
+}
 
-pub(crate) fn input_games() -> Vec<u32> { running::ids() }
+pub(crate) fn input_games() -> Vec<u32> {
+    running::ids()
+}
 
 pub(crate) fn game_id(id: u32) -> Option<String> {
     match id {
@@ -211,7 +221,14 @@ pub fn is_internal_layout(path: &Path) -> bool {
         .is_some_and(is_internal_stem)
 }
 
-fn mapped(path: &Path) -> Result<Editor, String> {
+// The gyro base conversion must not publish a snapshot over a later Steam edit.
+pub(crate) fn replace_gyro_base(path: &Path, expected: String, next: String) -> Result<(), String> {
+    batch::commit_transient(
+        vec![(path.to_owned(), Some(expected), next)],
+        path.parent().ok_or("缺少布局目录")?,
+    )
+}
+pub(crate) fn mapped(path: &Path) -> Result<Editor, String> {
     if is_internal_layout(path)
         || !path
             .extension()
@@ -495,13 +512,17 @@ pub fn remember_paste(path: &Path) {
         return;
     }
     if let Some(dir) = path.parent() {
-        PASTED.with_borrow_mut(|m| { m.insert(dir.to_owned(), path.to_owned()); });
+        PASTED.with_borrow_mut(|m| {
+            m.insert(dir.to_owned(), path.to_owned());
+        });
     }
 }
 
 pub fn take_paste(game: bool) -> Option<PathBuf> {
     let dir = target(game)?;
-    PASTED.with_borrow_mut(|m| m.remove(&dir)).filter(|p| mapped(p).is_ok())
+    PASTED
+        .with_borrow_mut(|m| m.remove(&dir))
+        .filter(|p| mapped(p).is_ok())
 }
 
 pub fn paste_layout(src: &Path, dest: &Path, mode: i32) -> Result<Editor, String> {
@@ -530,22 +551,43 @@ pub fn paste_to_snapshot(
     })
 }
 
-fn paste_one(root: &Path, src: &Path, dest: &Path, mode: i32, current: impl Fn() -> bool) -> Result<Editor, String> {
+fn paste_one(
+    root: &Path,
+    src: &Path,
+    dest: &Path,
+    mode: i32,
+    current: impl Fn() -> bool,
+) -> Result<Editor, String> {
     let from = src.parent().ok_or("源目录无效")?;
-    if from.parent() != Some(root) || dest.parent() != Some(root)
-        || [root, from, src, dest].into_iter().any(is_link) || !current() {
+    if from.parent() != Some(root)
+        || dest.parent() != Some(root)
+        || [root, from, src, dest].into_iter().any(is_link)
+        || !current()
+    {
         return Err("复制来源或目标已改变，请重新选择".into());
     }
     publish_copy(src, dest, mode, current)
 }
 
-fn publish_copy(src: &Path, dest: &Path, mode: i32, current: impl Fn() -> bool) -> Result<Editor, String> {
+fn publish_copy(
+    src: &Path,
+    dest: &Path,
+    mode: i32,
+    current: impl Fn() -> bool,
+) -> Result<Editor, String> {
     let doc = mapped(src)?;
-    let stem = src.file_stem().and_then(|s| s.to_str()).ok_or("文件名无效")?;
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("文件名无效")?;
     // Existing Studio suffixes are part of a user's filename. Only a
     // collision with this exact VDF requires a numbered copy.
     for n in 1..=1000 {
-        let name = if n == 1 { stem.to_owned() } else { format!("{stem} ({n})") };
+        let name = if n == 1 {
+            stem.to_owned()
+        } else {
+            format!("{stem} ({n})")
+        };
         let selected = dest.join(format!("{name}.vdf"));
         if selected.try_exists().map_err(|e| e.to_string())? {
             continue;
@@ -563,7 +605,11 @@ fn publish_copy(src: &Path, dest: &Path, mode: i32, current: impl Fn() -> bool) 
 
 #[test]
 fn paste_creates_one_vdf_and_numbers_only_exact_filename_collisions() {
-    let root = std::env::temp_dir().join(format!("studio-paste-{}-{}", std::process::id(), crate::version()));
+    let root = std::env::temp_dir().join(format!(
+        "studio-paste-{}-{}",
+        std::process::id(),
+        crate::version()
+    ));
     let src = root.join("100/训练__PS4.vdf");
     let template = include_str!("../examples/demo.vdf");
     fs::create_dir_all(src.parent().unwrap()).unwrap();
@@ -576,7 +622,11 @@ fn paste_creates_one_vdf_and_numbers_only_exact_filename_collisions() {
         let mut copies = Vec::new();
         for mode in 0..3 {
             let doc = paste_one(&root, &src, &dest, mode, || true).unwrap();
-            let name = if mode == 0 { "训练__PS4".to_owned() } else { format!("训练__PS4 ({})", mode + 1) };
+            let name = if mode == 0 {
+                "训练__PS4".to_owned()
+            } else {
+                format!("训练__PS4 ({})", mode + 1)
+            };
             let path = dest.join(format!("{name}.vdf"));
             assert_eq!(doc.path.as_ref(), Some(&path));
             assert_eq!(children(&dest).len(), 3 + mode as usize);
@@ -594,7 +644,10 @@ fn paste_creates_one_vdf_and_numbers_only_exact_filename_collisions() {
     }
     // Same-directory paste is also supported and numbers the copy cleanly.
     let same = paste_one(&root, &src, src.parent().unwrap(), 0, || true).unwrap();
-    assert_eq!(same.path.as_deref(), Some(root.join("100/训练__PS4 (2).vdf").as_path()));
+    assert_eq!(
+        same.path.as_deref(),
+        Some(root.join("100/训练__PS4 (2).vdf").as_path())
+    );
     assert_eq!(fs::read_to_string(src).unwrap(), template);
     fs::remove_dir_all(root).unwrap();
 }
@@ -745,25 +798,35 @@ fn adopt_autosave_in(
             }
         }
     }
+    // A signature change may be an old autosave becoming visible again.
+    // Import only into a clean document, and pin the destination bytes at commit.
+    if ed.profile.text != ed.base || !crate::steam::is_newer_than(autosave_path, &cur_path) {
+        return Ok(false);
+    }
     let rendered = output::render(&raw, &cur_path, kind)?;
     if rendered == ed.base {
         return Ok(false);
     }
-    let next_profile =
+    let next =
         crate::profile::Profile::parse_selected(rendered.clone(), ed.profile.layer.as_deref())
-            .or_else(|_| crate::profile::Profile::parse(rendered))?;
-    let prev = std::mem::replace(&mut ed.profile, next_profile);
-    match ed.sync(true, backups) {
-        Ok(crate::sync::Change::Written | crate::sync::Change::Read) => {
-            ed.version = crate::version();
-            Ok(true)
-        }
-        Ok(crate::sync::Change::No) => Ok(false),
-        Err(e) => {
-            ed.profile = prev;
-            Err(e)
-        }
+            .or_else(|_| crate::profile::Profile::parse(rendered.clone()))?;
+    require_mapping(&next)?;
+    if !current(&cur_path)
+        || !crate::steam::is_newer_than(autosave_path, &cur_path)
+        || fs::read_to_string(autosave_path).map_err(|e| e.to_string())? != raw
+    {
+        return Ok(false);
     }
+    batch::commit(
+        vec![(cur_path, Some(ed.base.clone()), rendered.clone())],
+        backups,
+    )?;
+    ed.profile = next;
+    ed.base = rendered.clone();
+    ed.saved = rendered;
+    ed.edited_at = None;
+    ed.version = crate::version();
+    Ok(true)
 }
 fn preferred_in(dir: &Path) -> Option<PathBuf> {
     // On Windows DirEntry has the modification time from directory enumeration.
@@ -836,7 +899,8 @@ pub fn stage_restore(
         {
             return Err("无效快照文件".into());
         }
-        let folder = dest.join(snapshot::folder_id(snap, f).ok_or("快照中缺少有效的游戏目录对应关系")?);
+        let folder =
+            dest.join(snapshot::folder_id(snap, f).ok_or("快照中缺少有效的游戏目录对应关系")?);
         let target = folder.join(f.file_name().ok_or("文件名无效")?);
         if is_link(&folder) || is_link(&target) || is_link(dest) {
             return Err("不支持还原到链接目录".into());
@@ -894,7 +958,8 @@ fn snapshot_rotation() {
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     let data = include_str!("../examples/demo.vdf");
     fs::write(&file, data).unwrap();
-    let meta = serde_json::json!({"source":crate::PRODUCT_NAME,"format":1,"files":1,"account":"100"});
+    let meta =
+        serde_json::json!({"source":crate::PRODUCT_NAME,"format":1,"files":1,"account":"100"});
     fs::write(snap.join("meta.json"), meta.to_string()).unwrap();
     let mut plan = stage_restore(&snap, std::slice::from_ref(&file), &dest).unwrap();
     assert!(stage_restore(&dest, std::slice::from_ref(&file), &dest).is_err());
@@ -1041,7 +1106,16 @@ fn catalog_keeps_analog_layouts_and_disambiguates_games() {
         [0, 1, 1, 2, 2]
     );
     assert!(games[1..3].iter().all(|r| r.files.is_empty()));
-    assert!(paste_one(&root, &root.join("11/layout.VDF"), &root.join("20"), 0, || true).is_err());
+    assert!(
+        paste_one(
+            &root,
+            &root.join("11/layout.VDF"),
+            &root.join("20"),
+            0,
+            || true
+        )
+        .is_err()
+    );
     assert!(!root.join("20").exists());
     assert!(game_id(0).is_none() && game_id(241100).is_none() && game_id(u32::MAX).is_none());
     for id in ["10", "11", "12", "工具"] {
@@ -1077,6 +1151,21 @@ fn adopt_autosave_merges_steam_edits_into_named_layout_idempotently() {
         )
         .replacen("button_a", "key_press SPACE", 1);
     fs::write(&autosave, &edited_by_steam).unwrap();
+    let t = user_path.metadata().unwrap().modified().unwrap();
+    let stamp = |time| {
+        fs::File::options()
+            .write(true)
+            .open(&autosave)
+            .unwrap()
+            .set_modified(time)
+            .unwrap()
+    };
+    for time in [t - std::time::Duration::from_secs(1), t] {
+        stamp(time);
+        assert!(!adopt_autosave_in(&mut ed, &autosave, 1, false, &backups, |_| true).unwrap());
+        assert_eq!(fs::read_to_string(&user_path).unwrap(), initial);
+    }
+    stamp(t + std::time::Duration::from_millis(10));
 
     assert!(adopt_autosave_in(&mut ed, &autosave, 1, false, &backups, |_| true).unwrap());
     assert_eq!(ed.path.as_ref(), Some(&user_path));
@@ -1084,7 +1173,10 @@ fn adopt_autosave_merges_steam_edits_into_named_layout_idempotently() {
     assert_eq!(fs::read_to_string(&user_path).unwrap(), ed.base);
     let parsed = crate::vdf::read(&ed.base).unwrap();
     assert_eq!(parsed.text("title"), "三角洲标准123_0 - 副本");
-    assert_eq!(parsed.text("url"), "usercloud://sisr studio/三角洲标准123_0 - 副本");
+    assert_eq!(
+        parsed.text("url"),
+        "usercloud://sisr studio/三角洲标准123_0 - 副本"
+    );
     assert!(ed.base.contains("key_press SPACE"));
 
     // Repeat call with unchanged autosave bytes must be a no-op (no ping-pong).

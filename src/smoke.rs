@@ -143,11 +143,111 @@ pub(super) fn run(
         w.invoke_drag(0, 1, 1);
         act("delayadd");
         w.invoke_drag(0, 0, 0);
+        act("laneflag:0:activator_invert_input:1");
+        assert!(w.get_status().contains("序列 1"));
         show("macro")?;
         w.invoke_drag(0, 2, 2);
         w.invoke_operate("block:0:2".into(), 2);
         show("macro-delay")?;
         act("cancelentry");
+        {
+            use slint::Model;
+            let drag = |a: i32, b: i32, c: i32, d: i32| {
+                let point = |x, y| {
+                    slint::LogicalPosition::new(
+                        (w.get_macro_left() + x) as f32,
+                        (w.get_macro_top() + y) as f32,
+                    )
+                };
+                let position = point(a, b);
+                w.window()
+                    .dispatch_event(WindowEvent::PointerMoved { position });
+                w.window().dispatch_event(WindowEvent::PointerPressed {
+                    position,
+                    button: PointerEventButton::Left,
+                });
+                let position = point(c, d);
+                w.window()
+                    .dispatch_event(WindowEvent::PointerMoved { position });
+                w.window().dispatch_event(WindowEvent::PointerReleased {
+                    position,
+                    button: PointerEventButton::Left,
+                });
+            };
+            act("ma:4");
+            act("ma:4");
+            act("lane:1");
+            for _ in 0..3 {
+                act("delayadd");
+            }
+            assert_eq!(w.get_blocks().row_count(), 3);
+            drag(2, 70, 252, 120);
+            assert!(
+                w.get_tiles().iter().any(|v| v.label.contains("已选 3 块")),
+                "missing marquee"
+            );
+            assert_eq!(w.get_lane_count(), 3);
+            assert!(!w.invoke_macro_hit(26, 95).is_empty());
+            drag(26, 95, 30, 166);
+            assert_eq!(
+                w.get_lane(),
+                2,
+                "status {} modal {}",
+                w.get_status(),
+                w.get_modal()
+            );
+            assert_eq!(w.get_blocks().row_count(), 3);
+            act("ma:10");
+            assert_eq!(w.get_blocks().row_count(), 3);
+            act("ma:14");
+            assert_eq!(w.get_blocks().row_count(), 6);
+            act("ma:5");
+            assert_eq!(w.get_blocks().row_count(), 3);
+            for _ in 0..12 {
+                act("delayadd");
+            }
+            assert!(w.get_macro_max() > 0);
+            w.invoke_macro_scroll(0);
+            drag(8, 291, 725, 291);
+            assert_eq!(w.get_macro_pos(), w.get_macro_max());
+            drag(728, 291, 1, 291);
+            assert_eq!(w.get_macro_pos(), 0);
+            drag(2, 137, 250, 185);
+            show("macro-selection")?;
+            act("lane:1");
+            act("ma:15");
+            act("key:28");
+            act("key:29");
+            assert_eq!(w.get_blocks().row_count(), 2);
+            assert!(w.get_blocks().row_data(0).unwrap().contains(" + "));
+            act("laneflag:1:interruptable:0");
+            act("laneflag:1:toggle");
+            act("laneflag:1:toggle");
+            act("laneflag:0:cycle");
+            assert_eq!(w.get_lane(), 1);
+            show("macro-combo")?;
+            act("ma:15");
+            let shortcut = |letter: &str| {
+                let ctrl: slint::SharedString = slint::platform::Key::Control.into();
+                w.window()
+                    .dispatch_event(WindowEvent::KeyPressed { text: ctrl.clone() });
+                w.window().dispatch_event(WindowEvent::KeyPressed {
+                    text: letter.into(),
+                });
+                w.window().dispatch_event(WindowEvent::KeyReleased {
+                    text: letter.into(),
+                });
+                w.window()
+                    .dispatch_event(WindowEvent::KeyReleased { text: ctrl });
+            };
+            shortcut("c");
+            assert_eq!(w.get_blocks().row_count(), 2);
+            shortcut("v");
+            assert_eq!(w.get_blocks().row_count(), 4);
+            assert_eq!(w.get_blocks().row_data(0), w.get_blocks().row_data(2));
+            act("key:30");
+            assert_eq!(w.get_blocks().row_count(), 6);
+        }
         act("dismiss");
         redraw();
         {
@@ -517,7 +617,7 @@ pub(super) fn run(
             }
             diagnostic::click_stick(&w, 18, 0.78, 0.);
             redraw();
-            assert!(has("qbehavior") && !has("trig:0") && !has("qinput:左摇杆按下"));
+            assert!(has("qbehavior") && !has("qinput:左摇杆按下"));
             left("qbehavior");
             assert!(has("qvalue:6") && has("qnew:2") && has("qshift"));
             show("quick-stick-behaviors")?;
@@ -602,8 +702,12 @@ pub(super) fn run(
             assert!(has("qbind:右触控板上"));
             show("quick-touch-panel")?;
             left("qbind:右触控板上");
-            left("picktab:1");
-            left("special:28");
+            left("keys:0");
+            left("key:28");
+            assert!(has("macro") && !has("extra"));
+            for (_, key) in crate::timeline::FLAGS {
+                assert!(!has(&format!("flag:{key}")));
+            }
             assert!(
                 state.borrow().profile.sets[0]
                     .rows
@@ -700,6 +804,14 @@ pub(super) fn run(
             assert_eq!(state.borrow().profile.text, snapshot);
             act("quickgyro");
         }
+        act("gmode:6");
+        assert_eq!(w.get_input_name(), "陀螺仪上");
+        act("gyrodir:右");
+        assert_eq!(w.get_input_name(), "陀螺仪右");
+        show("gyro-direction")?;
+        act("undo");
+        assert_eq!(state.borrow().profile.text, snapshot);
+        act("quickgyro");
         act("gmode:3");
         assert_eq!(w.get_gyro(), 3);
         assert_eq!(w.get_input_name().as_str(), "陀螺仪");

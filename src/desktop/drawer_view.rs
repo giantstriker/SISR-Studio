@@ -162,7 +162,7 @@ impl Desk {
                 ("切换模式 (Toggle)", "toggle"),
                 ("指令循环 (Cycle)", "cycle"),
                 ("可中断 (Interruptable)", "interruptable"),
-                ("反转输入 (Invert)", "invert"),
+                ("反转输入 (Invert)", crate::advanced::INVERT_INPUT),
             ] {
                 if yy + 51 > y + 429 && yy < f.h - 29 {
                     f.tile(x, yy, width - 7, 50, ROW);
@@ -175,13 +175,38 @@ impl Desk {
                         "interruptable" => "允许其他触发方式中断当前指令",
                         _ => "未按下时保持输出，按下时释放",
                     };
-                    f.text(x + 15, yy + 24, 270, 18, help, 11, MUTED);
-                    f.toggle(
-                        x + 298,
-                        yy + 15,
-                        p.read_setting(set, row, "", key).as_deref() == Some("1"),
-                        &format!("flag:{key}"),
-                    );
+                    f.text(x + 15, yy + 24, 234, 18, help, 11, MUTED);
+                    if key != "hold_repeats" && p.read_setting(set, row, "", key).is_none() {
+                        let old = key == crate::advanced::INVERT_INPUT
+                            && p.read_setting(set, row, "", "invert").is_some();
+                        f.text(
+                            x + 252,
+                            yy + 14,
+                            26,
+                            22,
+                            if old { "旧值" } else { "未设" },
+                            11,
+                            DIM,
+                        );
+                        for (dx, label, v) in [(281, "关", 0), (313, "开", 1)] {
+                            f.btn(
+                                x + dx,
+                                yy + 12,
+                                30,
+                                26,
+                                label,
+                                format!("flag:{key}:{v}"),
+                                KEY,
+                            );
+                        }
+                    } else {
+                        f.toggle(
+                            x + 298,
+                            yy + 15,
+                            p.command_flag(set, row, key),
+                            &format!("flag:{key}"),
+                        );
+                    }
                 }
                 yy += 51;
             }

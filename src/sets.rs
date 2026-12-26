@@ -405,7 +405,10 @@ fn delete_middle_set_keeps_sparse_ids_shared_groups_and_other_layer() {
         ["7", "9", "11"]
     );
     assert_eq!(root.get("settings").unwrap().text("extra"), "5");
-    assert_eq!(root.get("settings").unwrap().text(CURSOR[0]), CURSOR_NONE_STEAM);
+    assert_eq!(
+        root.get("settings").unwrap().text(CURSOR[0]),
+        CURSOR_NONE_STEAM
+    );
     assert_eq!(root.get("settings").unwrap().text(CURSOR[1]), "2");
     assert_eq!(
         root.all("settings").last().unwrap().text(CURSOR[1]),
@@ -472,7 +475,11 @@ fn cursor_encoding_matches_steam_preset_types_sparse_ids_and_active_layers() {
     .unwrap();
     assert_eq!(none_zero.cursor(), [0, 0]);
 
-    let prev = none_zero.set_cursor(0, 1).unwrap().set_cursor(1, 2).unwrap();
+    let prev = none_zero
+        .set_cursor(0, 1)
+        .unwrap()
+        .set_cursor(1, 2)
+        .unwrap();
     assert_eq!(prev.cursor(), [1, 2]);
     let root = vdf::read(&prev.text).unwrap();
     assert_eq!(root.get("settings").unwrap().text(CURSOR[0]), "32765");
@@ -645,4 +652,40 @@ fn gyro_reuse() {
         assert_eq!(p.gyro(1), 0)
     }
     assert_eq!(vdf::read(&p.text).unwrap().all("group").count(), 4)
+}
+
+#[test]
+fn gyro_direction_flags_roundtrip() {
+    let mut p = Profile::parse(include_str!("../examples/demo.vdf").into())
+        .unwrap()
+        .select_gyro(0, 6)
+        .unwrap();
+    for source in ["陀螺仪上", "陀螺仪下", "陀螺仪左", "陀螺仪右"] {
+        p = p.add(0, source, 0, "key_press J").unwrap();
+        let row = p.sets[0]
+            .rows
+            .iter()
+            .position(|r| r.source == source)
+            .unwrap();
+        for key in [
+            "cycle",
+            "toggle",
+            "interruptable",
+            crate::advanced::INVERT_INPUT,
+        ] {
+            let initial = p.command_flag(0, row, key);
+            p = p
+                .write_setting(0, row, "", key, if initial { "0" } else { "1" })
+                .unwrap();
+            assert_ne!(p.command_flag(0, row, key), initial);
+        }
+    }
+    assert_eq!(
+        p.select_gyro(0, 1).unwrap().select_gyro(0, 6).unwrap().sets[0]
+            .rows
+            .iter()
+            .filter(|r| r.source.starts_with("陀螺仪"))
+            .count(),
+        4
+    );
 }

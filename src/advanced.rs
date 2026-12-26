@@ -7,6 +7,7 @@ use std::ops::Range;
 mod quick;
 pub use quick::quick_modes;
 pub(crate) const GYRO_MASK: &str = "gyro_ratchet_button_mask";
+pub(crate) const INVERT_INPUT: &str = "activator_invert_input";
 type Change = (Range<usize>, String);
 fn change(p: &Profile, mut edits: Vec<Change>) -> Result<Profile, String> {
     let mut text = p.text.clone();
@@ -47,7 +48,7 @@ fn src(n: &str) -> &str {
         n if n.starts_with("右触控板") => "right_trackpad",
         n if n.starts_with("左触控板") => "left_trackpad",
         n if n.starts_with("中触控板") => "center_trackpad",
-        "陀螺仪" => "gyro",
+        n if n.starts_with("陀螺仪") => "gyro",
         n if n.contains("方向") => "dpad",
         _ => n.split_whitespace().next().unwrap_or(n),
     }
@@ -117,9 +118,19 @@ pub fn controls(group: &str) -> &'static [(&'static str, &'static str, i32, i32)
         "gyro" => &[
             ("启动键", GYRO_MASK, 0, 0),
             ("按键行为", "gyro_button_invert", 0, 2),
-            ("3 自由度运动转 2D 方式", "gyro_to_2d_conversion_style", 0, 6),
+            (
+                "3 自由度运动转 2D 方式",
+                "gyro_to_2d_conversion_style",
+                0,
+                6,
+            ),
             ("陀螺仪角度灵敏度", "gyro_natural_sensitivity", 250, 3000),
-            ("垂直/水平输出混合器", "gyro_vertical_horizontal_ratio", 400, 800),
+            (
+                "垂直/水平输出混合器",
+                "gyro_vertical_horizontal_ratio",
+                400,
+                800,
+            ),
             ("水平反转", "invert_x", 0, 1),
             ("垂直反转", "invert_y", 0, 1),
             ("陀螺仪速度死区", "gyro_speed_deadzone", 36, 100),
@@ -300,6 +311,9 @@ impl Profile {
         let e = self.target(&root, i, 0, g).ok()?;
         Some((e.text("id").into(), e.text("mode").into()))
     }
+    pub fn command_flag(&self, i: usize, row: usize, key: &str) -> bool {
+        self.read_setting(i, row, "", key).is_some_and(|v| v == "1")
+    }
     pub fn read_setting(&self, i: usize, row: usize, g: &str, k: &str) -> Option<String> {
         let root = read(&self.text).ok()?;
         let props = self.target(&root, i, row, g).ok()?.get("settings")?;
@@ -362,6 +376,25 @@ impl Profile {
             if !v.parse::<i32>().is_ok_and(|n| (lo..=hi).contains(&n)) {
                 return Err(format!("可用范围为 {lo}–{hi}"));
             }
+        }
+        // Only an explicit edit of this activator may retire the old Studio key.
+        if g.is_empty()
+            && k == INVERT_INPUT
+            && let Some(o) = e.get("settings")
+        {
+            if o.value.is_some()
+                || o.all(k).count() > 1
+                || o.get(k).is_some_and(|v| v.value.is_none())
+            {
+                return Err("反转输入设置格式异常，已保留原配置".into());
+            }
+            let mut edits = vec![set(o, k, v)];
+            edits.extend(
+                o.all("invert")
+                    .filter(|v| v.value.is_some())
+                    .map(|v| (v.key_start..v.span.end, String::new())),
+            );
+            return change(self, edits);
         }
         if src(g) == "gyro" && k == GYRO_MASK {
             // Steam setting 157 is long_value. The legacy gyro_button is an

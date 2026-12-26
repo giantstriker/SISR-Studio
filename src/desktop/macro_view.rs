@@ -27,6 +27,21 @@ impl Desk {
         )
         .bold = true;
         let lanes = d.view();
+        u.set_macro_left(x + 270);
+        u.set_macro_top(y + 108);
+        u.set_macro_pos(self.scroll);
+        u.set_macro_max(limit(&lanes));
+        if d.selected_count() > 0 {
+            f.text(
+                x + 648,
+                y + 46,
+                346,
+                28,
+                format!("已选 {} 块  ·  拖动移动 / 复制 / 删除", d.selected_count()),
+                12,
+                CYAN,
+            );
+        }
         let span = lanes.iter().map(|v| v.0).max().unwrap_or(0);
         f.text(
             x + 630,
@@ -44,7 +59,15 @@ impl Desk {
         .align = 2;
         let mut left = x + 18;
         for (s, id, ww) in [
-            ("↓↑ 添加按键", "macroadd", 91),
+            (
+                if d.composing() {
+                    "完成多键"
+                } else {
+                    "＋ 添加同时多键"
+                },
+                "ma:15",
+                107,
+            ),
             ("Ⅱ  延迟", "delayadd", 58),
             (&format!("{} ms", u.get_delay())[..], "delaybase", 88),
             ("＋ 序列", "ma:4", 58),
@@ -52,6 +75,7 @@ impl Desk {
             ("←", "prev", 29),
             ("→", "next", 29),
             ("复制", "ma:10", 43),
+            ("粘贴", "ma:14", 43),
             ("删除", "ma:5", 43),
         ] {
             if id == "delaybase" {
@@ -60,7 +84,24 @@ impl Desk {
                 a.font = 12;
                 f.text(left + 63, y + 46, 25, 28, "ms", 12, WHITE).action = id.into();
             } else {
-                f.btn(left, y + 46, ww, 28, s, id, KEY).font = 12;
+                let disabled = id == "ma:14" && !d.can_paste();
+                let b = f.btn(
+                    left,
+                    y + 46,
+                    ww,
+                    28,
+                    s,
+                    if disabled { "block" } else { id },
+                    if id == "ma:15" && d.composing() {
+                        BLUE
+                    } else {
+                        KEY
+                    },
+                );
+                b.font = 12;
+                if disabled {
+                    b.ink = col(MUTED);
+                }
             }
             left += ww + 7;
         }
@@ -69,7 +110,7 @@ impl Desk {
             y + 82,
             960,
             21,
-            "拖动按键或延迟块可调整顺序，双击可编辑。各序列同时开始，延迟分别计算。",
+            if d.composing(){"同时多键模式  ·  在下方连续选键，点击「完成多键」恢复单键输入。"}else{"空白处拖动框选，双击编辑。Ctrl+C 复制，Ctrl+V 粘贴到选中块后或目标序列末尾。按下和抬起自动配对。"},
             12,
             DIM,
         );
@@ -104,30 +145,74 @@ impl Desk {
             if yy > y + 380 {
                 break;
             }
-            f.btn(
-                x + 26,
-                yy,
-                133,
-                34,
-                format!("序列 {}  ·   {ms} ms", n + 1),
+            let top = yy - 11;
+            let active = n == u.get_lane() as usize;
+            let title = f.btn(
+                x + 21,
+                top,
+                240,
+                18,
+                format!("序列 {}  ·  {ms} ms", n + 1),
                 format!("lane:{n}"),
-                if n == u.get_lane() as usize { KEY } else { ROW },
-            )
-            .ink = col(CYAN);
-            let mut left = x + 166 - self.scroll;
-            for (i, (s, tm)) in items.iter().enumerate() {
-                let ww = if s.ends_with("ms") {
-                    81
+                if active { 0x185980 } else { KEY },
+            );
+            title.font = 11;
+            title.ink = col(if active { WHITE } else { CYAN });
+            for (j, (label, key)) in timeline::FLAGS.iter().enumerate() {
+                let value = d.lane_flag(n, key);
+                let left = x + 21 + (j as i32 % 2) * 121;
+                let y = top + 19 + (j as i32 / 2) * 22;
+                let id = if value == "空" {
+                    String::new()
                 } else {
-                    (s.chars().count() as i32 * 10 + 7).clamp(38, 142)
+                    format!("laneflag:{n}:{key}")
                 };
-                if left >= x + 160 && left + ww <= x + 1003 {
+                f.tile(left, y, 119, 21, ROW).action = id.clone().into();
+                f.text(
+                    left + 6,
+                    y,
+                    68,
+                    21,
+                    *label,
+                    11,
+                    if value == "空" { MUTED } else { WHITE },
+                )
+                .action = id.clone().into();
+                if matches!(value, "开" | "关") {
+                    f.toggle(left + 75, y, value == "开", &id);
+                } else if value == "空" {
+                    f.text(left + 87, y, 24, 21, "—", 11, MUTED);
+                } else {
+                    // An omitted Steam field is not an explicit zero.
+                    f.text(
+                        left + 53,
+                        y,
+                        24,
+                        21,
+                        value,
+                        10,
+                        if value == "未设" { DIM } else { 0xffbc55 },
+                    );
+                    for (dx, label, v) in [(76, "关", 0), (97, "开", 1)] {
+                        f.btn(left + dx, y + 1, 20, 19, label, format!("{id}:{v}"), KEY)
+                            .font = 11;
+                    }
+                }
+            }
+            let mut left = x + 270 - self.scroll;
+            for (i, (s, tm)) in items.iter().enumerate() {
+                let ww = block_width(s);
+                let x1 = left.max(x + 270);
+                let x2 = (left + ww).min(x + 1004);
+                if x2 > x1 {
                     let a = f.btn(
-                        left,
+                        x1,
                         yy,
-                        ww,
+                        x2 - x1,
                         34,
-                        if s.ends_with("ms") {
+                        if x2 - x1 < 28 {
+                            String::new()
+                        } else if s.ends_with("ms") {
                             format!("Ⅱ   {s}")
                         } else {
                             s.clone()
@@ -145,7 +230,11 @@ impl Desk {
                     a.lane = n as i32;
                     a.seq = i as i32;
                     a.font = 12;
-                    if (n == u.get_lane() as usize && i == u.get_block() as usize)
+                    if d.selected(n, i) {
+                        a.bg = col(0x12608b);
+                        a.edge = col(0x63daff);
+                        a.ink = col(WHITE);
+                    } else if (n == u.get_lane() as usize && i == u.get_block() as usize)
                         || self
                             .preview
                             .is_some_and(|p| p.elapsed().as_millis().abs_diff(*tm as u128) < 90)
@@ -158,10 +247,10 @@ impl Desk {
         }
         if d.overlaps() {
             f.text(
-                x + 26,
-                y + 374,
-                934,
-                30,
+                x + 270,
+                y + 369,
+                730,
+                21,
                 "多条序列在同一时段按住同一按键，Steam 可能合并这些输入。",
                 12,
                 0xffbc55,
@@ -172,13 +261,17 @@ impl Desk {
             y + 423,
             204,
             31,
-            "选择按键即可添加按下和抬起动作。",
+            if d.composing() {
+                "连续选键加入同一个按键组"
+            } else {
+                "选择按键添加按下和抬起动作。"
+            },
             12,
             CYAN,
         );
         for (i, (s, id)) in [
-            ("按抬起顺序依次按下", "ma:12"),
-            ("＋ 同时按键", "simul"),
+            ("同时按下转依次按下", "ma:12"),
+            ("追加到组", "simul"),
             ("移除最后一个按键", "ma:13"),
             ("删除空序列", "ma:11"),
         ]
@@ -208,7 +301,16 @@ impl Desk {
             f.text(x + dx, y + 456, ww, 22, title, 11, CYAN);
             self.palette(f, u, x + dx, y + 481, ww, tab, true, "");
         }
-        f.text(x+15,y+636,982,23,"开始延迟从序列起点算到按下，结束延迟按该键的按住时长计算，每项最多 1000 毫秒。预览按轻触估算，实际释放时间取决于实体按键的按住时长。",11,DIM);
+        f.text(x+20,y+635,980,26,"未设 = Steam 未写入此项    ·    旧值 = 旧版字段未生效，请选关或开    ·    混合 = 本行设置不同    ·    修改仅影响本序列。",12,DIM);
+        f.text(
+            x + 670,
+            y + 426,
+            334,
+            28,
+            "仅同时按下、先后松开的独立按键可转换。",
+            11,
+            DIM,
+        );
         let status = u.get_status();
         f.text(
             x + 15,
@@ -216,7 +318,7 @@ impl Desk {
             764,
             28,
             if status.ends_with("份配置 · 点击打开") || status.is_empty() {
-                "保存后，选择原按键即可再次编辑宏。".into()
+                "开始延迟与按住时长各限 1000 毫秒。".into()
             } else {
                 status
             },
@@ -406,4 +508,141 @@ impl Desk {
         .align = 1;
         f.btn(x + 859, y + 597, 61, 30, "取消", "dismiss", KEY);
     }
+}
+
+type Lanes = [(u32, Vec<(String, u32)>)];
+const VIEW: i32 = 734;
+fn block_width(s: &str) -> i32 {
+    if s.ends_with("ms") {
+        81
+    } else {
+        (s.chars().count() as i32 * 10 + 7).clamp(38, 142)
+    }
+}
+fn limit(lanes: &Lanes) -> i32 {
+    lanes
+        .iter()
+        .map(|(_, v)| v.iter().map(|(s, _)| block_width(s) + 6).sum::<i32>())
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(VIEW)
+        .max(0)
+}
+pub(super) fn scroll_limit(t: &timeline::Timeline) -> i32 {
+    limit(&t.view())
+}
+fn hit(u: &Studio, x: i32, y: i32) -> Option<Tile> {
+    let (x, y) = (x + u.get_macro_left(), y + u.get_macro_top());
+    u.get_tiles()
+        .iter()
+        .find(|v| v.kind == 6 && (v.x..v.x + v.w).contains(&x) && (v.y..v.y + v.h).contains(&y))
+}
+fn slots(lanes: &Lanes, x: i32) -> Vec<usize> {
+    lanes
+        .iter()
+        .map(|(_, items)| {
+            let mut left = 0;
+            for (i, (s, _)) in items.iter().enumerate() {
+                let width = block_width(s);
+                if x < left + width / 2 {
+                    return i;
+                }
+                left += width + 6;
+            }
+            items.len()
+        })
+        .collect()
+}
+
+pub(super) fn wire_gestures(w: &Studio, desk: Rc<RefCell<Desk>>, state: State) {
+    let weak = w.as_weak();
+    let d = desk.clone();
+    let st = state.clone();
+    w.on_macro_scroll(move |pos| {
+        let Some(u) = weak.upgrade() else { return };
+        if !u.get_timeline() || u.get_modal() {
+            return;
+        }
+        let mut desk = d.borrow_mut();
+        let pos = pos.clamp(0, u.get_macro_max());
+        if pos != desk.scroll {
+            desk.scroll = pos;
+            desk.paint(&u, &st.borrow().profile);
+        }
+    });
+    let weak = w.as_weak();
+    w.on_macro_hit(move |x, y| {
+        let Some(u) = weak.upgrade() else {
+            return "".into();
+        };
+        hit(&u, x, y)
+            .map(|t| {
+                if t.label.is_empty() {
+                    "移动".into()
+                } else {
+                    t.label
+                }
+            })
+            .unwrap_or_default()
+    });
+    let weak = w.as_weak();
+    w.on_macro_gesture(move |sx, sy, ex, ey| {
+        let Some(u) = weak.upgrade() else { return };
+        if !u.get_timeline() || u.get_modal() {
+            return;
+        }
+        let click = (sx - ex).abs() < 4 && (sy - ey).abs() < 4;
+        let origin = hit(&u, sx, sy);
+        if let Some(ref a) = origin
+            && click
+        {
+            u.invoke_drag(a.lane, a.seq, a.seq);
+            return;
+        }
+        let mut d = desk.borrow_mut();
+        {
+            let mut t = d.timeline.borrow_mut();
+            if let Some(a) = origin {
+                if !(0..VIEW).contains(&ex) || !(0..264).contains(&ey) {
+                    return;
+                }
+                let row = u.get_lane().max(0) / 4 * 4 + ey / 67;
+                let dest = slots(&t.view(), ex + d.scroll);
+                if let Err(e) = t.drop_at((a.lane as usize, a.seq as usize), row as usize, &dest) {
+                    u.set_status(e.into());
+                } else {
+                    u.set_status("已移动宏块".into());
+                }
+            } else {
+                let (x, y) = (u.get_macro_left(), u.get_macro_top());
+                let cells = u
+                    .get_tiles()
+                    .iter()
+                    .filter(|v| {
+                        !click
+                            && v.kind == 6
+                            && v.x < x + sx.max(ex)
+                            && v.x + v.w > x + sx.min(ex)
+                            && v.y < y + sy.max(ey)
+                            && v.y + v.h > y + sy.min(ey)
+                    })
+                    .map(|v| (v.lane as usize, v.seq as usize))
+                    .collect();
+                t.mark(cells);
+            }
+            t.draw(&u);
+        }
+        d.paint(&u, &state.borrow().profile);
+    });
+}
+#[test]
+fn scroll_covers_longest_row_and_hit_slots_use_real_widths() {
+    let v = vec![
+        (0, vec![("F2 ↓".to_string(), 0)]),
+        (0, vec![("100 ms".to_string(), 0); 15]),
+    ];
+    assert_eq!(limit(&v), 15 * 87 - VIEW);
+    assert_eq!(slots(&v, 0), [0, 0]);
+    assert_eq!(slots(&v, 30), [1, 0]);
+    assert_eq!(slots(&v, limit(&v) + VIEW - 1), [1, 15]);
 }

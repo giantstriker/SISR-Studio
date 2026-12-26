@@ -115,19 +115,20 @@ pub(super) fn header(f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) ->
     )
     .ink = col(CYAN);
     f.icon(
-        x + 307, 103, 32, 28, "\u{e713}",
-        if linked.is_some() { "native" } else { "qsettings" }, DIM,
-    );
-    if linked.is_none() && motion::supported(&mode) {
-    f.icon(
-        x + 343,
+        x + 307,
         103,
         32,
         28,
         "\u{e713}",
-        "qadvanced",
-        CYAN,
+        if linked.is_some() {
+            "native"
+        } else {
+            "qsettings"
+        },
+        DIM,
     );
+    if linked.is_none() && motion::supported(&mode) {
+        f.icon(x + 343, 103, 32, 28, "\u{e713}", "qadvanced", CYAN);
     }
     f.icon(x + 381, 103, 30, 28, "\u{e711}", "closequick", DIM)
         .font = 10;
@@ -146,6 +147,22 @@ pub(super) fn header(f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) ->
         }
     }
     let offset = if is_pad { 31 } else { 0 };
+    if linked.is_none() && matches!(mode.as_str(), "dpad" | "four_buttons") {
+        let tabs = inputs(g, &mode);
+        let width = 408 / tabs.len() as i32;
+        for (j, (text, key)) in tabs.iter().enumerate() {
+            f.btn(
+                x + j as i32 * width,
+                135 + offset,
+                width - 3,
+                25,
+                *text,
+                format!("qbind:{key}"),
+                if input.as_str() == key { BLUE } else { ROW },
+            );
+        }
+        return false;
+    }
     if let Some(n) = linked
         && let Some((name, items)) = p.menus().get(n)
     {
@@ -224,12 +241,32 @@ pub(super) fn header(f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) ->
         .bold = true;
     f.text(x + 154, 176 + offset, 252, 24, hint, 12, INK);
     if linked.is_none() && motion::supported(&mode) {
-        f.btn(x + 154, 214 + offset, 249, 31, "    高级设置", "qadvanced", KEY);
+        f.btn(
+            x + 154,
+            214 + offset,
+            249,
+            31,
+            "    高级设置",
+            "qadvanced",
+            KEY,
+        );
         f.icon(x + 228, 214 + offset, 24, 31, "\u{e713}", "qadvanced", CYAN);
     } else {
-        f.btn(x + 154, 214 + offset, 249, 31,
-            if lane == 3 { "选择行为" } else if is_pad { "触控板设置" } else { "摇杆设置" },
-            action, KEY);
+        f.btn(
+            x + 154,
+            214 + offset,
+            249,
+            31,
+            if lane == 3 {
+                "选择行为"
+            } else if is_pad {
+                "触控板设置"
+            } else {
+                "摇杆设置"
+            },
+            action,
+            KEY,
+        );
     }
     f.text(
         x,
@@ -550,7 +587,12 @@ impl Desk {
                     u.invoke_hot(v.into());
                 }
                 self.key_mode = 0;
-                *menu = "picker".into();
+                if !matches!(
+                    state.borrow().profile.quick_mode(i, g).as_deref(),
+                    Some("dpad" | "four_buttons")
+                ) {
+                    *menu = "picker".into();
+                }
             }
             "qsens" => {
                 self.change_behavior(u, state, i, g, |p| {

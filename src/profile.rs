@@ -21,6 +21,11 @@ pub struct Profile {
 }
 pub(crate) fn source(group: &str, key: &str) -> String {
     let k = key.to_ascii_lowercase();
+    if group == "gyro" {
+        if let Some(d) = gyro_direction(&k) {
+            return format!("陀螺仪{d}");
+        }
+    }
     if let Some(n) = crate::stick::name(group, &k) {
         return n.to_owned();
     }
@@ -79,7 +84,19 @@ pub(crate) fn source(group: &str, key: &str) -> String {
 }
 // Preserve dormant bindings in the text, but never pick the old dpad input
 // when editing the same position on the trackpad's four-button layout.
+fn gyro_direction(key: &str) -> Option<&'static str> {
+    match key {
+        "dpad_north" => Some("上"),
+        "dpad_south" => Some("下"),
+        "dpad_west" => Some("左"),
+        "dpad_east" => Some("右"),
+        _ => None,
+    }
+}
 pub(crate) fn active_key(group: &str, mode: &str, key: &str) -> bool {
+    if group == "gyro" && gyro_direction(key).is_some() {
+        return mode == "dpad";
+    }
     if crate::stick::name(group, key).is_some() {
         // A previous WASD layout can remain in inputs while an analog
         // behavior is selected. Only the center click is shared by both.
@@ -119,6 +136,21 @@ fn preset_id(raw: &str) -> Option<u32> {
         return None;
     }
     fields.next()?.parse::<u32>().ok()?.checked_sub(1)
+}
+// Steam serializes the unused "Add command" slot beside real bindings.
+pub(crate) fn placeholder(raw: &str) -> bool {
+    raw.split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("controller_action empty_sub_command")
+}
+pub(crate) fn real_bindings(list: &crate::vdf::Entry) -> impl Iterator<Item = &crate::vdf::Entry> {
+    let populated = list
+        .all("binding")
+        .any(|b| b.value.as_deref().is_some_and(|raw| !placeholder(raw)));
+    list.all("binding")
+        .filter(move |b| !populated || !b.value.as_deref().is_some_and(placeholder))
 }
 fn output(raw: &str, titles: &HashMap<u32, String>) -> String {
     let mut fields = raw.split(',');
@@ -243,7 +275,7 @@ impl Profile {
                             let Some(list) = act.get("bindings") else {
                                 continue;
                             };
-                            for b in list.all("binding") {
+                            for b in real_bindings(list) {
                                 if let Some(raw) = &b.value {
                                     rows.push(Binding {
                                         source: source(group, &input.name),

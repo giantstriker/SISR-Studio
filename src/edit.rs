@@ -144,7 +144,7 @@ impl Profile {
                                         || group.contains("trigger")
                                 }
                                 _ => {
-                                    group == "dpad"
+                                    matches!(group, "dpad" | "gyro")
                                         || crate::stick::SOURCES.contains(&group)
                                         || group.ends_with("trackpad")
                                 }

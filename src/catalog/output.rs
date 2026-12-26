@@ -2,7 +2,7 @@
 //! controller_type is device-specific when switching an existing document.
 use super::{batch, is_link, mapped, named};
 use crate::{Editor, profile::Profile, sync::Change, vdf};
-use std::path::Path;
+use std::{fs, path::Path};
 
 type Family = [(&'static str, &'static str); 3];
 pub(super) const TYPES: Family = [
@@ -21,7 +21,11 @@ fn with_model(model: i32) -> Family {
 }
 
 pub(super) fn types(game: bool) -> Family {
-    let mut family = with_model(if game { crate::ps::physical() } else { crate::ps::model() });
+    let mut family = with_model(if game {
+        crate::ps::physical()
+    } else {
+        crate::ps::model()
+    });
     family[2].1 = if crate::ps::ns_model() == 2 {
         "controller_switch2_pro"
     } else {
@@ -31,7 +35,10 @@ pub(super) fn types(game: bool) -> Family {
 }
 
 fn kind_for(mode: i32, game: bool) -> Result<&'static str, String> {
-    types(game).get(mode as usize).map(|entry| entry.1).ok_or_else(|| "未知手柄类型".into())
+    types(game)
+        .get(mode as usize)
+        .map(|entry| entry.1)
+        .ok_or_else(|| "未知手柄类型".into())
 }
 
 // Preserve the title, URL, capabilities, comments, nested keys and unknown
@@ -44,7 +51,10 @@ pub(super) fn typed(source: &str, kind: &str) -> Result<String, String> {
         if entries.next().is_some() {
             return Err("布局包含多个手柄类型，已保留原文件".into());
         }
-        let previous = entry.value.as_deref().ok_or("手柄类型不是文本，已保留原文件")?;
+        let previous = entry
+            .value
+            .as_deref()
+            .ok_or("手柄类型不是文本，已保留原文件")?;
         if previous != kind {
             if source[entry.span.clone()].starts_with('"') {
                 text.replace_range(entry.span.clone(), &vdf::quote(kind));
@@ -53,10 +63,21 @@ pub(super) fn typed(source: &str, kind: &str) -> Result<String, String> {
             }
         }
     } else {
-        let newline = if source.contains("\r\n") { "\r\n" } else { "\n" };
+        let newline = if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
         let start = root.span.start + 1;
-        let end = if source[start..].starts_with(newline) { "" } else { newline };
-        text.insert_str(start, &format!("{newline}\t\"controller_type\"\t{}{end}", vdf::quote(kind)));
+        let end = if source[start..].starts_with(newline) {
+            ""
+        } else {
+            newline
+        };
+        text.insert_str(
+            start,
+            &format!("{newline}\t\"controller_type\"\t{}{end}", vdf::quote(kind)),
+        );
     }
     if crate::motion_ms::enabled()
         && let Ok((converted, true)) = crate::motion_ms::enforce_vdf_lossless_base(&text)
@@ -68,7 +89,10 @@ pub(super) fn typed(source: &str, kind: &str) -> Result<String, String> {
 
 // Only newly created documents get a new title and URL.
 pub(super) fn render(source: &str, path: &Path, kind: &str) -> Result<String, String> {
-    let name = path.file_stem().and_then(|s| s.to_str()).ok_or("无效文件名")?;
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("无效文件名")?;
     named::customize(&typed(source, kind)?, name, path)
 }
 
@@ -92,8 +116,12 @@ pub(super) fn create(
     if path.try_exists().map_err(|e| e.to_string())? {
         return Err("已有同名布局，请直接打开或换一个名称".into());
     }
-    let game = dir.file_name().and_then(|s| s.to_str())
-        .and_then(|s| s.parse().ok()).and_then(super::game_id).is_some();
+    let game = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.parse().ok())
+        .and_then(super::game_id)
+        .is_some();
     let kind = kind_for(mode, game)?;
     let text = render(source, &path, kind)?;
     if !current() || kind_for(mode, game)? != kind {
@@ -119,9 +147,13 @@ pub fn for_output(ed: &Editor, mode: i32, game: bool) -> Result<(Editor, bool), 
         return Err("请先保存当前目标的布局".into());
     }
     let kind = kind_for(mode, game)?;
-    update_as(ed, kind, false, &crate::desktop::backup_dir().join("session"), || {
-        super::is_current_layout(path, game) && kind_for(mode, game).ok() == Some(kind)
-    })
+    update_as(
+        ed,
+        kind,
+        false,
+        &crate::desktop::backup_dir().join("session"),
+        || super::is_current_layout(path, game) && kind_for(mode, game).ok() == Some(kind),
+    )
 }
 
 pub fn for_selection(ed: &Editor, mode: i32, game: bool) -> Result<(Editor, bool), String> {
@@ -156,7 +188,54 @@ fn save_as(
     if !dirty && matches!(ed.sync(false, backups)?, Change::Read) {
         return Ok(Change::Read);
     }
-    let (doc, changed) = update_as(ed, kind, dirty, backups, current)?;
+    // Compare the user's actual edit time, not the later autosync timer tick.
+    // Without an edit timestamp the existing exact-byte guard remains authoritative.
+    let path = ed.path.as_deref().ok_or("缺少映射文件")?;
+    let mut expected = None;
+    if dirty && let Some(local) = ed.edited_at {
+        let stamp = || {
+            fs::metadata(path)
+                .and_then(|m| m.modified())
+                .map_err(|e| e.to_string())
+        };
+        let remote = stamp()?;
+        let disk = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        if disk != ed.base {
+            if remote != stamp()? || !current() {
+                return Err("布局仍在修改，已暂停保存".into());
+            }
+            super::require_mapping(&Profile::parse(disk.clone())?)?;
+            if remote == local && disk != ed.profile.text {
+                return Err("两边修改时间相同，已保留草稿和磁盘文件".into());
+            }
+            if remote > local || disk == ed.profile.text {
+                let next = mapped(path)?;
+                if next.base != disk {
+                    return Err("Steam 正在保存布局，请稍后重试".into());
+                }
+                if disk != ed.profile.text {
+                    fs::create_dir_all(backups).map_err(|e| e.to_string())?;
+                    let name = format!(
+                        "draft-{}-{}-{}",
+                        std::process::id(),
+                        crate::version(),
+                        ed.file
+                    );
+                    crate::sync::write_file(&backups.join(name), &ed.profile.text)?;
+                }
+                *ed = next;
+                return Ok(Change::Read);
+            }
+            expected = Some(disk);
+        }
+    }
+    let old = expected.map(|disk| std::mem::replace(&mut ed.base, disk));
+    let result = update_as(ed, kind, dirty, backups, current);
+    if let Some(base) = old {
+        ed.base = base;
+    }
+    let (doc, changed) = result?;
+    ed.edited_at = None;
     if !dirty && !changed {
         return Ok(Change::No);
     }
@@ -211,7 +290,9 @@ mod tests {
 
     fn sandbox() -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "sisr-one-layout-{}-{}", std::process::id(), crate::version()
+            "sisr-one-layout-{}-{}",
+            std::process::id(),
+            crate::version()
         ));
         fs::create_dir(&root).unwrap();
         root
@@ -228,11 +309,17 @@ mod tests {
         );
         assert_eq!(typed(original, "controller_ps4").unwrap(), original);
         let changed = typed(original, "controller_ps5").unwrap();
-        assert_eq!(changed, original.replacen("controller_ps4", "controller_ps5", 1));
+        assert_eq!(
+            changed,
+            original.replacen("controller_ps4", "controller_ps5", 1)
+        );
         assert_eq!(typed(&changed, "controller_ps4").unwrap(), original);
         let absent = "controller_mappings {\r\n\tfuture { controller_type controller_ps4 }\r\n}";
         let inserted = typed(absent, "controller_xbox360").unwrap();
-        assert_eq!(vdf::read(&inserted).unwrap().text("controller_type"), "controller_xbox360");
+        assert_eq!(
+            vdf::read(&inserted).unwrap().text("controller_type"),
+            "controller_xbox360"
+        );
         assert!(inserted.ends_with(&absent[absent.find('{').unwrap() + 1..]));
         for bad in [
             "controller_mappings { controller_type controller_ps4 Controller_Type controller_ps5 }",
@@ -250,14 +337,22 @@ mod tests {
         assert!(create(&dir, "取消", RAW, 2, || false).is_err());
         assert!(create(&dir, "无效", RAW, 9, || true).is_err());
         assert!(!dir.exists());
-        for (name, mode) in [("默认", 1), ("练习__PS4", 2), ("训练 Xbox", 0), ("默认.vdf", 0)] {
+        for (name, mode) in [
+            ("默认", 1),
+            ("练习__PS4", 2),
+            ("训练 Xbox", 0),
+            ("默认.vdf", 0),
+        ] {
             let (doc, created) = create(&dir, name, RAW, mode, || true).unwrap();
             assert!(created);
             assert_eq!(doc.path, Some(dir.join(format!("{name}.vdf"))));
             let layout = vdf::read(&doc.base).unwrap();
             assert_eq!(layout.text("title"), name);
             assert_eq!(layout.text("url"), format!("usercloud://730/{name}"));
-            assert_eq!(layout.text("controller_type"), kind_for(mode, true).unwrap());
+            assert_eq!(
+                layout.text("controller_type"),
+                kind_for(mode, true).unwrap()
+            );
             assert!(create(&dir, name, RAW, mode, || true).is_err());
             assert_eq!(fs::read_to_string(doc.path.unwrap()).unwrap(), doc.base);
         }
@@ -290,7 +385,10 @@ mod tests {
             assert_eq!(next.profile.controller, kind);
             assert_eq!(next.base, typed(RAW, kind).unwrap());
             assert_eq!(fs::read_to_string(&path).unwrap(), next.base);
-            assert_eq!(fs::read_to_string(&sibling).unwrap(), "unrelated existing document");
+            assert_eq!(
+                fs::read_to_string(&sibling).unwrap(),
+                "unrelated existing document"
+            );
             assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
             doc = next;
         }
@@ -311,7 +409,10 @@ mod tests {
         doc.history.push(doc.base.clone());
         doc.profile = doc.profile.replace(0, 0, "key_press Q").unwrap();
         let expected = typed(&doc.profile.text, xbox).unwrap();
-        assert!(matches!(save_as(&mut doc, xbox, &backups, || true), Ok(Change::Written)));
+        assert!(matches!(
+            save_as(&mut doc, xbox, &backups, || true),
+            Ok(Change::Written)
+        ));
         assert_eq!(doc.history.len(), 1);
         assert_eq!(doc.base, expected);
         assert_eq!(doc.saved, expected);
@@ -319,10 +420,16 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         assert!(backups.is_dir());
-        assert!(matches!(save_as(&mut doc, xbox, &backups, || true), Ok(Change::No)));
+        assert!(matches!(
+            save_as(&mut doc, xbox, &backups, || true),
+            Ok(Change::No)
+        ));
         fs::write(&path, RAW).unwrap();
         assert!(update_as(&doc, xbox, false, &backups, || true).is_err());
-        assert!(matches!(save_as(&mut doc, xbox, &backups, || true), Ok(Change::Read)));
+        assert!(matches!(
+            save_as(&mut doc, xbox, &backups, || true),
+            Ok(Change::Read)
+        ));
         doc.profile = doc.profile.replace(0, 0, "key_press W").unwrap();
         fs::write(&path, &expected).unwrap();
         assert!(save_as(&mut doc, xbox, &backups, || true).is_err());
@@ -331,4 +438,54 @@ mod tests {
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn simultaneous_edits_compare_edit_time_and_archive_the_loser() {
+    use std::time::Duration;
+    let dir = std::env::temp_dir().join(format!(
+        "sisr-conflict-{}-{}",
+        std::process::id(),
+        crate::version()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("layout.vdf");
+    let backups = dir.join("session");
+    let raw = include_str!("../../templates/gamepad.vdf");
+    for order in [-1, 0, 1] {
+        fs::write(&path, raw).unwrap();
+        let mut ed = mapped(&path).unwrap();
+        let other = ed.profile.replace(0, 0, "key_press B").unwrap().text;
+        ed.profile = ed.profile.replace(0, 0, "key_press X").unwrap();
+        fs::write(&path, &other).unwrap();
+        let t = path.metadata().unwrap().modified().unwrap();
+        ed.edited_at = Some(match order {
+            -1 => t - Duration::from_millis(1),
+            1 => t + Duration::from_millis(1),
+            _ => t,
+        });
+        let result = save_as(&mut ed, TYPES[0].1, &backups, || true);
+        match order {
+            -1 => assert!(matches!(result, Ok(Change::Read))),
+            1 => assert!(matches!(result, Ok(Change::Written))),
+            _ => assert!(result.is_err()),
+        }
+        let disk = fs::read_to_string(&path).unwrap();
+        if order == 1 {
+            assert!(disk.contains("key_press X"))
+        } else {
+            assert_eq!(disk, other)
+        }
+        if order == 0 {
+            assert!(ed.profile.text.contains("key_press X"));
+        }
+    }
+    assert!(
+        fs::read_dir(&backups)
+            .unwrap()
+            .flatten()
+            .any(|e| fs::read_to_string(e.path()).is_ok_and(|s| s.contains("key_press X")))
+    );
+    fs::remove_dir_all(dir).unwrap();
 }

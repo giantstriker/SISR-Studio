@@ -22,6 +22,73 @@ struct Step {
     raw: Option<String>,
 }
 impl Step {
+    fn payload(&self) -> String {
+        self.raw.clone().unwrap_or_else(|| {
+            format!(
+                "{{ \"bindings\" {{ \"binding\" {} }} \"settings\" {{ {} }} }}",
+                self.commands
+                    .iter()
+                    .map(|k| quote(&format!("{k}, , ")))
+                    .collect::<Vec<_>>()
+                    .join(" \"binding\" "),
+                self.defaults
+            )
+        })
+    }
+    fn flag(&self, key: &str) -> Result<&'static str, String> {
+        let Some(raw) = &self.raw else {
+            return Ok("未设");
+        };
+        let node = read(&format!("controller_mappings {raw}"))?;
+        let Some(settings) = node.get("settings") else {
+            return Ok("未设");
+        };
+        if settings.value.is_some() {
+            return Err("无效的指令设置".into());
+        }
+        match settings.get(key).map(|e| e.value.as_deref()) {
+            None if key == crate::advanced::INVERT_INPUT && settings.get("invert").is_some() => {
+                Ok("旧值")
+            }
+            None => Ok("未设"),
+            Some(Some("1")) => Ok("开"),
+            Some(Some("0")) => Ok("关"),
+            _ => Ok("未知"),
+        }
+    }
+    fn set_flag(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let prefix = "controller_mappings ";
+        let mut text = format!("{prefix}{}", self.payload());
+        let node = read(&text)?;
+        let entry = format!(" {} {} ", quote(key), quote(value));
+        if let Some(settings) = node.get("settings") {
+            if settings.value.is_some() {
+                return Err("无效的指令设置".into());
+            }
+            if settings.get(key).is_none() {
+                text.insert_str(settings.span.end - 1, &entry);
+            }
+            for item in settings.children.iter().rev().filter(|c| {
+                c.name.eq_ignore_ascii_case(key)
+                    || (key == crate::advanced::INVERT_INPUT
+                        && c.name.eq_ignore_ascii_case("invert"))
+            }) {
+                if item.value.is_none() {
+                    return Err("无效的指令设置".into());
+                }
+                if item.name.eq_ignore_ascii_case("invert") {
+                    text.replace_range(item.key_start..item.span.end, "");
+                } else {
+                    text.replace_range(item.span.clone(), &quote(value));
+                }
+            }
+        } else {
+            text.insert_str(node.span.end - 1, &format!(" \"settings\" {{{entry}}} "));
+        }
+        self.raw = Some(text[prefix.len()..].into());
+        Ok(())
+    }
+
     fn label(&self) -> String {
         self.labels.join(" + ")
     }
@@ -51,8 +118,13 @@ fn trigger_defaults(act: &Entry) -> String {
     }
     defaults
 }
-#[derive(Default)]
+mod selection;
+#[derive(Default, Clone)]
 pub struct Timeline {
+    clipboard: Option<selection::Clipboard>,
+    // Some(false) waits for the first key; later keys join its binding.
+    combo: Option<bool>,
+    selection: std::collections::BTreeSet<(usize, usize)>,
     steps: Vec<Step>,
     lanes: Vec<Vec<Event>>,
     line: usize,
@@ -116,7 +188,57 @@ fn update(raw: &str, start: u32, end: u32) -> Result<String, String> {
     }
     Ok(text["controller_mappings ".len()..].to_owned())
 }
+pub const FLAGS: [(&str, &str); 4] = [
+    ("指令循环", "cycle"),
+    ("切换", "toggle"),
+    ("可中断", "interruptable"),
+    ("反转输入", crate::advanced::INVERT_INPUT),
+];
 impl Timeline {
+    fn lane_steps(&self, lane: usize) -> impl Iterator<Item = usize> + '_ {
+        self.lanes
+            .get(lane)
+            .into_iter()
+            .flatten()
+            .filter_map(|event| match event {
+                Event::Down(i) => Some(*i),
+                _ => None,
+            })
+    }
+    pub fn lane_flag(&self, lane: usize, key: &str) -> &'static str {
+        let mut values = self
+            .lane_steps(lane)
+            .map(|i| self.steps[i].flag(key).unwrap_or("未知"));
+        let Some(first) = values.next() else {
+            return "空";
+        };
+        if values.all(|v| v == first) {
+            first
+        } else {
+            "混合"
+        }
+    }
+    pub fn toggle_lane_flag(&mut self, lane: usize, key: &str) -> Result<(), String> {
+        let (key, explicit) = key
+            .split_once(':')
+            .map_or((key, None), |(k, v)| (k, Some(v)));
+        if !FLAGS.iter().any(|(_, k)| *k == key) {
+            return Err("未知指令设置".into());
+        }
+        let value = match self.lane_flag(lane, key) {
+            "空" => return Err("请先添加按键".into()),
+            _ if matches!(explicit, Some("0" | "1")) => explicit.unwrap_or_default(),
+            "开" => "0",
+            _ => "1",
+        };
+        let mut draft = self.steps.clone();
+        for i in self.lane_steps(lane) {
+            draft[i].set_flag(key, value)?;
+        }
+        self.steps = draft;
+        Ok(())
+    }
+
     fn open_input(p: &Profile, set: usize, name: &str, trigger: usize) -> Result<Self, String> {
         let label = crate::edit::LABELS.get(trigger).ok_or("请选择触发方式")?;
         let locate = |profile: &Profile| {
@@ -210,7 +332,7 @@ impl Timeline {
             };
             let mut labels = vec![];
             let mut commands = vec![];
-            for c in list.all("binding") {
+            for c in crate::profile::real_bindings(list) {
                 let raw = c.value.as_deref().ok_or("不支持嵌套指令")?;
                 let cmd = raw.split(',').next().unwrap_or("").trim();
                 let mut fields = cmd.split_whitespace();
@@ -402,8 +524,23 @@ impl Timeline {
             },
         )
     }
+    pub fn composing(&self) -> bool {
+        self.combo.is_some()
+    }
+    fn enter_key(&mut self, label: String, command: String) -> Result<(), String> {
+        match self.combo {
+            Some(true) => self.edit_key(&label, &command, 1),
+            Some(false) => {
+                self.add(label, command)?;
+                self.combo = Some(true);
+                Ok(())
+            }
+            None => self.add(label, command),
+        }
+    }
     pub fn key(&mut self, w: &Studio, label: String, command: String) {
-        if let Err(e) = self.add(label, command) {
+        self.selection.clear();
+        if let Err(e) = self.enter_key(label, command) {
             w.set_status(e.into());
         }
         self.draw(w)
@@ -437,6 +574,7 @@ impl Timeline {
             .collect()
     }
     pub fn modify(&mut self, w: &Studio, label: &str, cmd: &str, mode: i32) -> Result<(), String> {
+        self.selection.clear();
         self.edit_key(label, cmd, mode)?;
         self.draw(w);
         Ok(())
@@ -470,14 +608,16 @@ impl Timeline {
             let mut s = format!("{prefix}{raw}");
             let tree = read(&s)?;
             let list = tree.get("bindings").ok_or("缺失指令")?;
-            let first = list.all("binding").next().ok_or("没有指令")?;
+            let first = crate::profile::real_bindings(list)
+                .next()
+                .ok_or("没有指令")?;
             match mode {
                 1 => s.insert_str(
                     list.span.end - 1,
                     &format!(" \"binding\" {} ", quote(&format!("{cmd}, , "))),
                 ),
                 2 => {
-                    let last = list.all("binding").last().unwrap();
+                    let last = crate::profile::real_bindings(list).last().unwrap();
                     s.replace_range(last.key_start..last.span.end, "");
                 }
                 _ => s.replace_range(
@@ -570,17 +710,7 @@ impl Timeline {
                 return Err("开始延迟或按住时长超过 1000 毫秒，请缩短相应延迟".into());
             }
             let step = &self.steps[i];
-            let raw = step.raw.clone().unwrap_or_else(|| {
-                format!(
-                    "{{ \"bindings\" {{ \"binding\" {} }} \"settings\" {{ {} }} }}",
-                    step.commands
-                        .iter()
-                        .map(|k| quote(&format!("{k}, , ")))
-                        .collect::<Vec<_>>()
-                        .join(" \"binding\" "),
-                    step.defaults
-                )
-            });
+            let raw = step.payload();
             content.push(update(&raw, start, duration)?);
         }
         if content.is_empty() {
@@ -714,6 +844,44 @@ impl Timeline {
         if self.lanes.is_empty() {
             return Err("请重新打开宏".into());
         }
+        if op == 15 {
+            self.combo = if self.combo.is_some() {
+                None
+            } else {
+                Some(false)
+            };
+            self.selection.clear();
+            w.set_status(
+                if self.composing() {
+                    "在下方连续选键组成一个同时按下的按键组，再点「完成多键」结束。"
+                } else {
+                    "已退出同时多键模式"
+                }
+                .into(),
+            );
+            self.draw(w);
+            return Ok(None);
+        }
+        self.combo = None;
+        if op == 10 || op == 14 {
+            if op == 10 {
+                self.copy_blocks()?;
+                w.set_status("已复制，选择目标块或序列后粘贴".into());
+            } else {
+                self.paste_blocks()?;
+                w.set_status("已粘贴宏块".into());
+            }
+            self.draw(w);
+            return Ok(None);
+        }
+        if !self.selection.is_empty() && matches!(op, 5 | 8) {
+            self.batch(op, value - self.at.unwrap_or(0) as i32)?;
+            self.draw(w);
+            return Ok(None);
+        }
+        if op != 2 {
+            self.selection.clear();
+        }
         let lane_count = self.lanes.len();
         let line = &mut self.lanes[self.line];
         match op {
@@ -774,23 +942,6 @@ impl Timeline {
                         return Err("请输入 0–1000 毫秒".into());
                     }
                     *d = value as u32
-                }
-            }
-            10 => {
-                if let Some(i) = self.at {
-                    match line[i] {
-                        Event::Delay(d) => {
-                            line.insert(i + 1, Event::Delay(d));
-                            self.at = Some(i + 1);
-                        }
-                        Event::Down(k) | Event::Up(k) => {
-                            let pos = line
-                                .iter()
-                                .position(|e| *e == Event::Up(k))
-                                .ok_or("未找到配对的抬起块")?;
-                            self.insert_pair(pos + 1, self.steps[k].clone())?;
-                        }
-                    }
                 }
             }
             11 => {
@@ -1015,4 +1166,121 @@ fn mixed_action_set_and_key_commands_reopen_with_friendly_name() {
         Event::Down(1)
     );
     assert_eq!(selected.compile().unwrap().text, q.text);
+}
+
+#[test]
+fn lane_flags_follow_activators_without_seeding_defaults() {
+    use Event::*;
+    let p = Profile::parse(include_str!("../examples/demo.vdf").into()).unwrap();
+    let mut d = Timeline::load(&p, 0, 0).unwrap();
+    d.add("X".into(), "key_press X".into()).unwrap();
+    d.lanes = vec![vec![Down(0), Up(0)], vec![Down(1), Up(1)]];
+    d.line = 0;
+    let clean = d.compile().unwrap();
+    let old = d.steps[0].raw.clone();
+    for (_, key) in FLAGS {
+        assert_eq!(d.lane_flag(1, key), "未设");
+        d.toggle_lane_flag(1, key).unwrap();
+        assert_eq!(d.lane_flag(1, key), "开");
+    }
+    d.toggle_lane_flag(1, crate::advanced::INVERT_INPUT)
+        .unwrap();
+    assert_eq!(d.line, 0);
+    assert_eq!(old, d.steps[0].raw);
+    let q = d.compile().unwrap();
+    assert_ne!(q.text, clean.text);
+    let mut again = Timeline::load(&q, 0, 0).unwrap();
+    assert_eq!(
+        again.steps[1].flag(crate::advanced::INVERT_INPUT).unwrap(),
+        "关"
+    );
+    assert_eq!(again.steps[1].flag("interruptable").unwrap(), "开");
+    assert_eq!(again.steps[0].raw, old);
+    again.lanes = vec![vec![Down(0), Up(0), Down(1), Up(1)]];
+    again.line = 0;
+    assert_eq!(again.lane_flag(0, crate::advanced::INVERT_INPUT), "混合");
+    assert_eq!(again.compile().unwrap().text, q.text);
+}
+
+#[test]
+fn simultaneous_keys_share_an_activator_and_copy_independently() {
+    let p = Profile::parse(include_str!("../examples/demo.vdf").into()).unwrap();
+    let mut d = Timeline::load(&p, 0, 0).unwrap();
+    d.at = None;
+    d.combo = Some(false);
+    for key in ["A", "B", "C"] {
+        d.enter_key(key.into(), format!("key_press {key}")).unwrap();
+    }
+    assert_eq!(d.steps.last().unwrap().commands.len(), 3);
+    d.copy_blocks().unwrap();
+    d.lanes.push(vec![]);
+    d.line = 1;
+    d.at = None;
+    d.paste_blocks().unwrap();
+    let reloaded = Timeline::load(&d.compile().unwrap(), 0, 0).unwrap();
+    assert_eq!(
+        reloaded
+            .steps
+            .iter()
+            .filter(|s| s.commands.len() == 3)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn steam_z_invert_migrates_only_on_explicit_edit() {
+    let p = Profile::parse(include_str!("../examples/demo.vdf").into()).unwrap();
+    let mut d = Timeline::load(&p, 0, 0).unwrap();
+    let raw =
+        r#"{ "bindings" { "binding" "key_press Z, , " } "settings" { "cycle" "1" "invert" "1" } }"#;
+    d.steps[0].raw = Some(raw.into());
+    let original = d.compile().unwrap();
+    let mut d = Timeline::load(&original, 0, 0).unwrap();
+    assert_eq!(d.lane_flag(0, "cycle"), "开");
+    assert_eq!(d.lane_flag(0, "interruptable"), "未设");
+    assert_eq!(d.lane_flag(0, "activator_invert_input"), "旧值");
+    assert_eq!(d.compile().unwrap().text, original.text);
+    d.toggle_lane_flag(0, "activator_invert_input:1").unwrap();
+    d.toggle_lane_flag(0, "interruptable:0").unwrap();
+    let out = d.compile().unwrap();
+    assert_eq!(
+        out.read_setting(0, 0, "", "activator_invert_input")
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        out.read_setting(0, 0, "", "interruptable").as_deref(),
+        Some("0")
+    );
+    assert_eq!(out.read_setting(0, 0, "", "cycle").as_deref(), Some("1"));
+    assert_eq!(out.read_setting(0, 0, "", "invert"), None);
+    assert!(out.text.contains("key_press Z"));
+    let drawer = original
+        .write_setting(0, 0, "", "activator_invert_input", "0")
+        .unwrap();
+    assert_eq!(drawer.read_setting(0, 0, "", "invert"), None);
+    let again = Timeline::load(&drawer, 0, 0).unwrap();
+    assert_eq!(again.lane_flag(0, "activator_invert_input"), "关");
+}
+
+#[test]
+fn steam_add_command_slot_is_not_a_second_key() {
+    let p = Profile::parse(include_str!("../examples/demo.vdf").into()).unwrap();
+    let mut d = Timeline::load(&p, 0, 0).unwrap();
+    d.steps[0].raw=Some(r#"{ "bindings" { "binding" "key_press T, , " "binding" "controller_action empty_sub_command, , " } "settings" {"interruptable" "0" "activator_invert_input" "1"} }"#.into());
+    let q = d.compile().unwrap();
+    assert_eq!(q.sets[0].rows.len(), p.sets[0].rows.len());
+    let mut again = Timeline::load(&q, 0, 0).unwrap();
+    assert_eq!(again.steps[0].label(), "T");
+    assert_eq!(again.compile().unwrap().text, q.text);
+    again.edit_key("Y", "key_press Y", 1).unwrap();
+    again.edit_key("", "", 2).unwrap();
+    let out = again.compile().unwrap();
+    assert!(out.text.contains("empty_sub_command") && out.text.contains("key_press T"));
+    assert_eq!(
+        out.read_setting(0, 0, "", "activator_invert_input")
+            .as_deref(),
+        Some("1")
+    );
 }

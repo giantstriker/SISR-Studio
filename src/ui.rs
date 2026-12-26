@@ -246,20 +246,20 @@ export component Studio inherits Window {
     out property<int> context-x: -1;
     out property<int> context-y: -1;
     callback drag(int,int,int);
-    callback drop-index(int,int,int)->int;
-    private property<length> gap:0px;
+    callback macro-hit(int,int)->string;
+    callback macro-gesture(int,int,int,int);
+    callback macro-scroll(int);
+    in property<int> macro-pos;
+    in property<int> macro-max;
+    in property<int> macro-left;
+    in property<int> macro-top;
     callback scrolled(int,int,int);
     callback typed(string);callback capture(string)->bool;
     callback title-drag;
     in-out property <int> pointer-owner:0;
     public function cancel-interaction(){
-        root.pointer-owner=0;root.row-drag=-1;root.dragging=-1;root.offset=0px;
+        root.pointer-owner=0;
     }
-    private property<int> dragging:-1;
-    private property<int> row-drag:-1;
-    private property<length> offset:0px;
-    private property<int> destination:-1;
-    private property<length> origin:0px;
     in property <string> file;
     in property <bool> layout-loaded;
     in property <string> status;
@@ -367,6 +367,10 @@ export component Studio inherits Window {
             if event.text==Key.Escape {root.operate("escape",0);return accept;}
             if event.text==Key.PageUp {root.operate("pageup",0);return accept;}
             if event.text==Key.PageDown {root.operate("pagedown",0);return accept;}
+            if root.timeline && !root.modal && event.modifiers.control {
+                if event.text=="c" || event.text=="C" {root.operate("ma:10",0);return accept;}
+                if event.text=="v" || event.text=="V" {root.operate("ma:14",0);return accept;}
+            }
             if event.modifiers.control && event.text=="z" {root.operate("undo",0);return accept;}
             if event.modifiers.control && event.text=="y" {root.operate("redo",0);return accept;}
             if event.modifiers.control && event.text=="s" {root.operate("apply",0);return accept;}
@@ -400,12 +404,8 @@ export component Studio inherits Window {
             private property<int> started: -1;
             private property<bool> valid-hit: t.kind!=9 || (part>=0 && started==part);
             private property<string> target-action: t.kind!=9 || part==0 ? t.action : "pad:" + ((t.pad==7 ? 17 : 21) + part);
-            private property<bool> same:t.kind==6 && t.lane==root.row-drag;
-            private property<bool> moving:same && t.seq==root.dragging;
             private property<bool> hoverable:t.action!="" && t.action!="block" && t.action!="title" && t.action!="closequick" && t.action!="mlist:" && t.action!="livepane" && t.action!="snappane" && (t.action!="dismiss" || (t.w<190 && t.h<=60)) && t.kind!=2 && t.kind!=14 && t.kind!=15;
-            private property<length> shift:!same ? 0px : moving ? root.offset : t.seq>root.dragging && t.seq<=root.destination ? -root.gap : t.seq<root.dragging && t.seq>=root.destination ? root.gap : 0px;
-            x:t.x*1px + shift; y:t.y*1px;
-            z:moving?1000:0;
+            x:t.x*1px; y:t.y*1px;
             width:t.w*1px; height:t.h*1px;
             border-radius:t.radius*1px;
             background:t.kind==9 ? transparent : self.gyro-lit ? (hit.pressed ? #1277aa : hit.has-hover ? #229ddb : #007fbf) : self.held ? #12a7fb : self.touched ? #225775 : hit.pressed && self.hoverable ? #165782 : hit.has-hover && self.hoverable ? #315172 : t.kind==5 ? @linear-gradient(180deg,#24a7ff,#1984d4) : t.bg;
@@ -557,20 +557,12 @@ export component Studio inherits Window {
                         if t.kind==15 {
                             root.operate(t.action + ":down:" + round(10000 * clamp(self.mouse-x/self.width,0,1)) + ":" + round(10000 * clamp(self.mouse-y/self.height,0,1)), 0);
                         }
-                        if t.kind==6 {root.gap=(t.w+6)*1px;root.row-drag=t.lane;root.dragging=t.seq;root.origin=self.mouse-x;root.destination=t.seq;}
-                    }
-                    if e.kind==PointerEventKind.up && e.button==PointerEventButton.left && root.dragging>=0 {
-                        root.drag(t.lane,t.seq,root.destination);root.dragging=-1;root.row-drag=-1;root.offset=0px;
                     }
                     if e.kind==PointerEventKind.cancel {parent.started=-1;root.cancel-interaction();}
                 }
                 moved=>{
                     if self.pressed && t.kind==15 && root.pointer-owner==1 {
                         root.operate(t.action + ":drag:" + round(10000 * clamp(self.mouse-x/self.width,0,1)) + ":" + round(10000 * clamp(self.mouse-y/self.height,0,1)), 0);
-                    }
-                    if self.pressed && parent.moving {
-                        root.offset+=self.mouse-x - root.origin;
-                        root.destination=root.drop-index(t.lane,t.seq,t.x + t.w/2 + round(root.offset / 1px));
                     }
                 }
                 clicked=>{if parent.valid-hit && t.kind!=14 && t.kind!=15 && t.kind!=6 && t.action!="block" && t.action!="title" {root.operate(parent.target-action,0);}}
@@ -588,6 +580,85 @@ export component Studio inherits Window {
                 horizontal-alignment:t.align==1?center:left;single-line:true;text <=> root.entry;
                 accepted=>{root.operate("ok",0);}
                 edited=>{root.typed(self.text);}
+            }
+        }
+        // This stays mounted while the tile model changes during scrolling.
+        if root.timeline && !root.modal && root.startup-check == "": Rectangle {
+            x: root.macro-left * 1px; y: root.macro-top * 1px;
+            width: 734px; height: 306px;
+            area := Rectangle {
+                x:0px; y:0px; width: 100%; height: 264px; clip: true;
+                private property<length> ax;
+                private property<length> ay;
+                private property<string> source;
+                private property<bool> active: plane.pressed && root.pointer-owner == 1 && (abs(plane.mouse-x - ax) >= 4px || abs(plane.mouse-y - ay) >= 4px);
+                if area.active && area.source == "": Rectangle {
+                    x: min(area.ax,plane.mouse-x); y: min(area.ay,plane.mouse-y);
+                    width: abs(area.ax - plane.mouse-x); height: abs(area.ay - plane.mouse-y);
+                    background: #26a8ff33; border-color:#45c2ff; border-width:1px;
+                }
+                if area.active && area.source != "": Rectangle {
+                    x:0; y:floor(plane.mouse-y / 67px)*67px;
+                    width:100%; height:60px; background:#26a8ff1a;
+                    Rectangle { x:plane.mouse-x; y:7px; width:2px; height:44px; background:#60d8ff; }
+                    Rectangle {
+                        x:clamp(plane.mouse-x + 7px,0px,parent.width - self.width);
+                        y:11px; width:122px; height:32px; border-radius:4px;
+                        background:#196a99; border-width:1px; border-color:#65deff;
+                        Text { text:area.source; color:white; font-size:12px; horizontal-alignment:center; vertical-alignment:center; overflow:elide; }
+                    }
+                }
+                plane := TouchArea {
+                    width:100%; height:100%;
+                    mouse-cursor: crosshair;
+                    pointer-event(e)=>{
+                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                            controller.focus(); root.pointer-owner = 1;
+                            area.ax = self.mouse-x; area.ay = self.mouse-y;
+                            area.source = root.macro-hit(round(area.ax/1px),round(area.ay/1px));
+                        }
+                        if e.kind == PointerEventKind.up && e.button == PointerEventButton.left && root.pointer-owner == 1 {
+                            root.pointer-owner = 0;
+                            root.macro-gesture(round(area.ax/1px),round(area.ay/1px),round(self.mouse-x/1px),round(self.mouse-y/1px));
+                        }
+                        if e.kind == PointerEventKind.cancel {root.cancel-interaction();}
+                    }
+                    double-clicked=>{if area.source != "" {root.operate("block:edit",2);}}
+                    scroll-event(e)=>{
+                        if root.pointer-owner == 0 { root.macro-scroll(root.macro-pos + round((-e.delta-y - e.delta-x)/1px)); }
+                        return accept;
+                    }
+                }
+            }
+            bar := Rectangle {
+                y:282px; width:100%; height:20px;
+                private property<length> grip;
+                private property<length> travel:max(1px,self.width - thumb.width);
+                Rectangle { y:6px; height:8px; width:100%; background:#0c151e; border-radius:4px; }
+                thumb := Rectangle {
+                    x: bar.travel * root.macro-pos / max(1,root.macro-max); y:4px;
+                    width:max(40px,parent.width * 734 / (734 + root.macro-max)); height:12px;
+                    background:root.macro-max == 0 ? #37495a : slide.pressed ? #28afff : slide.has-hover ? #83bad9 : #6085a3;
+                    border-radius:6px;
+                }
+                slide:=TouchArea {
+                    width:100%; height:100%; mouse-cursor:pointer;
+                    pointer-event(e)=>{
+                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                            root.pointer-owner = 1;
+                            bar.grip = self.mouse-x >= thumb.x && self.mouse-x <= thumb.x + thumb.width ? self.mouse-x - thumb.x : thumb.width / 2;
+                            root.macro-scroll(round(root.macro-max * clamp((self.mouse-x - bar.grip)/bar.travel,0,1)));
+                        }
+                        if e.kind == PointerEventKind.up {root.pointer-owner=0;}
+                        if e.kind == PointerEventKind.cancel {root.cancel-interaction();}
+                    }
+                    moved=>{
+                        if self.pressed && root.pointer-owner == 1 {
+                            root.macro-scroll(round(root.macro-max * clamp((self.mouse-x - bar.grip)/bar.travel,0,1)));
+                        }
+                    }
+                    scroll-event(e)=>{root.macro-scroll(root.macro-pos + round((-e.delta-y - e.delta-x)/1px));return accept;}
+                }
             }
         }
         if root.vscroll-max > 0 && root.startup-check == "": Rectangle {

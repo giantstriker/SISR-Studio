@@ -440,6 +440,9 @@ impl Desk {
             self.popup.clear();
             self.context_set = None;
         }
+        if u.get_timeline() {
+            self.scroll=self.scroll.clamp(0,macro_view::scroll_limit(&self.timeline.borrow()));
+        }
         self.overlays(&mut f, u, p);
         u.set_modal(!self.popup.is_empty() || !self.edit.is_empty());
         u.set_block_sync(popup_blocks_live_sync(&self.popup, &self.edit));
@@ -1482,27 +1485,7 @@ pub fn wire(
     let d = desk.clone();
     let st = state.clone();
     let weak = w.as_weak();
-    w.on_drop_index({
-        let weak = w.as_weak();
-        move |lane, seq, x| {
-            let Some(u) = weak.upgrade() else { return seq };
-            let mut dest = seq;
-            for a in u
-                .get_tiles()
-                .iter()
-                .filter(|a| a.kind == 6 && a.lane == lane)
-            {
-                let center = a.x + a.w / 2;
-                if a.seq > seq && x >= center {
-                    dest = dest.max(a.seq)
-                }
-                if a.seq < seq && x <= center {
-                    dest = dest.min(a.seq)
-                }
-            }
-            dest
-        }
-    });
+    macro_view::wire_gestures(w, desk.clone(), state.clone());
     w.on_drag(move |lane, seq, dest| {
         if let Some(u) = weak.upgrade() {
             u.invoke_macro_action(7, lane);
@@ -1612,7 +1595,7 @@ pub fn wire(
                 }
             } else {
                 let max = if u.get_timeline() {
-                    u.get_blocks().row_count() as i32 * 90
+                    u.get_macro_max()
                 } else {
                     (u.get_rows().row_count() as i32 + 20) * 62
                 };
