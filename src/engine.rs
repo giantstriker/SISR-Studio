@@ -3,11 +3,14 @@ use libloading::Library;
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     fs,
-    path::PathBuf,
     os::windows::io::{FromRawHandle, OwnedHandle},
-    sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}},
-    time::{Duration, Instant},
+    path::PathBuf,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 const SDL: &str = "8B2FA39BB73EB72431AFE9DD3599D1E36CCB95973CDB9DBBA8450464CC6DA9D1";
 const CORE: &str = "53337B9D6F2BF0DD1DE4077B97D72EAC268C81ED258E23B7DEC6455C3B5514B1";
@@ -171,7 +174,6 @@ fn load() -> Result<&'static Api, String> {
 pub fn probe() -> Result<(), String> {
     verified("Drivers/USBip-0.9.8.1-x64.exe")?;
     verified("Engine/StudioPads.dll")?;
-    let mut b = [0; 8192];
     let api = load()?;
     if unsafe {
         (api.active)() != 0
@@ -180,7 +182,9 @@ pub fn probe() -> Result<(), String> {
     } {
         return Err("手柄输出限制检查失败".into());
     }
-    if unsafe { (api.snapshot)(b.as_mut_ptr(), 8192) } > 8192 {
+    if let Err(error) = snapshot()
+        && error != "offline"
+    {
         return Err("状态数据异常".into());
     }
     Ok(())
@@ -206,7 +210,11 @@ impl Token {
         // Shared with earlier releases to prevent duplicate virtual outputs during upgrades.
         let key = "Local\\SteamInputStudio.Rust.Output";
         #[cfg(test)]
-        let key = &format!("{key}.test.{}.{:?}", std::process::id(), thread::current().id());
+        let key = &format!(
+            "{key}.test.{}.{:?}",
+            std::process::id(),
+            thread::current().id()
+        );
         let name: Vec<u16> = key.encode_utf16().chain([0]).collect();
         // Atomic named event prevents two Rust instances opening the same virtual output.
         unsafe {
@@ -220,7 +228,10 @@ impl Token {
             if already_exists {
                 return Err("另一个应用窗口正在使用手柄输出，请先停止该窗口的输出".into());
             }
-            Ok(Self { _event: event, cancelled: AtomicBool::new(false) })
+            Ok(Self {
+                _event: event,
+                cancelled: AtomicBool::new(false),
+            })
         }
     }
 
@@ -347,6 +358,8 @@ fn only_one_restart_after_stalled_replug() {
 }
 
 #[cfg(test)]
+mod snapshot_tests;
+#[cfg(test)]
 mod teardown_tests;
 
 #[cfg(test)]
@@ -464,27 +477,51 @@ fn switching_rejects_stale_duplicate_and_missing_devices() {
 }
 
 fn switch_verified(api: &'static Api, arg: CString, device: i32, lease: &Token) -> i32 {
-    if lease.cancelled.load(Ordering::Acquire) { return -4; }
+    if lease.cancelled.load(Ordering::Acquire) {
+        return -4;
+    }
     let code = unsafe { (api.switch)(arg.as_ptr()) };
-    if code < 0 { return code; }
+    if code < 0 {
+        return code;
+    }
     let start = std::time::Instant::now();
     let mut stable = 0;
     loop {
-        if lease.cancelled.load(Ordering::Acquire) { return -4; }
+        if lease.cancelled.load(Ordering::Acquire) {
+            return -4;
+        }
         let relay = connected_virtual();
-        if lease.cancelled.load(Ordering::Acquire) { return -4; }
+        if lease.cancelled.load(Ordering::Acquire) {
+            return -4;
+        }
         let windows = crate::hid::windows_outputs();
         if matches_output(device, relay, windows.as_deref()) {
             stable += 1;
             if stable == 2 {
-                if !cfg!(test) { crate::runtime_log::append(&crate::root().join("Data/output-switch.log"),
-                    &format!("target={device} relay={} windows={windows:?} result={code}", relay-1)); }
+                if !cfg!(test) {
+                    crate::runtime_log::append(
+                        &crate::root().join("Data/output-switch.log"),
+                        &format!(
+                            "target={device} relay={} windows={windows:?} result={code}",
+                            relay - 1
+                        ),
+                    );
+                }
                 return code;
             }
-        } else { stable = 0; }
+        } else {
+            stable = 0;
+        }
         if start.elapsed() >= std::time::Duration::from_secs(3) {
-            if !cfg!(test) { crate::runtime_log::append(&crate::root().join("Data/output-switch.log"),
-                &format!("unconfirmed target={device} relay={} windows={windows:?} result={code}",relay-1)); }
+            if !cfg!(test) {
+                crate::runtime_log::append(
+                    &crate::root().join("Data/output-switch.log"),
+                    &format!(
+                        "unconfirmed target={device} relay={} windows={windows:?} result={code}",
+                        relay - 1
+                    ),
+                );
+            }
             return -5;
         }
         thread::sleep(std::time::Duration::from_millis(100));
@@ -514,8 +551,7 @@ impl Engine {
     // SisrStop is a synchronous DLL call. Do not block the UI or the shutdown
     // deadline on the Go mutex. Only retry when the prior call has returned.
     fn poll_stop(&mut self) {
-        if !self.stopping || !self.stop_idle()
-            || self.run.as_ref().is_none_or(|r| r.is_finished())
+        if !self.stopping || !self.stop_idle() || self.run.as_ref().is_none_or(|r| r.is_finished())
         {
             return;
         }
@@ -600,7 +636,9 @@ impl Engine {
         ]);
         let json = CString::new(args.to_string()).map_err(|e| e.to_string())?;
         let run = token.spawn("relay-run", move |lease| {
-            if lease.cancelled.load(Ordering::Acquire) { return 0; }
+            if lease.cancelled.load(Ordering::Acquire) {
+                return 0;
+            }
             unsafe { (api.run)(json.as_ptr(), verify_controller) }
         })?;
         self.token = Some(token);
@@ -647,7 +685,9 @@ impl Engine {
         let name = MODES.get(device as usize).ok_or("未知手柄")?;
         let arg = CString::new(*name).map_err(|_| "未知手柄")?;
         let lease = self.token.as_ref().ok_or("输出会话已结束")?;
-        let task = lease.spawn("relay-switch", move |token| switch_verified(api, arg, device, token))?;
+        let task = lease.spawn("relay-switch", move |token| {
+            switch_verified(api, arg, device, token)
+        })?;
         self.switch = Some((family, device, task));
         Ok(())
     }
@@ -655,7 +695,11 @@ impl Engine {
     // Relay teardown returns -4 to pending requests, the same code used by a
     // live session waiting for USB. Never apply a result from a closing run.
     fn take_switch(&mut self, accept: bool) -> Option<(i32, i32, i32)> {
-        if !self.switch.as_ref().is_some_and(|(_, _, t)| t.is_finished()) {
+        if !self
+            .switch
+            .as_ref()
+            .is_some_and(|(_, _, t)| t.is_finished())
+        {
             return None;
         }
         let (mode, device, task) = self.switch.take()?;
@@ -672,7 +716,10 @@ impl Engine {
         // The Go request channel outlives each relay session. A sender can
         // wait up to two seconds for a receiver. Keep the run and its token
         // until that sender exits so the next session cannot accept it.
-        if !self.stop_idle() || self.switch.is_some() || !self.run.as_ref().is_some_and(|t| t.is_finished()) {
+        if !self.stop_idle()
+            || self.switch.is_some()
+            || !self.run.as_ref().is_some_and(|t| t.is_finished())
+        {
             return None;
         }
         let code = self.run.take()?.join().unwrap_or(-99);
@@ -831,37 +878,85 @@ impl Drop for Engine {
             log_shutdown(&format!(
                 "relay shutdown unconfirmed: run={} switch={} stop={}",
                 self.run.as_ref().is_some_and(|r| !r.is_finished()),
-                self.switch.as_ref().is_some_and(|(_, _, h)| !h.is_finished()),
+                self.switch
+                    .as_ref()
+                    .is_some_and(|(_, _, h)| !h.is_finished()),
                 self.stop_task.as_ref().is_some_and(|h| !h.is_finished())
             ));
         }
     }
 }
 
+const SNAPSHOT_MAX: usize = 1024 * 1024;
+
+// Shared library contract: zero is offline, negative is required capacity,
+// positive is the exact JSON length. Keep the common case stack-only until
+// parsing and never allocate from an unchecked signed return value.
+fn read_snapshot(
+    mut fill: impl FnMut(&mut [u8]) -> i32,
+) -> Result<serde_json::Value, &'static str> {
+    let mut small = [0; 8192];
+    let mut large = Vec::new();
+    for _ in 0..3 {
+        let buf: &mut [u8] = if large.is_empty() {
+            &mut small
+        } else {
+            &mut large
+        };
+        let n = fill(buf);
+        if n == 0 {
+            return Err("offline");
+        }
+        if n < 0 {
+            let needed = n.unsigned_abs() as usize;
+            if needed <= buf.len() || needed > SNAPSHOT_MAX {
+                return Err("invalid");
+            }
+            large.resize(needed.next_power_of_two(), 0);
+            continue;
+        }
+        let bytes = buf.get(..n as usize).ok_or("invalid")?;
+        let data: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "invalid")?;
+        return data.is_object().then_some(data).ok_or("invalid");
+    }
+    Err("invalid")
+}
+
 fn snapshot() -> Result<serde_json::Value, &'static str> {
     let api = load().map_err(|_| "unavailable")?;
-    let mut buf = vec![0u8; 65536];
-    let n = unsafe { (api.snapshot)(buf.as_mut_ptr(), buf.len() as i32) };
-    if n <= 0 || n as usize > buf.len() {
-        return Err("offline");
-    }
-    serde_json::from_slice(&buf[..n as usize]).map_err(|_| "invalid")
+    // SisrSnapshot copies synchronously and never retains the caller's buffer.
+    read_snapshot(|buf| unsafe { (api.snapshot)(buf.as_mut_ptr(), buf.len() as i32) })
 }
 
 // One-based MODES ID, zero for no unique, open VIIPER device. Neither
 // Steam's own virtual slot nor the configured output is connection evidence.
 fn observed_virtual(data: &serde_json::Value) -> i32 {
-    if let Some(model) = data["USBModel"].as_str() {
-        return MODES.iter().position(|known| *known == model).map_or(0, |i| i as i32 + 1);
+    if let Some(usb) = data.get("USBModel") {
+        // Only a legacy snapshot with no USBModel field can use the SDL pair.
+        let Some(model) = usb.as_str() else { return 0 };
+        return MODES
+            .iter()
+            .position(|known| *known == model)
+            .map_or(0, |i| i as i32 + 1);
     }
-    let Some(devices) = data["Devices"].as_array() else { return 0 };
-    let mut open = devices.iter().map(|d| &d["viiper_device"]).filter(|v| !v.is_null());
+    let Some(devices) = data["Devices"].as_array() else {
+        return 0;
+    };
+    let mut open = devices
+        .iter()
+        .map(|d| &d["viiper_device"])
+        .filter(|v| !v.is_null());
     let Some(device) = open.next() else { return 0 };
     if open.next().is_some() {
         return 0;
     }
-    device["type"].as_str()
-        .and_then(|name| MODES.iter().position(|known| known.eq_ignore_ascii_case(name)))
+    device["type"]
+        .as_str()
+        .and_then(|name| {
+            MODES
+                .iter()
+                .position(|known| known.eq_ignore_ascii_case(name))
+        })
         .map_or(0, |index| index as i32 + 1)
 }
 
