@@ -538,6 +538,72 @@ pub(super) struct PhysicalPacket {
     pub has_imu: bool,
 }
 
+// Distinguish a real controller report from a heartbeat used solely to keep
+// the existing virtual pad attached. An idle controller may still be held.
+pub(super) struct ReportWatch {
+    instance: Option<Vec<u16>>,
+    last_report: Option<std::time::Instant>,
+    last_check: std::time::Instant,
+}
+
+impl ReportWatch {
+    pub(super) fn new(id: Option<&str>) -> Self {
+        Self {
+            instance: id.map(super::wide),
+            last_report: None,
+            last_check: std::time::Instant::now(),
+        }
+    }
+
+    fn has_report(&self) -> bool {
+        self.last_report.is_some()
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        packet: Option<PhysicalPacket>,
+        last: &[u8; SIZE],
+    ) -> Result<PhysicalPacket, String> {
+        self.finish_at(packet, last, std::time::Instant::now(), |id| {
+            // A slow/stationary device is not a disconnect. Confirm disappearance
+            // of the original instance before releasing held buttons.
+            const CR_NO_SUCH_DEVNODE: u32 = 0x0d;
+            let mut node = 0;
+            unsafe { super::CM_Locate_DevNodeW(&mut node, id.as_ptr(), 0) == CR_NO_SUCH_DEVNODE }
+        })
+    }
+
+    fn finish_at(
+        &mut self,
+        packet: Option<PhysicalPacket>,
+        last: &[u8; SIZE],
+        now: std::time::Instant,
+        missing: impl FnOnce(&[u16]) -> bool,
+    ) -> Result<PhysicalPacket, String> {
+        if let Some(report) = packet {
+            self.last_report = Some(now);
+            self.last_check = now;
+            return Ok(report);
+        }
+        if now.saturating_duration_since(self.last_check) >= std::time::Duration::from_millis(500) {
+            self.last_check = now;
+            if self.instance.as_deref().is_some_and(missing) {
+                return Err("原实体手柄已断开，正在重新检测".into());
+            }
+        }
+        let mut frame = *last;
+        // A heartbeat must not integrate the previous angular velocity again,
+        // either in MotionStudio or downstream in Steam's virtual DS4.
+        frame[13..19].fill(0);
+        Ok(PhysicalPacket {
+            frame,
+            ns1_subframes: None,
+            dt_sec: None,
+            has_imu: false,
+        })
+    }
+}
+
 pub(super) fn translate_dualsense(raw: &[u8; SIZE]) -> [u8; SIZE] {
     let mut out = [0u8; SIZE];
     out[0] = 1;
@@ -979,6 +1045,7 @@ struct UsbOutput {
 pub(super) struct Reader {
     connection: Arc<Connection>,
     feedback: Feedback,
+    watch: ReportWatch,
     kind: DeviceKind,
     hid_layout: Option<HidLayout>,
     imu_calib: Option<SonyImuCalib>,
@@ -1042,6 +1109,7 @@ impl Reader {
         let mut reader = Self {
             connection: Arc::new(Connection { file, usb }),
             feedback: Feedback::default(),
+            watch: ReportWatch::new(super::winusb::instance(path).as_deref()),
             kind: DeviceKind::Ds4,
             hid_layout: None,
             imu_calib: None,
@@ -1348,10 +1416,26 @@ impl Reader {
     }
 
     pub(super) fn read(&mut self) -> Result<[u8; SIZE], String> {
-        self.read_packet().map(|p| p.frame)
+        // A quiet device may legitimately send nothing while a button is held.
+        // Only a real decoded report can satisfy the FIRST-report launch gate.
+        let start = std::time::Instant::now();
+        loop {
+            let packet = self.read_packet()?;
+            if self.watch.has_report() {
+                return Ok(packet.frame);
+            }
+            if super::switcher::restoring() || start.elapsed() >= std::time::Duration::from_millis(1500) {
+                return Err("WinUSB 尚未收到首份有效输入报告".into());
+            }
+        }
     }
 
     pub(super) fn read_packet(&mut self) -> Result<PhysicalPacket, String> {
+        let packet = self.receive_packet()?;
+        self.watch.finish(packet, &self.last_frame)
+    }
+
+    fn receive_packet(&mut self) -> Result<Option<PhysicalPacket>, String> {
         let event_driven = matches!(
             self.kind,
             DeviceKind::Xbox360
@@ -1362,6 +1446,9 @@ impl Reader {
         );
         let wait_ms = if event_driven { 50 } else { 1500 };
         for _ in 0..16 {
+            if super::switcher::restoring() {
+                return Err("WinUSB 读取已取消".into());
+            }
             let slot = &mut self.slots[self.next];
             if !slot.pending {
                 return Err("WinUSB 读取队列已停止".into());
@@ -1371,13 +1458,7 @@ impl Reader {
                 match WaitForSingleObject(slot.event.as_raw_handle(), wait_ms) {
                     0 => (),
                     258 if event_driven => {
-                        return Ok(PhysicalPacket {
-                            frame: self.last_frame,
-                            ns1_subframes: None,
-                            dt_sec: None,
-                            has_imu: self.kind == DeviceKind::Switch2Pro
-                                && self.last_frame[19..25] != [0; 6],
-                        });
+                        return Ok(None);
                     }
                     258 => return Err("WinUSB 中断读取超时".into()),
                     _ => return Err(io::Error::last_os_error().to_string()),
@@ -1387,13 +1468,7 @@ impl Reader {
                     if event_driven && err.raw_os_error() == Some(121) {
                         slot.submit(self.connection.usb, self.endpoint)?;
                         self.next = (self.next + 1) % DEPTH;
-                        return Ok(PhysicalPacket {
-                            frame: self.last_frame,
-                            ns1_subframes: None,
-                            dt_sec: None,
-                            has_imu: self.kind == DeviceKind::Switch2Pro
-                                && self.last_frame[19..25] != [0; 6],
-                        });
+                        return Ok(None);
                     }
                     return Err(format!("WinUSB GetOverlappedResult: {err}"));
                 }
@@ -1424,12 +1499,12 @@ impl Reader {
                         .or(wall_dt);
                     self.last_hw_ts = Some(u32::from(ts16));
                     self.last_frame = out;
-                    return Ok(PhysicalPacket {
+                    return Ok(Some(PhysicalPacket {
                         frame: out,
                         ns1_subframes: None,
                         dt_sec,
                         has_imu: out[19..25] != [0; 6],
-                    });
+                    }));
                 }
                 DeviceKind::DualSense | DeviceKind::DualSenseEdge => {
                     if len == SIZE as u32 && data[0] == 0x01 {
@@ -1445,12 +1520,12 @@ impl Reader {
                             .or(wall_dt);
                         self.last_hw_ts = Some(ts32);
                         self.last_frame = out;
-                        return Ok(PhysicalPacket {
+                        return Ok(Some(PhysicalPacket {
                             frame: out,
                             ns1_subframes: None,
                             dt_sec,
                             has_imu: out[19..25] != [0; 6],
-                        });
+                        }));
                     }
                 }
                 DeviceKind::SwitchPro => {
@@ -1458,12 +1533,12 @@ impl Reader {
                         self.ns1_stamp = self.ns1_stamp.wrapping_add(938);
                         let (out, subs) = translate_switch_pro_with_subframes(&data, self.ns1_stamp);
                         self.last_frame = out;
-                        return Ok(PhysicalPacket {
+                        return Ok(Some(PhysicalPacket {
                             frame: out,
                             ns1_subframes: Some(subs),
                             dt_sec: Some(wall_dt.unwrap_or(0.005).clamp(0.001, 0.025)),
                             has_imu: true,
-                        });
+                        }));
                     }
                 }
                 DeviceKind::Switch2Pro => {
@@ -1487,54 +1562,54 @@ impl Reader {
                             None
                         };
                         self.last_frame = frame;
-                        return Ok(PhysicalPacket {
+                        return Ok(Some(PhysicalPacket {
                             frame,
                             ns1_subframes: None,
                             dt_sec,
                             has_imu,
-                        });
+                        }));
                     }
                 }
                 DeviceKind::Xbox360 => {
                     if len >= 20 && data[0] == 0x00 && data[1] == 0x14 {
                         self.last_frame = translate_xbox360(&data);
-                        return Ok(PhysicalPacket {
+                        return Ok(Some(PhysicalPacket {
                             frame: self.last_frame,
                             ns1_subframes: None,
                             dt_sec: None,
                             has_imu: false,
-                        });
+                        }));
                     }
                 }
                 DeviceKind::XboxOne => {
                     if len >= 18 && data[0] == 0x20 {
                         self.last_frame = translate_xbox_one(&data);
-                        return Ok(PhysicalPacket {
+                        return Ok(Some(PhysicalPacket {
                             frame: self.last_frame,
                             ns1_subframes: None,
                             dt_sec: None,
                             has_imu: false,
-                        });
+                        }));
                     }
                 }
                 DeviceKind::AutoXbox => {
                     if len >= 20 && data[0] == 0x00 && data[1] == 0x14 {
                         self.last_frame = translate_xbox360(&data);
-                        return Ok(PhysicalPacket {
+                        return Ok(Some(PhysicalPacket {
                             frame: self.last_frame,
                             ns1_subframes: None,
                             dt_sec: None,
                             has_imu: false,
-                        });
+                        }));
                     }
                     if len >= 18 && data[0] == 0x20 {
                         self.last_frame = translate_xbox_one(&data);
-                        return Ok(PhysicalPacket {
+                        return Ok(Some(PhysicalPacket {
                             frame: self.last_frame,
                             ns1_subframes: None,
                             dt_sec: None,
                             has_imu: false,
-                        });
+                        }));
                     }
                 }
                 DeviceKind::GenericHid => {
@@ -1543,33 +1618,28 @@ impl Reader {
                         if let Some(ref layout) = self.hid_layout {
                             if layout.report_id.is_none_or(|rid| slice[0] == rid) {
                                 self.last_frame = translate_generic_hid(slice, layout);
-                                return Ok(PhysicalPacket {
+                                return Ok(Some(PhysicalPacket {
                                     frame: self.last_frame,
                                     ns1_subframes: None,
                                     dt_sec: None,
                                     has_imu: false,
-                                });
+                                }));
                             }
                         } else {
                             self.last_frame = translate_generic_hid_fallback(slice);
-                            return Ok(PhysicalPacket {
+                            return Ok(Some(PhysicalPacket {
                                 frame: self.last_frame,
                                 ns1_subframes: None,
                                 dt_sec: None,
                                 has_imu: false,
-                            });
+                            }));
                         }
                     }
                 }
             }
         }
         if event_driven {
-            return Ok(PhysicalPacket {
-                frame: self.last_frame,
-                ns1_subframes: None,
-                dt_sec: None,
-                has_imu: false,
-            });
+            return Ok(None);
         }
         Err("WinUSB 未收到有效手柄输入报告".into())
     }
@@ -1754,6 +1824,39 @@ impl Drop for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn heartbeat_keeps_long_press_without_replaying_gyro_or_proving_first_input() {
+        use std::time::{Duration, Instant};
+        let mut watch = ReportWatch::new(Some(r"HID\TEST"));
+        let now = Instant::now();
+        let mut raw = [0; SIZE];
+        raw[0] = 1;
+        raw[5] = 0x28;
+        raw[13..19].fill(77);
+        raw[19..25].fill(99);
+        let idle = watch.finish_at(None, &raw, now, |_| panic!("too early")).unwrap();
+        assert!(!watch.has_report());
+        assert!(!idle.has_imu && idle.dt_sec.is_none());
+        assert_eq!(&idle.frame[13..19], &[0; 6]);
+        let real = PhysicalPacket {
+            frame: raw,
+            ns1_subframes: None,
+            dt_sec: Some(0.004),
+            has_imu: true,
+        };
+        assert_eq!(watch.finish_at(Some(real), &raw, now, |_| panic!()).unwrap().frame, raw);
+        assert!(watch.has_report());
+        for seconds in [1, 30, 3600] {
+            let replay = watch.finish_at(None, &raw, now + Duration::from_secs(seconds), |_| false).unwrap();
+            assert_eq!(replay.frame[5], raw[5]);
+            assert_eq!(replay.frame[19..25], raw[19..25]);
+            assert_eq!(replay.frame[13..19], [0; 6]);
+            assert_eq!(watch.last_report, Some(now));
+        }
+        let later = now + Duration::from_secs(3601);
+        assert!(watch.finish_at(None, &raw, later, |_| true).is_err());
+    }
+
     #[test]
     fn sharing_requires_specific_conflict() {
         assert!(check_conflict(Ok(())).is_err());

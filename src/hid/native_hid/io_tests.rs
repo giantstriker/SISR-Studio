@@ -57,6 +57,7 @@ fn reader() -> (NativeReader, File) {
             writable: false,
         }),
         feedback: Feedback::default(),
+        watch: ReportWatch::new(None),
         read_event: event(),
         preparsed: null_mut(),
         axes: vec![],

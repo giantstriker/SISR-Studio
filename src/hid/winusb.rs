@@ -19,7 +19,7 @@ const INTERFACE: Guid = Guid {
     c: 0x4cf3,
     d: [0xa3, 0x63, 0x32, 0x0d, 0x32, 0xec, 0xba, 0x18],
 };
-fn instance(path: &str) -> Option<String> {
+pub(super) fn instance(path: &str) -> Option<String> {
     let (id, _) = path.strip_prefix(r"\\?\")?.split_once("#{")?;
     let id = id.replace('#', "\\").to_ascii_uppercase();
     let rest = id.strip_prefix(r"USB\VID_")?;
@@ -266,11 +266,13 @@ impl Direct {
         Ok(())
     }
     pub(super) fn scan(&mut self, other: Option<bool>) {
+        const NATIVE: &str = "hidhide-only";
         if super::switcher::is_hidhide_only()
             && (super::mapped::source_bridge() || super::switcher::taking())
             && !super::switcher::restoring()
         {
-            if let Some((_, _, thread)) = &self.worker
+            if let Some((old, _, thread)) = &self.worker
+                && old == NATIVE
                 && !thread.is_finished()
             {
                 return;
@@ -306,7 +308,7 @@ impl Direct {
                 }
                 result
             });
-            self.worker = Some(("hidhide-only".into(), sample, thread));
+            self.worker = Some((NATIVE.into(), sample, thread));
             return;
         }
         let result = checked_paths(INTERFACE, std::ptr::null());
@@ -327,6 +329,7 @@ impl Direct {
             _ => Err(State::Message("发现多个 WinUSB 接口，未选择设备".into())),
         };
         if let Some((old, _, thread)) = &self.worker
+            && old != NATIVE
             && !thread.is_finished()
         {
             if (super::mapped::source_bridge() || super::switcher::taking())
@@ -462,6 +465,9 @@ fn after_first_report<T: Send>(
             latest = read()?;
         }
         let launched = worker.join().map_err(|_| "映射启动线程异常")??;
+        if !live() {
+            return Err("输出启动时采集已取消".into());
+        }
         Ok((latest, launched))
     })
 }
@@ -489,6 +495,9 @@ fn consume(
 ) -> Result<(), String> {
     let _reader_guard = super::switcher::reader_lock()?;
     let _phys_guard = PhysicalGuard;
+    let live = || sink.strong_count() > 0 && !super::switcher::restoring()
+        && !super::switcher::is_hidhide_only();
+    if !live() { return Ok(()) }
     let mut neutral = [0u8; 64];
     neutral[0] = 1;
     neutral[1..5].fill(128);
@@ -506,6 +515,7 @@ fn consume(
         let attached_r = initial_path
             .filter(|p| verified(p))
             .and_then(|p| Reader::open(p).ok());
+        if !live() { return Ok(()) }
         if let Some(ref r) = attached_r {
             PHYSICAL_KIND.store(r.kind_code(), std::sync::atomic::Ordering::Relaxed);
             PHYSICAL_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -543,7 +553,7 @@ fn consume(
         // stale input from before READY must not reach the game.
         let (first, mut out) = after_first_report(
             || r.read(),
-            || sink.strong_count() > 0 && !super::switcher::restoring(),
+            live,
             || {
                 raw_guard::verify()?;
                 super::mapped::output()
@@ -578,17 +588,11 @@ fn consume(
     };
     let mut verified = Instant::now();
     let mut ms_proc = crate::motion_ms::Processor::default();
-    while sink.strong_count() > 0
-        && !super::switcher::restoring()
-        && (output.is_none() || super::switcher::taking())
-    {
+    while live() && (output.is_none() || super::switcher::taking()) {
         if reader.is_none() {
             let mut last_hb = Instant::now();
             let reattached = loop {
-                if sink.strong_count() == 0
-                    || super::switcher::restoring()
-                    || !super::switcher::taking()
-                {
+                if !live() || !super::switcher::taking() {
                     break None;
                 }
                 if last_hb.elapsed().as_millis() >= 250 {
@@ -606,8 +610,7 @@ fn consume(
                     && let [path] = paths.as_slice()
                     && self::verified(path)
                     && let Ok(new_r) = Reader::open(path)
-                    && sink.strong_count() > 0 && !super::switcher::restoring()
-                    && super::switcher::taking()
+                    && live() && super::switcher::taking()
                 {
                     PHYSICAL_KIND.store(new_r.kind_code(), std::sync::atomic::Ordering::Relaxed);
                     break Some(new_r);
@@ -633,7 +636,7 @@ fn consume(
         {
             let (_, replaced) = after_first_report(
                 || r.read(),
-                || sink.strong_count() > 0 && !super::switcher::restoring(),
+                live,
                 move || super::mapped::replace_output(old),
             )?;
             output = replaced;
@@ -667,7 +670,7 @@ fn consume(
             Err(e) => return Err(e),
         };
         // A blocking read can finish after the owner starts restoring HID.
-        if super::switcher::restoring() || (output.is_some() && !super::switcher::taking()) { break; }
+        if !live() || (output.is_some() && !super::switcher::taking()) { break; }
         let frame = decode(&pkt.frame, &prior, &mut gyro).ok_or("DS4 报告无效")?;
         let Some(s) = sink.upgrade() else { break };
         if let Some(ref mut stream) = output {
@@ -696,6 +699,9 @@ fn consume(
 fn consume_hidhide(sink: &Weak<Mutex<Option<(Instant, RawSample)>>>) -> Result<(), String> {
     let _reader_guard = super::switcher::reader_lock()?;
     let _phys_guard = PhysicalGuard;
+    let live = || sink.strong_count() > 0 && !super::switcher::restoring()
+        && super::switcher::is_hidhide_only() && super::switcher::taking();
+    if !live() { return Ok(()) }
     let mut neutral = [0u8; 64];
     neutral[0] = 1;
     neutral[1..5].fill(128);
@@ -706,7 +712,9 @@ fn consume_hidhide(sink: &Weak<Mutex<Option<(Instant, RawSample)>>>) -> Result<(
     let mut prior = [false; crate::stick::COUNT];
     let mut gyro = GyroReports::default();
     let mut output = super::mapped::output()?;
+    if !live() { return Ok(()) }
     let mut reader = NativeReader::open_any();
+    if !live() { return Ok(()) }
     if let Some(ref r) = reader {
         PHYSICAL_KIND.store(r.kind_code(), std::sync::atomic::Ordering::Relaxed);
         PHYSICAL_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -726,19 +734,11 @@ fn consume_hidhide(sink: &Weak<Mutex<Option<(Instant, RawSample)>>>) -> Result<(
     refresh_output_ready();
 
     let mut ms_proc = crate::motion_ms::Processor::default();
-    while sink.strong_count() > 0
-        && !super::switcher::restoring()
-        && super::switcher::is_hidhide_only()
-        && (output.is_none() || super::switcher::taking())
-    {
+    while live() {
         if reader.is_none() {
             let mut last_hb = Instant::now();
             let reattached = loop {
-                if sink.strong_count() == 0
-                    || super::switcher::restoring()
-                    || !super::switcher::taking()
-                    || !super::switcher::is_hidhide_only()
-                {
+                if !live() {
                     break None;
                 }
                 if last_hb.elapsed().as_millis() >= 250 {
@@ -752,7 +752,7 @@ fn consume_hidhide(sink: &Weak<Mutex<Option<(Instant, RawSample)>>>) -> Result<(
                     }
                     last_hb = Instant::now();
                 }
-                if let Some(new_r) = NativeReader::open_any() {
+                if let Some(new_r) = NativeReader::open_any() && live() {
                     PHYSICAL_KIND.store(new_r.kind_code(), std::sync::atomic::Ordering::Relaxed);
                     break Some(new_r);
                 }
@@ -795,8 +795,7 @@ fn consume_hidhide(sink: &Weak<Mutex<Option<(Instant, RawSample)>>>) -> Result<(
             }
         };
 
-        if super::switcher::restoring() || !super::switcher::taking()
-            || !super::switcher::is_hidhide_only() { break; }
+        if !live() { break; }
         let frame = decode(&pkt.frame, &prior, &mut gyro).ok_or("DS4 报告无效")?;
         let Some(s) = sink.upgrade() else { break };
         if let Some(ref mut stream) = output {
@@ -848,6 +847,24 @@ mod tests {
             (report, 7)
         );
     }
+    #[test]
+    fn cancellation_during_launch_never_releases_an_old_report() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let active = AtomicBool::new(true);
+        let mut report = [0; 64];
+        report[0] = 1;
+        report[5] = 0x28;
+        let result = after_first_report(
+            || Ok(report),
+            || active.load(Ordering::Acquire),
+            || {
+                active.store(false, Ordering::Release);
+                Ok(7)
+            },
+        );
+        assert!(result.is_err());
+    }
+
     #[test]
     fn session_preserves_first_failure_without_retry() {
         let thread = std::thread::spawn(|| Err("first frame timeout".to_owned()));

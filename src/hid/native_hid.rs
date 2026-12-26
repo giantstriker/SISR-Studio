@@ -5,7 +5,7 @@
 
 use super::winusb::feedback::{Feedback, Output};
 use super::usb_transport::{
-    PhysicalPacket, SonyImuCalib, encode_ns2_hd_rumble, translate_dualsense,
+    PhysicalPacket, ReportWatch, SonyImuCalib, encode_ns2_hd_rumble, translate_dualsense,
     translate_switch_pro_with_subframes, translate_switch2_pro,
 };
 use std::{
@@ -242,6 +242,7 @@ struct NativeOutput {
 pub(super) struct NativeReader {
     output: Arc<NativeOutput>,
     feedback: Feedback,
+    watch: ReportWatch,
     read_event: OwnedHandle,
     preparsed: *mut c_void,
     axes: Vec<AxisRange>,
@@ -384,6 +385,7 @@ impl NativeReader {
                 writable,
             }),
             feedback: Feedback::default(),
+            watch: ReportWatch::new(Some(id)),
             read_event,
             preparsed,
             axes,
@@ -460,6 +462,11 @@ impl NativeReader {
     }
 
     pub(super) fn read_packet(&mut self) -> Result<PhysicalPacket, String> {
+        let packet = self.receive_packet()?;
+        self.watch.finish(packet, &self.last_frame)
+    }
+
+    fn receive_packet(&mut self) -> Result<Option<PhysicalPacket>, String> {
         let read_size = self.in_len.max(SIZE).min(MAX_REPORT) as u32;
         for _ in 0..8 {
             if !self.read_pending {
@@ -481,7 +488,7 @@ impl NativeReader {
                     );
                     if rc != 0 {
                         if let Some(pkt) = self.decode_completed(got) {
-                            return Ok(pkt);
+                            return Ok(Some(pkt));
                         }
                         continue;
                     }
@@ -498,28 +505,18 @@ impl NativeReader {
                 0 => {
                     let got = self.finish_read()?;
                     if let Some(pkt) = self.decode_completed(got) {
-                        return Ok(pkt);
+                        return Ok(Some(pkt));
                     }
                 }
                 258 => {
                     // Timeout on event-driven controllers (Xbox / Switch 2 Pro / sleeping BT):
                     // keep pending OVERLAPPED armed and emit last steady state so heartbeat continues.
-                    return Ok(PhysicalPacket {
-                        frame: self.last_frame,
-                        ns1_subframes: None,
-                        dt_sec: None,
-                        has_imu: false,
-                    });
+                    return Ok(None);
                 }
                 _ => return Err("实体 HID 等待句柄异常".into()),
             }
         }
-        Ok(PhysicalPacket {
-            frame: self.last_frame,
-            ns1_subframes: None,
-            dt_sec: None,
-            has_imu: false,
-        })
+        Ok(None)
     }
 
     fn finish_read(&mut self) -> Result<u32, String> {
