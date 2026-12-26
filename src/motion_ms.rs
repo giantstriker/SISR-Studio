@@ -1714,47 +1714,103 @@ pub fn heal_vdf_file_in_place(path: &std::path::Path) -> bool {
     enabled() && heal_vdf_file_unconditional(path)
 }
 
-/// Backs up and converts all VDF files in the user's Steam layout catalog to the lossless base.
-/// Returns the number of VDF files modified on disk.
-pub fn enforce_all_catalog_vdfs() -> Result<usize, String> {
+/// Back up the exact on-disk originals before switching the Steam gyro base.
+/// No editor or runtime state is changed on a failed conversion.
+pub fn enforce_all_catalog_vdfs(editor: Option<&mut crate::Editor>) -> Result<usize, String> {
     let (_, files) = crate::catalog::inventory();
-    if files.is_empty() {
-        return Ok(0);
+    convert_catalog(
+        files.into_iter().map(|(_, path)| path),
+        editor,
+        crate::catalog::backup_checked,
+    )
+}
+
+fn convert_catalog(
+    files: impl IntoIterator<Item = PathBuf>,
+    editor: Option<&mut crate::Editor>,
+    backup: impl FnOnce(std::collections::HashMap<&Path, &str>) -> Result<String, String>,
+) -> Result<usize, String> {
+    // Reparse the draft before touching disk. Its bindings may be unsaved, so
+    // only the disk version is ever used as the source of a published file.
+    let mut draft = None;
+    if let Some(ed) = &editor {
+        if ed.sync_blocked {
+            return Err("当前布局同步已暂停，请先解决冲突".into());
+        }
+        if let (converted, true) = enforce_vdf_lossless_base(&ed.profile.text)? {
+            draft = Some(crate::profile::Profile::parse_selected(
+                converted,
+                ed.profile.layer.as_deref(),
+            )?);
+        }
     }
     let mut pending = Vec::new();
-    for (_, path) in files {
-        if crate::catalog::is_internal_layout(&path) || !path.is_file() {
+    let mut current = None;
+    for path in files {
+        if crate::catalog::is_internal_layout(&path) {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        if let Ok((converted, true)) = enforce_vdf_lossless_base(&raw) {
-            pending.push((path, converted));
+        let raw = fs::read_to_string(&path).map_err(|e| format!("{} · {e}", path.display()))?;
+        let active = editor.as_ref().filter(|ed| {
+            ed.path
+                .as_deref()
+                .is_some_and(|p| p == path || p.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+        });
+        if active.is_some_and(|ed| ed.base != raw) {
+            return Err("Steam 已更改当前布局，已保留磁盘文件和本地草稿，请先同步".into());
         }
-    }
-    if pending.is_empty() {
-        return Ok(0);
-    }
-    // Snapshot existing configs once before batch conversion
-    let _ = crate::catalog::backup();
-    let mut updated = 0usize;
-    for (path, converted) in pending {
-        let tmp = path.with_extension("ms_base.tmp");
-        if fs::write(&tmp, &converted).is_ok() {
-            if fs::rename(&tmp, &path).is_ok() {
-                updated += 1;
-            } else {
-                let _ = fs::remove_file(&tmp);
-                if fs::write(&path, &converted).is_ok() {
-                    updated += 1;
-                }
+        if let (converted, true) = enforce_vdf_lossless_base(&raw)? {
+            if active.is_some() {
+                current = Some(pending.len());
             }
-        } else if fs::write(&path, &converted).is_ok() {
-            updated += 1;
+            pending.push((path, raw, converted));
         }
     }
-    Ok(updated)
+
+    if !pending.is_empty() {
+        let originals = pending
+            .iter()
+            .map(|(path, raw, _)| (path.as_path(), raw.as_str()));
+        backup(originals.collect()).map_err(|e| format!("布局备份失败，未转换任何文件 · {e}"))?;
+        for (i, (path, raw, converted)) in pending.iter().enumerate() {
+            if let Err(error) =
+                crate::catalog::replace_gyro_base(path, raw.clone(), converted.clone())
+            {
+                // A catalog may span many game directories. Revert earlier
+                // publications only if they still contain exactly our bytes.
+                let mut skipped = 0;
+                for (done, old, new) in pending[..i].iter().rev() {
+                    if crate::catalog::replace_gyro_base(done, new.clone(), old.clone()).is_err() {
+                        skipped += 1;
+                    }
+                }
+                let warning = if skipped == 0 {
+                    String::new()
+                } else {
+                    format!("，{skipped} 份布局未能回退，请检查备份")
+                };
+                return Err(format!("转换 {} 失败{warning} · {error}", path.display()));
+            }
+        }
+    }
+    if let Some(ed) = editor {
+        if let Some(index) = current {
+            let converted = &pending[index].2;
+            if ed.saved == ed.base || ed.profile.text == ed.base {
+                ed.saved = converted.clone();
+            }
+            ed.base = converted.clone();
+        }
+        if let Some(profile) = draft {
+            if ed.path.is_none() && ed.profile.text == ed.base {
+                ed.base = profile.text.clone();
+                ed.saved = ed.base.clone();
+            }
+            ed.profile = profile;
+            ed.version = crate::version();
+        }
+    }
+    Ok(pending.len())
 }
 
 #[cfg(test)]
@@ -2049,6 +2105,165 @@ mod tests {
         assert_eq!(done.phase, CalibUiPhase::Completed);
         assert!(!done.samples.is_empty());
         clear_zero_bias();
+    }
+
+    struct GyroFixture(PathBuf);
+
+    impl GyroFixture {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "studio-gyro-{}-{}",
+                std::process::id(),
+                crate::version()
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn layout(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            let raw = include_str!("../examples/demo.vdf").replacen(
+                '{',
+                r#"{
+                "group" { "id" "9" "mode" "gyro_to_mouse" "settings" { "acceleration" "3" } }
+                // preserve comments and unrelated bindings"#,
+                1,
+            );
+            fs::write(&path, raw).unwrap();
+            path
+        }
+    }
+
+    impl Drop for GyroFixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn gyro_backup_failure_leaves_editor_and_disk_untouched() {
+        let f = GyroFixture::new();
+        let path = f.layout("active.vdf");
+        let mut ed = crate::Editor::load(&path).unwrap();
+        let raw = ed.base.clone();
+        let version = ed.version;
+        let other = f.layout("other.vdf");
+        let result = convert_catalog([path.clone(), other.clone()], Some(&mut ed), |required| {
+            assert_eq!(required.len(), 2);
+            assert_eq!(required[path.as_path()], raw);
+            Err("backup denied".into())
+        });
+        assert!(result.unwrap_err().contains("backup denied"));
+        assert_eq!(fs::read_to_string(path).unwrap(), raw);
+        assert_eq!(fs::read_to_string(other).unwrap(), raw);
+        assert_eq!(ed.profile.text, raw);
+        assert_eq!(ed.base, raw);
+        assert_eq!(ed.saved, raw);
+        assert_eq!(ed.version, version);
+    }
+
+    #[test]
+    fn gyro_concurrent_edit_survives_and_earlier_publications_roll_back() {
+        let f = GyroFixture::new();
+        let first = f.layout("first.vdf");
+        let second = f.layout("second.vdf");
+        let mut ed = crate::Editor::load(&second).unwrap();
+        let raw = ed.base.clone();
+        let newer = raw.replace("key_press R", "key_press Z");
+        assert_ne!(raw, newer);
+        let stamp = fs::metadata(&second).unwrap().modified().unwrap();
+        let result = convert_catalog([first.clone(), second.clone()], Some(&mut ed), |_| {
+            fs::write(&second, &newer).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&second)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+            Ok(String::new())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&first).unwrap(), raw);
+        assert_eq!(fs::read_to_string(&second).unwrap(), newer);
+        assert_eq!(ed.base, raw);
+        assert_eq!(ed.profile.text, raw);
+        // Stale clean editors must never follow the batch with a direct rewrite.
+        assert!(convert_catalog([second.clone()], Some(&mut ed), |_| panic!()).is_err());
+        assert_eq!(fs::read_to_string(&second).unwrap(), newer);
+    }
+
+    #[test]
+    fn gyro_switch_transforms_only_disk_baseline_and_keeps_unsaved_bindings() {
+        let f = GyroFixture::new();
+        let path = f.layout("active.vdf");
+        let foreign = path.with_extension("ms_base.tmp");
+        fs::write(&foreign, "unrelated").unwrap();
+        let mut ed = crate::Editor::load(&path).unwrap();
+        let raw = ed.base.clone();
+        let draft = raw.replace("key_press R", "key_press T");
+        ed.profile = crate::profile::Profile::parse(draft.clone()).unwrap();
+        let edited = Some(std::time::SystemTime::now());
+        ed.edited_at = edited;
+        let converted = enforce_vdf_lossless_base(&raw).unwrap().0;
+        let count = convert_catalog([path.clone()], Some(&mut ed), |required| {
+            assert_eq!(required[path.as_path()], raw);
+            Ok(String::new())
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_ne!(raw, converted);
+        assert_eq!(fs::read_to_string(&path).unwrap(), converted);
+        assert_eq!(ed.base, converted);
+        assert_eq!(ed.saved, converted);
+        assert_eq!(ed.edited_at, edited);
+        assert_eq!(
+            ed.profile.text,
+            enforce_vdf_lossless_base(&draft).unwrap().0
+        );
+        assert_ne!(ed.profile.text, ed.base);
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), "unrelated");
+        assert_eq!(
+            convert_catalog([path], Some(&mut ed), |_| panic!()).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn gyro_clean_editor_advances_only_after_checked_publication() {
+        let f = GyroFixture::new();
+        let path = f.layout("active.vdf");
+        let mut ed = crate::Editor::load(&path).unwrap();
+        let raw = ed.base.clone();
+        let original_version = ed.version;
+        let alias = f.0.join("other.vdf");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(convert_catalog([path.clone()], Some(&mut ed), |_| Ok(String::new())).is_err());
+        assert_eq!(fs::read_to_string(&alias).unwrap(), raw);
+        assert_eq!(ed.profile.text, raw);
+        assert_eq!(ed.version, original_version);
+        fs::remove_file(alias).unwrap();
+        assert_eq!(
+            convert_catalog([path.clone()], Some(&mut ed), |_| Ok(String::new())).unwrap(),
+            1
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), ed.base);
+        assert_eq!(ed.saved, ed.base);
+        assert_eq!(ed.profile.text, ed.base);
+        assert_ne!(ed.version, original_version);
+        assert_ne!(ed.base, raw);
+    }
+
+    #[test]
+    fn gyro_empty_catalog_and_internal_layout_need_no_backup_or_publication() {
+        let f = GyroFixture::new();
+        let path = f.layout("_studio_physical.vdf");
+        let raw = fs::read_to_string(&path).unwrap();
+        assert_eq!(convert_catalog([], None, |_| panic!()).unwrap(), 0);
+        assert_eq!(
+            convert_catalog([path.clone()], None, |_| panic!()).unwrap(),
+            0
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
     }
 
     #[test]

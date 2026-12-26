@@ -1,7 +1,7 @@
-use super::{children, is_link, mapped};
+use super::{children, is_link, read_mapping};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -179,6 +179,7 @@ pub(super) fn manual(
     root: &Path,
     backups: &Path,
     rows: Vec<super::Folder>,
+    mut required: HashMap<&Path, &str>,
 ) -> Result<Option<(PathBuf, usize)>, String> {
     if !safe_path(root) || !safe_path(backups) || backups.starts_with(root) {
         return Err("请检查账号和备份目录".into());
@@ -216,9 +217,14 @@ pub(super) fn manual(
             else {
                 continue;
             };
-            let Ok(doc) = mapped(&file) else {
+            let Ok(profile) = read_mapping(&file) else {
                 continue;
             };
+            if let Some(expected) = required.remove(file.as_path())
+                && expected != profile.text
+            {
+                return Err(format!("快照前布局已变化 · {}", file.display()));
+            }
             let (snap, _) = match &reserved {
                 Some(existing) => existing,
                 None => reserved.insert(reserve(backups)?),
@@ -232,12 +238,15 @@ pub(super) fn manual(
                 return Err("备份目录已被替换".into());
             }
             let target = dest.join(leaf);
-            write_new(&target, &doc.profile.text)?;
-            if fs::read_to_string(&target).as_deref().ok() != Some(doc.profile.text.as_str()) {
+            write_new(&target, &profile.text)?;
+            if fs::read_to_string(&target).as_deref().ok() != Some(profile.text.as_str()) {
                 return Err("校验备份失败".into());
             }
             count += 1;
         }
+    }
+    if let Some(path) = required.keys().next() {
+        return Err(format!("快照未包含待转换的布局 · {}", path.display()));
     }
     let Some((dest, created_ms)) = reserved else {
         return Ok(None);
@@ -483,7 +492,7 @@ pub fn files(dir: &Path) -> Vec<PathBuf> {
             p.file_name()
                 .and_then(|s| s.to_str())
                 .is_some_and(component)
-                && mapped(p).is_ok()
+                && read_mapping(p).is_ok()
         })
         .collect();
     result.sort();
@@ -527,7 +536,7 @@ pub(super) fn paste(
                         || (s.parse::<u32>().is_err()
                             && !crate::shortcut::studio_title(s)
                             && dest.is_dir()
-                            && children(dest).iter().any(|p| mapped(p).is_ok())))
+                            && children(dest).iter().any(|p| read_mapping(p).is_ok())))
             })
     };
     if !safe() || folder_id(snap, src).is_none() {
@@ -646,7 +655,7 @@ pub(super) fn paste_into(
     let dest_game_id = id_for(&meta, folder_name)
         .ok_or("快照中的游戏目录无效")?
         .to_owned();
-    let doc = mapped(src)?;
+    let profile = read_mapping(src)?;
     let stem = src
         .file_stem()
         .and_then(|s| s.to_str())
@@ -669,14 +678,14 @@ pub(super) fn paste_into(
             return Err("不能向链接文件粘贴布局".into());
         }
         let virtual_live = root.join(&dest_game_id).join(&filename);
-        let text = super::retarget(&doc.base, &virtual_live, stem)?;
+        let text = super::retarget(&profile.text, &virtual_live, stem)?;
         let text = super::named::customize(&text, &name, &virtual_live)?;
         if !current() || manifest(dest_snap).as_ref() != Some(&meta) {
             return Err("粘贴期间快照状态已变化，请重试".into());
         }
         write_new(&target, &text)?;
         if fs::read_to_string(&target).as_deref().ok() != Some(text.as_str())
-            || mapped(&target).is_err()
+            || read_mapping(&target).is_err()
         {
             let _ = fs::remove_file(&target);
             return Err("快照副本校验失败，已取消粘贴".into());
@@ -726,7 +735,7 @@ pub fn trash(
     {
         return Err("配置目录已改变或指向链接，已取消删除".into());
     }
-    let original = mapped(file)?.profile.text;
+    let original = read_mapping(file)?.text;
     let mut id = dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -774,7 +783,7 @@ pub fn trash(
     } else {
         write_new(&out, &original)?;
         if fs::read_to_string(&out).as_deref().ok() != Some(&original)
-            || mapped(file)?.profile.text != original
+            || read_mapping(file)?.text != original
         {
             return Err("副本校验失败或文件已改变，未删除原件".into());
         }
@@ -796,7 +805,7 @@ pub(super) fn write_new(path: &Path, text: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     const TEXT: &str = include_str!("../../examples/demo.vdf");
-    struct Fixture(PathBuf);
+    struct Fixture(PathBuf, bool);
     impl Fixture {
         fn new() -> Self {
             let dir = std::env::temp_dir().join(format!(
@@ -805,7 +814,7 @@ mod tests {
                 crate::version()
             ));
             fs::create_dir(&dir).unwrap();
-            Self(dir)
+            Self(dir, super::super::ISOLATED_CATALOG.replace(true))
         }
         fn config(&self) -> PathBuf {
             self.0.join("100/config")
@@ -830,6 +839,7 @@ mod tests {
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
+            super::super::ISOLATED_CATALOG.set(self.1);
             fs::remove_dir_all(&self.0).unwrap();
         }
     }
@@ -853,6 +863,23 @@ mod tests {
     }
 
     #[test]
+    fn gyro_snapshot_requires_all_originals_and_rejects_later_edits() {
+        let f = Fixture::new();
+        let (root, b) = (f.config(), f.backups());
+        let file = root.join("42/test.vdf");
+        let required = || HashMap::from([(file.as_path(), TEXT)]);
+        assert!(manual(&root, &b, vec![], required()).is_err());
+        let edited = TEXT.replace("key_press R", "key_press Z");
+        let rows = vec![row(&root, "42", "Title", &[("test.vdf", &edited)])];
+        assert!(manual(&root, &b, rows, required()).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+        let rows = vec![row(&root, "42", "Title", &[("test.vdf", TEXT)])];
+        let (snap, count) = manual(&root, &b, rows, required()).unwrap().unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(fs::read_to_string(snap.join("Title/test.vdf")).unwrap(), TEXT);
+    }
+
+    #[test]
     fn named_snapshot_round_trips_collisions_and_omits_empty_or_invalid_files() {
         let f = Fixture::new();
         let (root, b) = (f.config(), f.backups());
@@ -866,7 +893,7 @@ mod tests {
                 ("empty.vdf", "controller_mappings { preset { id 0 } }"),
             ],
         );
-        assert!(manual(&root, &b, vec![empty]).unwrap().is_none());
+        assert!(manual(&root, &b, vec![empty], HashMap::new()).unwrap().is_none());
         assert!(!b.exists());
         let rows = vec![
             row(
@@ -881,7 +908,7 @@ mod tests {
             row(&root, "46", "42", &[("test.vdf", TEXT)]),
             row(&root, "sisrstudio", "SISR Studio", &[("test.vdf", TEXT)]),
         ];
-        let (snap, n) = manual(&root, &b, rows).unwrap().unwrap();
+        let (snap, n) = manual(&root, &b, rows, HashMap::new()).unwrap().unwrap();
         assert_eq!(n, 5);
         assert_eq!(files(&snap).len(), 5);
         assert!(!snap.join("空").exists());
@@ -908,7 +935,7 @@ mod tests {
         let f = Fixture::new();
         let (root, b) = (f.config(), f.backups());
         let rows = vec![row(&root, "42", "Title", &[("test.vdf", TEXT)])];
-        let (snap, _) = manual(&root, &b, rows).unwrap().unwrap();
+        let (snap, _) = manual(&root, &b, rows, HashMap::new()).unwrap().unwrap();
         let file = snap.join("Title/test.vdf");
         let mut meta = manifest(&snap).unwrap();
         let foreign = f.sample(&snap, "unlisted.vdf");
@@ -940,7 +967,7 @@ mod tests {
         let f = Fixture::new();
         let (root, b) = (f.config(), f.backups());
         let rows = vec![row(&root, "42", "Title", &[("test__PS.vdf", TEXT)])];
-        let (snap, _) = manual(&root, &b, rows).unwrap().unwrap();
+        let (snap, _) = manual(&root, &b, rows, HashMap::new()).unwrap().unwrap();
         let file = snap.join("Title/test__PS.vdf");
         let dest = root.join("42");
         assert!(paste(&root, &b, &snap, &file, &dest, 1, || false).is_err());
@@ -1205,7 +1232,7 @@ mod tests {
         let f = Fixture::new();
         let (root, b) = (f.config(), f.backups());
         let rows = vec![row(&root, "42", "Title", &[("base.vdf", TEXT)])];
-        let (snap, _) = manual(&root, &b, rows).unwrap().unwrap();
+        let (snap, _) = manual(&root, &b, rows, HashMap::new()).unwrap().unwrap();
         let dest_folder = snap.join("Title");
         let live_src = root.join("42/base.vdf");
 

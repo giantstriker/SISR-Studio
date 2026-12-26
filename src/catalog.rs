@@ -92,7 +92,18 @@ pub(crate) fn game_id(id: u32) -> Option<String> {
         _ => Some(id.to_string()),
     }
 }
+// Snapshot fixture tests exercise title/shortcut fallbacks using temporary
+// roots. Keep the live integration tests and other threads unaffected.
+#[cfg(test)]
+thread_local! {
+    static ISOLATED_CATALOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn steam() -> Option<PathBuf> {
+    #[cfg(test)]
+    if ISOLATED_CATALOG.get() {
+        return None;
+    }
     crate::desktop::prefs()["SteamDir"]
         .as_str()
         .map(PathBuf::from)
@@ -127,6 +138,10 @@ pub fn detected() -> Option<PathBuf> {
         .find(|path| path.is_absolute() && path.join("steam.exe").is_file())
 }
 pub fn apps() -> Option<PathBuf> {
+    #[cfg(test)]
+    if ISOLATED_CATALOG.get() {
+        return None;
+    }
     let user = number("\\ActiveProcess", "ActiveUser");
     if user == 0 {
         return None;
@@ -186,6 +201,10 @@ fn title_in(id: &str, roots: &[PathBuf]) -> String {
                 return n;
             }
         }
+        #[cfg(test)]
+        if ISOLATED_CATALOG.get() {
+            return id.to_owned();
+        }
         if let Some(n) = running::registry_name(app) {
             return n;
         }
@@ -228,7 +247,7 @@ pub(crate) fn replace_gyro_base(path: &Path, expected: String, next: String) -> 
         path.parent().ok_or("缺少布局目录")?,
     )
 }
-pub(crate) fn mapped(path: &Path) -> Result<Editor, String> {
+fn validate_mapping_path(path: &Path) -> Result<(), String> {
     if is_internal_layout(path)
         || !path
             .extension()
@@ -238,6 +257,21 @@ pub(crate) fn mapped(path: &Path) -> Result<Editor, String> {
     {
         return Err("无效的映射文件".into());
     }
+    Ok(())
+}
+
+// Enumerating sources or taking a snapshot must never run Editor::load's
+// optional gyro repair. A backup must contain the bytes before conversion.
+fn read_mapping(path: &Path) -> Result<crate::profile::Profile, String> {
+    validate_mapping_path(path)?;
+    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let profile = crate::profile::Profile::parse(raw)?;
+    require_mapping(&profile)?;
+    Ok(profile)
+}
+
+pub(crate) fn mapped(path: &Path) -> Result<Editor, String> {
+    validate_mapping_path(path)?;
     let doc = Editor::load(path)?;
     require_mapping(&doc.profile)?;
     Ok(doc)
@@ -304,7 +338,7 @@ fn folders(
         }
         let mut files: Vec<_> = children(&path)
             .into_iter()
-            .filter(|p| mapped(p).is_ok())
+            .filter(|p| read_mapping(p).is_ok())
             .collect();
         if !studio && !running && files.is_empty() {
             continue;
@@ -382,12 +416,17 @@ fn inventory_rows(rows: Vec<Folder>) -> (Entries, Entries) {
     (destinations, files)
 }
 pub fn backup() -> Result<String, String> {
+    backup_checked(HashMap::new())
+}
+
+pub(crate) fn backup_checked(required: HashMap<&Path, &str>) -> Result<String, String> {
     let base = crate::desktop::backup_dir();
     let root = apps().ok_or("Steam 账号不可用")?;
-    let Some((dest, n)) = snapshot::manual(&root, &base, live_folders(&root))? else {
+    let Some((dest, n)) = snapshot::manual(&root, &base, live_folders(&root), required)? else {
         return Ok("没有可备份的布局".into());
     };
-    let _ = crate::motion_ms::profiles::backup_sidecars_to_snapshot(&crate::root(), &dest);
+    crate::motion_ms::profiles::backup_sidecars_to_snapshot(&crate::root(), &dest)
+        .map_err(|e| format!("已备份 VDF，但陀螺仪配置备份未完成 · {e}"))?;
     let account = root
         .parent()
         .and_then(|p| p.file_name()?.to_str())
@@ -849,7 +888,7 @@ fn preferred_in(dir: &Path) -> Option<PathBuf> {
         .into_iter()
         .rev()
         .map(|(_, path)| path)
-        .find(|path| mapped(path).is_ok())
+        .find(|path| read_mapping(path).is_ok())
 }
 pub fn template(mode: i32) -> Result<Editor, String> {
     template_for(mode, false)

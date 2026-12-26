@@ -504,6 +504,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let keep = preferences["Retention"].as_i64().unwrap_or(30).clamp(1, 100) as i32;
         catalog::snapshot::enforce_retention(&desktop::backup_dir(), keep).err()
     } else { None };
+    // Choose the last-used layout before conversion changes modification times.
+    // Take the snapshot before Editor::load can repair even the first file.
+    let boot = regular && args.iter().all(|a| a == "--studio-relay" || a == "--engine");
+    let gyro_error = if boot && motion_ms::enabled() {
+        motion_ms::enforce_all_catalog_vdfs(None).err().inspect(|_| {
+            motion_ms::set_enabled_runtime(false);
+        })
+    } else {
+        None
+    };
     let first = initial.as_deref().map(Editor::load);
     let mut editor = match first {
         Some(Ok(e)) => {
@@ -1151,9 +1161,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().is_some_and(|a| a == "--smoke") {
         return smoke::run(w, &args, desk, state, files, destinations);
     }
-    let boot = regular && args.iter().all(|a| a == "--studio-relay" || a == "--engine");
-    if boot && motion_ms::enabled() {
-        let _ = motion_ms::enforce_all_catalog_vdfs();
+    if let Some(e) = gyro_error {
+        notify(&w, -1, format!("本次启动已暂停 MS 进阶曲线 · {e}"));
     }
     if boot {
         let _ = std::thread::Builder::new().name("library-art".into()).spawn(|| {

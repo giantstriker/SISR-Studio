@@ -1263,47 +1263,36 @@ impl Desk {
             }
             "ms_gyro_toggle" => {
                 let next = !crate::motion_ms::enabled();
-                crate::motion_ms::persist_enabled_flag(next);
-                remember(u, crate::motion_ms::PREF_KEY, next);
                 if next {
-                    let count = crate::motion_ms::enforce_all_catalog_vdfs().unwrap_or(0);
-                    let mut sync_needed = false;
-                    {
-                        let mut ed = state.borrow_mut();
-                        if let Ok((converted, true)) =
-                            crate::motion_ms::enforce_vdf_lossless_base(&ed.profile.text)
-                            && let Ok(parsed) = Profile::parse_selected(
-                                converted.clone(),
-                                ed.profile.layer.as_deref(),
-                            )
-                        {
-                            let was_clean = ed.profile.text == ed.base;
-                            ed.profile = parsed;
-                            if was_clean {
-                                if let Some(ref path) = ed.path {
-                                    let _ = fs::write(path, &converted);
-                                }
-                                ed.base = converted.clone();
-                                ed.saved = converted;
-                                sync_needed = ed.path.is_some();
-                            }
-                            ed.draw(u, i);
-                        } else if ed.path.is_some() && ed.profile.text == ed.base {
-                            sync_needed = true;
-                        }
+                    if self.live.borrow().editing_in_steam() {
+                        return Err("请先完成 Steam 进阶布局编辑，再切换 MS 曲线".into());
                     }
-                    if sync_needed {
-                        let mut ed = state.borrow_mut();
-                        self.live.borrow_mut().select(u, &mut ed, false);
+                    let mut ed = state.borrow_mut();
+                    let previous_version = ed.version;
+                    let count = crate::motion_ms::enforce_all_catalog_vdfs(Some(&mut ed))
+                        .map_err(|e| format!("未开启 MS 进阶曲线 · {e}"))?;
+                    crate::motion_ms::persist_enabled_flag(true);
+                    remember(u, crate::motion_ms::PREF_KEY, true);
+                    if ed.version != previous_version {
+                        ed.draw(u, i);
+                    }
+                    if ed.profile.text == ed.base
+                        && ed.path.as_deref().is_some_and(|path| {
+                            catalog::is_current_layout(path, u.get_game_mode())
+                        })
+                    {
+                        self.live.borrow_mut().select(u, &ed, false);
                     }
                     notify(
                         u,
                         1,
                         format!(
-                            "已开启 MS 进阶曲线：全部布局（已转换 {count} 份 VDF）已锁定为 Steam 无损底座，陀螺仪现直接控制中转手柄"
+                            "已开启 MS 进阶曲线：已转换 {count} 份 VDF 为 Steam 无损底座，陀螺仪现直接控制中转手柄"
                         ),
                     );
                 } else {
+                    crate::motion_ms::persist_enabled_flag(false);
+                    remember(u, crate::motion_ms::PREF_KEY, false);
                     notify(
                         u,
                         0,
