@@ -160,6 +160,7 @@ pub(super) fn request_input(
         }
         let mut obj = json!({
             "stem": stem,
+            "protectEditor": true,
             "controllerType": vdf_type,
             "requireGameInput": game_request,
             "physical": gate.as_ref().and_then(|v| v.get("physical")),

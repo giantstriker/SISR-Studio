@@ -638,3 +638,41 @@ test("closed desktop configurator with cached app ID accepts new T layout, live 
     await bridge(42,{openEditor:true,refreshSaved:true});
     assert.equal(refreshes,1);
 });
+
+test('a live editor on the other controller cannot be retargeted by reopen',async()=>{
+    const calls=[];
+    const editor=editing({EditingConfigurationControllerIndex:20,
+        EnsureEditingConfiguration:()=>calls.push("retarget"),
+        ReloadEditingConfiguration:()=>calls.push("reload")});
+    const {bridge,window}=setup({editor});
+    window.SteamClient.Apps={ShowControllerConfigurator:()=>calls.push("show")};
+    const result=await bridge(42,{openEditor:true,refreshSaved:true});
+    assert.equal(result.editorBusy,true);
+    assert.deepEqual(calls,[]);
+});
+test('production requests require a usable editor guard and preserve discovery',async()=>{
+    for(const windows of [undefined, {GetControllerConfiguratorWindowFromAppID(){throw Error('changed API')}}]) {
+        const {bridge,window,writes}=setup({previous:{URL:choice.cloud}});
+        window.SteamUIStore.WindowStore=windows;
+        assert.equal((await bridge(42,null)).url,choice.cloud);
+        const result=await bridge(42,{...choice,protectEditor:true});
+        assert.ok(result.incompatible || result.editorBusy);
+        assert.deepEqual(writes,[]);
+    }
+});
+test('live preview boolean and callable forms both preserve drafts',async()=>{
+    for(const preview of [false,true,()=>false,()=>true]) {
+        const editor=editing({EditingConfigurationAppId:0,BIsPreviewing:preview});
+        const {bridge,writes}=setup({editor});
+        const busy=typeof preview==='function' ? preview() : preview;
+        const result=await bridge(42,{...choice,protectEditor:true});
+        assert.equal(Boolean(result.editorBusy),busy);
+        assert.equal(writes.length,busy?0:1);
+    }
+});
+test('only selection can be confirmed without live binding evidence',async()=>{
+    const {bridge}=setup({enabled:true,previous:{URL:choice.cloud,bSelected:true}});
+    const result=await bridge(42,choice);
+    assert.equal(result.selectionVerified,true);
+    assert.equal(result.bindingsVerified,false);
+});

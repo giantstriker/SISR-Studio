@@ -263,7 +263,7 @@ fn ensure_game_input(id: u32) -> Res<Value> {
     // immediately while Steam's ControllerStore needs ~1-3s to finish enumerating it.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let result = request_input(id, None, None, Some(json!({"gameInput":true})), None)?;
+        let result = request_input(id, None, None, Some(json!({"gameInput":true,"protectEditor":true})), None)?;
         if result["connected"] == false {
             if Instant::now() < deadline && catalog::still_selected(id) {
                 std::thread::sleep(Duration::from_millis(400));
@@ -304,9 +304,8 @@ fn submit_layout(id: u32, path: Option<&Path>, target: Option<i32>) -> Res<Value
             if mval["applied"] == true && mval["verified"] == true {
                 val["mirrorSynced"] = json!(true);
             }
-            if mval["activated"] == true && val["applied"] == true && val["verified"] == true {
-                val["activated"] = json!(true);
-            }
+            // An activation on the physical relay cannot attest to the virtual slot.
+            val["mirrorActivated"] = json!(mval["activated"] == true);
         }
         return res;
     }
@@ -1657,7 +1656,7 @@ fn selection_feedback(
         return (-1, message);
     }
     if kind == 1 && activated {
-        return (3, format!("已应用新配置 · {file}"));
+        return (3, format!("Steam 已刷新布局 · {file} · 未核实逐键输出"));
     }
     (1, format!("{file} · {detail}"))
 }
@@ -1794,7 +1793,9 @@ fn repeated_cache_hits_remain_status_only_even_after_mode_checks() {
 #[test]
 fn only_confirmed_activation_can_raise_success_and_refresh_failure_wins() {
     for created in [Some(false), Some(true), None] {
-        assert_eq!(selection_feedback(1, true, created, "demo.vdf", "").0, 3);
+        let (state, message) = selection_feedback(1, true, created, "demo.vdf", "");
+        assert_eq!(state, 3);
+        assert!(message.contains("未核实逐键输出") && !message.contains("已应用"));
         let (state, message) = selection_feedback(-1, true, created, "demo.vdf", "刷新失败");
         assert_eq!(state, -1);
         assert!(message.contains("刷新失败") && !message.contains("已应用"));
