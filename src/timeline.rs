@@ -118,6 +118,8 @@ fn trigger_defaults(act: &Entry) -> String {
     }
     defaults
 }
+#[cfg(test)]
+mod roundtrip;
 mod selection;
 #[derive(Default, Clone)]
 pub struct Timeline {
