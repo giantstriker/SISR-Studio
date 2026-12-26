@@ -1,6 +1,7 @@
 //! Local interpretation only. No DS4 report leaves this process.
 use super::{layout::Layout, switcher};
 use std::{
+    collections::VecDeque,
     io::{BufRead, BufReader, Read, Write},
     os::windows::process::CommandExt,
     process::{Child, ChildStdin, Command, Stdio},
@@ -13,21 +14,47 @@ use std::{
 };
 type Res<T> = Result<T, String>;
 static RELEASE_ERROR: Mutex<Option<String>> = Mutex::new(None);
+pub(super) const RUMBLE_MAX_AGE: Duration = Duration::from_millis(300);
+// A probe can refresh its output every 120 ms for up to 1.6 s. Keep
+// completions across refreshes and between two consecutive UI ticks.
+const ACK_HISTORY: usize = 16;
 #[derive(Default)]
 struct Motors {
     seq: u64,
-    pending: Option<(u8,u8,std::time::Instant)>,
-    ack: Option<(u64,bool)>,
+    pending: Option<(u8, u8, Instant)>,
+    receipts: VecDeque<(u64, bool)>,
 }
-static MOTORS: Mutex<Motors> = Mutex::new(Motors {seq:0,pending:None,ack:None});
+impl Motors {
+    fn take(&mut self, now: Instant) -> Option<(u64, u8, u8, Instant)> {
+        let (large, small, at) = self.pending.take()?;
+        if (large, small) != (0, 0) && now.saturating_duration_since(at) > RUMBLE_MAX_AGE {
+            self.acknowledge(self.seq, false);
+            return Some((self.seq, 0, 0, at));
+        }
+        Some((self.seq, large, small, at))
+    }
+
+    fn acknowledge(&mut self, seq: u64, ok: bool) {
+        if self.receipts.len() == ACK_HISTORY {
+            self.receipts.pop_front();
+        }
+        self.receipts.push_back((seq, ok));
+    }
+
+    fn written(&self, seq: u64) -> Option<bool> {
+        self.receipts.iter().rev().find(|a| a.0 == seq).map(|a| a.1)
+    }
+}
+static MOTORS: Mutex<Motors> = Mutex::new(Motors {
+    seq: 0,
+    pending: None,
+    receipts: VecDeque::new(),
+});
 fn motors() -> std::sync::MutexGuard<'static,Motors> {
     MOTORS.lock().unwrap_or_else(|e|e.into_inner())
 }
-pub(crate) fn take_rumble(last_seq: &mut u64) -> Option<(u8,u8)> {
-    let mut m=motors();
-    let (l,r,t)=m.pending.take()?;
-    *last_seq=m.seq;
-    Some(if t.elapsed().as_millis()>300 {(0,0)} else {(l,r)})
+pub(super) fn take_rumble() -> Option<(u64, u8, u8, Instant)> {
+    motors().take(Instant::now())
 }
 pub(crate) fn push_rumble(large:u8,small:u8)->u64 {
     let mut m=motors();
@@ -35,10 +62,53 @@ pub(crate) fn push_rumble(large:u8,small:u8)->u64 {
     m.pending=Some((large,small,std::time::Instant::now()));
     m.seq
 }
-pub(crate) fn acknowledge(seq:u64,ok:bool){motors().ack=Some((seq,ok));}
-pub(crate) fn written(seq:u64)->Option<bool>{
-    motors().ack.filter(|a|a.0==seq).map(|a|a.1)
+pub(super) fn acknowledge(seq: u64, ok: bool) {
+    motors().acknowledge(seq, ok);
 }
+pub(crate) fn written(seq: u64) -> Option<bool> {
+    motors().written(seq)
+}
+
+#[test]
+fn rumble_age_includes_both_queues_and_expired_pulse_becomes_stop() {
+    let at = Instant::now();
+    let mut m = Motors {
+        seq: 11,
+        pending: Some((9, 7, at)),
+        ..Default::default()
+    };
+    let first_poll = at + Duration::from_millis(230);
+    let pulse = m.take(first_poll).unwrap();
+    assert_eq!(pulse, (11, 9, 7, at));
+    let writer_ready = first_poll + Duration::from_millis(180);
+    assert!(writer_ready.duration_since(pulse.3) > RUMBLE_MAX_AGE);
+    assert_eq!(m.take(writer_ready), None);
+    m.seq = 12;
+    m.pending = Some((9, 7, at));
+    assert_eq!(m.take(writer_ready), Some((12, 0, 0, at)));
+    assert_eq!(m.written(12), Some(false));
+    m.seq = 13;
+    m.pending = Some((0, 0, at));
+    assert_eq!(m.take(writer_ready), Some((13, 0, 0, at)));
+    assert_eq!(m.written(13), None);
+}
+
+#[test]
+fn rumble_receipts_keep_matching_completions_across_refreshes_and_are_bounded() {
+    let mut m = Motors::default();
+    m.acknowledge(10, true);
+    m.acknowledge(11, false);
+    assert_eq!(m.written(10), Some(true));
+    assert_eq!(m.written(11), Some(false));
+    assert_eq!(m.written(12), None);
+    for seq in 12..1000 {
+        m.acknowledge(seq, true);
+    }
+    assert_eq!(m.receipts.len(), ACK_HISTORY);
+    assert_eq!(m.written(10), None);
+    assert_eq!(m.written(999), Some(true));
+}
+
 pub(crate) fn motor_route()->bool {
     source_bridge() || switcher::taking() || super::winusb::attached()
 }
@@ -631,8 +701,7 @@ fn scrub_runtime_clears_all_in_memory_and_disk_source_state() {
     assert!(source_hid_id().is_none());
     assert!(EXPECTED_CLOAK_ID.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     assert_eq!(reports(), 0);
-    let mut seq = 0;
-    assert_eq!(take_rumble(&mut seq), None);
+    assert_eq!(take_rumble(), None);
     assert!(release_result().is_ok());
 }
 

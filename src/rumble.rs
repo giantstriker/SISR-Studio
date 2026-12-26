@@ -79,12 +79,28 @@ struct Probe {
     returned: bool,
     signal: std::sync::Arc<std::sync::atomic::AtomicBool>,
     written: bool,
+    writes: Vec<u64>,
 }
 impl Probe {
     fn matches(&self, packet: u64) -> bool {
         packet >> 16 > self.baseline
             && (packet as u8).abs_diff(self.pattern.0) <= 2
             && ((packet >> 8) as u8).abs_diff(self.pattern.1) <= 2
+    }
+
+    fn track(&mut self, seq: u64, packet: u64) {
+        // An earlier pulse may still be writing when the 120 ms refresh is
+        // submitted. Only a completion belonging to this probe can confirm it.
+        if !self.written && self.matches(packet) {
+            self.writes.push(seq);
+        }
+    }
+
+    fn check_writes(&mut self, written: impl Fn(u64) -> Option<bool>) {
+        if self.writes.iter().any(|&seq| written(seq) == Some(true)) {
+            self.written = true;
+            self.writes.clear();
+        }
     }
 }
 #[derive(Default)]
@@ -95,7 +111,7 @@ pub struct Mixer {
     down: Buttons,
     cue: Option<(Instant, Pair, u32)>,
     probe: Option<Probe>,
-    pending: Option<(u64, Instant, bool)>,
+    pending: Option<(u64, Instant)>,
     sent: Pair,
     last: Option<Instant>,
     packet: u64,
@@ -211,6 +227,7 @@ impl Mixer {
                     signal,
                     returned: false,
                     written: false,
+                    writes: Vec::new(),
                 });
                 report("正在测试虚拟手柄 → 引擎 → 实体手柄");
             }
@@ -233,13 +250,10 @@ impl Mixer {
             && w.get_target_mode() < 0
             && matches!(crate::ps::active(w.get_mode()), 3 | 4);
         let ok = p.triggers(if relay { engine::effects() } else { [0; 32] });
-        if let Some((seq, start, matched)) = self.pending {
+        if let Some((seq, start)) = self.pending {
             let ack = crate::hid::mapped::written(seq);
             if ack.is_some() || start.elapsed().as_millis() > 600 {
                 self.pending = None;
-                if matched && let Some(t) = &mut self.probe {
-                    t.written |= ack == Some(true);
-                }
                 if self.probe.is_none() {
                     report(match ack {
                         Some(true) => "振动已写入实体手柄",
@@ -250,6 +264,7 @@ impl Mixer {
             }
         }
         if let Some(t) = &mut self.probe {
+            t.check_writes(crate::hid::mapped::written);
             if !t.returned && t.matches(packet) {
                 t.returned = true;
                 t.signal.store(true, std::sync::atomic::Ordering::Release);
@@ -320,8 +335,11 @@ impl Mixer {
         let duration = if c.game && game & 65535 != 0 { 250 } else { ms };
         match p.rumble_physical(out.0, out.1, duration) {
             Ok(Some(seq)) if out != (0, 0) => {
-                let matched = self.probe.as_ref().is_some_and(|t| t.matches(game)) && cue == (0, 0);
-                self.pending = Some((seq, now, matched));
+                if let Some(t) = &mut self.probe {
+                    t.track(seq, game);
+                } else {
+                    self.pending = Some((seq, now));
+                }
             }
             Ok(None) if out != (0, 0) => report(if native {
                 "已发送实体手柄提示振动"
@@ -427,9 +445,9 @@ fn physical_feedback_probe() {
     assert_eq!(modes.len(), 6);
 }
 
-#[test]
-fn probe_rejects_old_stop_and_unrelated_feedback() {
-    let probe = Probe {
+#[cfg(test)]
+fn test_probe() -> Probe {
+    Probe {
         start: Instant::now(),
         baseline: 13,
         pattern: (130, 102),
@@ -438,9 +456,36 @@ fn probe_rejects_old_stop_and_unrelated_feedback() {
         signal: Default::default(),
         returned: false,
         written: false,
-    };
+        writes: Vec::new(),
+    }
+}
+
+#[test]
+fn probe_rejects_old_stop_and_unrelated_feedback() {
+    let probe = test_probe();
     assert!(!probe.matches(13 << 16 | 102 << 8 | 130));
     assert!(!probe.matches(14 << 16));
     assert!(!probe.matches(14 << 16 | 130 << 8 | 102));
     assert!(probe.matches(14 << 16 | 102 << 8 | 130));
+}
+
+#[test]
+fn probe_accepts_a_slow_matched_write_after_later_refreshes_and_stop() {
+    let mut probe = test_probe();
+    let packet = 14 << 16 | 102 << 8 | 130;
+    probe.track(10, packet);
+    probe.track(11, packet);
+    probe.track(12, packet);
+    probe.track(13, 15 << 16 | 130); // unrelated game output
+    probe.track(14, 16 << 16); // stop
+    probe.check_writes(|seq| match seq {
+        11 => Some(false),
+        13 | 14 => Some(true),
+        _ => None,
+    });
+    assert!(!probe.written);
+    probe.check_writes(|seq| (seq == 10).then_some(true));
+    assert!(probe.written);
+    probe.track(15, packet);
+    assert!(probe.writes.is_empty());
 }

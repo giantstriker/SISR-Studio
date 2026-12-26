@@ -8,7 +8,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_AGE: Duration = Duration::from_millis(300);
 const AUTO_STOP: Duration = Duration::from_millis(450);
 
 pub(in crate::hid) trait Output: Send + 'static {
@@ -74,7 +73,7 @@ impl Shared {
         loop {
             match self.next(deadline) {
                 Action::Pulse(seq, large, small, at) => {
-                    if at.elapsed() > MAX_AGE {
+                    if at.elapsed() > mapped::RUMBLE_MAX_AGE {
                         output.acknowledge(seq, false);
                         continue;
                     }
@@ -145,9 +144,9 @@ impl Feedback {
     }
 
     pub(in crate::hid) fn poll<O: Output>(&mut self, source: impl FnOnce() -> O) {
-        let mut seq = 0;
-        if let Some((large, small)) = mapped::take_rumble(&mut seq) {
-            self.post(source, Some((seq, large, small, Instant::now())));
+        if let Some(pulse) = mapped::take_rumble() {
+            // Time spent waiting for a physical report counts toward MAX_AGE.
+            self.post(source, Some(pulse));
         }
     }
 
