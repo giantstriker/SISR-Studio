@@ -1,7 +1,7 @@
 //! Optional 120-second physical keyboard/mouse blocker when VIIPER KBM emulation is enabled.
 //! Combines HidHide kernel-level HID cloaking of physical Keyboard/Mouse devices (excluding
-//! virtual VIIPER/USBIP KBM) with LL hook fallback, hard-capped at 120 seconds with guaranteed
-//! automatic restoration on expiry or stop().
+//! virtual VIIPER/USBIP KBM) with LL hook fallback, a 120-second limit. Restoration is verified on
+//! expiry and stop, with a retry if the driver is unavailable.
 use std::{
     fs::{File, OpenOptions},
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
@@ -13,9 +13,9 @@ use windows_sys::Win32::{
     Foundation::{LPARAM, LRESULT, WPARAM},
     System::IO::DeviceIoControl,
     UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, HHOOK, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, MSG,
-        PM_REMOVE, PeekMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-        WH_KEYBOARD_LL, WH_MOUSE_LL,
+        CallNextHookEx, DispatchMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
+        PeekMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+        WH_MOUSE_LL,
     },
 };
 
@@ -54,142 +54,82 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
-struct HidHideKbmGuard {
-    prev_active: bool,
-    prev_blacklist: Vec<u8>,
+mod recovery;
+use recovery::{Driver, Lease, Rules, Window};
+use std::sync::{Mutex, MutexGuard};
+
+static WINDOW: Mutex<Window> = Mutex::new(Window::new());
+static RECOVERY_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn window() -> MutexGuard<'static, Window> {
+    WINDOW.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-impl HidHideKbmGuard {
-    fn open_driver() -> Option<File> {
-        OpenOptions::new()
-            .read(true)
-            .share_mode(3)
-            .open(r"\\.\HidHide")
-            .ok()
-    }
+fn open_driver() -> Option<File> {
+    OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(r"\\.\HidHide")
+        .ok()
+}
 
-    fn apply() -> Option<Self> {
-        let kbm_ids = enumerate_physical_kbm_hids();
-        if kbm_ids.is_empty() {
+fn control(file: &File, op: u32, src: &[u8], dst: &mut [u8]) -> Option<u32> {
+    let mut got = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            hh_ctl(op),
+            if src.is_empty() {
+                std::ptr::null()
+            } else {
+                src.as_ptr().cast()
+            },
+            src.len().try_into().ok()?,
+            if dst.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                dst.as_mut_ptr().cast()
+            },
+            dst.len().try_into().ok()?,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(got)
+}
+
+impl Driver for File {
+    fn read(&self) -> Option<Rules> {
+        let mut flag = [0];
+        if control(self, OP_GET_ACTIVE, &[], &mut flag)? != 1 || flag[0] > 1 {
             return None;
         }
-        let f = Self::open_driver()?;
-        let h = f.as_raw_handle();
-        let mut prev_active = 0u8;
-        let mut got = 0u32;
-        unsafe {
-            let _ = DeviceIoControl(
-                h,
-                hh_ctl(OP_GET_ACTIVE),
-                std::ptr::null(),
-                0,
-                (&raw mut prev_active).cast(),
-                1,
-                &mut got,
-                std::ptr::null_mut(),
-            );
-            let mut needed = 0u32;
-            let _ = DeviceIoControl(
-                h,
-                hh_ctl(OP_GET_BLACKLIST),
-                std::ptr::null(),
-                0,
-                std::ptr::null_mut(),
-                0,
-                &mut needed,
-                std::ptr::null_mut(),
-            );
-            let mut prev_blacklist = vec![0u8; needed as usize];
-            if needed > 0 {
-                let _ = DeviceIoControl(
-                    h,
-                    hh_ctl(OP_GET_BLACKLIST),
-                    std::ptr::null(),
-                    0,
-                    prev_blacklist.as_mut_ptr().cast(),
-                    needed,
-                    &mut got,
-                    std::ptr::null_mut(),
-                );
-            }
-
-            let mut merged = decode_multi_sz(&prev_blacklist);
-            for id in kbm_ids {
-                if !merged.iter().any(|x| x.eq_ignore_ascii_case(&id)) {
-                    merged.push(id);
-                }
-            }
-            let buf = encode_multi_sz(&merged);
-            let _ = DeviceIoControl(
-                h,
-                hh_ctl(OP_SET_BLACKLIST),
-                buf.as_ptr().cast(),
-                buf.len() as u32,
-                std::ptr::null_mut(),
-                0,
-                &mut got,
-                std::ptr::null_mut(),
-            );
-            let one = 1u8;
-            let _ = DeviceIoControl(
-                h,
-                hh_ctl(OP_SET_ACTIVE),
-                (&raw const one).cast(),
-                1,
-                std::ptr::null_mut(),
-                0,
-                &mut got,
-                std::ptr::null_mut(),
-            );
-            Some(Self {
-                prev_active: prev_active != 0,
-                prev_blacklist,
-            })
+        let len = control(self, OP_GET_BLACKLIST, &[], &mut [])?;
+        if len > 16 * 1024 * 1024 || len % 2 != 0 {
+            return None;
         }
-    }
-}
-
-impl Drop for HidHideKbmGuard {
-    fn drop(&mut self) {
-        if let Some(f) = Self::open_driver() {
-            let h = f.as_raw_handle();
-            let mut got = 0u32;
-            unsafe {
-                let _ = DeviceIoControl(
-                    h,
-                    hh_ctl(OP_SET_BLACKLIST),
-                    self.prev_blacklist.as_ptr().cast(),
-                    self.prev_blacklist.len() as u32,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut got,
-                    std::ptr::null_mut(),
-                );
-                let flag = u8::from(self.prev_active);
-                let _ = DeviceIoControl(
-                    h,
-                    hh_ctl(OP_SET_ACTIVE),
-                    (&raw const flag).cast(),
-                    1,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut got,
-                    std::ptr::null_mut(),
-                );
-            }
+        let mut buf = vec![0; len as usize];
+        if len != 0 && control(self, OP_GET_BLACKLIST, &[], &mut buf)? != len {
+            return None;
         }
+        Some(Rules {
+            active: flag[0] == 1,
+            devices: recovery::decode(&buf)?,
+        })
     }
-}
 
-fn decode_multi_sz(bytes: &[u8]) -> Vec<String> {
-    let u16s: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    u16s.split(|&w| w == 0)
-        .filter(|s| !s.is_empty())
-        .map(String::from_utf16_lossy)
-        .collect()
+    fn list(&self, items: &[String]) -> bool {
+        let encoded = if items.is_empty() {
+            Vec::new()
+        } else {
+            encode_multi_sz(items)
+        };
+        control(self, OP_SET_BLACKLIST, &encoded, &mut []).is_some()
+    }
+
+    fn active(&self, enabled: bool) -> bool {
+        control(self, OP_SET_ACTIVE, &[u8::from(enabled)], &mut []).is_some()
+    }
 }
 
 fn encode_multi_sz(items: &[String]) -> Vec<u8> {
@@ -236,49 +176,112 @@ pub fn remaining_secs() -> u64 {
     }
 }
 
-pub fn stop() {
-    ACTIVE.store(false, Ordering::SeqCst);
-    REMAINING_SECS.store(0, Ordering::SeqCst);
+pub fn recovery_pending() -> bool {
+    RECOVERY_PENDING.load(Ordering::Acquire)
 }
 
-pub fn start_120s() {
-    if ACTIVE.swap(true, Ordering::SeqCst) {
-        return;
+pub fn stop() -> Result<(), String> {
+    // Do not wait for device enumeration. A worker that returns after this
+    // point must check its generation before it can change any rules.
+    finish(None)
+}
+
+fn finish(expected: Option<u64>) -> Result<(), String> {
+    let mut state = window();
+    if !state.cancel(expected) {
+        return Ok(());
     }
-    REMAINING_SECS.store(120, Ordering::SeqCst);
-    thread::spawn(|| {
-        let _hh_guard = HidHideKbmGuard::apply();
-        let deadline = Instant::now() + Duration::from_secs(120);
-        let kb: HHOOK = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), std::ptr::null_mut(), 0) };
-        let ms: HHOOK = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), std::ptr::null_mut(), 0) };
-        let mut msg: MSG = unsafe { std::mem::zeroed() };
-        while ACTIVE.load(Ordering::SeqCst) {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            REMAINING_SECS.store(
-                deadline.duration_since(now).as_secs().saturating_add(1).min(120),
-                Ordering::Relaxed,
-            );
-            while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
-                unsafe {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+    ACTIVE.store(false, Ordering::SeqCst);
+    REMAINING_SECS.store(0, Ordering::SeqCst);
+    let restored = state.restore(|lease| open_driver().is_some_and(|f| lease.restore(&f)));
+    RECOVERY_PENDING.store(!restored, Ordering::Release);
+    if restored {
+        Ok(())
+    } else {
+        Err("键鼠的临时 HidHide 规则恢复未确认，请关闭临时屏蔽或重试退出。".into())
+    }
+}
+
+struct OnExit(u64);
+impl Drop for OnExit {
+    fn drop(&mut self) {
+        let _ = finish(Some(self.0));
+    }
+}
+
+pub fn start_120s() -> Result<(), String> {
+    if recovery_pending() {
+        stop()?;
+    }
+    let token = {
+        let mut state = window();
+        if ACTIVE.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let id = state
+            .start(Instant::now())
+            .ok_or("上次键鼠屏蔽尚未恢复，请先重试取消")?;
+        ACTIVE.store(true, Ordering::SeqCst);
+        REMAINING_SECS.store(120, Ordering::SeqCst);
+        id
+    };
+    let worker = thread::Builder::new()
+        .name("keyboard-session".into())
+        .spawn(move || {
+            let _cleanup = OnExit(token);
+            let ids = enumerate_physical_kbm_hids();
+            {
+                let mut state = window();
+                if state.remaining(token, Instant::now()).is_none() {
+                    return;
+                }
+                if !ids.is_empty()
+                    && let Some(file) = open_driver()
+                    && !Lease::begin(&file, ids, &mut state.lease)
+                {
+                    return;
+                }
+                if state.remaining(token, Instant::now()).is_none() {
+                    return;
                 }
             }
-            thread::sleep(Duration::from_millis(10));
-        }
-        ACTIVE.store(false, Ordering::SeqCst);
-        REMAINING_SECS.store(0, Ordering::SeqCst);
-        unsafe {
-            if !kb.is_null() {
-                UnhookWindowsHookEx(kb);
+            let kb: HHOOK = unsafe {
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), std::ptr::null_mut(), 0)
+            };
+            let ms: HHOOK = unsafe {
+                SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), std::ptr::null_mut(), 0)
+            };
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            while ACTIVE.load(Ordering::SeqCst) {
+                {
+                    let state = window();
+                    let Some(left) = state.remaining(token, Instant::now()) else {
+                        break;
+                    };
+                    REMAINING_SECS
+                        .store(left.as_secs().saturating_add(1).min(120), Ordering::Relaxed);
+                }
+                while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0
+                {
+                    unsafe {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
             }
-            if !ms.is_null() {
-                UnhookWindowsHookEx(ms);
+            unsafe {
+                if !kb.is_null() {
+                    UnhookWindowsHookEx(kb);
+                }
+                if !ms.is_null() {
+                    UnhookWindowsHookEx(ms);
+                }
             }
-        }
-        // _hh_guard drops here and automatically restores previous HidHide rules.
-    });
+        });
+    if let Err(error) = worker {
+        finish(Some(token))?;
+        return Err(format!("无法启动临时键鼠设置 · {error}"));
+    }
+    Ok(())
 }

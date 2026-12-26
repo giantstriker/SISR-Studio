@@ -323,7 +323,9 @@ impl Desk {
                     508,
                     420,
                     20,
-                    if rem > 0 {
+                    if crate::hid::kbm_guard::recovery_pending() {
+                        "键鼠规则恢复未确认，请关闭临时屏蔽后重试".into()
+                    } else if rem > 0 {
                         format!("开启后 120 秒内屏蔽真实键鼠信号（倒计时 {rem} 秒）")
                     } else {
                         "开启后 120 秒内屏蔽真实键鼠信号".into()

@@ -1153,7 +1153,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        crate::hid::kbm_guard::stop();
+        if let Err(error) = crate::hid::kbm_guard::stop()
+            && !desktop::ask(&format!("{error}\n仍要退出吗？退出后可能需要在 HidHide 中手动恢复。"))
+        {
+            return slint::CloseRequestResponse::KeepWindowShown;
+        }
         slint::CloseRequestResponse::HideWindow
     });
     if args.first().is_some_and(|a| a == "--smoke") {
@@ -1194,6 +1198,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     let result = w.run();
+    // Also cover non-window exits, including event-loop failures.
+    if let Err(error) = hid::kbm_guard::stop() {
+        eprintln!("{error}");
+    }
     // Disconnect the owned output after hiding the window. No process-name
     // termination and no synchronous wait inside the UI close callback.
     hid::switcher::finish_shutdown();

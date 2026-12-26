@@ -1236,14 +1236,13 @@ impl Desk {
             "confirm" => self.settings.confirm = !self.settings.confirm,
             "kbm_toggle" => {
                 let next = !kbm_enabled();
-                set_kbm_enabled(next);
                 if next && kbm_block_real_enabled() {
-                    crate::hid::kbm_guard::start_120s();
+                    crate::hid::kbm_guard::start_120s()?;
                     u.set_status(
                         "已开启 VIIPER 键鼠接管，真实键鼠已屏蔽 120 秒（到期自动恢复）".into(),
                     );
                 } else {
-                    crate::hid::kbm_guard::stop();
+                    crate::hid::kbm_guard::stop()?;
                     u.set_status(
                         if next {
                             "已开启 VIIPER 虚拟 USB 键鼠接管（重启输出后生效）"
@@ -1253,17 +1252,18 @@ impl Desk {
                         .into(),
                     );
                 }
+                set_kbm_enabled(next);
             }
             "kbm_block_toggle" => {
                 let next = !kbm_block_real_enabled();
-                set_kbm_block_real_enabled(next);
                 if next && kbm_enabled() {
-                    crate::hid::kbm_guard::start_120s();
+                    crate::hid::kbm_guard::start_120s()?;
                     u.set_status("已开启 120 秒真实键鼠屏蔽，倒计时结束后自动恢复".into());
                 } else if !next {
-                    crate::hid::kbm_guard::stop();
+                    crate::hid::kbm_guard::stop()?;
                     u.set_status("已关闭 120 秒真实键鼠屏蔽".into());
                 }
+                set_kbm_block_real_enabled(next);
             }
             "ms_gyro_toggle" => {
                 let next = !crate::motion_ms::enabled();
