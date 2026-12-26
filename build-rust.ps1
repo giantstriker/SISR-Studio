@@ -51,7 +51,7 @@ try {
     if ($LASTEXITCODE) { throw 'Rust build failed' }
     if ($Publish) {
         foreach ($required in 'Engine\vcruntime140.dll','Engine\vcruntime140_1.dll','Engine\sisrcore.dll','Engine\SDL3.dll','Engine\StudioPads.dll','Drivers\USBip-0.9.8.1-x64.exe') {
-            if (!(Test-Path -LiteralPath $required -PathType Leaf)) { throw "Missing $required. See docs/BUILD.md before publishing." }
+            if (!(Test-Path -LiteralPath $required -PathType Leaf)) { throw "Missing $required. See docs/USER-GUIDE.md before publishing." }
         }
         # Keep the existing local runtime intact while publishing the pinned overlay build.
         $expectedCore = [regex]::Match([IO.File]::ReadAllText("$root\src\engine.rs"),'const CORE: &str = "([A-Fa-f0-9]{64})"').Groups[1].Value
@@ -62,7 +62,7 @@ try {
         $dist = Join-Path $root 'releases\rust'
         [IO.Directory]::CreateDirectory($dist) | Out-Null
         Copy-Item -LiteralPath "$root/tools/cli/sisr.exe" -Destination "$dist/sisr.exe" -Force
-        foreach ($asset in @('README.md', 'README.zh-CN.md', 'docs/BUILD.md', 'docs/BUILD.zh-CN.md','templates/gamepad.vdf')) {
+        foreach ($asset in @('README.md', 'README.zh-CN.md', 'docs/USER-GUIDE.md', 'docs/USER-GUIDE.zh-CN.md','templates/gamepad.vdf')) {
             New-Item -ItemType Directory -Force -Path (Split-Path "$dist/$asset") | Out-Null
             Copy-Item -LiteralPath "$root/$asset" -Destination "$dist/$asset" -Force
         }
