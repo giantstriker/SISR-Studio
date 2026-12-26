@@ -9,5 +9,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../../Switcher/HidHide*.cs" />
+    <Compile Include="../../../Switcher/DeviceRecovery.cs" />
   </ItemGroup>
 </Project>

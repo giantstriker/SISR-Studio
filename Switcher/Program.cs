@@ -194,7 +194,7 @@ internal static class Program
         string last="PnP";
         while(true) {
             try {
-                if(Ds4.Detect(target).Win==win) {
+                if(Ds4.Detect(target, recovery: !win).Win==win) {
                     if(win) Devices.WinUsb(target.Baseline);
                     return;
                 }
@@ -221,19 +221,15 @@ internal static class Program
     static int ScrubCleanSlate(string archivePath, string reason)
     {
         int rc = RecoverHidHide(reason);
-        int cleaned = Ds4.RestoreAllOfflineMarked(archivePath, Log);
-        var ownedOrStale = Ds4.DetectAllOwnedOrStale();
-        if (ownedOrStale.Count == 0)
-        {
-            Log($"[{reason}] clean-slate scrub completed (0 WinUSB/stale physical targets, offlineCleaned={cleaned}).");
-            return rc;
-        }
+        var (cleaned, failed) = Ds4.RestoreAllOfflineMarked(archivePath, Log);
+        if (failed > 0) rc = 3;
+        var ownedOrStale = Ds4.DetectAllOwnedOrStale(error => { Log(error); rc = 3; });
         foreach (var (ownedTarget, _) in ownedOrStale)
         {
             if (Restore(ownedTarget, archivePath) != 0)
                 rc = 3;
         }
-        Log($"[{reason}] clean-slate scrub finished (targets={ownedOrStale.Count}, offlineCleaned={cleaned}, rc={rc}).");
+        Log($"[{reason}] clean-slate scrub finished (targets={ownedOrStale.Count}, offlineCleaned={cleaned}, pending={failed}, rc={rc}).");
         return rc;
     }
     static int Restore(Target? expected=null, string? knownDevicesPath=null)
@@ -262,21 +258,9 @@ internal static class Program
                     Await(t,false);
                 }
                 Ds4.Cleanup(t);
-                if (attempt == 0)
-                    Ds4.RestoreAllOfflineMarked(archivePath, Log);
-                Log("restore verified Microsoft HidUsb; original gamepad confirmed.");
+                Log($"restored native driver {t.NativeService}; marker cleanup verified");
                 return 0;
             } catch(Exception e){
-                if (expected == null)
-                {
-                    Ds4.TryDetect(out _, out int remainingCandidates, out _, out _, expected: null, recovery: true);
-                    if (remainingCandidates == 0)
-                    {
-                        int cleaned = Ds4.RestoreAllOfflineMarked(archivePath, Log);
-                        Log($"restore completed after unplug (0 physical present, offlineCleaned={cleaned}).");
-                        return 0;
-                    }
-                }
                 last=e; Log($"restore attempt={attempt+1} {e}"); Thread.Sleep(600);
             }
         }
@@ -442,6 +426,7 @@ internal static class Program
             Log($"hot-plug physical pad detected: {found.Id} ({found.Location}) service={found.NativeService}; auto-shielding");
             if (Ds4.HasStaleParameters(found.Id)) Ds4.Cleanup(found);
             Ds4.Mark(found);
+            UpsertTakenTarget(found);
             if (StopRequested()) return false;
             string r = Ds4Driver.Find(found, true, true);
             Log($"hot-plug winusb.inf WINUSB ({found.Id}): " + r);
@@ -565,7 +550,7 @@ internal static class Program
                 }
             }
         }
-        catch(Exception e){Log("take failed, rolling back: "+e);Console.Error.WriteLine(e.Message);}
+        catch(Exception e){outcome=1;Log("take failed, rolling back: "+e);Console.Error.WriteLine(e.Message);}
         finally
         {
             RecoverHidHide("gih-release", hidHide); // ScrubCleanSlate retries below.

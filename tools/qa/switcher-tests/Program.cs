@@ -132,6 +132,19 @@ static class Tests
             Check(total == 1, "exclusive port failure retry, concurrent duplicate");
         }
         Check(d.State.Same(Device.Original), "no leaked hotplug devices");
+        string id = @"USB\VID_1234&PID_4321\PAD";
+        string token = $"SISR-GIH/2|{id}|container|port|hid|input.inf|HIDUSB";
+        string[] marker = [DeviceRecovery.Interface.ToString("B")];
+        Check(DeviceRecovery.CanRemove(id, token, marker), "matching ownership");
+        Check(DeviceRecovery.CanRemove(id, $"SISR-GIH/1|{id}|c|p|h", null), "legacy partial restore");
+        Check(!DeviceRecovery.CanRemove(id, token, new[] { "foreign" }), "foreign interface");
+        Check(!DeviceRecovery.CanRemove(id, null, new[] { "foreign" }), "archive is not ownership");
+        Check(!DeviceRecovery.CanRemove(id + "2", token, marker), "different instance");
+        Check(!DeviceRecovery.CanRemove(id, "SISR-GIH/2|", marker), "incomplete marker");
+        Check(DeviceRecovery.ReinstallFlags(0, 4, 4, 0x401) == 0x421, "keep other flags");
+        Check(DeviceRecovery.ReinstallFlags(0x25, 0, 0, 0) == 0x20, "missing flags");
+        Fails(() => DeviceRecovery.ReinstallFlags(1, 4, 4, 0));
+        Fails(() => DeviceRecovery.ReinstallFlags(0, 4, 2, 0));
         Console.WriteLine($"Switcher recovery passed {count} checks");
     }
 }

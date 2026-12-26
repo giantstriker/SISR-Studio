@@ -13,7 +13,7 @@ sealed record Target(string Id, Guid Container, string Location, string Hid, str
 
 static class Ds4
 {
-    internal static readonly Guid Interface=new("3a054f76-7285-4cf3-a363-320d32ecba18");
+    internal static readonly Guid Interface = DeviceRecovery.Interface;
     const string Owner="GIH.Switch.Owner", Interfaces="DeviceInterfaceGUIDs";
     [DllImport("cfgmgr32",CharSet=CharSet.Unicode)] static extern int CM_Locate_DevNodeW(out int dev,string id,int flags);
     [DllImport("cfgmgr32")] static extern int CM_Get_DevNode_Status(out uint status,out uint problem,int dev,int flags);
@@ -230,25 +230,21 @@ static class Ds4
         }
     }
 
-    internal static List<(Target Target, bool Win)> DetectAllOwnedOrStale()
+    internal static List<(Target Target, bool Win)> DetectAllOwnedOrStale(Action<string> onError)
     {
         var list = new List<(Target, bool)>();
-        try
+        var all = Devices.Inventory();
+        foreach (var c in all.Values)
         {
-            var all = Devices.Inventory();
-            var candidates = all.Values.Where(x => IsCandidateNode(x, all) && PhysicalPath(x, all)).ToArray();
-            foreach (var c in candidates)
+            if (!Physical.IsAnyUsbVidPid(c.Id) || !HasStaleParameters(c.Id)) continue;
+            try
             {
-                bool isOwnedWin = c is { Service: "WINUSB", Class: "USBDEVICE" } && HasOwnerMarker(c.Id);
-                if (!isOwnedWin && !HasStaleParameters(c.Id)) continue;
-                try
-                {
-                    list.Add(DetectFromCandidates(all, [c], null, null, recovery: true));
-                }
-                catch { }
+                if (!IsCandidateNode(c, all) || !PhysicalPath(c, all))
+                    throw new IOException("不能确认原手柄身份");
+                list.Add(DetectFromCandidates(all, [c], null, null, recovery: true));
             }
+            catch (Exception e) { onError($"pending device {c.Id}: {e.Message}"); }
         }
-        catch { }
         return list;
     }
     internal static bool NeedsRestart(string id)
@@ -261,14 +257,14 @@ static class Ds4
     {
         using var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\" + id + @"\Device Parameters");
         if (k == null) return false;
-        foreach (var name in new[] { Owner, Interfaces, "DeviceInterfaceGUID", "GIH.Recovery.Owner" })
-            if (k.GetValue(name) != null) return true;
-        return false;
+        return HasOwnerMarker(id) || DeviceRecovery.OurInterface(k.GetValue(Interfaces));
     }
     internal static (Target Target,bool Win) Detect(Target? expected=null,int? expectedDev=null,bool recovery=false)
     {
         var all=Devices.Inventory();
         var targets=all.Values.Where(x=>IsCandidateNode(x,all) && PhysicalPath(x,all)).ToArray();
+        if (recovery && expected != null)
+            targets = targets.Where(x => x.Id.Equals(expected.Id, StringComparison.OrdinalIgnoreCase)).ToArray();
         return DetectFromCandidates(all,targets,expected,expectedDev,recovery);
     }
     internal static bool TryDetect(
@@ -474,6 +470,8 @@ static class Ds4
             using var k = Registry.LocalMachine.OpenSubKey(t.Key, true);
             if (k == null) return false;
             var existingOwner = k.GetValue(Owner) as string;
+            if (existingOwner == null) Free(k);
+            else if (!DeviceRecovery.CanRemove(t.Id, existingOwner, k.GetValue(Interfaces))) return false;
             if (existingOwner != null && !Equals(existingOwner, t.Token) && !Equals(existingOwner, t.LegacyToken))
                 return false;
             k.SetValue(Owner, t.Token, RegistryValueKind.String);
@@ -493,70 +491,57 @@ static class Ds4
         VerifyOwner(t,true);
         return true;
     }
+    static void ClearOwnedParameters(Target t, RegistryKey k)
+    {
+        var owner = k.GetValue(Owner);
+        var interfaces = k.GetValue(Interfaces);
+        if (owner == null && interfaces == null) return;
+        if (!DeviceRecovery.CanRemove(t.Id, owner, interfaces))
+            throw new IOException("拒绝清理不属于本工具的设备参数");
+        k.DeleteValue(Interfaces, false);
+        k.DeleteValue(Owner, false);
+        k.Flush();
+        if (k.GetValue(Interfaces) != null || k.GetValue(Owner) != null)
+            throw new IOException("设备参数清理未生效");
+    }
+
     internal static void Cleanup(Target t)
     {
-        if(Detect(t).Win) throw new IOException("HID 还未恢复");
-        using(var existing=Registry.LocalMachine.OpenSubKey(t.Key))
-        {
-            var rawOwner = existing?.GetValue(Owner) as string;
-            if(rawOwner==null)
-            {
-                if(existing?.GetValue(Interfaces) is string[] {Length:1} only &&
-                    only[0].Equals(Interface.ToString("B"),StringComparison.OrdinalIgnoreCase))
-                {
-                    using var wk=Parameters(t,true);
-                    wk.DeleteValue(Interfaces,false);
-                    wk.Flush();
-                }
-                return;
-            }
-            if(rawOwner.StartsWith("SISR-GIH/",StringComparison.Ordinal))
-            {
-                using var wk=Parameters(t,true);
-                wk.DeleteValue(Interfaces,false);
-                wk.DeleteValue(Owner,false);
-                wk.Flush();
-                return;
-            }
-        }
-        VerifyOwner(t,false);
-        using var k=Parameters(t,true);
-        VerifyOwner(t,false);
-        k.DeleteValue(Interfaces,false);
-        k.DeleteValue(Owner);
-        k.Flush();
+        if (Detect(t, recovery: true).Win) throw new IOException("HID 还未恢复");
+        using var k = Registry.LocalMachine.OpenSubKey(t.Key, true);
+        if (k != null) ClearOwnedParameters(t, k);
     }
+
     internal static bool RestoreOffline(Target t, Action<string>? log = null)
     {
         try
         {
-            const int CM_LOCATE_DEVNODE_PHANTOM = 1;
-            const uint CM_DRP_CONFIGFLAGS = 0x0000000B;
-            const uint CONFIGFLAG_REINSTALL = 0x00000020;
-            if (CM_Locate_DevNodeW(out int dev, t.Id, CM_LOCATE_DEVNODE_PHANTOM) == 0)
-            {
-                var buf = new byte[4];
-                uint len = 4;
-                uint flags = 0;
-                if (CM_Get_DevNode_Registry_PropertyW(dev, CM_DRP_CONFIGFLAGS, out _, buf, ref len, 0) == 0 && len == 4)
-                    flags = BitConverter.ToUInt32(buf, 0);
-                flags |= CONFIGFLAG_REINSTALL;
-                BitConverter.TryWriteBytes(buf, flags);
-                int cr = CM_Set_DevNode_Registry_PropertyW(dev, CM_DRP_CONFIGFLAGS, buf, 4, 0);
-                log?.Invoke($"offline phantom restore ({t.Id}): CM_DRP_CONFIGFLAGS|=REINSTALL CR={cr}");
-            }
             using var k = Registry.LocalMachine.OpenSubKey(t.Key, true);
-            if (k != null)
-            {
-                var val = k.GetValue(Owner) as string;
-                if (val == null || IsMatchingOwnerToken(val, t) || val.StartsWith("SISR-GIH/", StringComparison.Ordinal))
-                {
-                    k.DeleteValue(Interfaces, false);
-                    k.DeleteValue(Owner, false);
-                    k.Flush();
-                }
-            }
-            log?.Invoke($"offline phantom markers cleaned: {t.Id}");
+            if (k == null) return true;
+            var owner = k.GetValue(Owner);
+            var interfaces = k.GetValue(Interfaces);
+            if (owner == null && !DeviceRecovery.OurInterface(interfaces)) return true;
+            if (!DeviceRecovery.CanRemove(t.Id, owner, interfaces))
+                throw new IOException("离线设备标记或接口不匹配");
+            if (IsPresent(t.Id)) throw new IOException("设备已重新连接，需要在线恢复");
+            const int Phantom = 1;
+            const uint ConfigFlags = 0x0B;
+            int cr = CM_Locate_DevNodeW(out int dev, t.Id, Phantom);
+            if (cr != 0) throw new IOException($"无法打开离线设备 CR={cr}");
+            var buf = new byte[4];
+            uint len = 4;
+            cr = CM_Get_DevNode_Registry_PropertyW(dev, ConfigFlags, out uint kind, buf, ref len, 0);
+            uint desired = DeviceRecovery.ReinstallFlags(cr, kind, len, BitConverter.ToUInt32(buf));
+            BitConverter.TryWriteBytes(buf, desired);
+            cr = CM_Set_DevNode_Registry_PropertyW(dev, ConfigFlags, buf, 4, 0);
+            if (cr != 0) throw new IOException($"无法设置离线重装标志 CR={cr}");
+            len = 4;
+            Array.Clear(buf);
+            cr = CM_Get_DevNode_Registry_PropertyW(dev, ConfigFlags, out kind, buf, ref len, 0);
+            if (cr != 0 || kind != 4 || len != 4 || BitConverter.ToUInt32(buf) != desired || IsPresent(t.Id))
+                throw new IOException("离线重装标志回读不一致或设备已重新连接");
+            ClearOwnedParameters(t, k);
+            log?.Invoke($"offline reinstall marked, ownership released: {t.Id}");
             return true;
         }
         catch (Exception e)
@@ -565,9 +550,9 @@ static class Ds4
             return false;
         }
     }
-    internal static int RestoreAllOfflineMarked(string? archivePath, Action<string>? log = null)
+    internal static (int Cleaned, int Failed) RestoreAllOfflineMarked(string? archivePath, Action<string>? log = null)
     {
-        int cleaned = 0;
+        int cleaned = 0, failed = 0;
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (!string.IsNullOrWhiteSpace(archivePath))
         {
@@ -576,13 +561,13 @@ static class Ds4
             {
                 if (!visited.Add(u.UsbId) || IsPresent(u.UsbId) || !HasStaleParameters(u.UsbId)) continue;
                 var phantom = new Target(u.UsbId, Guid.Empty, "PHANTOM", string.IsNullOrWhiteSpace(u.HidId) ? u.UsbId : u.HidId);
-                if (RestoreOffline(phantom, log)) cleaned++;
+                if (RestoreOffline(phantom, log)) cleaned++; else failed++;
             }
         }
         try
         {
             using var usbRoot = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB");
-            if (usbRoot != null)
+            if (usbRoot == null) throw new IOException("无法读取 USB 设备清单");
             {
                 foreach (var devKeyName in usbRoot.GetSubKeyNames())
                 {
@@ -593,11 +578,10 @@ static class Ds4
                     {
                         string fullId = $@"USB\{devKeyName}\{inst}".ToUpperInvariant();
                         if (!visited.Add(fullId) || IsPresent(fullId)) continue;
-                        if (!HasOwnerMarker(fullId) && !HasStaleParameters(fullId)) continue;
-                        if (HasOwnerMarker(fullId))
+                        if (HasStaleParameters(fullId))
                         {
                             var phantom = new Target(fullId, Guid.Empty, "PHANTOM", fullId);
-                            if (RestoreOffline(phantom, log)) cleaned++;
+                            if (RestoreOffline(phantom, log)) cleaned++; else failed++;
                         }
                     }
                 }
@@ -605,8 +589,9 @@ static class Ds4
         }
         catch (Exception e)
         {
-            log?.Invoke($"offline registry scan skipped: {e.Message}");
+            failed++;
+            log?.Invoke($"offline registry scan incomplete: {e.Message}");
         }
-        return cleaned;
+        return (cleaned, failed);
     }
 }
