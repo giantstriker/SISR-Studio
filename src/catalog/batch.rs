@@ -183,10 +183,14 @@ fn stage(path: &Path, data: &str) -> io::Result<Staged> {
 }
 
 fn checked_source(path: &Path, expected: &str) -> io::Result<File> {
+    pin_source(path, expected, true)
+}
+
+fn pin_source(path: &Path, expected: &str, moving: bool) -> io::Result<File> {
     let mut file = OpenOptions::new()
         .read(true)
         .share_mode(1)
-        .access_mode(0x8000_0000 | DELETE)
+        .access_mode(0x8000_0000 | if moving { DELETE } else { 0 })
         .custom_flags(OPEN_REPARSE_POINT)
         .open(path)?;
     regular(&file)?;
@@ -297,11 +301,58 @@ struct Job {
     next: Staged,
     displaced: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Backup,
+    Transient,
+    Edit,
+    Physical,
+}
+
 pub(super) fn commit(files: Vec<Change>, backups: &Path) -> Result<(), String> {
-    run(files, backups, true, || {}).map_err(|e| format!("批量保存布局失败 · {e}"))
+    run(files, backups, Purpose::Backup, || {}).map_err(|e| format!("批量保存布局失败 · {e}"))
 }
 pub(super) fn commit_transient(files: Vec<Change>, backups: &Path) -> Result<(), String> {
-    run(files, backups, false, || {}).map_err(|e| format!("切换手柄型号失败 · {e}"))
+    run(files, backups, Purpose::Transient, || {}).map_err(|e| format!("切换手柄型号失败 · {e}"))
+}
+
+pub(super) fn save_editor(path: &Path, disk: String, next: &str) -> Result<(), String> {
+    // The editor owns the per-session backup. Only replace an existing document.
+    run(
+        vec![(path.to_owned(), Some(disk), next.to_owned())],
+        Path::new("."),
+        Purpose::Edit,
+        || {},
+    )
+    .map_err(|e| format!("保存布局失败 · {e}"))
+}
+
+// Construct the only allowable internal target here. Checking the source as
+// an unchanged job keeps it pinned until publication or rollback completes.
+pub(super) fn publish_physical(
+    src: &Path,
+    expected_src: &str,
+    previous: Option<&str>,
+    next: &str,
+) -> Result<(), String> {
+    run(
+        vec![
+            (
+                src.to_owned(),
+                Some(expected_src.to_owned()),
+                expected_src.to_owned(),
+            ),
+            (
+                src.with_file_name("_studio_physical.vdf"),
+                previous.map(str::to_owned),
+                next.to_owned(),
+            ),
+        ],
+        Path::new("."),
+        Purpose::Physical,
+        || {},
+    )
+    .map_err(|e| format!("保存中转布局失败 · {e}"))
 }
 
 // The fingerprint only locates a candidate. Pin and compare every original
@@ -320,9 +371,10 @@ fn reuse(dir: &Path, originals: &[(&Path, &str)]) -> io::Result<Vec<File>> {
 fn run(
     files: Vec<Change>,
     backups: &Path,
-    permanent: bool,
+    purpose: Purpose,
     before_publish: impl FnOnce(),
 ) -> io::Result<()> {
+    let permanent = purpose == Purpose::Backup;
     let Some((first, _, _)) = files.first() else {
         return Ok(());
     };
@@ -330,27 +382,43 @@ fn run(
         .parent()
         .ok_or_else(|| io::Error::other("缺少布局目录"))?;
     let mut names = HashSet::new();
-    for (path, _, _) in &files {
+    for (index, (path, old, next)) in files.iter().enumerate() {
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| io::Error::other("布局文件名无效"))?;
+        // Existing imported names may differ from Studio's naming rules.
+        // Never permit alternate data streams or internal layouts as sources.
+        let existing = old.is_some() && !name.contains(':') && !super::is_internal_layout(path);
+        let allowed = match (purpose, index) {
+            (Purpose::Edit, 0) => existing,
+            (Purpose::Physical, 0) => existing && old.as_ref() == Some(next),
+            (Purpose::Physical, 1) => name == "_studio_physical.vdf",
+            (Purpose::Edit | Purpose::Physical, _) => false,
+            _ => super::named::stem(name).is_ok(),
+        };
         if path.parent() != Some(dir)
-            || !name.to_ascii_lowercase().ends_with(".vdf")
-            || super::named::stem(name).is_err()
+            || !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("vdf"))
+            || !allowed
             || !names.insert(name.to_lowercase())
         {
             return Err(io::Error::other("布局必须位于同一目录且名称不可重复"));
         }
     }
-    let dir = std::path::absolute(dir)?;
+    let dir = std::path::absolute(if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    })?;
     let _parents = directories(&dir, files.iter().all(|(_, old, _)| old.is_none()))?;
     let mut checked = vec![];
     let mut unchanged = vec![];
     for (path, old, new) in files {
         let path = dir.join(path.file_name().unwrap());
         let file = if let Some(expected) = &old {
-            let file = checked_source(&path, expected)?;
+            let file = pin_source(&path, expected, expected != &new)?;
             if expected == &new {
                 unchanged.push(file);
                 continue;
@@ -419,7 +487,7 @@ fn run(
             }
         }
     }
-    // Model-only changes keep the original open under .old until every
+    // Transient changes keep the original open under .old until every
     // replacement succeeds. Rollback uses that handle, never a fresh copy.
     before_publish();
     for i in 0..jobs.len() {
@@ -504,6 +572,95 @@ mod tests {
         }
     }
     #[test]
+    fn physical_publication_checks_both_revisions_and_reserves_only_its_target() {
+        let t = Fixture::new();
+        let src = t.0.join("导入的布局 .VDF");
+        let dst = t.0.join("_studio_physical.vdf");
+        fs::write(&src, "T").unwrap();
+        let publish = crate::catalog::publish_physical;
+        assert!(publish(&src, "Z", None, "wrong").is_err());
+        assert!(!dst.exists());
+        publish(&src, "T", None, "old").unwrap();
+        for wrong in [None, Some("bad")] {
+            assert!(publish(&src, "T", wrong, "new").is_err());
+        }
+        assert!(publish(&src, "Z", Some("old"), "new").is_err());
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "old");
+        publish(&src, "T", Some("old"), "new").unwrap();
+        publish(&src, "T", Some("new"), "new").unwrap();
+        assert!(publish(&dst, "new", Some("new"), "nested").is_err());
+        assert!(save_editor(&dst, "new".into(), "manual").is_err());
+        assert!(
+            commit_transient(
+                vec![(dst.clone(), Some("new".into()), "alias".into())],
+                &t.backups(),
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&src).unwrap(), "T");
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 2);
+        t.assert_clean();
+    }
+
+    #[test]
+    fn physical_publication_rejects_linked_source_or_target() {
+        let t = Fixture::new();
+        let src = t.0.join("src.vdf");
+        let dst = t.0.join("_studio_physical.vdf");
+        let alias = t.0.join("alias.vdf");
+        fs::write(&src, "T").unwrap();
+        fs::write(&dst, "Z").unwrap();
+        for path in [&src, &dst] {
+            fs::hard_link(path, &alias).unwrap();
+            assert!(publish_physical(&src, "T", Some("Z"), "changed").is_err());
+            fs::remove_file(&alias).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&src).unwrap(), "T");
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "Z");
+        t.assert_clean();
+    }
+
+    #[test]
+    fn physical_and_editor_publication_pin_files_until_the_final_move() {
+        let t = Fixture::new();
+        let src = t.0.join("src.vdf");
+        let dst = t.0.join("_studio_physical.vdf");
+        fs::write(&src, "T").unwrap();
+        fs::write(&dst, "Z").unwrap();
+        run(
+            vec![
+                (src.clone(), Some("T".into()), "T".into()),
+                (dst.clone(), Some("Z".into()), "T".into()),
+            ],
+            &t.backups(),
+            Purpose::Physical,
+            || {
+                for pinned in [&src, &dst] {
+                    assert!(fs::write(pinned, "race").is_err());
+                    assert!(fs::rename(pinned, t.0.join("replaced.vdf")).is_err());
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "T");
+        run(
+            vec![(src.clone(), Some("T".into()), "Z".into())],
+            &t.backups(),
+            Purpose::Edit,
+            || {
+                assert!(fs::write(&src, "race").is_err());
+                assert!(fs::remove_file(&src).is_err());
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&src).unwrap(), "Z");
+        assert!(save_editor(&src, "T".into(), "stale").is_err());
+        fs::write(&src, "external").unwrap();
+        t.assert_clean();
+    }
+
+    #[test]
     fn archive_publishes_exact_bytes_under_the_original_name() {
         let t = Fixture::new();
         let src = t.0.join("原名.VDF");
@@ -546,8 +703,10 @@ mod tests {
             (b.clone(), None, "ns".into()),
         ];
         assert!(
-            run(changes, &t.backups(), false, || fs::write(&b, "other")
-                .unwrap())
+            run(changes, &t.backups(), Purpose::Transient, || fs::write(
+                &b, "other"
+            )
+            .unwrap())
             .is_err()
         );
         assert_eq!(fs::read_to_string(a).unwrap(), "ps4");
@@ -670,7 +829,7 @@ mod tests {
                 (c.clone(), None, "new".into()),
             ],
             &t.backups(),
-            true,
+            Purpose::Backup,
             || {
                 assert!(fs::write(&a, "other").is_err());
                 fs::write(&c, "raced").unwrap();

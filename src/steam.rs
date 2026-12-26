@@ -692,20 +692,6 @@ fn guarded_submit(
     submit_layout(id, path, expected, target, permit, active.get("mirrorGuard"))
 }
 fn resolve_steam_vdf(url: &str, game: bool, id: u32) -> Option<(PathBuf, String, bool)> {
-    let norm = url.trim().replace('\\', "/");
-    if norm.is_empty() {
-        return None;
-    }
-    let lower = norm.to_lowercase();
-    let is_autosave = lower.starts_with("autosave://");
-    let stem = lower
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(".vdf");
-    if stem.is_empty() || is_physical_mirror_stem(stem) {
-        return None;
-    }
     let folder = if game {
         id.to_string()
     } else {
@@ -713,22 +699,21 @@ fn resolve_steam_vdf(url: &str, game: bool, id: u32) -> Option<(PathBuf, String,
     };
     let root = catalog::apps()?;
     let base = root.join(&folder);
-    if game && !game_url(&lower, id, &base) {
-        return None;
-    }
-    let path = std::fs::read_dir(&base)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| {
-            p.is_file()
-                && !p.is_symlink()
-                && p.extension().is_some_and(|s| s.eq_ignore_ascii_case("vdf"))
-                && p.file_stem()
-                    .is_some_and(|s| s.to_string_lossy().to_lowercase() == stem)
-        })?;
-    if game && !catalog::is_current_layout(&path, true) {
+    let raw = url.trim().replace('\\', "/").to_lowercase();
+    let lower = decode_layout_url(&raw)?.to_lowercase();
+    let stem = layout_url_stem(&lower, &folder, &base)?;
+    let literal = layout_url_stem(&raw, &folder, &base);
+    let is_autosave = lower.starts_with("autosave://");
+    let mut candidates = std::fs::read_dir(&base).ok()?.flatten().map(|e| e.path()).filter(|p| {
+        p.extension().is_some_and(|s| s.eq_ignore_ascii_case("vdf"))
+            && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+                let name = s.to_lowercase();
+                name == stem || literal.is_some_and(|alt| alt == name)
+            })
+    });
+    let path = candidates.next()?;
+    // Percent escapes and literal percent signs can be ambiguous on disk.
+    if candidates.next().is_some() || !catalog::is_current_layout(&path, game) {
         return None;
     }
     let bytes = std::fs::read(&path).ok()?;
@@ -1660,19 +1645,71 @@ fn applying_does_not_start_output_or_override_a_game() {
     assert!(!refresh_global(1, false, true, 0));
 }
 
-fn game_url(url: &str, id: u32, base: &Path) -> bool {
-    let Some((dir, file)) = url.rsplit_once('/') else {
-        return false;
-    };
-    if file.is_empty() || file == "." || file == ".." {
-        return false;
+// Steam can return either a literal Windows filename or a percent-encoded
+// UTF-8 URL. Never allow a decoded separator to change the folder boundary.
+fn decode_layout_url(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut value = bytes[i];
+        if value == b'%' && i + 2 < bytes.len()
+            && let Some(high) = (bytes[i + 1] as char).to_digit(16)
+            && let Some(low) = (bytes[i + 2] as char).to_digit(16)
+        {
+            value = (16 * high + low) as u8;
+            if matches!(value, b'/' | b'\\') {
+                return None;
+            }
+            i += 2;
+        }
+        if value.is_ascii_control() {
+            return None;
+        }
+        decoded.push(value);
+        i += 1;
     }
-    dir == format!("usercloud://{id}")
-        || dir
-            == format!(
-                "autosave://{}",
-                base.to_string_lossy().replace('\\', "/").to_lowercase()
-            )
+    String::from_utf8(decoded).ok()
+}
+
+fn layout_url_stem<'a>(url: &'a str, folder: &str, base: &Path) -> Option<&'a str> {
+    if folder.is_empty() || folder.contains(['/', '\\', ':']) || matches!(folder, "." | "..") {
+        return None;
+    }
+    let (dir, file) = url.rsplit_once('/')?;
+    let stem = file.strip_suffix(".vdf").unwrap_or(file);
+    if stem.is_empty() || stem.ends_with([' ', '.']) || stem.contains(['\\', ':', '?', '*'])
+        || is_physical_mirror_stem(stem)
+    {
+        return None;
+    }
+    (dir == format!("usercloud://{}", folder.to_lowercase())
+        || dir == format!("autosave://{}", base.to_string_lossy().replace('\\', "/").to_lowercase()))
+        .then_some(stem)
+}
+
+#[test]
+fn global_urls_match_the_whole_folder_and_handle_encoded_names() {
+    let base = Path::new(r"D:\Steam\config\SISR Studio");
+    let parse = |raw: &str| {
+        let decoded = decode_layout_url(raw)?.to_lowercase();
+        layout_url_stem(&decoded, "SISR Studio", base).map(str::to_owned)
+    };
+    for valid in [
+        "usercloud://sisr%20studio/%E5%B8%83%E5%B1%80%201",
+        "autosave://D:/Steam/config/SISR Studio/布局 1.vdf",
+    ] {
+        assert_eq!(parse(valid).as_deref(), Some("布局 1"));
+    }
+    for invalid in [
+        "usercloud://730/布局 1", "usercloud://sisr studio/../布局 1",
+        "autosave://D:/Wrong/config/SISR Studio/布局 1.vdf",
+        "usercloud://sisr studio/%2e%2e%2f布局 1", "usercloud://sisr studio/%5cother",
+        "usercloud://sisr studio/%00", "usercloud://sisr studio/_studio_physical",
+        "usercloud://sisr studio/.vdf", "usercloud://sisr studio/..",
+    ] {
+        assert_eq!(parse(invalid), None, "{invalid}");
+    }
 }
 
 #[test]
@@ -1703,7 +1740,7 @@ fn same_named_layout_from_another_game_or_client_is_never_followed() {
         "usercloud://824270/profile",
         "autosave://d:/steam/user/config/824270/profile.vdf",
     ] {
-        assert!(game_url(url, 824270, base));
+        assert!(layout_url_stem(url, "824270", base).is_some());
     }
     for url in [
         "usercloud://730/profile",
@@ -1712,7 +1749,7 @@ fn same_named_layout_from_another_game_or_client_is_never_followed() {
         "template://profile",
         "usercloud://824270/",
     ] {
-        assert!(!game_url(url, 824270, base));
+        assert!(layout_url_stem(url, "824270", base).is_none());
     }
 }
 
@@ -2015,6 +2052,10 @@ fn maps_preset_names_and_cleans_only_stale_timestamped_internal_vdfs() {
         "_studio_physical_1798161248_3.vdf",
         "_studio_virtual_1798161248_3.vdf",
         "_STUDIO_VIRTUAL.VDF",
+        "_studio_virtual_我的配置.vdf",
+        "_studio_physical_1798161248_3_备份.vdf",
+        "_studio_virtual_1_3.vdf",
+        "_studio_virtual_1798161248_.vdf",
     ] {
         std::fs::write(dir.join(name), vdf).unwrap();
     }
@@ -2028,6 +2069,15 @@ fn maps_preset_names_and_cleans_only_stale_timestamped_internal_vdfs() {
     assert!(!dir.join("_studio_physical_1798161248_3.vdf").exists());
     assert!(!dir.join("_studio_virtual_1798161248_3.vdf").exists());
     assert!(!dir.join("_STUDIO_VIRTUAL.VDF").exists());
+    for name in [
+        "_studio_virtual_我的配置.vdf",
+        "_studio_physical_1798161248_3_备份.vdf",
+        "_studio_virtual_1_3.vdf",
+        "_studio_virtual_1798161248_.vdf",
+    ] {
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), vdf);
+        assert!(!catalog::is_internal_layout(&dir.join(name)));
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

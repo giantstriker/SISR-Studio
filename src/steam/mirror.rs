@@ -41,10 +41,9 @@ pub(super) fn cleanup_stale_internal_files(dir: &Path) {
         if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vdf"))
             && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
         {
-            let lower = stem.to_ascii_lowercase();
-            if lower.starts_with("_studio_physical_")
-                || lower == "_studio_virtual"
-                || lower.starts_with("_studio_virtual_")
+            if catalog::is_internal_stem(stem)
+                && !stem.eq_ignore_ascii_case(catalog::INTERNAL_PHYSICAL_STEM)
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
             {
                 let _ = std::fs::remove_file(&p);
             }
@@ -109,11 +108,8 @@ pub(super) fn submit(
     if !repair {
         cleanup_stale_internal_files(dir);
     }
-    static MIRROR_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = MIRROR_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dst = dir.join("_studio_physical.vdf");
-    let tmp = dir.join(format!("_studio_physical.{}.{seq}.tmp", std::process::id()));
-    let wrote = match publish(layout, &dst, &tmp, &mirrored, repair) {
+    let wrote = match publish(layout, &dst, &mirrored, repair) {
         Ok(wrote) => wrote,
         Err(reason) => {
             let reply =
@@ -204,7 +200,6 @@ fn reproducible(dst: &Path, previous: &[u8]) -> bool {
 fn publish(
     layout: Layout<'_>,
     dst: &Path,
-    tmp: &Path,
     content: &str,
     repair: bool,
 ) -> Result<bool, &'static str> {
@@ -225,21 +220,23 @@ fn publish(
     if !current() {
         return Ok(false);
     }
-    if before.as_deref() == Some(content.as_bytes()) {
-        return Ok(!repair);
-    }
-    if let Some(old) = before.as_deref()
+    let same = before.as_deref() == Some(content.as_bytes());
+    if !same && let Some(old) = before.as_deref()
         && !is_newer_than(src, dst)
         && !reproducible(dst, old)
     {
         return Err("newer or simultaneous independent mirror edit");
     }
-    crate::sync::write_file(tmp, content).map_err(|_| "cannot stage mirror")?;
-    if current() && read().is_ok_and(|now| now == before) && fs::rename(tmp, dst).is_ok() {
-        return Ok(true);
+    if !current() {
+        return Ok(false);
     }
-    let _ = fs::remove_file(tmp);
-    Err("mirror changed during staging or could not be replaced")
+    // Hold both checked source and destination until publication completes.
+    // A path claimed during the exchange is never overwritten.
+    let previous = before.as_deref().map(std::str::from_utf8).transpose()
+        .map_err(|_| "unreadable mirror")?;
+    catalog::publish_physical(src, layout.text, previous, content)
+        .map_err(|_| "mirror changed during staging or could not be replaced")?;
+    Ok(!same || !repair)
 }
 
 #[test]
@@ -253,7 +250,6 @@ fn same_url_newer_joystick_mouse_replaces_old_physical_q_only() {
     fs::create_dir(&root).unwrap();
     let src = root.join("layout.vdf");
     let dst = root.join("_studio_physical.vdf");
-    let tmp = root.join("stage.tmp");
     let text = r#"controller_mappings { "controller_type" "controller_ps5" "group" { "id" "8" "mode" "joystick_mouse" "inputs" {} } }"#;
     let old = text
         .replace("joystick_mouse", "dpad")
@@ -278,13 +274,13 @@ fn same_url_newer_joystick_mouse_replaces_old_physical_q_only() {
         permit: &permit,
     };
     stamp(t + Duration::from_secs(1));
-    assert!(!publish(layout, &dst, &tmp, &output, true).unwrap());
-    assert!(publish(layout, &dst, &tmp, &output, false).is_err());
+    assert!(!publish(layout, &dst, &output, true).unwrap());
+    assert!(publish(layout, &dst, &output, false).is_err());
     assert_eq!(fs::read_to_string(&dst).unwrap(), old);
     // Choosing a different layout still works when the newer mirror is
     // recognizably generated from the previous named document.
     fs::write(root.join("previous.vdf"), &old).unwrap();
-    assert!(publish(layout, &dst, &tmp, &output, false).unwrap());
+    assert!(publish(layout, &dst, &output, false).unwrap());
     fs::write(&dst, &old).unwrap();
     stamp(t - Duration::from_secs(87));
     assert!(stale(&src, "usercloud://sisr studio/_studio_physical"));
@@ -296,14 +292,13 @@ fn same_url_newer_joystick_mouse_replaces_old_physical_q_only() {
                 ..layout
             },
             &dst,
-            &tmp,
             &output,
             true
         )
         .unwrap()
     );
     assert_eq!(fs::read_to_string(&dst).unwrap(), old);
-    assert!(publish(layout, &dst, &tmp, &output, true).unwrap());
+    assert!(publish(layout, &dst, &output, true).unwrap());
     assert_eq!(fs::read_to_string(&src).unwrap(), text);
     let result = fs::read_to_string(&dst).unwrap();
     assert!(
@@ -311,6 +306,6 @@ fn same_url_newer_joystick_mouse_replaces_old_physical_q_only() {
             && result.contains("joystick_mouse")
             && !result.contains("key_press Q")
     );
-    assert!(!publish(layout, &dst, &tmp, &output, true).unwrap());
+    assert!(!publish(layout, &dst, &output, true).unwrap());
     fs::remove_dir_all(root).unwrap();
 }

@@ -27,7 +27,7 @@ pub(super) fn stem(name: &str) -> Result<&str, String> {
         })
     });
     if s.is_empty()
-        || s.eq_ignore_ascii_case(super::INTERNAL_PHYSICAL_STEM)
+        || super::is_internal_stem(s)
         || s.ends_with([' ', '.'])
         || reserved
         || s.chars().any(char::is_control)
@@ -147,9 +147,11 @@ mod tests {
     #[test]
     fn custom_title_preserves_template_contents_and_denies_unsafe_names() {
         assert_eq!(stem(" 自用布局.VDF ").unwrap(), "自用布局");
+        assert_eq!(stem("_studio_virtual_自用.vdf").unwrap(), "_studio_virtual_自用");
         for name in [
             "", ".vdf", "..", "foo.", r"..\bad", "bad/name", "CON", "Lpt1.foo", "NUL.vdf", "b:alt",
-            "a\nb", "_studio_physical", "_STUDIO_PHYSICAL.vdf",
+            "a\nb", "_studio_physical", "_STUDIO_PHYSICAL.vdf", "_studio_virtual",
+            "_studio_virtual_1798161248_3.vdf", "_studio_physical_1798161248_4",
         ] {
             assert!(stem(name).is_err(), "{name}");
         }

@@ -228,16 +228,39 @@ pub const INTERNAL_PHYSICAL_STEM: &str = "_studio_physical";
 
 pub fn is_internal_stem(stem: &str) -> bool {
     let lower = stem.to_ascii_lowercase();
-    lower == INTERNAL_PHYSICAL_STEM
-        || lower.starts_with("_studio_physical_")
-        || lower == "_studio_virtual"
-        || lower.starts_with("_studio_virtual_")
+    if lower == INTERNAL_PHYSICAL_STEM || lower == "_studio_virtual" {
+        return true;
+    }
+    // Legacy mirrors were named <prefix>_<unix seconds>_<sequence>. A user
+    // choosing the same prefix must not lose a named layout on the next sync.
+    let Some((stamp, sequence)) = lower.strip_prefix("_studio_physical_")
+        .or_else(|| lower.strip_prefix("_studio_virtual_"))
+        .and_then(|suffix| suffix.split_once('_'))
+    else {
+        return false;
+    };
+    stamp.len() == 10 && stamp.bytes().all(|c| c.is_ascii_digit())
+        && !sequence.is_empty() && sequence.bytes().all(|c| c.is_ascii_digit())
+        && sequence.parse::<u64>().is_ok()
 }
 
 pub fn is_internal_layout(path: &Path) -> bool {
     path.file_stem()
         .and_then(|s| s.to_str())
         .is_some_and(is_internal_stem)
+}
+
+pub(crate) fn publish_physical(
+    src: &Path,
+    expected_src: &str,
+    previous: Option<&str>,
+    next: &str,
+) -> Result<(), String> {
+    batch::publish_physical(src, expected_src, previous, next)
+}
+
+pub(crate) fn save_editor(path: &Path, disk: String, next: &str) -> Result<(), String> {
+    batch::save_editor(path, disk, next)
 }
 
 // The gyro base conversion must not publish a snapshot over a later Steam edit.
@@ -856,10 +879,13 @@ fn adopt_autosave_in(
     {
         return Ok(false);
     }
-    batch::commit(
-        vec![(cur_path, Some(ed.base.clone()), rendered.clone())],
-        backups,
-    )?;
+    let mut changes = vec![(cur_path.clone(), Some(ed.base.clone()), rendered.clone())];
+    if autosave_path.parent() == cur_path.parent() {
+        // Steam can update an autosave again while we stage the named copy.
+        // A no-op source job pins and verifies it without rewriting or backing it up.
+        changes.push((autosave_path.to_owned(), Some(raw.clone()), raw));
+    }
+    batch::commit(changes, backups)?;
     ed.profile = next;
     ed.base = rendered.clone();
     ed.saved = rendered;
@@ -1206,7 +1232,19 @@ fn adopt_autosave_merges_steam_edits_into_named_layout_idempotently() {
     }
     stamp(t + std::time::Duration::from_millis(10));
 
+    let alias = dir.join("shared-autosave.vdf");
+    fs::hard_link(&autosave, &alias).unwrap();
+    assert!(adopt_autosave_in(&mut ed, &autosave, 1, false, &backups, |_| true).is_err());
+    assert_eq!(ed.base, initial);
+    assert_eq!(fs::read_to_string(&user_path).unwrap(), initial);
+    assert!(!backups.exists());
+    fs::remove_file(alias).unwrap();
+
     assert!(adopt_autosave_in(&mut ed, &autosave, 1, false, &backups, |_| true).unwrap());
+    assert_eq!(fs::read_to_string(&autosave).unwrap(), edited_by_steam);
+    let batch = fs::read_dir(&backups).unwrap().next().unwrap().unwrap().path();
+    assert!(!batch.join(autosave.file_name().unwrap()).exists());
+    assert_eq!(fs::read_to_string(batch.join(user_path.file_name().unwrap())).unwrap(), initial);
     assert_eq!(ed.path.as_ref(), Some(&user_path));
     assert_eq!(ed.base, ed.profile.text);
     assert_eq!(fs::read_to_string(&user_path).unwrap(), ed.base);

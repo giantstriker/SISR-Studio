@@ -53,30 +53,18 @@ impl Editor {
         {
             return Err("无法同步链接文件，请直接打开原布局文件".into());
         }
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
         if !self.backed {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
             fs::create_dir_all(backups).map_err(|e| e.to_string())?;
             write_file(&backups.join(format!("{nonce}-{}", self.file)), &disk)?;
             self.backed = true;
         }
-        let tmp = path.with_extension(format!("{nonce}.studio-tmp"));
-        write_file(&tmp, &self.profile.text)?;
-        let result = (|| {
-            if fs::read_to_string(&tmp).map_err(|e| e.to_string())? != self.profile.text {
-                return Err("临时文件校验失败".to_string());
-            }
-            if fs::read_to_string(path).map_err(|e| e.to_string())? != disk {
-                return Err("布局文件已被其他应用修改，已取消本次保存".to_string());
-            }
-            fs::rename(&tmp, path).map_err(|e| e.to_string())
-        })();
-        if let Err(e) = result {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
+        // Pin the exact disk revision through publication. A separate read
+        // followed by rename could overwrite a later edit from Steam.
+        crate::catalog::save_editor(path, disk, &self.profile.text)?;
         self.base = self.profile.text.clone();
         self.saved = self.base.clone();
         Ok(Change::Written)
@@ -93,13 +81,35 @@ fn isolated_sync() {
             .as_nanos()
     ));
     fs::create_dir(&dir).unwrap();
-    let file = dir.join("布局.vdf");
+    // Existing imported files may contain spaces before the extension.
+    let file = dir.join("布局 .vdf");
     let demo = include_str!("../examples/demo.vdf");
     fs::write(&file, demo).unwrap();
     let mut ed = Editor::load(&file).unwrap();
     ed.profile = ed.profile.replace(0, 0, "key_press B").unwrap();
     assert!(matches!(ed.sync(true, &dir), Ok(Change::Written)));
     assert_eq!(fs::read_to_string(&file).unwrap(), ed.profile.text);
+    let original = ed.base.clone();
+    ed.profile = ed.profile.replace(0, 0, "key_press Q").unwrap();
+    let draft = ed.profile.text.clone();
+    let alias = dir.join("linked.vdf");
+    fs::hard_link(&file, &alias).unwrap();
+    assert!(ed.sync(true, &dir).is_err());
+    assert_eq!(ed.base, original);
+    assert_eq!(ed.saved, original);
+    assert_eq!(ed.profile.text, draft);
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    assert_eq!(fs::read_to_string(&alias).unwrap(), original);
+    fs::remove_file(alias).unwrap();
+    assert!(matches!(ed.sync(true, &dir), Ok(Change::Written)));
+    assert_eq!(fs::read_to_string(&file).unwrap(), draft);
+    let copies: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|p| p.unwrap().path())
+        .filter(|p| p != &file)
+        .collect();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(fs::read_to_string(&copies[0]).unwrap(), demo);
     fs::write(&file, demo).unwrap();
     assert!(matches!(ed.sync(false, &dir), Ok(Change::Read)));
     ed.profile = ed.profile.replace(0, 0, "key_press Q").unwrap();
