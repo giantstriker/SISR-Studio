@@ -12,6 +12,7 @@ import (
 
 // Only the SDL event thread can inspect gamepad handles or change their output.
 type modeRequest struct {
+	session  context.Context
 	mode     string
 	result   chan int
 	deadline time.Time
@@ -41,20 +42,36 @@ func OutputStage() int32 { return outputStage.Load() }
 func OutputActive() bool { return outputActive.Load() }
 
 func SwitchOutput(mode string) int {
+	return SwitchOutputContext(context.Background(), mode)
+}
+
+// SwitchOutputContext pins both queue admission and completion to the
+// requesting relay. A later SDL loop must never adopt the previous mode.
+func SwitchOutputContext(ctx context.Context, mode string) int {
 	switch mode {
 	case "ns1pro", "ns2pro", "dualshock4", "xbox360", "dualsense", "dualsenseedge":
 	default:
 		return -1
 	}
-	req := modeRequest{mode: mode, result: make(chan int, 1), deadline: time.Now().Add(7 * time.Second)}
+	if ctx == nil || ctx.Err() != nil {
+		return -4
+	}
+	req := modeRequest{session: ctx, mode: mode, result: make(chan int, 1), deadline: time.Now().Add(7 * time.Second)}
 	select {
 	case requests <- req:
+	case <-ctx.Done():
+		return -4
 	case <-time.After(2 * time.Second):
 		return -2
 	}
 	select {
 	case result := <-req.result:
+		if ctx.Err() != nil {
+			return -4
+		}
 		return result
+	case <-ctx.Done():
+		return -4
 	case <-time.After(8 * time.Second):
 		return -3
 	}
@@ -73,6 +90,7 @@ type outputSession struct {
 	attached    chan *viiperdevice.Device
 	failed      chan error
 	cancel      context.CancelFunc
+	creating    string
 	focus       layoutRecovery
 	replug      slotRecovery
 }
@@ -85,6 +103,12 @@ func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 	if o.pending == nil {
 		select {
 		case req := <-requests:
+			// Cancellation and a waiting sender can both be ready when a
+			// new loop first polls the channel. Check again before mutation.
+			if ctx.Err() != nil || (req.session != nil && req.session.Err() != nil) || !now.Before(req.deadline) {
+				req.result <- -4
+				return
+			}
 			o.pending = &req
 			c.Config.Lock()
 			c.Config.DefaultControllerType = req.mode
@@ -177,7 +201,9 @@ func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 	feedbackOwner.Store(feedback)
 	outputActive.Store(ready)
 	if req := o.pending; req != nil {
-		if ready && hasSource && req.mode == mode {
+		if ctx.Err() != nil || (req.session != nil && req.session.Err() != nil) {
+			req.result <- -4
+		} else if ready && hasSource && req.mode == mode {
 			req.result <- 1
 		} else if !hasSource && o.usbModel() == req.mode {
 			// A neutral device was created for this mode, but it is not

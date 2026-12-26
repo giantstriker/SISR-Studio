@@ -128,3 +128,68 @@ func TestStudioSwitchOutputLatencyWithoutDevices(t *testing.T) {
 		}
 	}
 }
+
+func TestExpiredRequestCannotChangeFreshSession(t *testing.T) {
+	oldRequests, oldStage, oldActive := requests, OutputStage(), OutputActive()
+	defer func() {
+		requests = oldRequests
+		outputStage.Store(oldStage)
+		outputActive.Store(oldActive)
+	}()
+	requests = make(chan modeRequest, 1)
+	c := &cmd.SISRContext{
+		DeviceStore: &modeTestStore{},
+		Config:      &cmd.SessionConfig{ControllerEmulation: &config.ControllerEmulation{DefaultControllerType: "dualshock4"}},
+	}
+	var session outputSession
+	defer session.close()
+	result := make(chan int, 1)
+	requests <- modeRequest{mode: "ns2pro", result: result, deadline: time.Now().Add(-time.Second)}
+	session.poll(context.Background(), c)
+	if c.Config.DefaultControllerType != "dualshock4" || len(result) != 1 || <-result != -4 {
+		t.Fatalf("expired selection mutated live output: %s", c.Config.DefaultControllerType)
+	}
+}
+
+func TestCanceledRelayCannotSetModeInNextSession(t *testing.T) {
+	oldRequests, oldStage, oldActive := requests, OutputStage(), OutputActive()
+	defer func() {
+		requests = oldRequests
+		outputStage.Store(oldStage)
+		outputActive.Store(oldActive)
+	}()
+	requests = make(chan modeRequest, 1)
+	c := &cmd.SISRContext{
+		DeviceStore: &modeTestStore{},
+		Config:      &cmd.SessionConfig{ControllerEmulation: &config.ControllerEmulation{DefaultControllerType: "dualshock4"}},
+	}
+	var session outputSession
+	defer session.close()
+	previous, cancel := context.WithCancel(context.Background())
+	finished := make(chan int, 1)
+	go func() { finished <- SwitchOutputContext(previous, "xbox360") }()
+	var req modeRequest
+	select {
+	case req = <-requests:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("switch did not enqueue")
+	}
+	cancel()
+	select {
+	case result := <-finished:
+		if result != -4 {
+			t.Fatalf("unexpected canceled result: %d", result)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("old request still awaiting a new session")
+	}
+	requests <- req
+	session.poll(context.Background(), c)
+	if c.Config.DefaultControllerType != "dualshock4" || session.pending != nil {
+		t.Fatal("new session accepted an old request")
+	}
+	if SwitchOutputContext(nil, "xbox360") != -4 || SwitchOutputContext(previous, "ns2pro") != -4 || len(requests) != 0 {
+		t.Fatal("inactive relay admitted a new switch")
+	}
+}

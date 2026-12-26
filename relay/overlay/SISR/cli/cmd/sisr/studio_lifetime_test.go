@@ -246,3 +246,30 @@ func TestGlobalHotSwitchWaitsForRemovalAndUsesLatestModel(t *testing.T) {
 		t.Fatal("same model re-created")
 	}
 }
+
+func TestSupersededModelCancelsInflightCreate(t *testing.T) {
+	var o outputSession
+	defer o.close()
+	b := &simulatedBridge{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	o.armed, o.cancel, o.creating = true, cancel, "dualsense"
+	o.failed = make(chan error, 1)
+	o.attached = make(chan *viiperdevice.Device, 1)
+	now := time.Now()
+	o.maintain(context.Background(), b, "dualshock4", now)
+	if ctx.Err() == nil || b.count != 0 || o.cancel == nil {
+		t.Fatal("overlapping creation or missed cancel")
+	}
+	o.failed <- ctx.Err()
+	o.maintain(context.Background(), b, "dualshock4", now)
+	if o.cancel != nil || o.output != nil {
+		t.Fatal("stale create retained")
+	}
+	for range 2 {
+		o.maintain(context.Background(), b, "dualshock4", now.Add(time.Second))
+	}
+	if b.count != 1 || o.usbModel() != "dualshock4" {
+		t.Fatal("new selection failed")
+	}
+}

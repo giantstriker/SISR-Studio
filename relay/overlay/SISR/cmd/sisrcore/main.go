@@ -54,7 +54,7 @@ func SisrRunWithSourceCheck(args *C.char, check C.studio_source_check) C.int {
 	}
 
 	mu.Lock()
-	if cancel != nil {
+	if session != nil {
 		mu.Unlock()
 		return 3
 	}
@@ -63,11 +63,14 @@ func SisrRunWithSourceCheck(args *C.char, check C.studio_source_check) C.int {
 	session = ctx
 	mu.Unlock()
 	defer func() {
+		// A switch waiting on the shared SDL request queue must observe
+		// cancellation before another session can acquire it.
+		stop()
+		sisrcmd.BaseContext = context.Background()
 		mu.Lock()
 		cancel = nil
 		session = nil
 		mu.Unlock()
-		stop()
 	}()
 	sisrcmd.BaseContext = input.WithSourceCheck(ctx, func(path string) bool {
 		if ctx.Err() != nil || path == "" {
@@ -131,10 +134,14 @@ func SisrRunWithSourceCheck(args *C.char, check C.studio_source_check) C.int {
 //export SisrStop
 func SisrStop() {
 	mu.Lock()
-	defer mu.Unlock()
-	if cancel != nil {
+	// Claim this session's stop once. The session itself remains occupied
+	// until SDL and USB have finished shutting down.
+	stop := cancel
+	cancel = nil
+	mu.Unlock()
+	if stop != nil {
+		stop()
 		slog.Info("Host requested output stop")
-		cancel()
 	}
 }
 
@@ -148,7 +155,7 @@ func SisrOutputStage() C.int { return C.int(sisrcmd.OutputStage()) }
 func StudioRumble() C.uint64_t {
 	mu.Lock()
 	defer mu.Unlock()
-	if session == nil || session.Err() != nil {
+	if cancel == nil || session == nil || session.Err() != nil {
 		return 0
 	}
 	return C.uint64_t(sisrcmd.RumblePacket())
@@ -165,7 +172,7 @@ func StudioEffects(dst *C.uint8_t, capacity C.int) C.int {
 	mu.Lock()
 	defer mu.Unlock()
 	out := unsafe.Slice((*byte)(unsafe.Pointer(dst)), 32)
-	if session == nil || session.Err() != nil {
+	if cancel == nil || session == nil || session.Err() != nil {
 		clear(out)
 		return 0
 	}
@@ -187,7 +194,16 @@ func SisrOutputActive() C.int {
 
 //export SisrSwitchOutput
 func SisrSwitchOutput(mode *C.char) C.int {
-	return C.int(sisrcmd.SwitchOutput(C.GoString(mode)))
+	if mode == nil {
+		return -1
+	}
+	mu.Lock()
+	ctx := session
+	if cancel == nil {
+		ctx = nil
+	}
+	mu.Unlock()
+	return C.int(sisrcmd.SwitchOutputContext(ctx, C.GoString(mode)))
 }
 
 // SisrSnapshot writes UTF-8 JSON to caller-owned memory. Zero means offline.

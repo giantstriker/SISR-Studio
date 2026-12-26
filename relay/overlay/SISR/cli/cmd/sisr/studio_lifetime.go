@@ -88,6 +88,11 @@ func (o *outputSession) maintain(ctx context.Context, bridge input.ViiperBridge,
 		return
 	}
 	if o.cancel != nil {
+		if o.creating != mode {
+			// Abort the superseded create, but still consume and close a
+			// delayed result before trying another physical USB attachment.
+			o.cancel()
+		}
 		select {
 		case pad := <-o.attached:
 			if pad != nil && !pad.IsClosed() && pad.Info().Type == mode && ctx.Err() == nil {
@@ -104,7 +109,7 @@ func (o *outputSession) maintain(ctx context.Context, bridge input.ViiperBridge,
 			return
 		}
 		o.cancel()
-		o.attached, o.failed, o.cancel = nil, nil, nil
+		o.attached, o.failed, o.cancel, o.creating = nil, nil, nil, ""
 		if o.retry.Before(now.Add(120 * time.Millisecond)) {
 			o.retry = now.Add(120 * time.Millisecond)
 		}
@@ -114,13 +119,18 @@ func (o *outputSession) maintain(ctx context.Context, bridge input.ViiperBridge,
 		return
 	}
 	create, cancel := context.WithTimeout(ctx, 5*time.Second)
-	o.cancel = cancel
+	o.cancel, o.creating = cancel, mode
 	o.attached, o.failed = bridge.CreateDevice(create, studioSlot, mode)
 }
 
 func (o *outputSession) close() {
 	outputActive.Store(false)
 	feedbackOwner.Store(nil)
+	outputStage.Store(0)
+	if o.pending != nil {
+		o.pending.result <- -4
+		o.pending = nil
+	}
 	if o.cancel != nil {
 		o.cancel()
 		select {
@@ -130,14 +140,11 @@ func (o *outputSession) close() {
 			}
 		default:
 		}
+		o.attached, o.failed, o.cancel, o.creating = nil, nil, nil, ""
 	}
 	if o.output != nil {
 		o.output.Close()
 		o.output = nil
-	}
-	if o.pending != nil {
-		o.pending.result <- -4
-		o.pending = nil
 	}
 	o.focus.wait()
 }
