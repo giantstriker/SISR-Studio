@@ -224,6 +224,17 @@ async (app, choice, target = null) => {
     if (choice?.stem && typeof input.SetSelectedConfigForApp !== "function")
         return incompatible("SetSelectedConfigForApp");
     const read = () => input.GetConfigForAppAndController(app,i);
+    // A new controller can have no config yet. An unavailable or malformed
+    // read is different: it must never authorize a replacement.
+    const selectionURL = cfg => {
+        if (cfg === null) return "";
+        if (typeof cfg?.URL === "string") return cfg.URL;
+        if (cfg?.URL == null && (cfg?.bSelected === false || cfg?.bConfigurationEnabled === false))
+            return "";
+    };
+    const primaryChanged = () => ({connected:true, applied:false, verified:false, preferSteam:true});
+    const primaryMatches = cfg => typeof choice.primaryGuard?.url === "string" &&
+        choice.primaryGuard.identity === pinned && choice.primaryGuard.url === selectionURL(cfg);
     if (choice?.startupProbe) {
         const config = await read();
         return {connected:present() && config?.bConfigurationEnabled === true && config?.bSelected === true};
@@ -247,6 +258,12 @@ async (app, choice, target = null) => {
         if (!present()) return missing();
         if (choice.gameInput) {
             if (![0,1,2].includes(prior)) return {ok:false};
+            if (choice.primaryGuard !== undefined) {
+                let current;
+                try { current = await read(); } catch { return primaryChanged(); }
+                if (blocked()) return busy();
+                if (!present() || !primaryMatches(current) || preference() !== prior) return primaryChanged();
+            }
             const set = async value => {
                 if (typeof apps?.SetThirdPartyControllerConfiguration !== "function") return false;
                 await apps.SetThirdPartyControllerConfiguration(app,value);
@@ -294,10 +311,13 @@ async (app, choice, target = null) => {
         try { current = await read(); } catch { return mirrorChanged(); }
         if (blocked() || !canDetectEditor()) return busy();
         if (!present() || !uniqueRelay()) return mirrorChanged();
-        return {connected:true, mirrorGuard:{identity:pinned,url:current?.URL ?? ""}};
+        const url = selectionURL(current);
+        if (url === undefined) return mirrorChanged();
+        return {connected:true, mirrorGuard:{identity:pinned,url}};
     }
     if (!choice) {
-        const url = (await read())?.URL ?? "";
+        const url = selectionURL(await read());
+        const primaryGuard = url === undefined ? null : {identity:pinned,url};
         let sourceUrl = "", mirrorGuard;
         if (target !== null) {
             const pads = controllers();
@@ -312,25 +332,30 @@ async (app, choice, target = null) => {
                     const candidate = await input.GetConfigForAppAndController(app, src.nControllerIndex);
                     const fresh = relay(controllers());
                     if (fresh.length === 1 && identity(fresh[0]) === key) {
-                        sourceUrl = candidate?.URL ?? "";
-                        mirrorGuard = {identity:key,url:sourceUrl};
+                        const selected = selectionURL(candidate);
+                        if (selected !== undefined) {
+                            sourceUrl = selected;
+                            mirrorGuard = {identity:key,url:sourceUrl};
+                        }
                     }
                 } catch { /* relay detached mid-read */ }
             }
         }
         const editorBusy = blocked();
-        return present() ? {connected:true, url, sourceUrl, editorBusy, mirrorGuard} : missing();
+        return present() ? {connected:true, url:url ?? "", sourceUrl, editorBusy, primaryGuard, mirrorGuard} : missing();
     }
 
     // A first selection can have no Steam configset entry yet. Let Steam create it.
     let cfg;
     try { cfg = await read(); } catch {
         if (choice.mirrorGuard) return mirrorChanged();
+        if (choice.primaryGuard !== undefined) return primaryChanged();
         // First-time, unguarded selections can have no current configset entry.
     }
     if (!present()) return missing();
+    if (choice.primaryGuard !== undefined && !primaryMatches(cfg)) return primaryChanged();
     if (choice.mirrorGuard && (!uniqueRelay() || choice.mirrorGuard.identity !== pinned ||
-        choice.mirrorGuard.url !== (cfg?.URL ?? ""))) return mirrorChanged();
+        choice.mirrorGuard.url !== selectionURL(cfg))) return mirrorChanged();
     // Steam localizes GetControllerTypeStringByIndex for display. Autosaves use
     // the underlying controller_* token, even when the UI is in another language.
     const raw = pad.eControllerType == null ? null : store.GetControllerTypeString?.(pad.eControllerType);
@@ -392,7 +417,8 @@ async (app, choice, target = null) => {
 
         // Mirror Steam's SetActiveConfigForApp refresh only for the selected
         // device and game. A matching URL alone cannot detect a stale same-file edit.
-        if (target !== null && (current.eSelectionType !== 1 || current.bConfigurationEnabled !== true))
+        if ((target !== null || isMirror) &&
+            (current.eSelectionType !== selection || current.bConfigurationEnabled !== true))
             continue;
         // The Steam UI keeps a second selection per controller and app. A
         // successful native write does not evict this entry for virtual pads.
@@ -404,7 +430,8 @@ async (app, choice, target = null) => {
                 try { shown = await editor.GetActiveConfigForApp(app,i); } catch { continue; }
                 if (!present()) return missing();
                 if (!matches(shown?.URL) || shown.bSelected !== true ||
-                    shown.bConfigurationEnabled !== true || (target !== null && shown.eSelectionType !== 1))
+                    shown.bConfigurationEnabled !== true ||
+                    ((target !== null || isMirror) && shown.eSelectionType !== selection))
                     continue;
             }
         }

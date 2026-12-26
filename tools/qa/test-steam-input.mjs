@@ -748,7 +748,8 @@ test('a stale editor object cannot authorize a mirror after a new live editor ap
     const inspect={inspectMirror:true,protectEditor:true};
     test('a mirror inspection never writes and binds the exact source controller and URL',async()=>{
         const before='usercloud://42/old';
-        const {writes,bridge}=setup({editor:{EditingConfigurationAppId:0},controllerList:[relay],previous:{URL:before}});
+        const {writes,bridge}=setup({editor:{EditingConfigurationAppId:0},controllerList:[relay],
+            previous:{URL:before,eSelectionType:1},enabled:true});
         const checked=await bridge(42,inspect);
         assert.equal(writes.length,0);
         assert.equal(checked.mirrorGuard.url,before);
@@ -780,5 +781,94 @@ test('a stale editor object cannot authorize a mirror after a new live editor ap
         const {bridge,writes}=setup({editor:{EditingConfigurationAppId:0},controllerList:[relay,{...relay,nControllerIndex:8}]});
         assert.equal((await bridge(42,inspect)).mirrorChanged,true);
         assert.equal(writes.length,0);
+    });
+}
+
+
+// Exercise discovery and selection as separate calls, like the Rust transport.
+for (const change of ['newer selection','new generation','read error','malformed read','null guard']) {
+    test('main selection preserves a newer controller or layout: '+change,async()=>{
+        const pad={...virtualPads[1]}, editor={EditingConfigurationAppId:0};
+        let cfg={URL:'usercloud://42/old',eSelectionType:1,bSelected:true,bConfigurationEnabled:true};
+        const {bridge,writes}=setup({editor,controllerList:[pad],enabled:true,previous(){
+            if (cfg instanceof Error) throw cfg;
+            return cfg;
+        }});
+        const active=await bridge(42,null,1);
+        assert.equal(active.primaryGuard.url,cfg.URL);
+        assert.ok(active.primaryGuard.identity);
+        if (change==='newer selection') cfg.URL='autosave://D:/Steam/42/newer.vdf';
+        if (change==='new generation') pad.strSerialNumber='020bf619a501';
+        if (change==='read error') cfg=new Error('unavailable');
+        if (change==='malformed read') cfg={URL:52,bSelected:true};
+        const primaryGuard=change==='null guard' ? null : active.primaryGuard;
+        const result=await bridge(42,{...choice,protectEditor:true,primaryGuard},1);
+        assert.equal(result.preferSteam,true);
+        assert.notEqual(result.verified,true);
+        assert.deepEqual(writes,[]);
+    });
+}
+
+test('main selection accepts a pinned URL or a positively unassigned controller',async()=>{
+    for(const previous of [null,{bSelected:false},{URL:''},{URL:'usercloud://42/before'}]){
+        const {bridge,writes}=setup({editor:{EditingConfigurationAppId:0},
+            controllerList:[virtualPads[1]],enabled:true,previous});
+        const {primaryGuard}=await bridge(42,null,1);
+        assert.equal(primaryGuard.url,previous?.URL ?? '');
+        const result=await bridge(42,{...choice,protectEditor:true,primaryGuard},1);
+        assert.equal(result.verified,true);
+        assert.deepEqual(writes,[[42,5,choice.cloud,true,1]]);
+    }
+});
+
+test('unexpected Steam configuration objects cannot authorize assignment',async()=>{
+    for(const previous of [undefined,{},false,{URL:40},{bSelected:true}]) {
+        const {bridge,writes}=setup({editor:{EditingConfigurationAppId:0},
+            controllerList:[virtualPads[1]],enabled:true,previous});
+        const {primaryGuard}=await bridge(42,null,1);
+        assert.equal(primaryGuard,null);
+        assert.equal((await bridge(42,{...choice,protectEditor:true,primaryGuard},1)).preferSteam,true);
+        assert.deepEqual(writes,[]);
+    }
+});
+
+test('game selection cannot reuse a newer layout during or after Steam Input enablement',async()=>{
+    for (const when of ['before','after','unchanged']) {
+        const cfg={URL:'usercloud://42/old',eSelectionType:1,bConfigurationEnabled:true};
+        const {bridge,writes,settings}=setupGameInput(1,{
+            previous:()=>cfg,enabled:true,editor:{EditingConfigurationAppId:0}
+        });
+        const {primaryGuard}=await bridge(42,null);
+        if (when==='before') cfg.URL='usercloud://42/changed';
+        const enabled=await bridge(42,{gameInput:true,protectEditor:true,primaryGuard});
+        if (when==='before') {
+            assert.equal(enabled.preferSteam,true);
+            assert.deepEqual(settings,[]);
+        } else {
+            assert.equal(enabled.ok,true);
+            if (when==='after') cfg.URL='usercloud://42/changed';
+            const reply=await bridge(42,{...choice,requireGameInput:true,physical:enabled.physical,
+                protectEditor:true,primaryGuard});
+            assert.equal(reply.verified,when==='unchanged');
+        }
+        assert.equal(writes.length,when==='unchanged'?1:0);
+    }
+});
+
+for(const check of ['enabled unknown','scope unknown','scope mismatch','UI scope mismatch','type confirmed','device confirmed']){
+    test('physical mirror readback: '+check,async()=>{
+        const selection=check==='type confirmed'?0:1;
+        const scope=check==='scope mismatch'?0:check==='scope unknown'?null:selection;
+        const editor={EditingConfigurationAppId:0};
+        if (check==='UI scope mismatch') editor.GetActiveConfigForApp=()=>({
+            URL:choice.cloud,bConfigurationEnabled:true,bSelected:true,eSelectionType:0
+        });
+        const {bridge,writes}=setup({editor,controllerList:[{strSerialNumber:'GIHSRCDS4',nControllerIndex:7}],
+            previous:{URL:'usercloud://42/old',eSelectionType:selection},
+            enabled:check==='enabled unknown'?undefined:true,selectionType:scope});
+        const {mirrorGuard}=await bridge(42,{inspectMirror:true,protectEditor:true});
+        const result=await bridge(42,{...choice,physicalMirror:true,protectEditor:true,mirrorGuard});
+        assert.equal(result.verified,check.endsWith('confirmed'));
+        assert.deepEqual(writes,[[42,7,choice.cloud,true,selection]]);
     });
 }

@@ -257,19 +257,17 @@ fn invalid_game_overrides_never_contact_steam() {
     assert!(set_game_override(42, 1, 3).is_err());
 }
 
-fn ensure_game_input(id: u32) -> Res<Value> {
+fn ensure_game_input(id: u32, guard: Option<&Value>) -> Res<Value> {
     let _guard = crate::isolation::game_edit()?;
     // After hot-swapping physical controllers, Windows HID detects the new pad
     // immediately while Steam's ControllerStore needs ~1-3s to finish enumerating it.
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut choice = json!({"gameInput":true,"protectEditor":true});
+    if let Some(current) = guard {
+        choice["primaryGuard"] = current.clone();
+    }
     loop {
-        let result = request_input(
-            id,
-            None,
-            None,
-            Some(json!({"gameInput":true,"protectEditor":true})),
-            None,
-        )?;
+        let result = request_input(id, None, None, Some(choice.clone()), None)?;
         if result["connected"] == false {
             if Instant::now() < deadline && catalog::still_selected(id) {
                 std::thread::sleep(Duration::from_millis(400));
@@ -334,8 +332,9 @@ fn submit_layout(
     expected: &str,
     target: Option<i32>,
     permit: &WritePermit,
-    observed: Option<&Value>,
+    active: &Value,
 ) -> Res<Value> {
+    let primary = primary_guard(active)?;
     let mut layout = Layout {
         path: src,
         text: expected,
@@ -354,26 +353,21 @@ fn submit_layout(
         healed = converted;
         layout.text = &healed;
     }
+    let mut gate = json!({"primaryGuard":primary});
     if target.is_none() {
-        let physical = ensure_game_input(id)?;
-        return request_input(
-            id,
-            Some(layout),
-            None,
-            Some(json!({"physical":physical})),
-            None,
-        );
+        gate["physical"] = ensure_game_input(id, Some(primary))?;
+        return request_input(id, Some(layout), None, Some(gate), None);
     }
     {
         if let Some(dir) = src.parent() {
             cleanup_stale_internal_files(dir);
         }
-        let mut res = request_input(id, Some(layout), None, None, target);
+        let mut res = request_input(id, Some(layout), None, Some(gate), target);
         if res
             .as_ref()
             .is_ok_and(|v| v["applied"] == true && v["verified"] == true)
             && layout.current()
-            && let Some(reply) = mirror::submit(id, layout, false, observed)
+            && let Some(reply) = mirror::submit(id, layout, false, active.get("mirrorGuard"))
             && let Ok(ref mut val) = res
         {
             merge_mirror_reply(val, reply);
@@ -408,7 +402,7 @@ pub fn enable_empty_game(u: &Studio, id: u32) {
     use slint::ComponentHandle;
     let weak = u.as_weak();
     thread::spawn(move || {
-        let result = ensure_game_input(id);
+        let result = ensure_game_input(id, None);
         let _ = weak.upgrade_in_event_loop(move |w| {
             if w.get_game_mode()
                 && w.get_layout_game_id() == id as i32
@@ -444,7 +438,7 @@ fn live_game_input() {
         path.file_name()
     );
     let text = std::fs::read_to_string(&path).unwrap();
-    let result = submit_layout(id, &path, &text, None, &WritePermit::default(), None);
+    let result = guarded_submit(id, &path, None, &text, false, &WritePermit::default());
     println!("game={} result={result:?}", read(id));
     assert_eq!(controls(), before);
     assert_eq!(read(id)["prior"], 2);
@@ -661,6 +655,22 @@ fn resume_draft(
     *ed = next;
     Ok(true)
 }
+
+// Preserve the exact controller and URL on which the freshness decision was
+// based. A valid empty URL (an unassigned device) still has a device identity.
+fn primary_guard(active: &Value) -> Res<&Value> {
+    let guard = &active["primaryGuard"];
+    if active["connected"] == true
+        && guard["identity"].as_str().is_some_and(|s| !s.is_empty())
+        && guard["url"].is_string()
+        && guard["url"] == active["url"]
+    {
+        Ok(guard)
+    } else {
+        Err("无法确认 Steam 当前手柄和布局，已取消提交".into())
+    }
+}
+
 fn guarded_submit(
     id: u32,
     path: &Path,
@@ -670,13 +680,30 @@ fn guarded_submit(
     permit: &WritePermit,
 ) -> Res<Value> {
     let _serial = SUBMIT.lock().map_err(|_| "Steam 同步已中断")?;
-    if !permit.valid() {
-        return Ok(obsolete());
-    }
-    let active = request_input(id, None, None, None, target)?;
-    if active["editorBusy"] == true {
-        return Ok(active);
-    }
+    // Steam may enumerate a game controller after Windows detects it. Retry
+    // only discovery, never a write that could already have been accepted.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let active = loop {
+        if !permit.valid() {
+            return Ok(obsolete());
+        }
+        let mut result = request_input(id, None, None, None, target)?;
+        if result["connected"] == false {
+            if target.is_some() && result["virtualMissing"] == true {
+                result["notEnumerated"] = json!(true);
+            } else if target.is_none() && Instant::now() < deadline && catalog::still_selected(id) {
+                thread::sleep(Duration::from_millis(400));
+                continue;
+            }
+            return Ok(result);
+        }
+        if result["editorBusy"] == true {
+            // The discovery response also carries device identities. Only
+            // return the disposition to callers that record a sync result.
+            return Ok(json!({"connected":true,"applied":false,"editorBusy":true}));
+        }
+        break result;
+    };
     let game = target.is_none();
     for field in ["url", "sourceUrl"] {
         if let Some((other, _, autosave)) = active[field]
@@ -689,7 +716,7 @@ fn guarded_submit(
             return Ok(json!({"connected":true,"preferSteam":true}));
         }
     }
-    submit_layout(id, path, expected, target, permit, active.get("mirrorGuard"))
+    submit_layout(id, path, expected, target, permit, &active)
 }
 fn resolve_steam_vdf(url: &str, game: bool, id: u32) -> Option<(PathBuf, String, bool)> {
     let folder = if game {
@@ -1889,6 +1916,28 @@ fn rejects_cross_mode_apply() {
 fn current(sent: u64, now: u64, app: u32, selected: Option<u32>) -> bool {
     sent != 0 && now == sent && selected == Some(app)
 }
+#[test]
+fn primary_confirmation_requires_the_observed_controller_and_url() {
+    for current in ["", "usercloud://42/中文", "autosave://D:/Steam/42/older.vdf"] {
+        let mut active = json!({
+            "connected":true, "url":current,
+            "primaryGuard":{"identity":"exact serial and slot", "url":current},
+        });
+        assert_eq!(primary_guard(&active).unwrap(), &active["primaryGuard"]);
+        active["url"] = json!("usercloud://42/newer");
+        assert!(primary_guard(&active).is_err());
+    }
+    for guard in [
+        Value::Null,
+        json!({}),
+        json!({"identity":"","url":""}),
+        json!({"identity":"pad","url":null}),
+    ] {
+        let active = json!({"connected":true,"url":"","primaryGuard":guard});
+        assert!(primary_guard(&active).is_err());
+    }
+}
+
 #[test]
 fn cancelled_submission_and_peers_cannot_run_after_mode_switch() {
     let mut sync = Sync::default();

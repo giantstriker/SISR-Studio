@@ -176,6 +176,10 @@ pub(super) fn request_input(
         if is_mirror {
             obj["physicalMirror"] = json!(true);
             obj["mirrorGuard"] = gate.as_ref().map_or(Value::Null, |v| v["mirrorGuard"].clone());
+        } else {
+            // Never drop the prior selection when constructing the second
+            // Runtime.evaluate call. JS rejects a missing or malformed guard.
+            obj["primaryGuard"] = gate.as_ref().map_or(Value::Null, |v| v["primaryGuard"].clone());
         }
         obj
     } else {
