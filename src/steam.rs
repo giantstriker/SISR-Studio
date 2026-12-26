@@ -11,7 +11,7 @@ mod controller;
 mod mirror;
 mod transport;
 use controller::{controller_type_mismatched, friendly_controller_type, target_controller_type};
-use mirror::{cleanup_stale_internal_files, is_physical_mirror_stem, mirror_to_physical};
+use mirror::{cleanup_stale_internal_files, is_physical_mirror_stem};
 use transport::request_input;
 type Res<T> = Result<T, String>;
 // Compare the saved VDF with the active groups exposed by Steam's configurator.
@@ -176,7 +176,7 @@ pub fn open_editor(app: u32, target: Option<i32>, saved: Option<(PathBuf, String
     let mut refresh = false;
     if let Some((path, expected)) = saved {
         let t = Instant::now();
-        let result = guarded_submit(app, &path, target, &expected, true);
+        let result = guarded_submit(app, &path, target, &expected, true, &WritePermit::default());
         log_sync(&result, t.elapsed().as_millis() as u64);
         let r = result?;
         if r["editorBusy"] == true {
@@ -263,7 +263,13 @@ fn ensure_game_input(id: u32) -> Res<Value> {
     // immediately while Steam's ControllerStore needs ~1-3s to finish enumerating it.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let result = request_input(id, None, None, Some(json!({"gameInput":true,"protectEditor":true})), None)?;
+        let result = request_input(
+            id,
+            None,
+            None,
+            Some(json!({"gameInput":true,"protectEditor":true})),
+            None,
+        )?;
         if result["connected"] == false {
             if Instant::now() < deadline && catalog::still_selected(id) {
                 std::thread::sleep(Duration::from_millis(400));
@@ -278,10 +284,32 @@ fn ensure_game_input(id: u32) -> Res<Value> {
     }
 }
 
+// Serialize explicit selections and background mirror repairs, but never
+// wait on this lock on the UI thread. A canceled job must not run after a newer one.
+static SUBMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Clone, Default)]
+struct WritePermit(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl WritePermit {
+    fn valid(&self) -> bool {
+        !self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn renew(&mut self) {
+        if let Some(flag) = std::sync::Arc::get_mut(&mut self.0) {
+            *flag.get_mut() = false;
+        } else {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+            *self = Self::default();
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Layout<'a> {
     path: &'a Path,
     text: &'a str,
+    permit: &'a WritePermit,
     // An in-flight relay must still correspond to the exact source revision.
     source: Option<(&'a Path, &'a str)>,
 }
@@ -291,23 +319,34 @@ impl Layout<'_> {
         let same = |path: &Path, expected: &str| {
             !path.is_symlink() && std::fs::read(path).is_ok_and(|data| data == expected.as_bytes())
         };
-        same(self.path, self.text) && self.source.is_none_or(|(p, text)| same(p, text))
+        self.permit.valid()
+            && same(self.path, self.text)
+            && self.source.is_none_or(|(p, text)| same(p, text))
     }
 }
 fn obsolete() -> Value {
     json!({"connected":true,"preferSteam":true,"applied":false,"verified":false,"fileChanged":true})
 }
 
-fn submit_layout(id: u32, path: Option<(&Path, &str)>, target: Option<i32>) -> Res<Value> {
-    let Some((src, expected)) = path else {
-        return request_input(id, None, None, None, target);
+fn submit_layout(
+    id: u32,
+    src: &Path,
+    expected: &str,
+    target: Option<i32>,
+    permit: &WritePermit,
+) -> Res<Value> {
+    let mut layout = Layout {
+        path: src,
+        text: expected,
+        source: None,
+        permit,
     };
-    let mut layout = Layout { path: src, text: expected, source: None };
     if !layout.current() {
         return Ok(obsolete());
     }
     let healed;
-    if !catalog::is_internal_layout(src) && crate::motion_ms::enabled()
+    if !catalog::is_internal_layout(src)
+        && crate::motion_ms::enabled()
         && let Ok((converted, true)) = crate::motion_ms::enforce_vdf_lossless_base(expected)
     {
         catalog::replace_gyro_base(src, expected.to_owned(), converted.clone())?;
@@ -316,7 +355,13 @@ fn submit_layout(id: u32, path: Option<(&Path, &str)>, target: Option<i32>) -> R
     }
     if target.is_none() {
         let physical = ensure_game_input(id)?;
-        return request_input(id, Some(layout), None, Some(json!({"physical":physical})), None);
+        return request_input(
+            id,
+            Some(layout),
+            None,
+            Some(json!({"physical":physical})),
+            None,
+        );
     }
     {
         if let Some(dir) = src.parent() {
@@ -327,9 +372,12 @@ fn submit_layout(id: u32, path: Option<(&Path, &str)>, target: Option<i32>) -> R
             .as_ref()
             .is_ok_and(|v| v["applied"] == true && v["verified"] == true)
             && layout.current()
-            && let Some(Ok(mval)) = mirror::submit(id, src, layout.text)
+            && let Some(Ok(mval)) = mirror::submit(id, layout, false)
             && let Ok(ref mut val) = res
         {
+            if mval["mirrorConflict"] == true {
+                val["mirrorConflict"] = json!(true);
+            }
             if mval["applied"] == true && mval["verified"] == true {
                 val["mirrorSynced"] = json!(true);
             }
@@ -383,7 +431,7 @@ fn live_game_input() {
         path.file_name()
     );
     let text = std::fs::read_to_string(&path).unwrap();
-    let result = submit_layout(id, Some((&path, &text)), None);
+    let result = submit_layout(id, &path, &text, None, &WritePermit::default());
     println!("game={} result={result:?}", read(id));
     assert_eq!(controls(), before);
     assert_eq!(read(id)["prior"], 2);
@@ -606,9 +654,12 @@ fn guarded_submit(
     target: Option<i32>,
     expected: &str,
     automatic: bool,
+    permit: &WritePermit,
 ) -> Res<Value> {
-    static SUBMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _serial = SUBMIT.lock().map_err(|_| "Steam 同步已中断")?;
+    if !permit.valid() {
+        return Ok(obsolete());
+    }
     let active = request_input(id, None, None, None, target)?;
     if active["editorBusy"] == true {
         return Ok(active);
@@ -625,7 +676,7 @@ fn guarded_submit(
             return Ok(json!({"connected":true,"preferSteam":true}));
         }
     }
-    submit_layout(id, Some((path, expected)), target)
+    submit_layout(id, path, expected, target, permit)
 }
 fn resolve_steam_vdf(url: &str, game: bool, id: u32) -> Option<(PathBuf, String, bool)> {
     let norm = url.trim().replace('\\', "/");
@@ -711,6 +762,7 @@ fn load_external_named(ed: &mut crate::Editor, u: &Studio, path: &Path) -> bool 
 
 #[derive(Default)]
 pub struct Sync {
+    permit: WritePermit,
     native_seen: Option<Instant>,
     deferred_save: Option<(PathBuf, u64)>,
     task: Option<thread::JoinHandle<(u32, Option<PathBuf>, Res<Value>, u64)>>,
@@ -729,6 +781,41 @@ pub struct Sync {
     output_wait: OutputWait,
 }
 impl Sync {
+    fn queue_mirror(&mut self, id: u32, path: PathBuf, expected: Option<String>, repair: bool) {
+        let permit = self.permit.clone();
+        self.peer_sync = Some(thread::spawn(move || {
+            let Some(text) = expected.or_else(|| std::fs::read_to_string(&path).ok()) else {
+                return;
+            };
+            let Ok(_serial) = SUBMIT.lock() else { return };
+            let layout = Layout {
+                path: &path,
+                text: &text,
+                source: None,
+                permit: &permit,
+            };
+            if !layout.current() || crate::shortcut::id() != Some(id) {
+                return;
+            }
+            // No write to the derived file while Steam owns the editor.
+            if !request_input(id, None, None, Some(json!({"checkEditor":true})), None)
+                .is_ok_and(|v| v["editorBusy"] == false)
+            {
+                return;
+            }
+            let _ = mirror::submit(id, layout, repair);
+        }));
+    }
+
+    fn queue_peer(&mut self, id: u32, path: PathBuf, target: Option<i32>, expected: String) {
+        let permit = self.permit.clone();
+        self.peer_sync = Some(thread::spawn(move || {
+            let started = Instant::now();
+            let result = guarded_submit(id, &path, target, &expected, true, &permit);
+            log_sync(&result, started.elapsed().as_millis() as u64);
+        }));
+    }
+
     pub fn protect_native_editor(&mut self) {
         let saved = self
             .pending
@@ -746,6 +833,7 @@ impl Sync {
             .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
     }
     pub fn cancel(&mut self) {
+        self.permit.renew();
         self.deferred_save = None;
         self.output_wait = OutputWait::Idle;
         self.automatic = false;
@@ -878,10 +966,7 @@ impl Sync {
                 || (u.get_layout_game_id() == app as i32 && catalog::is_current_layout(p, true)))
         {
             if !game && !output_ready(u.get_running(), u.get_stopping(), u.get_output_stage()) {
-                let src = p.to_path_buf();
-                thread::spawn(move || {
-                    let _ = mirror_to_physical(app, &src);
-                });
+                self.queue_mirror(app, p.to_owned(), None, false);
                 self.output_wait.observe(false, Instant::now());
                 u.set_sync_result(4);
                 u.set_status("已保留本地布局，虚拟手柄就绪后自动应用。".into());
@@ -1178,11 +1263,7 @@ impl Sync {
                         && catalog::is_current_layout(vp, false)
                         && mirror::stale(vp, v["sourceUrl"].as_str().unwrap_or_default())
                     {
-                        let cur = vp.clone();
-                        let expected = ed.base.clone();
-                        self.peer_sync = Some(thread::spawn(move || {
-                            let _ = mirror::repair(id, &cur, &expected);
-                        }));
+                        self.queue_mirror(id, vp.clone(), Some(ed.base.clone()), true);
                     }
                     let mut handled_src = false;
                     if let Some((sp, ssig, sauto)) = src_pad {
@@ -1207,16 +1288,7 @@ impl Sync {
                                     if let Some(csig) = expected_cloud_sig(&cur, false, id) {
                                         self.previous = csig;
                                     }
-                                    let tgt = target;
-                                    self.peer_sync = Some(thread::spawn(move || {
-                                        let t0 = Instant::now();
-                                        let r = std::fs::read_to_string(&cur)
-                                            .map_err(|e| e.to_string())
-                                            .and_then(|text| {
-                                                guarded_submit(id, &cur, tgt, &text, true)
-                                            });
-                                        log_sync(&r, t0.elapsed().as_millis() as u64);
-                                    }));
+                                    self.queue_peer(id, cur, target, ed.base.clone());
                                 }
                                 handled_src = true;
                             } else if u.get_syncing()
@@ -1229,9 +1301,7 @@ impl Sync {
                                     .clone()
                                     .filter(|p| catalog::is_current_layout(p, false))
                             {
-                                self.peer_sync = Some(thread::spawn(move || {
-                                    let _ = mirror_to_physical(id, &cur);
-                                }));
+                                self.queue_mirror(id, cur, None, false);
                             }
                         } else if ssig != self.previous_source {
                             self.previous_source = ssig;
@@ -1251,16 +1321,7 @@ impl Sync {
                                         if let Some(csig) = expected_cloud_sig(&cur, false, id) {
                                             self.previous = csig;
                                         }
-                                        let tgt = target;
-                                        self.peer_sync = Some(thread::spawn(move || {
-                                            let t0 = Instant::now();
-                                            let r = std::fs::read_to_string(&cur)
-                                                .map_err(|e| e.to_string())
-                                                .and_then(|text| {
-                                                    guarded_submit(id, &cur, tgt, &text, true)
-                                                });
-                                            log_sync(&r, t0.elapsed().as_millis() as u64);
-                                        }));
+                                        self.queue_peer(id, cur, target, ed.base.clone());
                                     }
                                 }
                             } else if load_external_named(ed, u, &sp)
@@ -1269,16 +1330,7 @@ impl Sync {
                                 if let Some(csig) = expected_cloud_sig(&cur, false, id) {
                                     self.previous = csig;
                                 }
-                                let tgt = target;
-                                self.peer_sync = Some(thread::spawn(move || {
-                                    let t0 = Instant::now();
-                                    let r = std::fs::read_to_string(&cur)
-                                        .map_err(|e| e.to_string())
-                                        .and_then(|text| {
-                                            guarded_submit(id, &cur, tgt, &text, true)
-                                        });
-                                    log_sync(&r, t0.elapsed().as_millis() as u64);
-                                }));
+                                self.queue_peer(id, cur, target, ed.base.clone());
                             }
                             handled_src = true;
                         }
@@ -1328,9 +1380,7 @@ impl Sync {
                                     ed.draw(u, u.get_set_index() as usize);
                                     u.set_status("已同步 Steam 控制器布局的更改。".into());
                                     if !game && let Some(cur) = ed.path.clone() {
-                                        self.peer_sync = Some(thread::spawn(move || {
-                                            let _ = mirror_to_physical(id, &cur);
-                                        }));
+                                        self.queue_mirror(id, cur, None, false);
                                     }
                                 } else if u.get_syncing()
                                     && let Some(cur) = ed.path.clone().filter(|p| {
@@ -1347,9 +1397,7 @@ impl Sync {
                                         self.previous = updated_sig;
                                     }
                                     if !game && let Some(cur) = ed.path.clone() {
-                                        self.peer_sync = Some(thread::spawn(move || {
-                                            let _ = mirror_to_physical(id, &cur);
-                                        }));
+                                        self.queue_mirror(id, cur, None, false);
                                     }
                                 }
                             } else if !game
@@ -1357,9 +1405,7 @@ impl Sync {
                                 && self.peer_sync.is_none()
                             {
                                 let cur = vp.clone();
-                                self.peer_sync = Some(thread::spawn(move || {
-                                    let _ = mirror_to_physical(id, &cur);
-                                }));
+                                self.queue_mirror(id, cur, None, false);
                             }
                         } else if vsig != self.previous {
                             self.previous = vsig;
@@ -1376,9 +1422,7 @@ impl Sync {
                                     ed.draw(u, u.get_set_index() as usize);
                                     u.set_status("已同步 Steam 控制器布局的更改。".into());
                                     if !game && let Some(cur) = ed.path.clone() {
-                                        self.peer_sync = Some(thread::spawn(move || {
-                                            let _ = mirror_to_physical(id, &cur);
-                                        }));
+                                        self.queue_mirror(id, cur, None, false);
                                     }
                                 }
                             } else if load_external_named(ed, u, &vp) {
@@ -1388,9 +1432,7 @@ impl Sync {
                                     self.previous = updated_sig;
                                 }
                                 if !game && let Some(cur) = ed.path.clone() {
-                                    self.peer_sync = Some(thread::spawn(move || {
-                                        let _ = mirror_to_physical(id, &cur);
-                                    }));
+                                    self.queue_mirror(id, cur, None, false);
                                 }
                             }
                         }
@@ -1486,6 +1528,7 @@ impl Sync {
         };
         let expected = path.as_ref().map(|_| ed.base.clone());
         let automatic = self.automatic;
+        let permit = self.permit.clone();
         self.writing = path.clone();
         self.generation = ed.version;
         self.reading = self.initial;
@@ -1494,8 +1537,8 @@ impl Sync {
         self.task = Some(thread::spawn(move || {
             let started = Instant::now();
             let r = match (path.as_deref(), expected.as_deref()) {
-                (Some(p), Some(text)) => guarded_submit(id, p, target, text, automatic),
-                _ => submit_layout(id, None, target),
+                (Some(p), Some(text)) => guarded_submit(id, p, target, text, automatic, &permit),
+                _ => request_input(id, None, None, None, target),
             };
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let _ = slint::invoke_from_event_loop(|| {});
@@ -1714,6 +1757,10 @@ fn selection_result(result: Res<Value>) -> (i32, String) {
 fn selection_result_timed(result: Res<Value>, elapsed_ms: u64) -> (i32, String) {
     log_sync(&result, elapsed_ms);
     match result {
+        Ok(v) if v["mirrorConflict"] == true => (
+            -1,
+            "Steam 已选中布局，但中转布局存在冲突或写入失败，已保留原文件".into(),
+        ),
         Ok(v) if v["controllerTypeMismatch"] == true => {
             let vdf = friendly_controller_type(v["vdfType"].as_str().unwrap_or(""));
             let target = friendly_controller_type(v["targetType"].as_str().unwrap_or(""));
@@ -1793,6 +1840,21 @@ fn rejects_cross_mode_apply() {
 fn current(sent: u64, now: u64, app: u32, selected: Option<u32>) -> bool {
     sent != 0 && now == sent && selected == Some(app)
 }
+#[test]
+fn cancelled_submission_and_peers_cannot_run_after_mode_switch() {
+    let mut sync = Sync::default();
+    let old = sync.permit.clone();
+    let peer = old.clone();
+    sync.scrub_for_mode_switch();
+    assert!(!old.valid() && !peer.valid() && sync.permit.valid());
+    let reply = guarded_submit(0, Path::new("never-read.vdf"), Some(1), "old", true, &old).unwrap();
+    assert_eq!(reply["preferSteam"], true);
+    let (kind, _) = selection_result(Ok(
+        json!({"connected":true,"verified":true,"applied":true,"mirrorConflict":true}),
+    ));
+    assert_eq!(kind, -1);
+}
+
 #[test]
 fn stale_response() {
     assert!(current(4, 4, 10, Some(10)));

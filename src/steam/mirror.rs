@@ -52,29 +52,19 @@ pub(super) fn cleanup_stale_internal_files(dir: &Path) {
     }
 }
 
-pub(super) fn mirror_to_physical(id: u32, src: &Path) -> Option<Res<Value>> {
-    send_mirror(id, src, None, false)
-}
-pub(super) fn repair(id: u32, src: &Path, expected: &str) -> Option<Res<Value>> {
-    send_mirror(id, src, Some(expected), true)
-}
-pub(super) fn submit(id: u32, src: &Path, expected: &str) -> Option<Res<Value>> {
-    send_mirror(id, src, Some(expected), false)
-}
-fn send_mirror(id: u32, src: &Path, expected: Option<&str>, repair: bool) -> Option<Res<Value>> {
-    if src
-        .file_stem()
-        .and_then(|n| n.to_str())
-        .is_some_and(is_physical_mirror_stem)
-    {
+// The caller holds SUBMIT across the source selection and the mirror write.
+pub(super) fn submit(id: u32, layout: Layout<'_>, repair: bool) -> Option<Res<Value>> {
+    let Layout {
+        path: src,
+        text,
+        permit,
+        ..
+    } = layout;
+    if !layout.current() || catalog::is_internal_layout(src) {
         return None;
     }
     let dir = src.parent()?;
-    let text = std::fs::read_to_string(src).ok()?;
-    if expected.is_some_and(|s| s != text) {
-        return None;
-    }
-    let mirrored = catalog::physical_layout(&text, physical_controller_type()).ok()?;
+    let mirrored = catalog::physical_layout(text, physical_controller_type()).ok()?;
     let mirrored = if crate::motion_ms::enabled() {
         crate::motion_ms::enforce_vdf_lossless_base(&mirrored)
             .map(|(s, _)| s)
@@ -89,12 +79,25 @@ fn send_mirror(id: u32, src: &Path, expected: Option<&str>, repair: bool) -> Opt
     let seq = MIRROR_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dst = dir.join("_studio_physical.vdf");
     let tmp = dir.join(format!("_studio_physical.{}.{seq}.tmp", std::process::id()));
-    let wrote = publish(src, &text, &dst, &tmp, &mirrored, repair);
+    let wrote = match publish(layout, &dst, &tmp, &mirrored, repair) {
+        Ok(wrote) => wrote,
+        Err(reason) => {
+            let reply =
+                Ok(json!({"applied":false,"verified":false,"mirrorConflict":true,"reason":reason}));
+            log_sync(&reply, 0);
+            return Some(reply);
+        }
+    };
     if wrote {
         let t0 = std::time::Instant::now();
         let mres = request_input(
             id,
-            Some(Layout { path: &dst, text: &mirrored, source: Some((src, &text)) }),
+            Some(Layout {
+                path: &dst,
+                text: &mirrored,
+                source: Some((src, text)),
+                permit,
+            }),
             None,
             Some(json!({"physicalMirror": true})),
             None,
@@ -121,34 +124,88 @@ pub(super) fn stale(src: &Path, source_url: &str) -> bool {
     !catalog::is_internal_layout(src) && !dst.is_symlink() && is_newer_than(src, &dst)
 }
 
+// A user may deliberately select an older layout. In that case the previous
+// mirror is disposable only if it can still be regenerated from a named VDF.
+// Compare full bytes rather than titles, file lengths or timestamps alone.
+fn reproducible(dst: &Path, previous: &[u8]) -> bool {
+    let Some(dir) = dst.parent() else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(previous) else {
+        return false;
+    };
+    let Ok(doc) = crate::vdf::read(text) else {
+        return false;
+    };
+    let kind = doc.text("controller_type");
+    if kind.is_empty() {
+        return false;
+    }
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let path = entry.path();
+            if catalog::is_internal_layout(&path)
+                || path.is_symlink()
+                || !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("vdf"))
+            {
+                return false;
+            }
+            let Ok(src) = std::fs::read_to_string(path) else {
+                return false;
+            };
+            let Ok(copy) = catalog::physical_layout(&src, kind) else {
+                return false;
+            };
+            copy == text
+                || crate::motion_ms::enforce_vdf_lossless_base(&copy)
+                    .is_ok_and(|(base, changed)| changed && base == text)
+        })
+}
+
 fn publish(
-    src: &Path,
-    expected: &str,
+    layout: Layout<'_>,
     dst: &Path,
     tmp: &Path,
     content: &str,
     repair: bool,
-) -> bool {
+) -> Result<bool, &'static str> {
     use std::fs;
+    let src = layout.path;
     if dst.is_symlink() || src.is_symlink() {
-        return false;
+        return Err("unsafe path");
     }
-    let current =
-        || fs::read_to_string(src).is_ok_and(|s| s == expected) && (!repair || stale(src, ""));
+    // An external edit to the derived file during staging wins too. Never
+    // replace unreadable files or silently promote a newly created duplicate.
+    let read = || match fs::read(dst) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let before = read().map_err(|_| "unreadable mirror")?;
+    let current = || layout.current() && !dst.is_symlink() && (!repair || stale(src, ""));
     if !current() {
-        return false;
+        return Ok(false);
     }
-    if fs::read_to_string(dst).is_ok_and(|s| s == content) {
-        return !repair;
+    if before.as_deref() == Some(content.as_bytes()) {
+        return Ok(!repair);
     }
-    if crate::sync::write_file(tmp, content).is_err() {
-        return false;
+    if let Some(old) = before.as_deref()
+        && !is_newer_than(src, dst)
+        && !reproducible(dst, old)
+    {
+        return Err("newer or simultaneous independent mirror edit");
     }
-    if current() && fs::rename(tmp, dst).is_ok() {
-        return true;
+    crate::sync::write_file(tmp, content).map_err(|_| "cannot stage mirror")?;
+    if current() && read().is_ok_and(|now| now == before) && fs::rename(tmp, dst).is_ok() {
+        return Ok(true);
     }
     let _ = fs::remove_file(tmp);
-    false
+    Err("mirror changed during staging or could not be replaced")
 }
 
 #[test]
@@ -179,14 +236,40 @@ fn same_url_newer_joystick_mouse_replaces_old_physical_q_only() {
     };
     let t = modified(&src).unwrap();
     let output = catalog::physical_layout(text, "controller_ps4").unwrap();
+    let permit = WritePermit::default();
+    let layout = Layout {
+        path: &src,
+        text,
+        source: None,
+        permit: &permit,
+    };
     stamp(t + Duration::from_secs(1));
-    assert!(!publish(&src, text, &dst, &tmp, &output, true));
+    assert!(!publish(layout, &dst, &tmp, &output, true).unwrap());
+    assert!(publish(layout, &dst, &tmp, &output, false).is_err());
+    assert_eq!(fs::read_to_string(&dst).unwrap(), old);
+    // Choosing a different layout still works when the newer mirror is
+    // recognizably generated from the previous named document.
+    fs::write(root.join("previous.vdf"), &old).unwrap();
+    assert!(publish(layout, &dst, &tmp, &output, false).unwrap());
+    fs::write(&dst, &old).unwrap();
     stamp(t - Duration::from_secs(87));
     assert!(stale(&src, "usercloud://sisr studio/_studio_physical"));
     assert!(!stale(&src, "autosave://another.vdf"));
-    assert!(!publish(&src, "wrong", &dst, &tmp, &output, true));
+    assert!(
+        !publish(
+            Layout {
+                text: "wrong",
+                ..layout
+            },
+            &dst,
+            &tmp,
+            &output,
+            true
+        )
+        .unwrap()
+    );
     assert_eq!(fs::read_to_string(&dst).unwrap(), old);
-    assert!(publish(&src, text, &dst, &tmp, &output, true));
+    assert!(publish(layout, &dst, &tmp, &output, true).unwrap());
     assert_eq!(fs::read_to_string(&src).unwrap(), text);
     let result = fs::read_to_string(&dst).unwrap();
     assert!(
@@ -194,6 +277,6 @@ fn same_url_newer_joystick_mouse_replaces_old_physical_q_only() {
             && result.contains("joystick_mouse")
             && !result.contains("key_press Q")
     );
-    assert!(!publish(&src, text, &dst, &tmp, &output, true));
+    assert!(!publish(layout, &dst, &tmp, &output, true).unwrap());
     fs::remove_dir_all(root).unwrap();
 }

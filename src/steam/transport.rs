@@ -328,7 +328,11 @@ pub(super) fn request_input(
 #[test]
 fn reject_same_path_same_time_changed_binding_before_contacting_steam() {
     use std::fs;
-    let dir = std::env::temp_dir().join(format!("sisr-versions-{}-{}", std::process::id(), crate::version()));
+    let dir = std::env::temp_dir().join(format!(
+        "sisr-versions-{}-{}",
+        std::process::id(),
+        crate::version()
+    ));
     fs::create_dir(&dir).unwrap();
     let src = dir.join("layout.vdf");
     let peer = dir.join("_studio_physical.vdf");
@@ -336,12 +340,23 @@ fn reject_same_path_same_time_changed_binding_before_contacting_steam() {
     let b = r#"binding "key_press Z""#;
     fs::write(&src, a).unwrap();
     fs::write(&peer, a).unwrap();
-    let item = Layout { path: &peer, text: a, source: Some((&src, a)) };
+    let permit = WritePermit::default();
+    let item = Layout {
+        path: &peer,
+        text: a,
+        source: Some((&src, a)),
+        permit: &permit,
+    };
     assert!(item.current());
     for path in [&src, &peer] {
         let time = modified(path).unwrap();
         fs::write(path, b).unwrap();
-        fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
         assert_eq!(modified(path), Some(time));
         assert!(!item.current());
         let reply = request_input(0, Some(item), None, None, None).unwrap();

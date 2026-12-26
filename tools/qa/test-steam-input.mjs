@@ -676,3 +676,12 @@ test('only selection can be confirmed without live binding evidence',async()=>{
     assert.equal(result.selectionVerified,true);
     assert.equal(result.bindingsVerified,false);
 });
+
+test('background mirror checks editor without a pad, write or active selection',async()=>{
+    const editor=editing({EditingConfigurationAppId:42});
+    const {bridge,reads,writes}=setup({controllerList:[],editor});
+    assert.equal((await bridge(42,{checkEditor:true})).editorBusy,true);
+    editor.EditingConfigurationAppId=0;
+    assert.equal((await bridge(42,{checkEditor:true})).editorBusy,false);
+    assert.deepEqual([reads,writes],[[],[]]);
+});

@@ -181,6 +181,10 @@ async (app, choice, target = null) => {
     const unsaved = () => previewing() ||
         (Number.isInteger(editor?.m_nEditNumber) && Number.isInteger(editor?.m_nLastSavedEditNumber) &&
             editor.m_nEditNumber !== editor.m_nLastSavedEditNumber);
+    if (choice?.checkEditor) {
+        if (!canDetectEditor()) return incompatible("controller editor state");
+        return {editorBusy:blocked()};
+    }
     if (choice?.openEditor) {
         const apps = window.SteamClient.Apps;
         if (typeof apps?.ShowControllerConfigurator !== "function") return {requested:false};
