@@ -3,12 +3,14 @@
 //! real controller directly without replacing system drivers with WinUSB, while
 //! `steam.exe` and games remain cloaked from the physical HID device.
 
+use super::winusb::feedback::{Feedback, Output};
 use super::usb_transport::{
     PhysicalPacket, SonyImuCalib, encode_ns2_hd_rumble, translate_dualsense,
     translate_switch_pro_with_subframes, translate_switch2_pro,
 };
 use std::{
     cell::UnsafeCell,
+    sync::Arc,
     ffi::c_void,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
     ptr::null_mut,
@@ -227,18 +229,23 @@ fn classify_pad(id: &str) -> (NativeKind, bool) {
     (kind, is_bt)
 }
 
-pub(super) struct NativeReader {
-    product: Option<(u16,u16)>,
+struct NativeOutput {
+    product: Option<(u16, u16)>,
     handle: OwnedHandle,
-    read_event: OwnedHandle,
     write_event: OwnedHandle,
-    preparsed: *mut c_void,
-    axes: Vec<AxisRange>,
-    in_len: usize,
     out_len: usize,
     kind: NativeKind,
     is_bt: bool,
     writable: bool,
+}
+
+pub(super) struct NativeReader {
+    output: Arc<NativeOutput>,
+    feedback: Feedback,
+    read_event: OwnedHandle,
+    preparsed: *mut c_void,
+    axes: Vec<AxisRange>,
+    in_len: usize,
     imu_calib: Option<SonyImuCalib>,
     last_frame: [u8; SIZE],
     last_hw_ts: Option<u32>,
@@ -367,17 +374,20 @@ impl NativeReader {
         neutral[39] = 0x80;
 
         let mut reader = Self {
-            product: super::product(&id.to_ascii_uppercase()),
-            handle,
+            output: Arc::new(NativeOutput {
+                product: super::product(&id.to_ascii_uppercase()),
+                handle,
+                write_event,
+                out_len,
+                kind,
+                is_bt,
+                writable,
+            }),
+            feedback: Feedback::default(),
             read_event,
-            write_event,
             preparsed,
             axes,
             in_len,
-            out_len,
-            kind,
-            is_bt,
-            writable,
             imu_calib: None,
             last_frame: neutral,
             last_hw_ts: None,
@@ -393,7 +403,7 @@ impl NativeReader {
     }
 
     pub(super) fn kind_code(&self) -> u8 {
-        match self.kind {
+        match self.output.kind {
             NativeKind::Ds4 => 1,
             NativeKind::SwitchPro => 2,
             NativeKind::Xbox => 4,
@@ -405,7 +415,7 @@ impl NativeReader {
     }
 
     fn init_device(&mut self) {
-        match self.kind {
+        match self.output.kind {
             NativeKind::Ds4 => {
                 // Feature 0x02 both fetches factory IMU calibration and switches
                 // Bluetooth DS4 from 10-byte basic 0x01 into 78-byte full 0x11 IMU mode.
@@ -413,12 +423,12 @@ impl NativeReader {
                 calib[0] = 0x02;
                 let ok = unsafe {
                     HidD_GetFeature(
-                        self.handle.as_raw_handle(),
+                        self.output.handle.as_raw_handle(),
                         calib.as_mut_ptr(),
                         calib.len() as u32,
                     ) != 0
                 };
-                if ok && !self.is_bt {
+                if ok && !self.output.is_bt {
                     self.imu_calib = SonyImuCalib::parse_usb(&calib, 0x02);
                 }
             }
@@ -429,7 +439,7 @@ impl NativeReader {
                 calib[0] = 0x05;
                 let ok = unsafe {
                     HidD_GetFeature(
-                        self.handle.as_raw_handle(),
+                        self.output.handle.as_raw_handle(),
                         calib.as_mut_ptr(),
                         calib.len() as u32,
                     ) != 0
@@ -439,158 +449,14 @@ impl NativeReader {
                 }
             }
             NativeKind::SwitchPro => {
-                self.send_switch1_init();
+                self.output.send_switch1_init();
             }
             _ => {}
         }
     }
 
-    fn send_switch1_init(&mut self) {
-        if !self.is_bt {
-            self.write_report(&[0x80, 0x02]);
-            self.write_report(&[0x80, 0x04]);
-        }
-        let mut imu = [0u8; 12];
-        imu[0] = 0x01;
-        imu[1] = 0x01;
-        imu[10] = 0x40;
-        imu[11] = 0x01;
-        self.write_report(&imu);
-
-        let mut mode = [0u8; 12];
-        mode[0] = 0x01;
-        mode[1] = 0x02;
-        mode[10] = 0x03;
-        mode[11] = 0x30;
-        self.write_report(&mode);
-
-        let mut vib = [0u8; 12];
-        vib[0] = 0x01;
-        vib[1] = 0x03;
-        vib[10] = 0x48;
-        vib[11] = 0x01;
-        self.write_report(&vib);
-    }
-
-    fn write_report(&mut self, payload: &[u8]) -> bool {
-        if payload.is_empty() {
-            return false;
-        }
-        let target_len = if self.out_len >= payload.len() {
-            self.out_len
-        } else {
-            payload.len()
-        };
-        let mut buf = [0u8; MAX_REPORT];
-        let copy_len = payload.len().min(MAX_REPORT);
-        buf[..copy_len].copy_from_slice(&payload[..copy_len]);
-        let send_len = target_len.min(MAX_REPORT);
-
-        if self.writable && unsafe { ResetEvent(self.write_event.as_raw_handle()) } != 0 {
-            unsafe {
-                let mut ov: OVERLAPPED = std::mem::zeroed();
-                ov.hEvent = self.write_event.as_raw_handle();
-                let mut written = 0u32;
-                let rc = WriteFile(
-                    self.handle.as_raw_handle(),
-                    buf.as_ptr(),
-                    send_len as u32,
-                    &mut written,
-                    &mut ov,
-                );
-                if rc != 0 {
-                    return written as usize == send_len;
-                }
-                if GetLastError() == ERROR_IO_PENDING as u32 {
-                    let signalled = WaitForSingleObject(self.write_event.as_raw_handle(), 80) == 0;
-                    if !signalled {
-                        let _ = CancelIoEx(self.handle.as_raw_handle(), &mut ov);
-                    }
-                    // Cancellation can lose the race to successful completion.
-                    // Drain before freeing the stack buffers or trying a fallback.
-                    if GetOverlappedResult(self.handle.as_raw_handle(), &ov, &mut written, 1) != 0 {
-                        return written as usize == send_len;
-                    }
-                    if signalled {
-                        return false;
-                    }
-                }
-            }
-        }
-        unsafe {
-            HidD_SetOutputReport(
-                self.handle.as_raw_handle(),
-                buf.as_ptr().cast(),
-                send_len as u32,
-            ) != 0
-        }
-    }
-
-    pub(super) fn set_rumble(&mut self, large: u8, small: u8) -> bool {
-        match self.kind {
-            NativeKind::Ds4 => {
-                if self.is_bt {
-                    let mut rpt = [0u8; 78];
-                    rpt[0] = 0x11;
-                    rpt[1] = 0xC0;
-                    rpt[3] = 0x01; // rumble only
-                    rpt[6] = small;
-                    rpt[7] = large;
-                    let crc = bt_crc32(0xA2, &rpt[..74]);
-                    rpt[74..78].copy_from_slice(&crc.to_le_bytes());
-                    self.write_report(&rpt)
-                } else {
-                    let mut rpt = [0u8; 32];
-                    rpt[0] = 0x05;
-                    rpt[1] = 0x01;
-                    rpt[4] = small;
-                    rpt[5] = large;
-                    self.write_report(&rpt)
-                }
-            }
-            NativeKind::DualSense | NativeKind::DualSenseEdge => {
-                if self.is_bt {
-                    let mut rpt = [0u8; 78];
-                    rpt[0] = 0x31;
-                    rpt[1] = 0x02;
-                    rpt[2] = 0x03;
-                    rpt[4] = small;
-                    rpt[5] = large;
-                    rpt[40] = 0x04;
-                    let crc = bt_crc32(0xA2, &rpt[..74]);
-                    rpt[74..78].copy_from_slice(&crc.to_le_bytes());
-                    self.write_report(&rpt)
-                } else {
-                    let mut rpt = [0u8; 48];
-                    rpt[0] = 0x02;
-                    rpt[1] = 0x03;
-                    rpt[3] = small;
-                    rpt[4] = large;
-                    rpt[39] = 0x04;
-                    self.write_report(&rpt)
-                }
-            }
-            NativeKind::SwitchPro => {
-                static NS_SEQ: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-                let mut rpt = [0u8; 10];
-                rpt[0] = 0x10;
-                rpt[1] = NS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0x0F;
-                super::motors::switch_bands(&mut rpt[2..10],large,small);
-                self.write_report(&rpt)
-            }
-            NativeKind::Switch2Pro => {
-                static NS2_SEQ: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-                let seq = NS2_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let side = encode_ns2_hd_rumble(seq, large, small);
-                let mut rpt = [0u8; SIZE];
-                rpt[0] = 0x02;
-                rpt[1..7].copy_from_slice(&side);
-                rpt[17..23].copy_from_slice(&side);
-                self.write_report(&rpt)
-            }
-            NativeKind::Xbox => self.product.is_some_and(|id|super::motors::xbox(id,large,small,false)),
-            NativeKind::GenericHid => false,
-        }
+    pub(super) fn poll_feedback(&mut self) {
+        self.feedback.poll(|| Arc::clone(&self.output));
     }
 
     pub(super) fn read_packet(&mut self) -> Result<PhysicalPacket, String> {
@@ -607,7 +473,7 @@ impl NativeReader {
                     (*request).hEvent = event;
                     let mut got = 0u32;
                     let rc = ReadFile(
-                        self.handle.as_raw_handle(),
+                        self.output.handle.as_raw_handle(),
                         self.pending_buf.get().cast(),
                         read_size,
                         &mut got,
@@ -660,7 +526,7 @@ impl NativeReader {
         debug_assert!(self.read_pending);
         let mut got = 0;
         let ok = unsafe {
-            GetOverlappedResult(self.handle.as_raw_handle(), self.pending_ov.get(), &mut got, 0)
+            GetOverlappedResult(self.output.handle.as_raw_handle(), self.pending_ov.get(), &mut got, 0)
         };
         super::usb_transport::complete_read(&mut self.read_pending, ok)
             .map_err(|e| format!("实体 HID 读取结束 ({e})"))?;
@@ -689,7 +555,7 @@ impl NativeReader {
             .filter(|&d| (0.0002..=0.050).contains(&d));
         self.last_read_at = Some(now);
 
-        match self.kind {
+        match self.output.kind {
             NativeKind::Ds4 => {
                 if data[0] == 0x01 && data.len() >= SIZE {
                     let mut frame = [0u8; SIZE];
@@ -826,7 +692,7 @@ impl NativeReader {
                 } else if data[0] == 0x3F && data.len() >= 12 {
                     if self.ns1_nudge_count < 6 {
                         self.ns1_nudge_count += 1;
-                        self.send_switch1_init();
+                        self.feedback.nudge(|| Arc::clone(&self.output));
                     }
                     let frame = decode_switch1_simple_0x3f(data);
                     self.last_frame = frame;
@@ -1032,14 +898,171 @@ impl NativeReader {
     }
 }
 
+impl NativeOutput {
+    fn send_switch1_init(&self) {
+        if !self.is_bt {
+            self.write_report(&[0x80, 0x02]);
+            self.write_report(&[0x80, 0x04]);
+        }
+        let mut imu = [0u8; 12];
+        imu[0] = 0x01;
+        imu[1] = 0x01;
+        imu[10] = 0x40;
+        imu[11] = 0x01;
+        self.write_report(&imu);
+
+        let mut mode = [0u8; 12];
+        mode[0] = 0x01;
+        mode[1] = 0x02;
+        mode[10] = 0x03;
+        mode[11] = 0x30;
+        self.write_report(&mode);
+
+        let mut vib = [0u8; 12];
+        vib[0] = 0x01;
+        vib[1] = 0x03;
+        vib[10] = 0x48;
+        vib[11] = 0x01;
+        self.write_report(&vib);
+    }
+
+    fn write_report(&self, payload: &[u8]) -> bool {
+        if payload.is_empty() {
+            return false;
+        }
+        let target_len = if self.out_len >= payload.len() {
+            self.out_len
+        } else {
+            payload.len()
+        };
+        let mut buf = [0u8; MAX_REPORT];
+        let copy_len = payload.len().min(MAX_REPORT);
+        buf[..copy_len].copy_from_slice(&payload[..copy_len]);
+        let send_len = target_len.min(MAX_REPORT);
+
+        if self.writable && unsafe { ResetEvent(self.write_event.as_raw_handle()) } != 0 {
+            unsafe {
+                let mut ov: OVERLAPPED = std::mem::zeroed();
+                ov.hEvent = self.write_event.as_raw_handle();
+                let mut written = 0u32;
+                let rc = WriteFile(
+                    self.handle.as_raw_handle(),
+                    buf.as_ptr(),
+                    send_len as u32,
+                    &mut written,
+                    &mut ov,
+                );
+                if rc != 0 {
+                    return written as usize == send_len;
+                }
+                if GetLastError() == ERROR_IO_PENDING as u32 {
+                    let signalled = WaitForSingleObject(self.write_event.as_raw_handle(), 80) == 0;
+                    if !signalled {
+                        let _ = CancelIoEx(self.handle.as_raw_handle(), &mut ov);
+                    }
+                    // Cancellation can lose the race to successful completion.
+                    // Drain before freeing the stack buffers or trying a fallback.
+                    if GetOverlappedResult(self.handle.as_raw_handle(), &ov, &mut written, 1) != 0 {
+                        return written as usize == send_len;
+                    }
+                    if signalled {
+                        return false;
+                    }
+                }
+            }
+        }
+        unsafe {
+            HidD_SetOutputReport(
+                self.handle.as_raw_handle(),
+                buf.as_ptr().cast(),
+                send_len as u32,
+            ) != 0
+        }
+    }
+}
+
+impl Output for Arc<NativeOutput> {
+    fn nudge(&mut self) {
+        self.send_switch1_init();
+    }
+
+    fn rumble(&mut self, large: u8, small: u8) -> bool {
+        match self.kind {
+            NativeKind::Ds4 => {
+                if self.is_bt {
+                    let mut rpt = [0u8; 78];
+                    rpt[0] = 0x11;
+                    rpt[1] = 0xC0;
+                    rpt[3] = 0x01; // rumble only
+                    rpt[6] = small;
+                    rpt[7] = large;
+                    let crc = bt_crc32(0xA2, &rpt[..74]);
+                    rpt[74..78].copy_from_slice(&crc.to_le_bytes());
+                    self.write_report(&rpt)
+                } else {
+                    let mut rpt = [0u8; 32];
+                    rpt[0] = 0x05;
+                    rpt[1] = 0x01;
+                    rpt[4] = small;
+                    rpt[5] = large;
+                    self.write_report(&rpt)
+                }
+            }
+            NativeKind::DualSense | NativeKind::DualSenseEdge => {
+                if self.is_bt {
+                    let mut rpt = [0u8; 78];
+                    rpt[0] = 0x31;
+                    rpt[1] = 0x02;
+                    rpt[2] = 0x03;
+                    rpt[4] = small;
+                    rpt[5] = large;
+                    rpt[40] = 0x04;
+                    let crc = bt_crc32(0xA2, &rpt[..74]);
+                    rpt[74..78].copy_from_slice(&crc.to_le_bytes());
+                    self.write_report(&rpt)
+                } else {
+                    let mut rpt = [0u8; 48];
+                    rpt[0] = 0x02;
+                    rpt[1] = 0x03;
+                    rpt[3] = small;
+                    rpt[4] = large;
+                    rpt[39] = 0x04;
+                    self.write_report(&rpt)
+                }
+            }
+            NativeKind::SwitchPro => {
+                static NS_SEQ: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+                let mut rpt = [0u8; 10];
+                rpt[0] = 0x10;
+                rpt[1] = NS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0x0F;
+                super::motors::switch_bands(&mut rpt[2..10],large,small);
+                self.write_report(&rpt)
+            }
+            NativeKind::Switch2Pro => {
+                static NS2_SEQ: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+                let seq = NS2_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let side = encode_ns2_hd_rumble(seq, large, small);
+                let mut rpt = [0u8; SIZE];
+                rpt[0] = 0x02;
+                rpt[1..7].copy_from_slice(&side);
+                rpt[17..23].copy_from_slice(&side);
+                self.write_report(&rpt)
+            }
+            NativeKind::Xbox => self.product.is_some_and(|id|super::motors::xbox(id,large,small,false)),
+            NativeKind::GenericHid => false,
+        }
+    }
+}
+
 impl Drop for NativeReader {
     fn drop(&mut self) {
+        self.feedback.close();
         unsafe {
             if self.read_pending {
-                let _ = CancelIoEx(self.handle.as_raw_handle(), self.pending_ov.get());
+                let _ = CancelIoEx(self.output.handle.as_raw_handle(), self.pending_ov.get());
                 let mut got = 0u32;
                 let _ = GetOverlappedResult(
-                    self.handle.as_raw_handle(),
+                    self.output.handle.as_raw_handle(),
                     self.pending_ov.get(),
                     &mut got,
                     1,

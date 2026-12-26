@@ -1,6 +1,8 @@
 //! Single-owner DS4 interrupt transport. The caller verifies the physical
 //! device ancestry and selects its WinUSB interface before opening it.
+use super::winusb::feedback::{Feedback, Output};
 use std::{
+    sync::Arc,
     cell::UnsafeCell,
     ffi::c_void,
     fs::{File, OpenOptions},
@@ -949,9 +951,34 @@ impl Slot {
     }
 }
 
-pub(super) struct Reader {
+// Arc keeps the interface and the exclusive File alive until both endpoints
+// have quiesced. Neither reader nor writer ever takes ownership of the raw handle.
+struct Connection {
     file: File,
     usb: RawHandle,
+}
+
+// SAFETY: WinUSB supports simultaneous transfers on different pipes. Configuration
+// completes before sharing. Each pipe transfer has its own OVERLAPPED and event.
+// The writer is joined before aborting reads and freeing the interface.
+unsafe impl Send for Connection {}
+unsafe impl Sync for Connection {}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        unsafe { WinUsb_Free(self.usb) };
+    }
+}
+
+struct UsbOutput {
+    connection: Arc<Connection>,
+    kind: DeviceKind,
+    out_endpoint: Option<u8>,
+}
+
+pub(super) struct Reader {
+    connection: Arc<Connection>,
+    feedback: Feedback,
     kind: DeviceKind,
     hid_layout: Option<HidLayout>,
     imu_calib: Option<SonyImuCalib>,
@@ -1013,8 +1040,8 @@ impl Reader {
         neutral[35] = 0x80;
         neutral[39] = 0x80;
         let mut reader = Self {
-            file,
-            usb,
+            connection: Arc::new(Connection { file, usb }),
+            feedback: Feedback::default(),
             kind: DeviceKind::Ds4,
             hid_layout: None,
             imu_calib: None,
@@ -1044,7 +1071,7 @@ impl Reader {
         let mut len = 0;
         unsafe {
             check(
-                WinUsb_GetDescriptor(self.usb, kind, 0, 0, data.as_mut_ptr(), N as u32, &mut len),
+                WinUsb_GetDescriptor(self.connection.usb, kind, 0, 0, data.as_mut_ptr(), N as u32, &mut len),
                 "GetDescriptor",
             )?;
         }
@@ -1055,54 +1082,34 @@ impl Reader {
     }
 
     fn write_out(&self, data: &[u8]) -> bool {
-        let Some(ep) = self.out_endpoint else {
-            return false;
-        };
-        let mut written = 0u32;
-        unsafe {
-            let ev = CreateEventW(null_mut(), 1, 0, null_mut());
-            if ev.is_null() {
-                // The shared device has several concurrent reads. Its signalled
-                // state cannot be used as completion evidence for this write.
-                return false;
-            }
-            let event = OwnedHandle::from_raw_handle(ev);
-            let mut ov: OVERLAPPED = std::mem::zeroed();
-            ov.hEvent = event.as_raw_handle();
-            let ok = WinUsb_WritePipe(
-                self.usb,
-                ep,
-                data.as_ptr(),
-                data.len() as u32,
-                &mut written,
-                &mut ov,
-            );
-            let done = if ok != 0 {
-                true
-            } else if io::Error::last_os_error().raw_os_error() == Some(ERROR_IO_PENDING) {
-                if WaitForSingleObject(event.as_raw_handle(), 150) != 0 {
-                    CancelIoEx(self.file.as_raw_handle(), &mut ov);
-                }
-                WinUsb_GetOverlappedResult(self.usb, &mut ov, &mut written, 1) != 0
-            } else {
-                false
-            };
-            done && written as usize == data.len()
-        }
+        // Only used during device initialization, before starting capture.
+        UsbOutput {
+            connection: Arc::clone(&self.connection),
+            kind: self.kind,
+            out_endpoint: self.out_endpoint,
+        }.write_out(data)
+    }
+
+    pub(super) fn poll_feedback(&mut self) {
+        self.feedback.poll(|| UsbOutput {
+            connection: Arc::clone(&self.connection),
+            kind: self.kind,
+            out_endpoint: self.out_endpoint,
+        });
     }
 
     fn configure(&mut self) -> Result<(), String> {
         let mut iface = [0; 9];
         unsafe {
             check(
-                WinUsb_QueryInterfaceSettings(self.usb, 0, iface.as_mut_ptr()),
+                WinUsb_QueryInterfaceSettings(self.connection.usb, 0, iface.as_mut_ptr()),
                 "Interface",
             )?;
             let dev_desc = self.descriptor(1)?;
             self.kind = detect_kind(dev_desc).ok_or("WinUSB 设备不是受支持的实体手柄")?;
             let mut pipes = vec![Pipe::default(); iface[4] as usize];
             for (i, pipe) in pipes.iter_mut().enumerate() {
-                check(WinUsb_QueryPipe(self.usb, 0, i as u8, pipe), "QueryPipe")?;
+                check(WinUsb_QueryPipe(self.connection.usb, 0, i as u8, pipe), "QueryPipe")?;
             }
             if self.kind == DeviceKind::Ds4 {
                 if !valid(dev_desc, self.descriptor(2)?, iface) {
@@ -1114,7 +1121,7 @@ impl Reader {
                 if let Some(ep) = self.out_endpoint {
                     let mut out_timeout = 150u32;
                     let _ = WinUsb_SetPipePolicy(
-                        self.usb,
+                        self.connection.usb,
                         ep,
                         PIPE_TRANSFER_TIMEOUT,
                         4,
@@ -1124,7 +1131,7 @@ impl Reader {
                 let mut timeout = 1000u32;
                 check(
                     WinUsb_SetPipePolicy(
-                        self.usb,
+                        self.connection.usb,
                         self.endpoint,
                         PIPE_TRANSFER_TIMEOUT,
                         4,
@@ -1134,7 +1141,7 @@ impl Reader {
                 )?;
                 let mut ctrl_timeout = 500u32;
                 let _ = WinUsb_SetPipePolicy(
-                    self.usb,
+                    self.connection.usb,
                     0,
                     PIPE_TRANSFER_TIMEOUT,
                     4,
@@ -1151,7 +1158,7 @@ impl Reader {
                 let mut len = 0;
                 check(
                     WinUsb_ControlTransfer(
-                        self.usb,
+                        self.connection.usb,
                         setup,
                         report.as_mut_ptr(),
                         1024,
@@ -1173,7 +1180,7 @@ impl Reader {
                 };
                 let mut calib_len = 0u32;
                 if WinUsb_ControlTransfer(
-                    self.usb,
+                    self.connection.usb,
                     calib_setup,
                     calib.as_mut_ptr(),
                     calib.len() as u32,
@@ -1185,7 +1192,7 @@ impl Reader {
                 }
                 let mut raw = 1u8;
                 check(
-                    WinUsb_SetPipePolicy(self.usb, self.endpoint, RAW_IO, 1, (&raw mut raw).cast()),
+                    WinUsb_SetPipePolicy(self.connection.usb, self.endpoint, RAW_IO, 1, (&raw mut raw).cast()),
                     "RAW_IO",
                 )?;
                 return Ok(());
@@ -1210,7 +1217,7 @@ impl Reader {
             ) {
                 let mut in_timeout = 1000u32;
                 let _ = WinUsb_SetPipePolicy(
-                    self.usb,
+                    self.connection.usb,
                     self.endpoint,
                     PIPE_TRANSFER_TIMEOUT,
                     4,
@@ -1220,7 +1227,7 @@ impl Reader {
             if let Some(ep) = self.out_endpoint {
                 let mut out_timeout = 150u32;
                 let _ = WinUsb_SetPipePolicy(
-                    self.usb,
+                    self.connection.usb,
                     ep,
                     PIPE_TRANSFER_TIMEOUT,
                     4,
@@ -1231,7 +1238,7 @@ impl Reader {
                 DeviceKind::DualSense | DeviceKind::DualSenseEdge => {
                     let mut ctrl_timeout = 500u32;
                     let _ = WinUsb_SetPipePolicy(
-                        self.usb,
+                        self.connection.usb,
                         0,
                         PIPE_TRANSFER_TIMEOUT,
                         4,
@@ -1247,7 +1254,7 @@ impl Reader {
                     };
                     let mut len = 0u32;
                     if WinUsb_ControlTransfer(
-                        self.usb,
+                        self.connection.usb,
                         setup,
                         calib.as_mut_ptr(),
                         calib.len() as u32,
@@ -1259,7 +1266,7 @@ impl Reader {
                     }
                     let mut raw = 1u8;
                     let _ = WinUsb_SetPipePolicy(
-                        self.usb,
+                        self.connection.usb,
                         self.endpoint,
                         RAW_IO,
                         1,
@@ -1303,7 +1310,7 @@ impl Reader {
                         self.kind = DeviceKind::GenericHid;
                         let mut ctrl_timeout = 500u32;
                         let _ = WinUsb_SetPipePolicy(
-                            self.usb,
+                            self.connection.usb,
                             0,
                             PIPE_TRANSFER_TIMEOUT,
                             4,
@@ -1319,7 +1326,7 @@ impl Reader {
                         };
                         let mut len = 0;
                         if WinUsb_ControlTransfer(
-                            self.usb,
+                            self.connection.usb,
                             setup,
                             report.as_mut_ptr(),
                             1024,
@@ -1375,10 +1382,10 @@ impl Reader {
                     258 => return Err("WinUSB 中断读取超时".into()),
                     _ => return Err(io::Error::last_os_error().to_string()),
                 }
-                let ok = WinUsb_GetOverlappedResult(self.usb, slot.request.get(), &mut len, 0);
+                let ok = WinUsb_GetOverlappedResult(self.connection.usb, slot.request.get(), &mut len, 0);
                 if let Err(err) = complete_read(&mut slot.pending, ok) {
                     if event_driven && err.raw_os_error() == Some(121) {
-                        slot.submit(self.usb, self.endpoint)?;
+                        slot.submit(self.connection.usb, self.endpoint)?;
                         self.next = (self.next + 1) % DEPTH;
                         return Ok(PhysicalPacket {
                             frame: self.last_frame,
@@ -1392,7 +1399,7 @@ impl Reader {
                 }
                 *slot.data.get()
             };
-            slot.submit(self.usb, self.endpoint)?;
+            slot.submit(self.connection.usb, self.endpoint)?;
             self.next = (self.next + 1) % DEPTH;
             let now = std::time::Instant::now();
             let wall_dt = self
@@ -1579,8 +1586,78 @@ impl Reader {
             DeviceKind::Switch2Pro => 8,
         }
     }
+}
 
-    pub(super) fn set_rumble(&mut self, large: u8, small: u8) -> bool {
+impl UsbOutput {
+    fn write_out(&self, data: &[u8]) -> bool {
+        let Some(ep) = self.out_endpoint else { return false };
+        self.transfer(data.len(), 150, |written, ov| unsafe {
+            WinUsb_WritePipe(
+                self.connection.usb,
+                ep,
+                data.as_ptr(),
+                data.len() as u32,
+                written,
+                ov,
+            )
+        })
+    }
+
+    fn set_report(&self, value: u16, data: &mut [u8]) -> bool {
+        let setup = Setup {
+            kind: 0x21,
+            request: 0x09,
+            value,
+            index: 0,
+            length: data.len() as u16,
+        };
+        self.transfer(data.len(), 500, |written, ov| unsafe {
+            WinUsb_ControlTransfer(
+                self.connection.usb,
+                setup,
+                data.as_mut_ptr(),
+                data.len() as u32,
+                written,
+                ov,
+            )
+        })
+    }
+
+    fn transfer(
+        &self,
+        len: usize,
+        timeout_ms: u32,
+        submit: impl FnOnce(*mut u32, *mut OVERLAPPED) -> i32,
+    ) -> bool {
+        let mut written = 0u32;
+        unsafe {
+            let ev = CreateEventW(null_mut(), 1, 0, null_mut());
+            if ev.is_null() {
+                // The shared device has several concurrent reads. Its signalled
+                // state cannot be used as completion evidence for this write.
+                return false;
+            }
+            let event = OwnedHandle::from_raw_handle(ev);
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            ov.hEvent = event.as_raw_handle();
+            let ok = submit(&mut written, &mut ov);
+            let done = if ok != 0 {
+                true
+            } else if io::Error::last_os_error().raw_os_error() == Some(ERROR_IO_PENDING) {
+                if WaitForSingleObject(event.as_raw_handle(), timeout_ms) != 0 {
+                    CancelIoEx(self.connection.file.as_raw_handle(), &mut ov);
+                }
+                WinUsb_GetOverlappedResult(self.connection.usb, &mut ov, &mut written, 1) != 0
+            } else {
+                false
+            };
+            done && written as usize == len
+        }
+    }
+}
+
+impl Output for UsbOutput {
+    fn rumble(&mut self, large: u8, small: u8) -> bool {
         if self.out_endpoint.is_none()
             && !matches!(
                 self.kind,
@@ -1600,28 +1677,7 @@ impl Reader {
                 report[1] = 0x01;
                 report[4] = small;
                 report[5] = large;
-                if self.write_out(&report) { return true; }
-                {
-                    let setup = Setup {
-                        kind: 0x21,
-                        request: 0x09, // HID SET_REPORT
-                        value: 0x0205, // Output report ID 0x05
-                        index: 0,
-                        length: report.len() as u16,
-                    };
-                    let expected=u32::from(setup.length);
-                    let mut len = 0u32;
-                    unsafe {
-                        WinUsb_ControlTransfer(
-                            self.usb,
-                            setup,
-                            report.as_mut_ptr(),
-                            report.len() as u32,
-                            &mut len,
-                            null_mut(),
-                        ) != 0 && len == expected
-                    }
-                }
+                self.write_out(&report) || self.set_report(0x0205, &mut report)
             }
             DeviceKind::DualSense | DeviceKind::DualSenseEdge => {
                 // DualSense USB output report 0x02 (48B: ID + 47B DS5EffectsState_t)
@@ -1631,28 +1687,7 @@ impl Reader {
                 report[3] = small;
                 report[4] = large;
                 report[39] = 0x04; // enhanced rumble emulation on newer firmware
-                if self.write_out(&report) { return true; }
-                {
-                    let setup = Setup {
-                        kind: 0x21,
-                        request: 0x09, // HID SET_REPORT
-                        value: 0x0202, // Output report ID 0x02
-                        index: 0,
-                        length: report.len() as u16,
-                    };
-                    let expected=u32::from(setup.length);
-                    let mut len = 0u32;
-                    unsafe {
-                        WinUsb_ControlTransfer(
-                            self.usb,
-                            setup,
-                            report.as_mut_ptr(),
-                            report.len() as u32,
-                            &mut len,
-                            null_mut(),
-                        ) != 0 && len == expected
-                    }
-                }
+                self.write_out(&report) || self.set_report(0x0202, &mut report)
             }
             DeviceKind::Xbox360 | DeviceKind::AutoXbox => {
                 self.write_out(&[0x00, 0x08, 0x00, large, small, 0x00, 0x00, 0x00])
@@ -1687,30 +1722,10 @@ impl Reader {
                 report[1..7].copy_from_slice(&side);
                 report[17..23].copy_from_slice(&side);
                 if self.write_out(&report) { return true; }
-                {
-                    let setup = Setup {
-                        kind: 0x21,
-                        request: 0x09,
-                        value: 0x0202,
-                        index: 0,
-                        length: 32,
-                    };
-                    let expected=u32::from(setup.length);
-                    let mut len = 0u32;
-                    let mut payload = [0u8; 32];
-                    payload[..6].copy_from_slice(&side);
-                    payload[16..22].copy_from_slice(&side);
-                    unsafe {
-                        WinUsb_ControlTransfer(
-                            self.usb,
-                            setup,
-                            payload.as_mut_ptr(),
-                            payload.len() as u32,
-                            &mut len,
-                            null_mut(),
-                        ) != 0 && len == expected
-                    }
-                }
+                let mut payload = [0u8; 32];
+                payload[..6].copy_from_slice(&side);
+                payload[16..22].copy_from_slice(&side);
+                self.set_report(0x0202, &mut payload)
             }
             DeviceKind::GenericHid => false,
         }
@@ -1719,19 +1734,19 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
+        self.feedback.close();
         unsafe {
             if self.slots.iter().any(|s| s.pending) {
                 // Cancellation only requests termination. Drain *every* slot
                 // before freeing the interface, buffers, events and file.
-                CancelIoEx(self.file.as_raw_handle(), null_mut());
-                WinUsb_AbortPipe(self.usb, self.endpoint);
+                CancelIoEx(self.connection.file.as_raw_handle(), null_mut());
+                WinUsb_AbortPipe(self.connection.usb, self.endpoint);
                 for slot in self.slots.iter_mut().filter(|s| s.pending) {
                     let mut len = 0;
-                    WinUsb_GetOverlappedResult(self.usb, slot.request.get(), &mut len, 1);
+                    WinUsb_GetOverlappedResult(self.connection.usb, slot.request.get(), &mut len, 1);
                     slot.pending = false;
                 }
             }
-            WinUsb_Free(self.usb);
         }
     }
 }

@@ -1,4 +1,5 @@
 //! Studio owns the GIH DS4 reader. Start mapped output only after real input arrives.
+pub(super) mod feedback;
 #[path = "raw_guard.rs"]
 pub(super) mod raw_guard;
 use super::{
@@ -576,8 +577,6 @@ fn consume(
         (None, out)
     };
     let mut verified = Instant::now();
-    let mut rumble_seq = 0u64;
-    let mut motor_start: Option<Instant> = None;
     let mut ms_proc = crate::motion_ms::Processor::default();
     while sink.strong_count() > 0
         && !super::switcher::restoring()
@@ -641,25 +640,14 @@ fn consume(
             raw_guard::verify()?;
             continue;
         }
-        if let Some((large, small)) = super::mapped::take_rumble(&mut rumble_seq)
-            && let Some(ref mut r) = reader
-        {
-            let ok=r.set_rumble(large, small);
-            if large!=0 || small!=0 {
-                motor_start=Some(Instant::now());
-                super::mapped::acknowledge(rumble_seq,ok);
-            } else if ok {motor_start=None;}
-        } else if motor_start.is_some_and(|t|t.elapsed().as_millis()>450)
-            && let Some(ref mut r)=reader {
-            if r.set_rumble(0,0) {motor_start=None;} else {motor_start=Some(Instant::now());}
-        }
-        let pkt = match reader.as_mut().unwrap().read_packet() {
+        let Some(active) = reader.as_mut() else { continue };
+        active.poll_feedback();
+        let pkt = match active.read_packet() {
             Ok(p) => p,
             Err(_) if output.is_some() && super::mapped::source_bridge() => {
                 // Physical pad unplugged/re-enumerating while GIH shielding is active:
                 // drop stale WinUSB handle, keep Virtual A + Steam + Virtual B alive
                 // with neutral heartbeats, and seamlessly reattach in <40ms on replug.
-                reader = None;
                 ms_proc.reset_device();
                 PHYSICAL_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
                 PHYSICAL_KIND.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -672,6 +660,8 @@ fn consume(
                     prior = frame.buttons;
                     *s.lock().map_err(|_| "预览已终止")? = Some((Instant::now(), frame));
                 }
+                // Clear held inputs before waiting for the old writer to drain.
+                reader = None;
                 continue;
             }
             Err(e) => return Err(e),
@@ -735,8 +725,6 @@ fn consume_hidhide(sink: &Weak<Mutex<Option<(Instant, RawSample)>>>) -> Result<(
     }
     refresh_output_ready();
 
-    let mut rumble_seq = 0u64;
-    let mut motor_start: Option<Instant> = None;
     let mut ms_proc = crate::motion_ms::Processor::default();
     while sink.strong_count() > 0
         && !super::switcher::restoring()
@@ -783,23 +771,12 @@ fn consume_hidhide(sink: &Weak<Mutex<Option<(Instant, RawSample)>>>) -> Result<(
             }
         }
 
-        if let Some((large, small)) = super::mapped::take_rumble(&mut rumble_seq)
-            && let Some(ref mut r) = reader
-        {
-            let ok=r.set_rumble(large, small);
-            if large!=0 || small!=0 {
-                motor_start=Some(Instant::now());
-                super::mapped::acknowledge(rumble_seq,ok);
-            } else if ok {motor_start=None;}
-        } else if motor_start.is_some_and(|t|t.elapsed().as_millis()>450)
-            && let Some(ref mut r)=reader {
-            if r.set_rumble(0,0) {motor_start=None;} else {motor_start=Some(Instant::now());}
-        }
+        let Some(active) = reader.as_mut() else { continue };
+        active.poll_feedback();
 
-        let pkt = match reader.as_mut().unwrap().read_packet() {
+        let pkt = match active.read_packet() {
             Ok(p) => p,
             Err(_) => {
-                reader = None;
                 ms_proc.reset_device();
                 PHYSICAL_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
                 PHYSICAL_KIND.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -812,6 +789,8 @@ fn consume_hidhide(sink: &Weak<Mutex<Option<(Instant, RawSample)>>>) -> Result<(
                     prior = frame.buttons;
                     *s.lock().map_err(|_| "预览已终止")? = Some((Instant::now(), frame));
                 }
+                // Clear held inputs before waiting for the old writer to drain.
+                reader = None;
                 continue;
             }
         };
