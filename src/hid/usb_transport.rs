@@ -886,6 +886,18 @@ fn valid_report(length: u32, id: u8) -> bool {
     length == SIZE as u32 && id == 1
 }
 
+// A pending read must outlive even an unsuccessful nonblocking completion
+// check. Only a terminal result permits us to release or reuse its buffers.
+pub(super) fn complete_read(pending: &mut bool, ok: i32) -> io::Result<()> {
+    const ERROR_IO_INCOMPLETE: i32 = 996;
+    let error = (ok == 0).then(io::Error::last_os_error);
+    *pending = matches!(
+        error.as_ref().and_then(io::Error::raw_os_error),
+        Some(ERROR_IO_INCOMPLETE | ERROR_IO_PENDING)
+    );
+    error.map_or(Ok(()), Err)
+}
+
 // These two buffers never move, even while the enclosing Vec grows. Never
 // inspect either buffer between submission and observed completion.
 struct Slot {
@@ -1049,8 +1061,14 @@ impl Reader {
         let mut written = 0u32;
         unsafe {
             let ev = CreateEventW(null_mut(), 1, 0, null_mut());
+            if ev.is_null() {
+                // The shared device has several concurrent reads. Its signalled
+                // state cannot be used as completion evidence for this write.
+                return false;
+            }
+            let event = OwnedHandle::from_raw_handle(ev);
             let mut ov: OVERLAPPED = std::mem::zeroed();
-            ov.hEvent = ev;
+            ov.hEvent = event.as_raw_handle();
             let ok = WinUsb_WritePipe(
                 self.usb,
                 ep,
@@ -1061,14 +1079,14 @@ impl Reader {
             );
             let done = if ok != 0 {
                 true
-            } else if io::Error::last_os_error().raw_os_error() == Some(997) {
+            } else if io::Error::last_os_error().raw_os_error() == Some(ERROR_IO_PENDING) {
+                if WaitForSingleObject(event.as_raw_handle(), 150) != 0 {
+                    CancelIoEx(self.file.as_raw_handle(), &mut ov);
+                }
                 WinUsb_GetOverlappedResult(self.usb, &mut ov, &mut written, 1) != 0
             } else {
                 false
             };
-            if !ev.is_null() {
-                windows_sys::Win32::Foundation::CloseHandle(ev);
-            }
             done && written as usize == data.len()
         }
     }
@@ -1357,10 +1375,9 @@ impl Reader {
                     258 => return Err("WinUSB 中断读取超时".into()),
                     _ => return Err(io::Error::last_os_error().to_string()),
                 }
-                if WinUsb_GetOverlappedResult(self.usb, slot.request.get(), &mut len, 1) == 0 {
-                    let err = io::Error::last_os_error();
+                let ok = WinUsb_GetOverlappedResult(self.usb, slot.request.get(), &mut len, 0);
+                if let Err(err) = complete_read(&mut slot.pending, ok) {
                     if event_driven && err.raw_os_error() == Some(121) {
-                        slot.pending = false;
                         slot.submit(self.usb, self.endpoint)?;
                         self.next = (self.next + 1) % DEPTH;
                         return Ok(PhysicalPacket {
@@ -1373,7 +1390,6 @@ impl Reader {
                     }
                     return Err(format!("WinUSB GetOverlappedResult: {err}"));
                 }
-                slot.pending = false;
                 *slot.data.get()
             };
             slot.submit(self.usb, self.endpoint)?;

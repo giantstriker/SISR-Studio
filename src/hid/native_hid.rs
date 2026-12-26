@@ -8,6 +8,7 @@ use super::usb_transport::{
     translate_switch_pro_with_subframes, translate_switch2_pro,
 };
 use std::{
+    cell::UnsafeCell,
     ffi::c_void,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
     ptr::null_mut,
@@ -244,12 +245,12 @@ pub(super) struct NativeReader {
     last_read_at: Option<Instant>,
     ns1_stamp: u16,
     ns1_nudge_count: u8,
-    pending_ov: Box<OVERLAPPED>,
-    pending_buf: Box<[u8; MAX_REPORT]>,
+    // The OS may still own both buffers across a heartbeat or an I/O cancellation.
+    // Keep allocations stable and never create Rust references into a pending read.
+    pending_ov: Box<UnsafeCell<OVERLAPPED>>,
+    pending_buf: Box<UnsafeCell<[u8; MAX_REPORT]>>,
     read_pending: bool,
 }
-
-unsafe impl Send for NativeReader {}
 
 impl NativeReader {
     pub(super) fn open_any() -> Option<Self> {
@@ -383,8 +384,8 @@ impl NativeReader {
             last_read_at: None,
             ns1_stamp: 0,
             ns1_nudge_count: 0,
-            pending_ov: Box::new( unsafe { std::mem::zeroed() } ),
-            pending_buf: Box::new([0u8; MAX_REPORT]),
+            pending_ov: Box::new(UnsafeCell::new(unsafe { std::mem::zeroed() })),
+            pending_buf: Box::new(UnsafeCell::new([0u8; MAX_REPORT])),
             read_pending: false,
         };
         reader.init_device();
@@ -485,9 +486,8 @@ impl NativeReader {
         buf[..copy_len].copy_from_slice(&payload[..copy_len]);
         let send_len = target_len.min(MAX_REPORT);
 
-        if self.writable {
+        if self.writable && unsafe { ResetEvent(self.write_event.as_raw_handle()) } != 0 {
             unsafe {
-                let _ = ResetEvent(self.write_event.as_raw_handle());
                 let mut ov: OVERLAPPED = std::mem::zeroed();
                 ov.hEvent = self.write_event.as_raw_handle();
                 let mut written = 0u32;
@@ -502,21 +502,18 @@ impl NativeReader {
                     return written as usize == send_len;
                 }
                 if GetLastError() == ERROR_IO_PENDING as u32 {
-                    if WaitForSingleObject(self.write_event.as_raw_handle(), 80) == 0 {
-                        return GetOverlappedResult(
-                            self.handle.as_raw_handle(),
-                            &ov,
-                            &mut written,
-                            0,
-                        ) != 0 && written as usize == send_len;
+                    let signalled = WaitForSingleObject(self.write_event.as_raw_handle(), 80) == 0;
+                    if !signalled {
+                        let _ = CancelIoEx(self.handle.as_raw_handle(), &mut ov);
                     }
-                    let _ = CancelIoEx(self.handle.as_raw_handle(), &mut ov);
-                    let _ = GetOverlappedResult(
-                        self.handle.as_raw_handle(),
-                        &ov,
-                        &mut written,
-                        1,
-                    );
+                    // Cancellation can lose the race to successful completion.
+                    // Drain before freeing the stack buffers or trying a fallback.
+                    if GetOverlappedResult(self.handle.as_raw_handle(), &ov, &mut written, 1) != 0 {
+                        return written as usize == send_len;
+                    }
+                    if signalled {
+                        return false;
+                    }
                 }
             }
         }
@@ -601,20 +598,23 @@ impl NativeReader {
         for _ in 0..8 {
             if !self.read_pending {
                 unsafe {
-                    let _ = ResetEvent(self.read_event.as_raw_handle());
-                    *self.pending_ov = std::mem::zeroed();
-                    self.pending_ov.hEvent = self.read_event.as_raw_handle();
+                    let event = self.read_event.as_raw_handle();
+                    if ResetEvent(event) == 0 {
+                        return Err(format!("HID 读取事件重置失败 (err={})", GetLastError()));
+                    }
+                    let request = self.pending_ov.get();
+                    request.write(std::mem::zeroed());
+                    (*request).hEvent = event;
                     let mut got = 0u32;
                     let rc = ReadFile(
                         self.handle.as_raw_handle(),
-                        self.pending_buf.as_mut_ptr(),
+                        self.pending_buf.get().cast(),
                         read_size,
                         &mut got,
-                        &mut *self.pending_ov,
+                        request,
                     );
                     if rc != 0 {
-                        let slice = self.pending_buf[..(got as usize).min(MAX_REPORT)].to_vec();
-                        if let Some(pkt) = self.decode_report(&slice) {
+                        if let Some(pkt) = self.decode_completed(got) {
                             return Ok(pkt);
                         }
                         continue;
@@ -630,25 +630,8 @@ impl NativeReader {
             let wait_rc = unsafe { WaitForSingleObject(self.read_event.as_raw_handle(), 60) };
             match wait_rc {
                 0 => {
-                    let mut got = 0u32;
-                    let ok = unsafe {
-                        GetOverlappedResult(
-                            self.handle.as_raw_handle(),
-                            &*self.pending_ov,
-                            &mut got,
-                            0,
-                        ) != 0
-                    };
-                    self.read_pending = false;
-                    if !ok {
-                        let err = unsafe { GetLastError() };
-                        return Err(format!("实体 HID 读取结束 (err={err})"));
-                    }
-                    if got == 0 {
-                        continue;
-                    }
-                    let slice = self.pending_buf[..(got as usize).min(MAX_REPORT)].to_vec();
-                    if let Some(pkt) = self.decode_report(&slice) {
+                    let got = self.finish_read()?;
+                    if let Some(pkt) = self.decode_completed(got) {
                         return Ok(pkt);
                     }
                 }
@@ -671,6 +654,28 @@ impl NativeReader {
             dt_sec: None,
             has_imu: false,
         })
+    }
+
+    fn finish_read(&mut self) -> Result<u32, String> {
+        debug_assert!(self.read_pending);
+        let mut got = 0;
+        let ok = unsafe {
+            GetOverlappedResult(self.handle.as_raw_handle(), self.pending_ov.get(), &mut got, 0)
+        };
+        super::usb_transport::complete_read(&mut self.read_pending, ok)
+            .map_err(|e| format!("实体 HID 读取结束 ({e})"))?;
+        Ok(got)
+    }
+
+    fn decode_completed(&mut self, got: u32) -> Option<PhysicalPacket> {
+        debug_assert!(!self.read_pending);
+        if got == 0 || got as usize > MAX_REPORT {
+            return None;
+        }
+        // Copy after completion so decoding may mutably borrow the reader, without
+        // allocating a Vec for every packet.
+        let report = unsafe { *self.pending_buf.get() };
+        self.decode_report(&report[..got as usize])
     }
 
     fn decode_report(&mut self, data: &[u8]) -> Option<PhysicalPacket> {
@@ -1031,11 +1036,11 @@ impl Drop for NativeReader {
     fn drop(&mut self) {
         unsafe {
             if self.read_pending {
-                let _ = CancelIoEx(self.handle.as_raw_handle(), &mut *self.pending_ov);
+                let _ = CancelIoEx(self.handle.as_raw_handle(), self.pending_ov.get());
                 let mut got = 0u32;
                 let _ = GetOverlappedResult(
                     self.handle.as_raw_handle(),
-                    &*self.pending_ov,
+                    self.pending_ov.get(),
                     &mut got,
                     1,
                 );
@@ -1124,6 +1129,9 @@ fn decode_switch1_simple_0x3f(data: &[u8]) -> [u8; SIZE] {
     out[4] = u16_to_u8(data[10], data[11], false);
     out
 }
+
+#[cfg(test)]
+mod io_tests;
 
 #[cfg(test)]
 mod tests {
