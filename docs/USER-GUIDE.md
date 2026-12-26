@@ -75,12 +75,14 @@ Steam layout sync connects Studio to the Steam editor. Enabling it creates a rem
 
 Use **Apply changes** or `Ctrl+S` to submit your edit. Enable **Steam layout sync** under Component Management if you need the native Steam editor. You can still edit local files when the connection is unavailable.
 
+When editing in the advanced Steam layout editor, finish the edit and close that page first. A controller change, a different layout selection or a conflicting file edit can interrupt a sync. Save your draft separately and check the active device and layout before retrying.
+
 | Status | What to do |
 | --- | --- |
 | Pending (待保存 / 待同步) | Apply the draft manually or wait for an automatic save. |
 | Waiting for output (等待输出) | Start global output and wait for Steam to detect the virtual controller. |
 | Selected (已选中布局) | Steam selected the layout. Activation is still unconfirmed. |
-| Applied (已应用) | Test the binding in the intended game. |
+| Refreshed (已刷新布局) | Steam refreshed the layout. Test the actual bindings in the intended game. |
 | Unconfirmed (未确认 · 重试) | Check the game, controller and layout, then click the message to retry. |
 | Paused (同步已暂停) | Read the reason at the bottom. If the game closed or both copies changed, save the draft separately before reselecting the layout. |
 
@@ -147,7 +149,9 @@ Before restoring, make a fresh snapshot. To recover one layout, right-click that
 | An old layout is missing | Check the Steam account, game, shortcut and controller family. Import the file from the previous shortcut folder if needed. |
 | A test application detects the controller but cannot vibrate it | Compare the built-in test status, physical sensation and the external result as described in section 7. |
 
-Before removing Studio, back up your layouts, stop output and disable hiding. Confirm Windows can see the physical controller and exit Studio. Use the uninstaller for an installed copy. For a portable copy, save personal files first. Removing the folder leaves installed system drivers in place.
+If the virtual device fails to detach, Studio pauses automatic restarts. You can still disable hiding. Wait for the old virtual controller to disappear in Windows, then enable output manually. Studio will check again before restarting.
+
+Before removing Studio, back up your layouts, stop output and disable hiding. Confirm Windows can see the physical controller and exit Studio. Use the uninstaller for an installed copy. Keep the optional drivers if other applications need them. The uninstaller preserves personal data and backups and stops if it cannot confirm controller recovery. For a portable copy, save personal files first. Removing the folder leaves installed system drivers in place.
 
 
 ---
@@ -190,6 +194,7 @@ The engine staging step produces `.build/rust-ui/go/sisrcore.dll`. Compare its S
 2. Extract a clean matching portable ZIP into `dist/SISR-Studio-Portable/`. The packaging script includes this entire directory. Keep personal layouts, backups and logs out of it.
 3. Open `Packaging` at the repository root or beside `Source`. **Build.cmd** runs the Rust build and tests, updates the existing package file list and builds both archives. **Repack.cmd** reuses the staged program. Both overwrite matching files in `Release`.
 4. Run `python tools/qa/verify-portable.py` from the project root. Test physical input, mode changes and rumble separately. Export maintained source files with `python tools/source_snapshot.py outputs/SISR-source.zip` using a new filename.
+5. After a full packaging build, run `python tools/qa/test-offline.py verification/check-20 --rounds 20 --relay-race` with a new output directory. Use Windows with the project toolchain, .NET 8 SDK, Node.js and Python with Pillow. Add `--reference <reviewed screenshot directory>` to check the portable package and compare every screen in each round. Check completed rounds in `results.json`. The suite leaves installed drivers and Steam settings unchanged.
 
 <a id="notices"></a>
 ## Third-party software and assets
