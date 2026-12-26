@@ -14,6 +14,7 @@ shipping = qa['release_checks']
 
 def fixture_log():
     rows = ['Steam native layout entry PASS', 'VDF 8 directional bindings + byte-exact undo PASS',
+            'System/camera 19 commands + six activators + four mapping panels + byte-exact undo PASS',
             'All 8 bindings active and undo PASS']
     for size, draft in [('1400x880 scale=1', 'false'), ('1400x880 scale=1', 'true'),
                         ('1120x720 scale=1.25', 'false')]:
@@ -92,6 +93,13 @@ class PortableChecks(unittest.TestCase):
         footer = b'SISRPAYL' + (64).to_bytes(8, 'little')
         with self.assertRaisesRegex(ValueError, 'payload'):
             shipping['check_payload'](bytes(64) + b'changed ZIP' + footer, payload)
+
+    def test_mapping_checks_must_be_present_and_complete(self):
+        check = qa['stick_results']
+        log = fixture_log()
+        self.assertEqual(check(log)['system_camera_commands'], 19)
+        with self.assertRaisesRegex(AssertionError, 'mapping UI'):
+            check(log.replace('19 commands', '18 commands'))
 
     def test_all_stick_combinations_are_distinct(self):
         check = qa['stick_results']

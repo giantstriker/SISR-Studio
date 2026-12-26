@@ -32,10 +32,12 @@ def stick_results(stick):
     analog = 'analog_samples=10 angles + travel + L3/R3 + recenter PASS'
     assert lines.count(analog) == len(runs) and all(i+1 < len(lines) and lines[i+1] == analog for i in runs)
     assert 'Steam native layout entry PASS' in lines
+    assert lines.count('System/camera 19 commands + six activators + four mapping panels + byte-exact undo PASS') == 1, 'Missing mapping UI checks'
     assert 'VDF 8 directional bindings + byte-exact undo PASS' in lines
     assert 'All 8 bindings active and undo PASS' in lines
     assert lines.count('gyro unavailable -> available -> disconnected: 3 skins PASS') == 3
-    return {'stick_combinations': len(runs), 'analog_samples': len(runs)*10,
+    return {'system_camera_commands': 19, 'quick_press_types': 6, 'mapping_panels': 4,
+            'stick_combinations': len(runs), 'analog_samples': len(runs)*10,
             'stick_pointer_clicks': len(runs)*60+16, 'stick_rejected': len(runs)*28,
             'stick_color_samples': len(runs)*30}
 
@@ -122,6 +124,8 @@ def verify(dist, out, rendered, reference):
         results.update(stick_results(stick))
         for item in ('signal-row.png', 'access-minimum.png', 'stick-ready.png', 'stick-analog.png',
                      'minimum-dpi-test.png', 'minimum-dialog-test.png', 'stick-check.txt',
+                     'minimum-system-test.png', 'minimum-macro-test.png',
+                     'quick-numpad-test.png', 'selected-system-test.png',
                      'stick-test.png', 'quick-gyro-test.png', 'rumble-test.png',
                      'psmodels-test.png', 'nsmodels-test.png', 'macro-test.png'):
             copyfile(folder/item, out/item)

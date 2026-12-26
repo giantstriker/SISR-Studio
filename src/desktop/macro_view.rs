@@ -1,11 +1,149 @@
 use super::*;
 
+const FIRST_BLOCK: i32 = 275;
+const RIGHT_INSET: i32 = 24;
+const TRACK_TOP: i32 = 141;
+
+fn dialog_width(frame_width: i32) -> i32 {
+    (frame_width - 24).clamp(1096, 1280)
+}
+
+fn track_width(frame_width: i32) -> i32 {
+    dialog_width(frame_width) - FIRST_BLOCK - RIGHT_INSET
+}
+
+fn toolbar(f: &mut Frame, u: &Studio, d: &timeline::Timeline, x: i32, y: i32, w: i32) {
+    let left = x + 68;
+    let right = x + w - 18;
+    let rows = [y + 41, y + 74, y + 107];
+    for (row, label) in rows.into_iter().zip(["按键", "序列", "编辑"]) {
+        f.text(x + 20, row, 44, 27, label, 12, CYAN);
+    }
+    for (row, column, label, id) in [
+        (
+            0,
+            0,
+            if d.composing() {
+                "完成多键"
+            } else {
+                "添加同时按下"
+            },
+            "ma:15",
+        ),
+        (0, 1, "追加到组", "simul"),
+        (0, 2, "移除最后一个按键", "ma:13"),
+        (1, 0, "新建序列", "ma:4"),
+        (1, 1, "删除空序列", "ma:11"),
+        (2, 0, "复制", "ma:10"),
+        (2, 1, "粘贴", "ma:14"),
+        (2, 2, "删除", "ma:5"),
+    ] {
+        let disabled = id == "ma:14" && !d.can_paste();
+        let b = f.btn(
+            left + column * 110,
+            rows[row],
+            if column == 2 { 122 } else { 103 },
+            27,
+            label,
+            if disabled { "block" } else { id },
+            if disabled {
+                ROW
+            } else if id == "ma:15" && d.composing() {
+                BLUE
+            } else {
+                KEY
+            },
+        );
+        b.font = 12;
+        if disabled {
+            b.ink = col(MUTED);
+        }
+    }
+    let t = rows[0];
+    f.tile(left + 355, t + 4, 1, 19, 0x364453);
+    let delay = f.btn(left + 369, t, 71, 27, "延迟", "delayadd", KEY);
+    delay.clock = true;
+    delay.font = 12;
+    let input = f.btn(left + 447, t, 58, 27, u.get_delay(), "delaybase", INPUT);
+    input.edge = col(0x42576c);
+    input.font = 12;
+    f.text(left + 511, t, 24, 27, "ms", 12, INK).action = "delaybase".into();
+    f.btn(left + 546, t, 72, 27, "预览", "preview", KEY).font = 12;
+    f.text(
+        left + 638,
+        t,
+        right - left - 638,
+        27,
+        if d.composing() {
+            "连续选键加入同一组，点「完成多键」结束。"
+        } else {
+            "点选下方按键，自动添加按下和抬起动作。"
+        },
+        12,
+        if d.composing() { CYAN } else { DIM },
+    );
+    f.text(
+        left + 233,
+        rows[1],
+        325,
+        27,
+        "各序列同时开始，延迟独立计算。",
+        12,
+        DIM,
+    );
+    let hint = "在空白处拖动框选，拖动按键块可跨序列移动，双击编辑。";
+    f.text(
+        left + 362,
+        rows[2],
+        right - left - 362,
+        27,
+        if d.selected_count() > 0 {
+            format!(
+                "已选 {} 块    ·    拖动可跨序列移动    ·    Ctrl+C 复制    Ctrl+V 粘贴",
+                d.selected_count()
+            )
+        } else {
+            format!("{hint}    Ctrl+C 复制    Ctrl+V 粘贴")
+        },
+        12,
+        if d.selected_count() > 0 { CYAN } else { DIM },
+    );
+}
+
+fn palettes(f: &mut Frame, mode: i32, x: i32, y: i32, w: i32, h: i32) {
+    let gap = 16;
+    let available = w - 36 - gap * 3;
+    let pad = available * 24 / 100;
+    let mouse = available * 15 / 100;
+    let numpad = available * 11 / 100;
+    let keyboard = available - pad - mouse - numpad;
+    let mut left = x + 18;
+    let top = y + 478;
+    let height = h - 478 - 74;
+    for (tab, title, width) in [
+        (2, "手柄", pad),
+        (0, "键盘", keyboard),
+        (3, "数字键盘", numpad),
+        (1, "鼠标", mouse),
+    ] {
+        f.text(left, top - 27, width, 23, title, 12, CYAN).bold = true;
+        palette::draw(f, mode, tab, (left, top, width, height), "");
+        left += width + gap;
+    }
+}
+
 impl Desk {
     pub(super) fn macro_view(&self, f: &mut Frame, u: &Studio, d: &timeline::Timeline) {
-        let (x, y) = ((f.w - 1020) / 2, (f.h - 710) / 2);
+        let (w, h) = (dialog_width(f.w), (f.h - 14).clamp(706, 786));
+        let (x, y) = ((f.w - w) / 2, (f.h - h) / 2);
+        let right = x + w - 18;
+        let track = y + TRACK_TOP;
+        let view = track_width(f.w);
         f.tile(0, 0, f.w, f.h, 0xaa080b11).action = "dismiss".into();
-        f.tile(x, y, 1020, 710, 0x000001).action = "block".into();
-        f.tile(x + 14, y + 10, 992, 690, BG).action = "block".into();
+        let panel = f.boxy(x, y, w, h, BG);
+        panel.radius = 9;
+        panel.edge = col(0x34414e);
+        panel.action = "block".into();
         let title = NAMES
             .iter()
             .position(|s| u.get_input_name() == *s)
@@ -13,9 +151,9 @@ impl Desk {
             .map(|i| glyph(u.get_mode(), i).to_owned())
             .unwrap_or_else(|| u.get_input_name().to_string());
         f.text(
-            x + 15,
-            y + 6,
-            609,
+            x + 18,
+            y + 4,
+            w - 416,
             33,
             format!(
                 "{}  ·  {}  ·  宏编辑器",
@@ -27,25 +165,15 @@ impl Desk {
         )
         .bold = true;
         let lanes = d.view();
-        u.set_macro_left(x + 270);
-        u.set_macro_top(y + 108);
+        u.set_macro_left(x + FIRST_BLOCK);
+        u.set_macro_top(track);
+        u.set_macro_width(view);
         u.set_macro_pos(self.scroll);
-        u.set_macro_max(limit(&lanes));
-        if d.selected_count() > 0 {
-            f.text(
-                x + 648,
-                y + 46,
-                346,
-                28,
-                format!("已选 {} 块  ·  拖动移动 / 复制 / 删除", d.selected_count()),
-                12,
-                CYAN,
-            );
-        }
+        u.set_macro_max(limit(&lanes, view));
         let span = lanes.iter().map(|v| v.0).max().unwrap_or(0);
         f.text(
-            x + 630,
-            y + 9,
+            right - 376,
+            y + 8,
             376,
             27,
             format!(
@@ -57,72 +185,16 @@ impl Desk {
             CYAN,
         )
         .align = 2;
-        let mut left = x + 18;
-        for (s, id, ww) in [
-            (
-                if d.composing() {
-                    "完成多键"
-                } else {
-                    "＋ 添加同时多键"
-                },
-                "ma:15",
-                107,
-            ),
-            ("Ⅱ  延迟", "delayadd", 58),
-            (&format!("{} ms", u.get_delay())[..], "delaybase", 88),
-            ("＋ 序列", "ma:4", 58),
-            ("▶ 预览", "preview", 57),
-            ("←", "prev", 29),
-            ("→", "next", 29),
-            ("复制", "ma:10", 43),
-            ("粘贴", "ma:14", 43),
-            ("删除", "ma:5", 43),
-        ] {
-            if id == "delaybase" {
-                let a = f.btn(left, y + 47, 58, 27, u.get_delay(), id, INPUT);
-                a.edge = col(0x42576c);
-                a.font = 12;
-                f.text(left + 63, y + 46, 25, 28, "ms", 12, WHITE).action = id.into();
-            } else {
-                let disabled = id == "ma:14" && !d.can_paste();
-                let b = f.btn(
-                    left,
-                    y + 46,
-                    ww,
-                    28,
-                    s,
-                    if disabled { "block" } else { id },
-                    if id == "ma:15" && d.composing() {
-                        BLUE
-                    } else {
-                        KEY
-                    },
-                );
-                b.font = 12;
-                if disabled {
-                    b.ink = col(MUTED);
-                }
-            }
-            left += ww + 7;
-        }
-        f.text(
-            x + 18,
-            y + 82,
-            960,
-            21,
-            if d.composing(){"同时多键模式  ·  在下方连续选键，点击「完成多键」恢复单键输入。"}else{"空白处拖动框选，双击编辑。Ctrl+C 复制，Ctrl+V 粘贴到选中块后或目标序列末尾。按下和抬起自动配对。"},
-            12,
-            DIM,
-        );
-        f.boxy(x + 14, y + 108, 992, 312, 0x192531);
+        toolbar(f, u, d, x, y, w);
+        f.boxy(x + 18, track, w - 36, 306, 0x192531);
         let start = u.get_lane().max(0) as usize / 4 * 4;
         if lanes.len() > 4 {
             if start > 0 {
                 f.btn(
-                    x + 826,
-                    y + 77,
+                    right - 168,
+                    y + 74,
                     80,
-                    26,
+                    27,
                     "上一页",
                     format!("lane:{}", start - 1),
                     KEY,
@@ -130,25 +202,22 @@ impl Desk {
             }
             if start + 4 < lanes.len() {
                 f.btn(
-                    x + 916,
-                    y + 77,
+                    right - 80,
+                    y + 74,
                     80,
-                    26,
+                    27,
                     "下一页",
                     format!("lane:{}", start + 4),
                     KEY,
                 );
             }
         }
-        for (n, (ms, items)) in lanes.iter().enumerate().skip(start) {
-            let yy = y + 121 + (n - start) as i32 * 67;
-            if yy > y + 380 {
-                break;
-            }
+        for (n, (ms, items)) in lanes.iter().enumerate().skip(start).take(4) {
+            let yy = track + 13 + (n - start) as i32 * 67;
             let top = yy - 11;
             let active = n == u.get_lane() as usize;
             let title = f.btn(
-                x + 21,
+                x + 25,
                 top,
                 240,
                 18,
@@ -160,7 +229,7 @@ impl Desk {
             title.ink = col(if active { WHITE } else { CYAN });
             for (j, (label, key)) in timeline::FLAGS.iter().enumerate() {
                 let value = d.lane_flag(n, key);
-                let left = x + 21 + (j as i32 % 2) * 121;
+                let left = x + 25 + (j as i32 % 2) * 121;
                 let y = top + 19 + (j as i32 / 2) * 22;
                 let id = if value == "空" {
                     String::new()
@@ -199,11 +268,11 @@ impl Desk {
                     }
                 }
             }
-            let mut left = x + 270 - self.scroll;
+            let mut left = x + FIRST_BLOCK - self.scroll;
             for (i, (s, tm)) in items.iter().enumerate() {
                 let ww = block_width(s);
-                let x1 = left.max(x + 270);
-                let x2 = (left + ww).min(x + 1004);
+                let x1 = left.max(x + FIRST_BLOCK);
+                let x2 = (left + ww).min(x + FIRST_BLOCK + view);
                 if x2 > x1 {
                     let a = f.btn(
                         x1,
@@ -212,8 +281,6 @@ impl Desk {
                         34,
                         if x2 - x1 < 28 {
                             String::new()
-                        } else if s.ends_with("ms") {
-                            format!("Ⅱ   {s}")
                         } else {
                             s.clone()
                         },
@@ -227,6 +294,7 @@ impl Desk {
                         },
                     );
                     a.kind = 6;
+                    a.clock = s.ends_with("ms") && x2 - x1 >= 72;
                     a.lane = n as i32;
                     a.seq = i as i32;
                     a.font = 12;
@@ -247,76 +315,27 @@ impl Desk {
         }
         if d.overlaps() {
             f.text(
-                x + 270,
-                y + 369,
-                730,
+                x + FIRST_BLOCK,
+                track + 262,
+                view,
                 21,
                 "多条序列在同一时段按住同一按键，Steam 可能合并这些输入。",
                 12,
                 0xffbc55,
             );
         }
+        palettes(f, display_mode(u), x, y, w, h);
         f.text(
-            x + 16,
-            y + 423,
-            204,
-            31,
-            if d.composing() {
-                "连续选键加入同一个按键组"
-            } else {
-                "选择按键添加按下和抬起动作。"
-            },
-            12,
-            CYAN,
-        );
-        for (i, (s, id)) in [
-            ("同时按下转依次按下", "ma:12"),
-            ("追加到组", "simul"),
-            ("移除最后一个按键", "ma:13"),
-            ("删除空序列", "ma:11"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let disabled = i == 0 && !d.can_stagger();
-            let b = f.btn(
-                x + [217, 354, 444, 568][i],
-                y + 426,
-                [129, 82, 116, 78][i],
-                28,
-                s,
-                if disabled { "block" } else { id },
-                if disabled { 0x252b33 } else { KEY },
-            );
-            b.font = 12;
-            if disabled {
-                b.ink = col(MUTED);
-            }
-        }
-        for (tab, title, dx, ww) in [
-            (2, "手柄", 20, 178),
-            (0, "键盘", 207, 622),
-            (1, "鼠标  /  数字键盘", 838, 164),
-        ] {
-            f.text(x + dx, y + 456, ww, 22, title, 11, CYAN);
-            self.palette(f, u, x + dx, y + 481, ww, tab, true, "");
-        }
-        f.text(x+20,y+635,980,26,"未设 = Steam 未写入此项    ·    旧值 = 旧版字段未生效，请选关或开    ·    混合 = 本行设置不同    ·    修改仅影响本序列。",12,DIM);
-        f.text(
-            x + 670,
-            y + 426,
-            334,
-            28,
-            "仅同时按下、先后松开的独立按键可转换。",
-            11,
-            DIM,
+            x + 18, y + h - 70, w - 36, 23,
+            "未设 = Steam 未写入此项    ·    旧值 = 旧版字段未生效，请选关或开    ·    混合 = 本行设置不同    ·    修改仅影响本序列。",
+            12, DIM,
         );
         let status = u.get_status();
         f.text(
-            x + 15,
-            y + 667,
-            764,
-            28,
+            x + 18,
+            y + h - 41,
+            w - 264,
+            29,
             if status.ends_with("份配置 · 点击打开") || status.is_empty() {
                 "开始延迟与按住时长各限 1000 毫秒。".into()
             } else {
@@ -325,8 +344,8 @@ impl Desk {
             12,
             DIM,
         );
-        f.btn(x + 796, y + 669, 80, 28, "取消", "dismiss", KEY);
-        f.btn(x + 889, y + 667, 116, 32, "保存宏", "ma:2", BLUE);
+        f.btn(right - 209, y + h - 41, 80, 28, "取消", "dismiss", KEY);
+        f.btn(right - 116, y + h - 43, 116, 32, "保存宏", "ma:2", BLUE);
     }
 
     pub(super) fn picker(&self, f: &mut Frame, u: &Studio) {
@@ -336,7 +355,7 @@ impl Desk {
         let value = u
             .get_rows()
             .row_data(u.get_selected() as usize)
-            .map_or("未绑定".to_string(), |b| output(&b.output));
+            .map_or("未绑定".to_string(), |b| mapping_caption(display_mode(u), &b.output));
         let key = NAMES
             .iter()
             .position(|n| *n == u.get_input_name().as_str())
@@ -358,17 +377,11 @@ impl Desk {
         f.icon(x + 892, y + 8, 38, 38, "\u{e711}", "dismiss", DIM);
         f.tile(x + 1, y + 52, 938, 1, EDGE);
         let mut dx = 13;
-        for (i, s) in ["手柄", "键盘", "数字键盘", "鼠标", "操作集", "系统", "视角"]
+        for (i, s) in ["手柄", "键盘", "数字键盘", "鼠标", "操作集", "系统 / 视角"]
             .iter()
             .enumerate()
         {
-            let width = if i == 2 {
-                80
-            } else if i == 4 {
-                67
-            } else {
-                54
-            };
+            let width = [54, 54, 80, 54, 67, 106][i];
             let a = f.btn(x + dx, y + 54, width, 34, s, format!("picktab:{i}"), BASE);
             a.ink = col(if self.sub == i { WHITE } else { DIM });
             if self.sub == i {
@@ -413,25 +426,31 @@ impl Desk {
         f.tile(x + 1, y + 144, 938, 441, BG);
         let mode = display_mode(u);
         if !self.filter.is_empty() {
-            let mut i = 0;
-            for (n, (label, cmd)) in all_choices(mode).iter().enumerate() {
-                if format!("{label} {cmd}")
-                    .to_lowercase()
-                    .contains(&self.filter.to_lowercase())
-                {
-                    if i < 60 {
-                        f.btn(
-                            x + 18 + i % 6 * 151,
-                            y + 164 + i / 6 * 38,
-                            146,
-                            33,
-                            label,
-                            format!("key:{n}"),
-                            KEY,
-                        );
-                    }
-                    i += 1;
-                }
+            let filter = self.filter.to_lowercase();
+            let choices = all_choices(mode);
+            let keys = choices
+                .iter()
+                .enumerate()
+                .map(|(n, (label, cmd))| (label.as_str(), cmd.as_str(), format!("key:{n}")));
+            let special = picker::system_view()
+                .enumerate()
+                .map(|(n, (label, cmd))| (label, cmd, format!("syscmd:{n}")));
+            for (index, (label, _, action)) in keys
+                .chain(special)
+                .filter(|(label, cmd, _)| format!("{label} {cmd}").to_lowercase().contains(&filter))
+                .take(60)
+                .enumerate()
+            {
+                let i = index as i32;
+                f.btn(
+                    x + 18 + i % 6 * 151,
+                    y + 164 + i / 6 * 38,
+                    146,
+                    33,
+                    label,
+                    action,
+                    KEY,
+                );
             }
         } else {
             match self.sub {
@@ -460,6 +479,7 @@ impl Desk {
                         a.bold = true;
                     }
                 }
+                5 => system_view::grid(f, x + 38, y + 195, 864, ""),
                 _ => {
                     if self.sub == 1 {
                         f.boxy(x + 38, y + 220, 864, 295, SURF).edge = col(KEY);
@@ -511,7 +531,6 @@ impl Desk {
 }
 
 type Lanes = [(u32, Vec<(String, u32)>)];
-const VIEW: i32 = 734;
 fn block_width(s: &str) -> i32 {
     if s.ends_with("ms") {
         81
@@ -519,17 +538,17 @@ fn block_width(s: &str) -> i32 {
         (s.chars().count() as i32 * 10 + 7).clamp(38, 142)
     }
 }
-fn limit(lanes: &Lanes) -> i32 {
+fn limit(lanes: &Lanes, view: i32) -> i32 {
     lanes
         .iter()
         .map(|(_, v)| v.iter().map(|(s, _)| block_width(s) + 6).sum::<i32>())
         .max()
         .unwrap_or(0)
-        .saturating_sub(VIEW)
+        .saturating_sub(view)
         .max(0)
 }
-pub(super) fn scroll_limit(t: &timeline::Timeline) -> i32 {
-    limit(&t.view())
+pub(super) fn scroll_limit(t: &timeline::Timeline, frame_width: i32) -> i32 {
+    limit(&t.view(), track_width(frame_width))
 }
 fn hit(u: &Studio, x: i32, y: i32) -> Option<Tile> {
     let (x, y) = (x + u.get_macro_left(), y + u.get_macro_top());
@@ -603,7 +622,7 @@ pub(super) fn wire_gestures(w: &Studio, desk: Rc<RefCell<Desk>>, state: State) {
         {
             let mut t = d.timeline.borrow_mut();
             if let Some(a) = origin {
-                if !(0..VIEW).contains(&ex) || !(0..264).contains(&ey) {
+                if !(0..u.get_macro_width()).contains(&ex) || !(0..264).contains(&ey) {
                     return;
                 }
                 let row = u.get_lane().max(0) / 4 * 4 + ey / 67;
@@ -641,8 +660,11 @@ fn scroll_covers_longest_row_and_hit_slots_use_real_widths() {
         (0, vec![("F2 ↓".to_string(), 0)]),
         (0, vec![("100 ms".to_string(), 0); 15]),
     ];
-    assert_eq!(limit(&v), 15 * 87 - VIEW);
+    for window in [1120, 1240, 1400, 1920] {
+        let view = track_width(window);
+        assert_eq!(limit(&v, view), 15 * 87 - view);
+        assert_eq!(slots(&v, limit(&v, view) + view - 1), [1, 15]);
+    }
     assert_eq!(slots(&v, 0), [0, 0]);
     assert_eq!(slots(&v, 30), [1, 0]);
-    assert_eq!(slots(&v, limit(&v) + VIEW - 1), [1, 15]);
 }

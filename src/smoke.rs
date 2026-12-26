@@ -1,5 +1,6 @@
 //! UI regression scenarios, executed only by the --smoke entry point.
 use super::*;
+mod mapping;
 
 type LayoutList = Rc<RefCell<Vec<(String, PathBuf)>>>;
 
@@ -131,12 +132,10 @@ pub(super) fn run(
                 button: PointerEventButton::Left,
             });
         };
-        click(1170., 278.);
-        assert_eq!(w.get_category(), 1, "mouse tab");
-        click(1310., 278.);
-        assert_eq!(w.get_category(), 2, "gamepad tab");
-        click(1040., 277.);
-        assert_eq!(w.get_category(), 0);
+        for (x, tab) in [(1132., 3), (1235., 1), (1337., 2), (1030., 0)] {
+            click(x, 278.);
+            assert_eq!(w.get_category(), tab, "quick palette tab {tab}");
+        }
         let act = |id: &str| w.invoke_operate(id.into(), 0);
         for live in [true, false] {
             use slint::Model;
@@ -176,6 +175,8 @@ pub(super) fn run(
             act("keys:0");
         }
         preview(1);
+        mapping::quick(&w, &state, &redraw, &click, &shot)?;
+        stick_log.push_str("System/camera 19 commands + six activators + four mapping panels + byte-exact undo PASS\n");
         for (j, name) in edit::TRIGGERS.iter().enumerate() {
             act(&format!("trig:{j}"));
             show(&format!("trigger-{name}"))?
@@ -195,15 +196,13 @@ pub(super) fn run(
         act("macro");
         assert!(w.get_timeline());
         w.invoke_drag(0, 1, 1);
-        act(&format!(
-            "key:{}",
-            desktop::choices(0).len() + desktop::choices(1).len() + 1
-        ));
+        act(&format!("key:{}", desktop::key_index(2, 1)));
         w.invoke_drag(0, 1, 1);
         act("delayadd");
         w.invoke_drag(0, 0, 0);
         act("laneflag:0:activator_invert_input:1");
         assert!(w.get_status().contains("序列 1"));
+        mapping::toolbar(&w);
         show("macro")?;
         w.invoke_drag(0, 2, 2);
         w.invoke_operate("block:0:2".into(), 2);
@@ -267,9 +266,10 @@ pub(super) fn run(
             }
             assert!(w.get_macro_max() > 0);
             w.invoke_macro_scroll(0);
-            drag(8, 291, 725, 291);
+            let end = w.get_macro_width() - 5;
+            drag(8, 291, end, 291);
             assert_eq!(w.get_macro_pos(), w.get_macro_max());
-            drag(728, 291, 1, 291);
+            drag(end, 291, 1, 291);
             assert_eq!(w.get_macro_pos(), 0);
             drag(2, 137, 250, 185);
             show("macro-selection")?;
@@ -380,7 +380,6 @@ pub(super) fn run(
             "mouse",
             "actionset",
             "system",
-            "camera",
         ]
         .iter()
         .enumerate()
@@ -1006,6 +1005,17 @@ pub(super) fn run(
     assert_eq!(w.get_frame_h(), 720);
     w.invoke_hot("下方键".into());
     shot("minimum-dpi-test.png")?;
+    w.invoke_operate("qsystem".into(), 0);
+    assert!(w.get_modal());
+    shot("minimum-system-test.png")?;
+    w.invoke_operate("escape".into(), 0);
+    w.invoke_operate("macro".into(), 0);
+    assert!(w.get_timeline());
+    w.invoke_operate("delayadd".into(), 0);
+    mapping::toolbar(&w);
+    shot("minimum-macro-test.png")?;
+    w.invoke_operate("escape".into(), 0);
+    assert!(!w.get_timeline());
     w.invoke_operate("nav:1".into(), 0);
     shot("access-minimum.png")?;
     w.invoke_operate("nav:0".into(), 0);

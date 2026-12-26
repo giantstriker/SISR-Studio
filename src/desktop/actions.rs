@@ -110,6 +110,7 @@ impl Desk {
                     | "key"
                     | "single"
                     | "special"
+                    | "syscmd"
                     | "flag"
                     | "numeric"
                     | "mnav"
@@ -722,8 +723,19 @@ impl Desk {
                 u.set_selected(-1);
                 menu = "picker".into()
             }
+            "qsystem" if !u.get_timeline() && !u.get_input_name().is_empty() => {
+                self.listen = false;
+                self.key_mode = 0;
+                menu = k.into()
+            }
+            "syscmd" if matches!(old.as_str(), "qsystem" | "picker") => {
+                let (label, cmd) = v.parse::<usize>().ok()
+                    .and_then(|index| picker::system_view().nth(index))
+                    .ok_or("无效的系统或视角指令")?;
+                self.assign(u, state, label, cmd)?
+            }
             "picker" => menu = k.into(),
-            "picktab" => {
+            "picktab" if j <= picker::TABS.len() => {
                 self.sub = j;
                 self.filter.clear()
             }
@@ -736,7 +748,9 @@ impl Desk {
                 self.assign(u, state, &label, &cmd)?
             }
             "special" => {
-                let (label, cmd, ..) = picker::TABS[self.sub][j];
+                let &(label, cmd, ..) = picker::TABS.get(self.sub)
+                    .and_then(|tab| tab.get(j))
+                    .ok_or("无效指令")?;
                 match (self.sub, j) {
                     (3, 7 | 8) => self.prompt(u, cmd, "坐标 X, Y", "0, 0"),
                     (4, 0..=3) => {
@@ -1024,9 +1038,6 @@ impl Desk {
                 if n == 2 {
                     self.scroll = 0
                 }
-            }
-            "prev" | "next" => {
-                u.invoke_macro_action(8, u.get_block() + if k == "prev" { -1 } else { 1 })
             }
             "lane" => u.invoke_macro_action(7, n),
             "preview" => self.preview = Some(Instant::now()),

@@ -154,7 +154,8 @@ pub(crate) fn real_bindings(list: &crate::vdf::Entry) -> impl Iterator<Item = &c
 }
 fn output(raw: &str, titles: &HashMap<u32, String>) -> String {
     let mut fields = raw.split(',');
-    let mut cmd = fields.next().unwrap_or("").split_whitespace();
+    let command = fields.next().unwrap_or("").trim();
+    let mut cmd = command.split_whitespace();
     let kind = cmd.next().unwrap_or("").to_ascii_lowercase();
     let arg = cmd.next().unwrap_or("");
     if kind == "controller_action" && arg.eq_ignore_ascii_case("change_preset") {
@@ -165,7 +166,10 @@ fn output(raw: &str, titles: &HashMap<u32, String>) -> String {
     }
     let name = fields.next().unwrap_or("").trim();
     let label = match kind.as_str() {
-        "key_press" => format!("键盘 · {arg}"),
+        "controller_action" => crate::picker::system_view_label(command)
+            .unwrap_or("进阶指令").to_owned(),
+        "key_press" => crate::picker::system_view_label(command)
+            .map(str::to_owned).unwrap_or_else(|| format!("键盘 · {arg}")),
         "mouse_button" | "mouse_wheel" => format!("鼠标 · {arg}"),
         "xinput_button" => format!("手柄 · {arg}"),
         "xinput_trigger" => format!("扳机 · {arg}"),

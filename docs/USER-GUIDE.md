@@ -44,7 +44,11 @@ Switching models reconnects the virtual device. Wait for it to appear and check 
 
 **Map a face button to Space.** Load an editable layout. In Simple Layout (简易布局), click a face button, choose a regular press and select Space under Keyboard. Click Apply Changes. Focus a text field, place the cursor between two words and press the button once. Check for one space. To test gamepad output instead, bind a different face button under Gamepad and watch the virtual output row.
 
-Open **Macro / Multi-binding** (宏 / 多重绑定), click **Add simultaneous keys** (添加同时多键), select the keys and click **Done** (完成多键). Use a macro when the order or timing matters.
+Open **Macro / Multi-binding** (宏 / 多重绑定), click **Add simultaneous press** (添加同时按下), select the keys and click **Done** (完成多键). Use a macro when the order or timing matters.
+
+The keyboard, numpad, mouse and gamepad each have their own tab. Page Up, Page Down and the arrow keys sit to the right of the main keyboard. Numpad digits have their own bindings. Gamepad symbols follow the output controller type.
+
+**System and camera commands**. Select a button and a press type, then choose **System / Camera** (系统 / 视角) to the right of **Macro / Multi-binding**. Screenshot, recording, touchscreen, volume and all three camera commands appear on one page. Clicking a command binds it to the selected input. Press Esc to cancel or Ctrl+Z to undo an edit. Some commands require compatible Steam features or hardware.
 
 ### Action sets
 
@@ -57,6 +61,8 @@ Right-click a set name to delete it. Confirm the displayed name. Studio removes 
 ### Macros
 
 Click a key once to add a press and a release. Drag blocks to reorder them, double-click to edit and insert delays between events. Different keys can overlap. Each press must precede its matching release. The simple editor lets you add up to three parallel sequences. This limit applies only to the simple editor.
+
+The first toolbar row groups simultaneous presses, key group editing, delay and preview. Click the number beside the clock to set the delay in milliseconds, then click **Delay** (延迟) to insert it. Use the second row to create a sequence or delete the selected empty sequence. One sequence always remains. The third row lets you copy, paste or delete selected blocks.
 
 Use the horizontal scrollbar to inspect long sequences. Drag from empty space to select blocks, then delete, move them between rows or copy with Ctrl+C. Select a block and press Ctrl+V to paste after it, or select a sequence header to append.
 

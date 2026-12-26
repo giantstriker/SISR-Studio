@@ -542,6 +542,7 @@ impl Timeline {
     }
     pub fn key(&mut self, w: &Studio, label: String, command: String) {
         self.selection.clear();
+        let label = crate::desktop::macro_caption(w, &command).unwrap_or(label);
         if let Err(e) = self.enter_key(label, command) {
             w.set_status(e.into());
         }
@@ -577,7 +578,8 @@ impl Timeline {
     }
     pub fn modify(&mut self, w: &Studio, label: &str, cmd: &str, mode: i32) -> Result<(), String> {
         self.selection.clear();
-        self.edit_key(label, cmd, mode)?;
+        let caption = crate::desktop::macro_caption(w, cmd);
+        self.edit_key(caption.as_deref().unwrap_or(label), cmd, mode)?;
         self.draw(w);
         Ok(())
     }
@@ -732,9 +734,6 @@ impl Timeline {
     }
     // Convert only a simultaneous press with distinct releases. The previous
     // release is the next press, keeping each release at its original time.
-    pub fn can_stagger(&self) -> bool {
-        self.staggered().is_ok()
-    }
     fn staggered(&self) -> Result<Vec<Event>, String> {
         self.times()?;
         let lane = &self.lanes[self.line];
@@ -835,6 +834,14 @@ impl Timeline {
             } else {
                 Self::open_input(p, set, &name, act)?
             };
+            // Reopened blocks use the same captions as newly inserted ones.
+            for step in &mut self.steps {
+                for (label, command) in step.labels.iter_mut().zip(&step.commands) {
+                    if let Some(caption) = crate::desktop::macro_caption(w, command) {
+                        *label = caption;
+                    }
+                }
+            }
             w.set_timeline(true);
             self.draw(w);
             return Ok(None);

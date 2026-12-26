@@ -4,7 +4,7 @@ export struct SignalChip { offset:int, size:int, label:string, held:bool, mouse:
 export struct Mapping { source:string, trigger:string, output:string }
 export struct Tile {
     x:int, y:int, w:int, h:int, radius:int, align:int, font:int, bold:bool,
-    bg:color, ink:color, edge:color, label:string, action:string, icon:bool,
+    bg:color, ink:color, edge:color, label:string, action:string, icon:bool, clock:bool,
     pad:int, kind:int, lane:int, seq:int, photo:image, selected-part:int,
 }
 // One control covers the entire disk. Geometry is expressed in a 100x100
@@ -253,6 +253,7 @@ export component Studio inherits Window {
     in property<int> macro-max;
     in property<int> macro-left;
     in property<int> macro-top;
+    in property<int> macro-width;
     callback scrolled(int,int,int);
     callback typed(string);callback capture(string)->bool;
     callback title-drag;
@@ -510,7 +511,25 @@ export component Studio inherits Window {
                 LineTo{x:t.align==0?t.w - min(16,t.font/3):min(16,t.font/3);y:t.radius==0?t.h:0;}
                 LineTo{x:t.align==0?t.w:0;y:t.radius==0?t.h:0;}
             }
-            if t.label!="":Text {width:100%;height:100%;
+            // Continuous outline behind the gamepad keycaps in both palettes.
+            if t.kind==16: Path {
+                width:100%; height:100%; viewbox-width:300; viewbox-height:200;
+                fill:#17222f; stroke:#425669; stroke-width:1.2px;
+                commands:t.seq == 1 ?
+                    "M46 43 L254 43 C293 43 299 73 299 134 C299 194 281 211 246 191 L207 178 C189 173 111 173 93 178 L54 191 C19 211 1 194 1 134 C1 73 7 43 46 43 Z" :
+                    "M46 43 L254 43 C293 43 299 73 299 134 C299 194 281 211 246 191 L207 174 Q168 159 132 185 C118 197 101 196 82 192 L54 191 C19 211 1 194 1 134 C1 73 7 43 46 43 Z";
+            }
+            if t.clock: Rectangle {
+                x:9px; y:(parent.height - self.height)/2;
+                width:13px; height:13px; border-radius:7px; border-width:1.3px; border-color:t.ink;
+                Path {
+                    width:100%; height:100%; viewbox-width:13; viewbox-height:13;
+                    stroke:t.ink; stroke-width:1.3px;
+                    commands:"M6.5 2.8 L6.5 6.5 L9.4 8.1";
+                }
+            }
+            if t.label!="":Text {
+                x:t.clock ? 18px : 0px; width:parent.width - self.x; height:100%;
                 text:t.label;color:parent.held?#fff:t.ink; overflow:elide;
                 horizontal-alignment:t.align==1?center:t.align==2?right:left;
                 vertical-alignment:center;font-weight:t.bold?700:400;
@@ -586,7 +605,7 @@ export component Studio inherits Window {
         // This stays mounted while the tile model changes during scrolling.
         if root.timeline && !root.modal && root.startup-check == "": Rectangle {
             x: root.macro-left * 1px; y: root.macro-top * 1px;
-            width: 734px; height: 306px;
+            width: root.macro-width * 1px; height: 306px;
             area := Rectangle {
                 x:0px; y:0px; width: 100%; height: 264px; clip: true;
                 private property<length> ax;
@@ -638,7 +657,7 @@ export component Studio inherits Window {
                 Rectangle { y:6px; height:8px; width:100%; background:#0c151e; border-radius:4px; }
                 thumb := Rectangle {
                     x: bar.travel * root.macro-pos / max(1,root.macro-max); y:4px;
-                    width:max(40px,parent.width * 734 / (734 + root.macro-max)); height:12px;
+                    width:max(40px,parent.width * root.macro-width / max(1,root.macro-width + root.macro-max)); height:12px;
                     background:root.macro-max == 0 ? #37495a : slide.pressed ? #28afff : slide.has-hover ? #83bad9 : #6085a3;
                     border-radius:6px;
                 }

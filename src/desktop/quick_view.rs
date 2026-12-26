@@ -187,6 +187,7 @@ impl Desk {
             } else {
                 0
             };
+        let target_mode = display_mode(u);
         let compact_slots = many && f.h < 810;
         if !compact_slots {
             f.boxy(x, 214 + dy, 411, if many { 84 } else { 44 }, BG);
@@ -194,7 +195,7 @@ impl Desk {
             let current = u
                 .get_rows()
                 .row_data(u.get_selected() as usize)
-                .map(|r| output(&r.output))
+                .map(|r| mapping_caption(target_mode, &r.output))
                 .unwrap_or_else(|| "未绑定".into());
             let key = NAMES
                 .iter()
@@ -223,7 +224,7 @@ impl Desk {
                     if compact_slots { 214 + dy } else { 263 + dy },
                     62,
                     27,
-                    output(&row.output),
+                    mapping_caption(target_mode, &row.output),
                     format!("row:{i}"),
                     if *i == u.get_selected() as usize {
                         BLUE
@@ -242,25 +243,28 @@ impl Desk {
             } else {
                 266
             };
-        for (i, name) in ["键盘", "鼠标", "手柄"].iter().enumerate() {
+        for (i, (tab, name)) in palette::QUICK_TABS.into_iter().enumerate() {
+            let left = i as i32 * 410 / 4;
+            let right = (i as i32 + 1) * 410 / 4;
             f.btn(
-                x + 2 + (i as i32 * 409 + 1) / 3,
+                x + 2 + left,
                 y,
-                133,
+                right - left - 4,
                 28,
                 name,
-                format!("keys:{i}"),
-                if u.get_category() == i as i32 {
-                    BLUE
-                } else {
-                    KEY
-                },
+                format!("keys:{tab}"),
+                if u.get_category() == tab { BLUE } else { KEY },
             );
         }
         let current = profile
             .command_label(u.get_set_index() as usize, u.get_selected() as usize)
             .0;
-        let y = self.palette(f, u, x + 2, y + 36, 409, u.get_category(), false, &current) + 1;
+        let top = y + 38;
+        // Leave room for action-set, record, macro and native layout controls
+        // even with a chord modifier and the touchpad header at minimum size.
+        let height = (f.h - 65 - top - 132).clamp(140, 208);
+        palette::draw(f, target_mode, u.get_category(), (x + 2, top, 406, height), &current);
+        let y = top + height + 2;
         let tight = y + 172 > f.h - 65;
         let pair = profile
             .held_switch(u.get_set_index() as usize, &input)
@@ -298,19 +302,17 @@ impl Desk {
                 t.ink = col(MUTED);
             }
         }
+        let edit_y = y + if tight { 69 } else { 80 };
         f.btn(
             x + 3,
-            y + if tight { 69 } else { 80 },
-            403,
+            edit_y,
+            198,
             28,
-            if many {
-                "编辑宏 / 多重绑定"
-            } else {
-                "宏 / 多重绑定"
-            },
+            if many { "编辑宏 / 多重绑定" } else { "宏 / 多重绑定" },
             "macro",
             KEY,
-        );
+        ).font = 12;
+        f.btn(x + 207, edit_y, 198, 28, "系统 / 视角", "qsystem", KEY).font = 12;
         f.btn(
             x + 3,
             y + if tight { 99 } else { 114 },
@@ -336,63 +338,5 @@ impl Desk {
             11,
             MUTED,
         );
-    }
-    pub(super) fn palette(
-        &self,
-        f: &mut Frame,
-        u: &Studio,
-        x: i32,
-        y: i32,
-        width: i32,
-        tab: i32,
-        wide: bool,
-        selected: &str,
-    ) -> i32 {
-        let highlight = if selected.is_empty() {
-            None
-        } else {
-            all_choices(u.get_mode())
-                .iter()
-                .position(|(_, cmd)| cmd.eq_ignore_ascii_case(selected))
-        };
-        let mut yy = y;
-        let mut rows = key_rows(tab, u.get_mode());
-        if wide {
-            match tab {
-                0 => {
-                    rows.pop();
-                }
-                1 => rows.extend(key_rows(3, u.get_mode())),
-                _ => {
-                    let v = key_rows(0, u.get_mode());
-                    rows.extend(v.last().unwrap()[..6].chunks(3).map(|s| s.to_vec()));
-                }
-            }
-        }
-        let mut rh = if wide || tab == 0 { 26 } else { 36 };
-        if !wide && width == 409 {
-            rh = rh.min(((f.h - 65 - y - 132) / (rows.len() as i32).max(1)).max(14));
-        }
-        for row in rows {
-            let total = row.iter().map(|k| k.2).sum::<i32>();
-            let mut start = 0;
-            for (name, id, span) in row {
-                let a = x + (start * width + total / 2) / total;
-                start += span;
-                let b = x + (start * width + total / 2) / total;
-                let k = f.btn(
-                    a,
-                    yy,
-                    b - a - 4,
-                    rh - 4,
-                    &name,
-                    format!("key:{id}"),
-                    if Some(id) == highlight { BLUE } else { KEY },
-                );
-                k.font = if name.chars().count() > 2 { 10 } else { 12 };
-            }
-            yy += rh;
-        }
-        yy
     }
 }

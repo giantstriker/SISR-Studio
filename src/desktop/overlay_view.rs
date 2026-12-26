@@ -38,6 +38,7 @@ impl Desk {
             }
             "props" | "group" => self.drawer(f, u, p),
             "picker" => self.picker(f, u),
+            "qsystem" => system_view::dialog(f, u, p),
             "cursor" => {
                 let (x, y) = ((f.w - 558) / 2, (f.h - 263) / 2);
                 f.tile(0, 0, f.w, f.h, 0x88000000).action = "dismiss".into();

@@ -11,12 +11,14 @@ mod gyro;
 mod gyro_extra;
 mod gyro_fields;
 mod layout_actions;
+mod mapping_keys;
 mod macro_view;
 mod maintenance_view;
 mod motion;
 mod ms_gyro_ui;
 mod overlay_view;
 mod pad_fields;
+mod palette;
 mod ps_model;
 mod quick_view;
 mod region_fields;
@@ -26,9 +28,12 @@ mod rumble;
 mod shell_view;
 mod snapshot_panes;
 mod stick_fields;
+mod system_view;
 mod templates;
 
 pub(crate) use components::drivers_ready;
+pub(crate) use mapping_keys::{choices, key_index, macro_caption};
+use mapping_keys::{all_choices, captured_key, mapping_caption};
 use components::{
     HIDHIDE_INSTALLER, USBIP_INSTALLER, hidhide_installed, install_hidhide, install_usbip,
     restart_steam_and_studio, usbip_installed,
@@ -443,7 +448,7 @@ impl Desk {
             self.context_set = None;
         }
         if u.get_timeline() {
-            self.scroll=self.scroll.clamp(0,macro_view::scroll_limit(&self.timeline.borrow()));
+            self.scroll = self.scroll.clamp(0, macro_view::scroll_limit(&self.timeline.borrow(), f.w));
         }
         self.overlays(&mut f, u, p);
         u.set_modal(!self.popup.is_empty() || !self.edit.is_empty());
@@ -480,6 +485,7 @@ pub(crate) fn popup_blocks_live_sync(popup: &str, edit: &str) -> bool {
                 | "nsmodels"
                 | "mode"
                 | "pickdelete"
+                | "qsystem"
         )
 }
 
@@ -624,138 +630,6 @@ pub fn launch_with(p: &Path, args: Option<&str>) -> Result<(), String> {
     } else {
         Ok(())
     }
-}
-const BANK: [&str; 4] = [
-    "ESCAPE F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12|1 2 3 4 5 6 7 8 9 0 DASH EQUALS BACKSPACE|TAB Q W E R T Y U I O P LEFT_BRACKET RIGHT_BRACKET BACKSLASH|CAPSLOCK A S D F G H J K L SEMICOLON APOSTROPHE ENTER|LEFT_SHIFT Z X C V B N M COMMA PERIOD SLASH RIGHT_SHIFT|LEFT_CONTROL LEFT_ALT SPACE RIGHT_ALT RIGHT_CONTROL LEFT_ARROW UP_ARROW DOWN_ARROW RIGHT_ARROW|INSERT HOME PAGE_UP DELETE END PAGE_DOWN PRINTSCREEN PAUSE",
-    "LEFT MIDDLE RIGHT|BACK FORWARD|SCROLL_UP SCROLL_DOWN",
-    "A B X Y|shoulder_left shoulder_right TRIGGER_LEFT TRIGGER_RIGHT|JOYSTICK_LEFT JOYSTICK_RIGHT SELECT START|DPAD_LEFT DPAD_UP DPAD_DOWN DPAD_RIGHT",
-    "KP_7 KP_8 KP_9 KP_DIVIDE KP_MULTIPLY|KP_4 KP_5 KP_6 KP_MINUS KP_PLUS|KP_1 KP_2 KP_3 KP_0 KP_PERIOD",
-];
-fn key_index(t: usize, i: usize) -> usize {
-    BANK.iter()
-        .take(t)
-        .map(|s| s.split([' ', '|']).count())
-        .sum::<usize>()
-        + i
-}
-
-fn key_label(k: &str) -> &str {
-    match k {
-        "ESCAPE" => "Esc",
-        "TAB" => "Tab",
-        "CAPSLOCK" => "Caps",
-        "DASH" | "KP_MINUS" => "-",
-        "EQUALS" => "=",
-        "BACKSPACE" => "退格",
-        "LEFT_BRACKET" => "[",
-        "RIGHT_BRACKET" => "]",
-        "BACKSLASH" => "\\",
-        "SEMICOLON" => ";",
-        "APOSTROPHE" => "'",
-        "ENTER" => "回车",
-        "LEFT_SHIFT" | "RIGHT_SHIFT" => "Shift",
-        "LEFT_CONTROL" | "RIGHT_CONTROL" => "Ctrl",
-        "LEFT_ALT" | "RIGHT_ALT" => "Alt",
-        "SPACE" => "空格",
-        "COMMA" => ",",
-        "PERIOD" | "KP_PERIOD" => ".",
-        "SLASH" | "KP_DIVIDE" => "/",
-        "KP_MULTIPLY" => "×",
-        "KP_PLUS" => "+",
-        "LEFT_ARROW" => "←",
-        "UP_ARROW" => "↑",
-        "DOWN_ARROW" => "↓",
-        "RIGHT_ARROW" => "→",
-        "INSERT" => "Ins",
-        "HOME" => "Home",
-        "END" => "End",
-        "PAGE_UP" => "PgUp",
-        "DELETE" => "Del",
-        "PAGE_DOWN" => "PgDn",
-        "PRINTSCREEN" => "PrtSc",
-        "PAUSE" => "Pause",
-        "LEFT" => "左键",
-        "MIDDLE" => "中键",
-        "RIGHT" => "右键",
-        "BACK" => "侧键1",
-        "FORWARD" => "侧键2",
-        "SCROLL_UP" => "滚轮 ↑",
-        "SCROLL_DOWN" => "滚轮 ↓",
-        _ => k.trim_start_matches("KP_"),
-    }
-}
-fn key_rows(t: i32, mode: i32) -> Vec<Vec<(String, usize, i32)>> {
-    let mut i = 0;
-    BANK[t as usize]
-        .split('|')
-        .map(|s| {
-            s.split_whitespace()
-                .map(|k| {
-                    let label = if t == 2 {
-                        glyph(
-                            mode,
-                            [0, 1, 2, 3, 9, 10, 15, 16, 7, 8, 4, 6, 13, 11, 12, 14][i],
-                        )
-                    } else {
-                        key_label(k)
-                    };
-                    let span = match k {
-                        "SPACE" => 45,
-                        "CAPSLOCK" | "TAB" | "LEFT_CONTROL" | "RIGHT_CONTROL" => 16,
-                        "BACKSPACE" | "ENTER" | "LEFT_SHIFT" | "RIGHT_SHIFT" => 20,
-                        _ => 10,
-                    };
-                    let id = key_index(t as usize, i);
-                    i += 1;
-                    (label.to_owned(), id, span)
-                })
-                .collect()
-        })
-        .collect()
-}
-// Keyboard capture is an editor shortcut for selecting a keyboard output.
-fn captured_key(mode: i32, text: &str) -> Option<usize> {
-    all_choices(mode).iter().position(|(label, cmd)| {
-        cmd.strip_prefix("key_press ")
-            .is_some_and(|key| key.eq_ignore_ascii_case(text) || label.eq_ignore_ascii_case(text))
-    })
-}
-#[test]
-fn keyboard_capture_never_selects_controller_or_mouse() {
-    for mode in 0..3 {
-        let choices = all_choices(mode);
-        for text in ["A", "B", "X", "Y", "SPACE", "ENTER"] {
-            let index = captured_key(mode, text).unwrap();
-            assert!(choices[index].1.starts_with("key_press "));
-        }
-        for (label, _) in &choices {
-            if let Some(index) = captured_key(mode, label) {
-                assert!(choices[index].1.starts_with("key_press "));
-            }
-        }
-    }
-}
-fn all_choices(mode: i32) -> Vec<(String, String)> {
-    let mut out = vec![];
-    for (t, s) in BANK.iter().enumerate() {
-        for (k, (label, _, _)) in s
-            .split([' ', '|'])
-            .zip(key_rows(t as i32, mode).into_iter().flatten())
-        {
-            let prefix = match t {
-                1 if k.starts_with("SCROLL") => "mouse_wheel",
-                1 => "mouse_button",
-                2 => "xinput_button",
-                _ => "key_press",
-            };
-            out.push((label, format!("{prefix} {k}")));
-        }
-    }
-    out
-}
-pub fn choices(t: i32) -> Vec<(String, String)> {
-    let t = t as usize;
-    all_choices(0)[key_index(t, 0)..key_index(t + 1, 0)].to_vec()
 }
 fn category(n: &str) -> usize {
     if n.contains("方向") || n.contains("dpad") {
