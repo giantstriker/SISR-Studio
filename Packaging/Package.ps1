@@ -16,6 +16,8 @@ try {
     if (!(Test-Path -LiteralPath "$port/SISR Studio.exe")) {
         throw 'Prepare dist/SISR-Studio-Portable from the matching clean portable package first. See docs/USER-GUIDE.md.'
     }
+    & python ./tools/qa/verify-release.py --stage $port
+    if ($LASTEXITCODE) { throw 'Portable staging check failed' }
     New-Item -ItemType Directory -Force -Path $release | Out-Null
     if(!$RepackOnly){
         Invoke-CheckedScript './build-rust.ps1' @('-Tests','-Publish')
@@ -26,7 +28,12 @@ try {
         foreach($dir in 'Engine','assets','Licenses','Drivers','templates'){
             $from=if($dir -in 'Engine','Licenses'){"$pub\$dir"}else{"$project\$dir"}
             Get-ChildItem -LiteralPath "$port\$dir" -File | ForEach-Object {
-                Copy-Item -LiteralPath (Join-Path $from $_.Name) -Destination $_.FullName -Force
+                $source=Join-Path $from $_.Name
+                # The public checkout omits controller art. The stage and
+                # final archive checks both verify every carried-over PNG.
+                if ($dir -ne 'assets' -or (Test-Path -LiteralPath $source -PathType Leaf)) {
+                    Copy-Item -LiteralPath $source -Destination $_.FullName -Force
+                }
             }
         }
     }

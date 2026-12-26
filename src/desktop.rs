@@ -246,6 +246,8 @@ pub(super) enum CopiedLayout {
 
 #[derive(Default)]
 pub struct Desk {
+    // Render-only fixture label. All backup operations still use settings.backup().
+    pub(crate) snapshot_backup_label: Option<PathBuf>,
     installer: Option<std::thread::JoinHandle<Result<bool, String>>>,
     removal: Option<Removal>,
     timeline: Rc<RefCell<timeline::Timeline>>,

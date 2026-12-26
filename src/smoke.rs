@@ -11,6 +11,9 @@ pub(super) fn run(
     files: LayoutList,
     destinations: LayoutList,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // A random sandbox path should not change a pixel comparison. Only the
+    // label passed to the real renderer is fixed, never a filesystem path.
+    desk.borrow_mut().snapshot_backup_label = Some(PathBuf::from(r"C:\SISR Studio QA\Backups"));
     w.show()?;
     w.window().set_size(slint::LogicalSize::new(1400., 880.));
     w.invoke_refresh();
@@ -387,11 +390,13 @@ pub(super) fn run(
                 assert!(!has("shield"));
             }
             // Only inspect menu actions. Do not confirm deletion or call Steam.
-            let menu_fixture = std::env::temp_dir().join(format!(
+            let menu_root = std::env::temp_dir().join(format!(
                 "sisr-menu-{}-{}",
                 std::process::id(),
                 version()
             ));
+            fs::create_dir(&menu_root)?;
+            let menu_fixture = menu_root.join("SISR Studio QA");
             fs::create_dir(&menu_fixture)?;
             let layout_suffixes = ["PS", "NS", "Xbox"];
             for label in layout_suffixes {
@@ -559,6 +564,7 @@ pub(super) fn run(
                 fs::remove_file(menu_fixture.join(format!("sample__{label}.vdf")))?;
             }
             fs::remove_dir(menu_fixture)?;
+            fs::remove_dir(menu_root)?;
             w.invoke_refresh();
             act("pick:999999");
             w.set_game_mode(mode);

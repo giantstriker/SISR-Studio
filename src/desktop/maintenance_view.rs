@@ -189,7 +189,7 @@ impl Desk {
 
     pub(super) fn maintenance(&self, f: &mut Frame, u: &Studio) {
         let (w, h) = (f.w, f.h);
-        let folder = self.settings.backup();
+        let folder = self.snapshot_backup_label.clone().unwrap_or_else(|| self.settings.backup());
         match u.get_page() {
             rumble::PAGE => self.rumble_panel(f, u),
             1 => self.access.draw_mode(

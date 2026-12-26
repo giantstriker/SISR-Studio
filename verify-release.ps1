@@ -72,6 +72,8 @@ $hidhideSvc = (Get-Service HidHide -ErrorAction SilentlyContinue) -ne $null
 Write-Host "  USBip service:   $usbipSvc"
 Write-Host "  HidHide service: $hidhideSvc"
 
+& python "$root/tools/qa/verify-release.py" --portable "$root/dist"
+Check 'Setup payload, exact ZIP contents, staged files and binary hashes' ($LASTEXITCODE -eq 0)
 if ($fail -gt 0) {
     Write-Host "`nVERIFICATION FAILED ($fail issues)" -ForegroundColor Red
     exit 1

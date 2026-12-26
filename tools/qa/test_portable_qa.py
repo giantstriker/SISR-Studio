@@ -27,6 +27,43 @@ def fixture_log():
 
 
 class PortableChecks(unittest.TestCase):
+    def test_omitted_art_requires_the_exact_original_bytes(self):
+        check = shipping['check_asset']
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(check.__globals__, {'root': Path(tmp)}):
+            for name in shipping['LEGACY_ASSETS']:
+                with self.assertRaisesRegex(ValueError, 'Unverified'):
+                    check(name, b'changed')
+            with self.assertRaisesRegex(ValueError, 'Unknown'):
+                check('assets/unknown.png', b'changed')
+            source = Path(tmp)/'assets/ps.png'
+            source.parent.mkdir()
+            source.write_bytes(b'author revision')
+            check('assets/ps.png', b'author revision')
+            with self.assertRaisesRegex(ValueError, 'Stale'):
+                check('assets/ps.png', b'old')
+
+    def test_unexpected_staging_directory_and_hardlink_are_rejected_before_zip(self):
+        check = shipping['check_stage']
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            stage = base/'stage'
+            (stage/'Data').mkdir(parents=True)
+            file = stage/'Data/user.vdf'
+            file.touch()
+            with self.assertRaisesRegex(ValueError, 'Unexpected portable entry'):
+                check(stage)
+            file.unlink()
+            (stage/'extra').mkdir()
+            with self.assertRaisesRegex(ValueError, 'Unexpected portable entry'):
+                check(stage)
+            (stage/'extra').rmdir()
+            original = base/'another.exe'
+            original.touch()
+            import os
+            os.link(original,stage/'Uninstall.exe')
+            with self.assertRaisesRegex(ValueError, 'Unexpected portable entry'):
+                check(stage)
+
     def test_driver_and_relay_binaries_are_required(self):
         names = sorted(shipping['PORTABLE'])
         check = shipping['check_members']

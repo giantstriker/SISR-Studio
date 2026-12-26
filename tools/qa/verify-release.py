@@ -71,6 +71,20 @@ ASSETS = {f'assets/{name}.png' for name in """
     app ps switch xbox steam-hero steam-logo steam-portrait steam-wide
     target_actionset target_camera target_gamepad target_keyboard target_mouse target_numpad target_system
     """.split()}
+# Public sources intentionally exclude ten controller PNGs. Only carry a
+# missing PNG forward from the known, clean 0.2.1 Alpha portable package.
+LEGACY_ASSETS = {
+    'assets/ps.png': '049b6bc006413da2d19382629d9d0a7ad98ef7b2e8fcdc0f8a1302868077721e',
+    'assets/switch.png': '448534ed084c52a928e93a4d782f37c6a1a6d13a997d2e8642d3e5fdce6837fc',
+    'assets/target_actionset.png': 'd31d057a036de748aa1f56d54155b1ad01426602e7aac291688b4518a1bd93f5',
+    'assets/target_camera.png': '4825ec99694f00120ec730f56caa31736e72179fcd3a44363fbabd5e5a9a204e',
+    'assets/target_gamepad.png': '6e7f5413e9f81a697ae7e01e42742b5a48a85edbd47890d18a17fba6c250ab25',
+    'assets/target_keyboard.png': 'cd2030fc6daaa8dcc4845f8ee75cb4a0952122b1f8814331e65b8d516164e3df',
+    'assets/target_mouse.png': '9b286f6d7515a8a34376186f5c0b574c942ebc766e3ebde1247e5536a08b6087',
+    'assets/target_numpad.png': '18da8ded53904583dc8df202cb0fe2568c142db01421b096357ed9808d16308e',
+    'assets/target_system.png': 'bbe721f792c0b64650adb959fc2d3c1730157e7a16df73f52a44d578e4f02e11',
+    'assets/xbox.png': '18c65fe6870622cbd58ee221a3dd842ce77082420503990b56a309950fcb322b',
+}
 NOTICES = {f'Licenses/{name}.txt' for name in """
     MotionStudio-MIT SDL SISR Studio USBip viiper-licenses VIIPER
     """.split()}
@@ -86,6 +100,43 @@ def check_members(names):
     extra_dirs = dirs - {'Data/', 'Drivers/', 'assets/', 'Licenses/', 'Engine/', 'templates/'}
     if files != PORTABLE or extra_dirs:
         raise ValueError(f'Missing: {sorted(PORTABLE-files)} unexpected: {sorted((files-PORTABLE)|extra_dirs)}')
+
+
+def check_asset(name, data):
+    if name not in LEGACY_ASSETS:
+        raise ValueError(f'Unknown carried-over asset: {name}')
+    source = root/name
+    if source.is_file():
+        if data != source.read_bytes():
+            raise ValueError(f'Stale package asset: {name}')
+    elif digest(data) != LEGACY_ASSETS[name]:
+        raise ValueError(f'Unverified legacy asset: {name}')
+
+
+def check_stage(stage, preparing=False):
+    # Reject junctions and links before either copying or zipping. Never walk
+    # through an unrecognized folder to discover its contents.
+    names = []
+    allowed = {name.split('/')[0] for name in PORTABLE if '/' in name} | {'Data'}
+    def scan(folder):
+        if getattr(folder.lstat(), 'st_file_attributes', 0) & 0x400 or folder.is_symlink():
+            raise ValueError(f'Unexpected linked folder: {folder.name}')
+        for path in folder.iterdir():
+            name = path.relative_to(stage).as_posix()
+            meta = path.lstat()
+            if getattr(meta, 'st_file_attributes', 0) & 0x400 or path.is_symlink():
+                raise ValueError(f'Unexpected link: {name}')
+            if path.is_dir() and name in allowed:
+                names.append(name+'/')
+                scan(path)
+            elif path.is_file() and name in PORTABLE and meta.st_nlink == 1:
+                names.append(name)
+                if name in LEGACY_ASSETS and (not preparing or not (root/name).is_file()):
+                    check_asset(name, path.read_bytes())
+            else:
+                raise ValueError(f'Unexpected portable entry: {name}')
+    scan(stage)
+    check_members(names)
 
 
 def check_payload(setup, payload):
@@ -112,7 +163,7 @@ def check_portable(directory, require_staging=False):
     if require_staging or stage.exists():
         if not stage.is_dir():
             raise FileNotFoundError(stage)
-        check_members([p.relative_to(stage).as_posix() for p in stage.rglob('*') if p.is_file()])
+        check_stage(stage)
         result['staging_checked'] = True
     else:
         result['staging_checked'] = False
@@ -134,6 +185,8 @@ def check_portable(directory, require_staging=False):
                     assert record['pe']['architecture'] == 'x64', name
             if name in PINNED:
                 assert record['sha256'].upper().encode() in exe, f'Unpinned binary: {name}'
+            if name in LEGACY_ASSETS:
+                check_asset(name, data)
             if name in DRIVERS:
                 assert record['sha256'] == DRIVERS[name], name
             if name.startswith(('Licenses/', 'templates/')) or name.startswith(('assets/steam-', 'assets/app.')):
@@ -205,11 +258,19 @@ def package():
 if __name__=='__main__':
     if not __debug__: raise RuntimeError('Run without -O')
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--portable', type=Path, metavar='DIR',
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--stage', type=Path, metavar='DIR',
+                        help='Check the clean portable staging tree before the packaging build')
+    modes.add_argument('--portable', type=Path, metavar='DIR',
                         help='Check packaged ZIP and Setup in DIR. Without this option build the legacy CLI ZIP.')
     parser.add_argument('--report', type=Path, help='JSON report path for --portable')
     args = parser.parse_args()
-    if args.portable is not None:
+    if args.stage is not None:
+        if args.report:
+            parser.error('--report requires --portable')
+        check_stage(args.stage.absolute(), preparing=True)
+        print('Verified staging contents and required legacy assets')
+    elif args.portable is not None:
         info = check_portable(args.portable.resolve())
         dest = args.report or report/'portable-artifacts.json'
         dest.parent.mkdir(parents=True, exist_ok=True)
