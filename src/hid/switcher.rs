@@ -462,7 +462,7 @@ fn scrub_clean_slate(require_explicit_restore_when_no_lease: bool) -> Res<()> {
     let need_explicit_restore = (require_explicit_restore_when_no_lease && lease_exit != Some(0))
         || super::winusb::attached();
     if need_explicit_restore {
-        note("正在后台恢复原生驱动并清空 HidHide 规则…");
+        note("正在后台恢复原生驱动和原有 HidHide 规则…");
         let child = launch(false, None, false)?;
         wait_for_restore_child(child)?;
     }

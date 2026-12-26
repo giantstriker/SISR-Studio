@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
-internal sealed class HidHideSession : IDisposable
+internal sealed class HidHideDriver : ICloakDriver
 {
     const uint DeviceType = 32769;
     static uint Ctl(uint op) => (DeviceType << 16) | (1u << 14) | (op << 2);
@@ -26,21 +26,14 @@ internal sealed class HidHideSession : IDisposable
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern uint QueryDosDeviceW(string deviceName, char[] targetPath, uint maxChars);
 
-    readonly bool _prevActive;
-    readonly bool _prevInverse;
-    readonly string[] _prevBlacklist;
-    readonly string[] _prevWhitelist;
-    readonly HashSet<string> _activeBlacklist = new(StringComparer.OrdinalIgnoreCase);
-    readonly object _sync = new();
-    bool _restored;
-
-    HidHideSession(bool active, bool inverse, string[] blacklist, string[] whitelist)
-    {
-        _prevActive = active;
-        _prevInverse = inverse;
-        _prevBlacklist = blacklist;
-        _prevWhitelist = whitelist;
-    }
+    readonly SafeFileHandle _handle = OpenDriver();
+    public Cloak Read() => new(GetFlag(_handle, OpGetActive), GetFlag(_handle, OpGetInverse),
+        GetList(_handle, OpGetBlacklist), GetList(_handle, OpGetWhitelist));
+    public void Active(bool value) => SetFlag(_handle, OpSetActive, value);
+    public void Inverse(bool value) => SetFlag(_handle, OpSetInverse, value);
+    public void Block(string[] values) => SetList(_handle, OpSetBlacklist, values);
+    public void Allow(string[] values) => SetList(_handle, OpSetWhitelist, values);
+    public void Dispose() => _handle.Dispose();
 
     static SafeFileHandle OpenDriver()
     {
@@ -59,7 +52,7 @@ internal sealed class HidHideSession : IDisposable
     static bool GetFlag(SafeFileHandle h, uint op)
     {
         var buf = new byte[1];
-        Ioctl(h, op, null, buf);
+        if (Ioctl(h, op, null, buf) != 1) throw new IOException("HidHide 标志读取失败");
         return buf[0] != 0;
     }
 
@@ -70,9 +63,14 @@ internal sealed class HidHideSession : IDisposable
     {
         uint needed = Ioctl(h, op, null, null);
         if (needed == 0) return [];
+        if ((needed & 1) != 0 || needed > 16 * 1024 * 1024)
+            throw new IOException("HidHide 列表长度无效");
         var buf = new byte[needed];
-        Ioctl(h, op, null, buf);
-        string text = Encoding.Unicode.GetString(buf).TrimEnd('\0');
+        if (Ioctl(h, op, null, buf) != needed) throw new IOException("HidHide 列表读取不完整");
+        string text = Encoding.Unicode.GetString(buf);
+        int end = text.IndexOf("\0\0", StringComparison.Ordinal);
+        if (end < 0 && text != "\0") throw new IOException("HidHide 列表没有结束符");
+        text = end < 0 ? "" : text[..end];
         return string.IsNullOrEmpty(text) ? [] : text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
     }
 
@@ -105,81 +103,4 @@ internal sealed class HidHideSession : IDisposable
         string target = new string(buf, 0, (int)n).Split('\0')[0];
         return target + full[2..];
     }
-
-    internal static HidHideSession Apply(IReadOnlyList<string> cloakHids, IReadOnlyList<string> allowExes)
-    {
-        var allExes = new List<string>(allowExes);
-        if (!string.IsNullOrWhiteSpace(Environment.ProcessPath))
-            allExes.Add(Environment.ProcessPath);
-        var ntApps = allExes.Select(ToNtDevicePath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        if (ntApps.Length == 0) throw new IOException("HidHide 白名单为空");
-        var blacklist = cloakHids.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        if (blacklist.Length == 0) throw new IOException("HidHide 屏蔽列表为空");
-        using var h = OpenDriver();
-        var session = new HidHideSession(false, false, [], []);
-        try
-        {
-            SetFlag(h, OpSetActive, false);
-            SetFlag(h, OpSetInverse, false); // false = Whitelist mode (ONLY ntApps can see cloaked devices)
-            SetList(h, OpSetWhitelist, ntApps);
-            SetList(h, OpSetBlacklist, blacklist);
-            SetFlag(h, OpSetActive, true);
-            foreach (var item in blacklist)
-                session._activeBlacklist.Add(item.Trim().ToUpperInvariant());
-            return session;
-        }
-        catch
-        {
-            session.Restore();
-            throw;
-        }
-    }
-
-    internal int AddCloakedHids(IEnumerable<string> hids)
-    {
-        lock (_sync)
-        {
-            if (_restored) return 0;
-            int added = 0;
-            foreach (var raw in hids)
-            {
-                if (string.IsNullOrWhiteSpace(raw)) continue;
-                string trimmed = raw.Trim().ToUpperInvariant();
-                if (!trimmed.StartsWith(@"HID\", StringComparison.OrdinalIgnoreCase)) continue;
-                if (_activeBlacklist.Add(trimmed))
-                    added++;
-            }
-            if (added == 0) return 0;
-            using var h = OpenDriver();
-            // Update blacklist in-place while Active remains true (0ms uncloak gap for Virtual A).
-            SetList(h, OpSetBlacklist, _activeBlacklist);
-            return added;
-        }
-    }
-
-    internal void Restore()
-    {
-        lock (_sync)
-        {
-            if (_restored) return;
-            _restored = true;
-            _activeBlacklist.Clear();
-        }
-        ClearAll();
-    }
-
-    internal static void ClearAll()
-    {
-        try
-        {
-            using var h = OpenDriver();
-            SetFlag(h, OpSetActive, false);
-            SetFlag(h, OpSetInverse, false);
-            SetList(h, OpSetBlacklist, []);
-            SetList(h, OpSetWhitelist, []);
-        }
-        catch { /* Best-effort clear when HidHide is not installed or unavailable. */ }
-    }
-
-    public void Dispose() => Restore();
 }

@@ -204,18 +204,30 @@ internal static class Program
         }
         throw new IOException("切换未确认: "+last);
     }
+    static int RecoverHidHide(string reason, HidHideSession? session = null)
+    {
+        try
+        {
+            if (session == null) HidHideSession.Recover();
+            else session.Restore();
+            return 0;
+        }
+        catch (Exception e)
+        {
+            Log($"[{reason}] HidHide restore pending: {e}");
+            return 3;
+        }
+    }
     static int ScrubCleanSlate(string archivePath, string reason)
     {
-        HidHideSession.ClearAll();
-        Log($"[{reason}] HidHide all cloaking rules cleared.");
+        int rc = RecoverHidHide(reason);
         int cleaned = Ds4.RestoreAllOfflineMarked(archivePath, Log);
         var ownedOrStale = Ds4.DetectAllOwnedOrStale();
         if (ownedOrStale.Count == 0)
         {
             Log($"[{reason}] clean-slate scrub completed (0 WinUSB/stale physical targets, offlineCleaned={cleaned}).");
-            return 0;
+            return rc;
         }
-        int rc = 0;
         foreach (var (ownedTarget, _) in ownedOrStale)
         {
             if (Restore(ownedTarget, archivePath) != 0)
@@ -556,8 +568,7 @@ internal static class Program
         catch(Exception e){Log("take failed, rolling back: "+e);Console.Error.WriteLine(e.Message);}
         finally
         {
-            hidHide?.Restore();
-            HidHideSession.ClearAll();
+            RecoverHidHide("gih-release", hidHide); // ScrubCleanSlate retries below.
             foreach(var t in takenTargets)
             {
                 if(Ds4.IsPresent(t.Id))
@@ -715,9 +726,7 @@ internal static class Program
         }
         finally
         {
-            hidHide?.Restore();
-            HidHideSession.ClearAll();
-            Log("HidHide-only teardown: HidHide all cloaking rules cleared.");
+            if (RecoverHidHide("hidhide-teardown", hidHide) != 0) outcome = 3;
         }
         return outcome;
     }
