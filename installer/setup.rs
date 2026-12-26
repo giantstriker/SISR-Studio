@@ -577,7 +577,15 @@ impl Drop for Stage {
 fn unique_name() -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default().as_nanos();
-    format!(".SISR-Setup-{}-{now}", std::process::id())
+    unique_name_at(now)
+}
+fn unique_name_at(now: u128) -> String {
+    // Windows can return the same timestamp to unrelated threads. The PID
+    // separates concurrent processes and this counter separates their calls.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!(".SISR-Setup-{}-{now}-{sequence}", std::process::id())
 }
 
 fn copy_exclusive(src: &Path, dst: &Path) -> Result<(), String> {
@@ -1282,6 +1290,19 @@ mod installer_tests {
         root: PathBuf,
         target: PathBuf,
         stage: PathBuf,
+    }
+
+    #[test]
+    fn setup_directories_do_not_collide_on_the_same_clock_tick() {
+        let names = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+                (0..128).map(|_| unique_name_at(7)).collect::<Vec<_>>()
+            })).collect();
+            workers.into_iter().flat_map(|worker| worker.join().unwrap())
+                .collect::<std::collections::HashSet<_>>()
+        });
+        assert_eq!(names.len(), 8 * 128);
+        assert!(names.iter().all(|n| n.starts_with(".SISR-Setup-")));
     }
 
     impl Fixture {
