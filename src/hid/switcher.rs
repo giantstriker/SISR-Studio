@@ -32,6 +32,8 @@ static TRANSITIONING: AtomicBool = AtomicBool::new(false);
 static TRANSITION_ID: AtomicU64 = AtomicU64::new(0);
 static TAKE_LAUNCH_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static OP_LOCK: Mutex<()> = Mutex::new(());
+// Admission is only held for flag changes. OP_LOCK spans a legacy HID lease.
+static ADMISSION: Mutex<()> = Mutex::new(());
 static ACTIVE_LEASE: Mutex<Option<thread::JoinHandle<Option<u32>>>> = Mutex::new(None);
 static TRANSITION_RESULT: Mutex<Option<Res<ShieldMode>>> = Mutex::new(None);
 static RESTORE_RESULT: Mutex<Option<Res<()>>> = Mutex::new(None);
@@ -397,8 +399,36 @@ fn result_message(code: u32) -> String {
     .into()
 }
 
-fn wait_for_restore_child(child: OwnedHandle) -> Res<()> {
+// A legacy mapper waits for Stop while it owns the operation lock. Waiting
+// for the lock *before* sending Stop leaves both parties blocked indefinitely.
+// A newly launched helper may not have created its stop event at the first try.
+fn transition_guard(
+    lock: &Mutex<()>,
+    limit: Duration,
+    mut stop: impl FnMut(),
+) -> Res<MutexGuard<'_, ()>> {
+    let start = Instant::now();
     loop {
+        match lock.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                stop();
+                if start.elapsed() >= limit {
+                    return Err("上一轮接管尚未退出，未启动新模式，请稍后重试恢复".into());
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+fn wait_for_restore_child(child: OwnedHandle) -> Res<()> {
+    let start = Instant::now();
+    loop {
+        if start.elapsed() > Duration::from_secs(90) {
+            return Err("恢复助手仍在运行，尚未确认设备恢复，请稍后重试".into());
+        }
         match unsafe { WaitForSingleObject(child.as_raw_handle(), 25) } {
             WAIT_TIMEOUT => continue,
             WAIT_OBJECT_0 => break,
@@ -455,7 +485,19 @@ fn scrub_clean_slate(require_explicit_restore_when_no_lease: bool) -> Res<()> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
-    let lease_exit = prev_lease.and_then(|h| h.join().ok().flatten());
+    let lease_exit = if let Some(handle) = prev_lease {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !handle.is_finished() {
+            if Instant::now() >= deadline {
+                // Keep the watcher for a subsequent recovery attempt.
+                *ACTIVE_LEASE.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                return Err("旧屏蔽助手尚未完成恢复，未启动新模式".into());
+            }
+            signal_local_stop();
+            thread::sleep(Duration::from_millis(50));
+        }
+        handle.join().ok().flatten()
+    } else { None };
 
     // Run explicit elevated `GIH.Switch.exe --restore` if no live lease cleanly tore down
     // (when targeting `取消屏蔽`) or if any WinUSB device remains attached.
@@ -479,16 +521,16 @@ fn scrub_clean_slate(require_explicit_restore_when_no_lease: bool) -> Res<()> {
 }
 
 fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<ShieldMode> {
-    let _op_guard = OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _op_guard = transition_guard(&OP_LOCK, Duration::from_secs(60), signal_local_stop)?;
     scrub_clean_slate(target == ShieldMode::None)?;
+    STEAM_READY.store(false, SeqCst);
     if clear_archive {
-        let _ = super::clear_known_devices();
+        super::clear_known_devices()?;
     }
 
     if target == ShieldMode::None {
         // Let Windows HID PnP & Steam settle uncloaked physical controllers before Engine starts.
         thread::sleep(Duration::from_millis(350));
-        RESTORING.store(false, SeqCst);
         note("已清理旧屏蔽与缓存，当前使用原生 HID 直连");
         super::nudge_scan();
         return Ok(ShieldMode::None);
@@ -566,6 +608,11 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
                     // Allow Virtual Controller A's HID VID/PID descriptor & StudioPads SDL scan
                     // to settle before `sisrcore.dll` runs `SDL_InitSubSystem`.
                     thread::sleep(Duration::from_millis(450));
+                    let live = ACTIVE_LEASE.lock().unwrap_or_else(|e| e.into_inner())
+                        .as_ref().is_some_and(|task| !task.is_finished());
+                    if !live || !taking() || active_shield_mode() != target {
+                        return Err("驱动助手在准备阶段退出，未确认屏蔽生效".into());
+                    }
                     return Ok(target);
                 }
             }
@@ -590,7 +637,8 @@ fn start_transition_internal(
     clear_archive: bool,
     publish_ui_result: bool,
 ) -> Res<()> {
-    if TRANSITIONING.swap(true, SeqCst) {
+    let _admission = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    if STARTING.load(SeqCst) || TRANSITIONING.swap(true, SeqCst) {
         return Err("屏蔽模式切换正在进行中，请稍候".into());
     }
     let seq = TRANSITION_ID.fetch_add(1, SeqCst) + 1;
@@ -615,10 +663,7 @@ fn start_transition_internal(
             ACTIVE_MODE.store(0, SeqCst);
             STARTING.store(false, SeqCst);
             TAKING.store(false, SeqCst);
-            RESTORING.store(false, SeqCst);
             note(e.clone());
-        } else {
-            RESTORING.store(false, SeqCst);
         }
         if target == ShieldMode::None {
             *RESTORE_RESULT.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -629,6 +674,8 @@ fn start_transition_internal(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(outcome);
         }
+        // CLI consumers use restoring() as their completion fence.
+        RESTORING.store(false, SeqCst);
         TRANSITIONING.store(false, SeqCst);
     });
     Ok(())
@@ -648,7 +695,6 @@ pub(crate) fn restore_result() -> Res<()> {
 }
 
 fn run_legacy_layout_take() -> Res<()> {
-    let _op_guard = OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let deadline = Instant::now() + Duration::from_secs(5);
     while !RELEASED.load(SeqCst) {
         if Instant::now() >= deadline {
@@ -703,15 +749,19 @@ pub(crate) fn begin(layout: super::layout::Layout) -> Res<()> {
     }
     crate::engine::verified("GIH.Mapped.exe")?;
     crate::engine::verified("GIH.Switch.exe")?;
-    if TAKING.swap(true, SeqCst) {
+    let _admission = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    if TRANSITIONING.load(SeqCst) || restoring() || TAKING.swap(true, SeqCst) {
         return Err("此操作正在进行中".into());
     }
     ACTIVE_MODE.store(1, SeqCst);
+    STEAM_READY.store(false, SeqCst);
     RELEASED.store(false, SeqCst);
     STARTING.store(true, SeqCst);
     super::mapped::prepare(layout);
     note("等待管理员确认…");
     thread::spawn(move || {
+        // Cover cleanup as well so this worker cannot clear a newer session's state.
+        let _op_guard = OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = run_legacy_layout_take() {
             note(e);
         }
@@ -732,7 +782,9 @@ pub fn restore() -> Res<()> {
     if super::gih::active() && !taking() && !super::winusb::attached() {
         super::mapped::disable_source_bridge();
         ACTIVE_MODE.store(0, SeqCst);
-        super::gih::stop()?;
+        let result = super::gih::stop();
+        *RESTORE_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
+        result?;
         note("已解除 GIH 限制，当前使用原生 HID");
         return Ok(());
     }
@@ -742,6 +794,40 @@ pub fn restore() -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_owner_must_receive_stop_before_transition_can_lock() {
+        use std::sync::mpsc::channel;
+        let lock = Mutex::new(());
+        let (held, ready) = channel();
+        let (stop, event) = channel();
+        thread::scope(|scope| {
+            let shared = &lock;
+            let worker = scope.spawn(move || {
+                let _owner = shared.lock().unwrap();
+                held.send(()).unwrap();
+                event.recv_timeout(Duration::from_secs(2)).unwrap();
+            });
+            ready.recv().unwrap();
+            let mut attempts = 0;
+            let _guard = transition_guard(&lock, Duration::from_secs(2), || {
+                attempts += 1;
+                // The stop event did not exist on the first attempt.
+                if attempts == 2 { stop.send(()).unwrap(); }
+            }).unwrap();
+            assert!(attempts >= 2);
+            worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn transition_timeout_never_steals_the_lease() {
+        let lock = Mutex::new(());
+        let _owner = lock.lock().unwrap();
+        let mut sent = false;
+        assert!(transition_guard(&lock, Duration::ZERO, || sent = true).is_err());
+        assert!(sent && lock.try_lock().is_err());
+    }
 
     #[test]
     fn confirmation_starts_unsignalled() {
