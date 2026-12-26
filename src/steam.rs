@@ -278,27 +278,56 @@ fn ensure_game_input(id: u32) -> Res<Value> {
     }
 }
 
-fn submit_layout(id: u32, path: Option<&Path>, target: Option<i32>) -> Res<Value> {
-    if let Some(src) = path
-        && !catalog::is_internal_layout(src)
+#[derive(Clone, Copy)]
+struct Layout<'a> {
+    path: &'a Path,
+    text: &'a str,
+    // An in-flight relay must still correspond to the exact source revision.
+    source: Option<(&'a Path, &'a str)>,
+}
+
+impl Layout<'_> {
+    fn current(&self) -> bool {
+        let same = |path: &Path, expected: &str| {
+            !path.is_symlink() && std::fs::read(path).is_ok_and(|data| data == expected.as_bytes())
+        };
+        same(self.path, self.text) && self.source.is_none_or(|(p, text)| same(p, text))
+    }
+}
+fn obsolete() -> Value {
+    json!({"connected":true,"preferSteam":true,"applied":false,"verified":false,"fileChanged":true})
+}
+
+fn submit_layout(id: u32, path: Option<(&Path, &str)>, target: Option<i32>) -> Res<Value> {
+    let Some((src, expected)) = path else {
+        return request_input(id, None, None, None, target);
+    };
+    let mut layout = Layout { path: src, text: expected, source: None };
+    if !layout.current() {
+        return Ok(obsolete());
+    }
+    let healed;
+    if !catalog::is_internal_layout(src) && crate::motion_ms::enabled()
+        && let Ok((converted, true)) = crate::motion_ms::enforce_vdf_lossless_base(expected)
     {
-        let _ = crate::motion_ms::heal_vdf_file_in_place(src);
+        catalog::replace_gyro_base(src, expected.to_owned(), converted.clone())?;
+        healed = converted;
+        layout.text = &healed;
     }
-    if target.is_none() && path.is_some() {
+    if target.is_none() {
         let physical = ensure_game_input(id)?;
-        return request_input(id, path, None, Some(json!({"physical":physical})), None);
+        return request_input(id, Some(layout), None, Some(json!({"physical":physical})), None);
     }
-    if target.is_some()
-        && let Some(src) = path
     {
         if let Some(dir) = src.parent() {
             cleanup_stale_internal_files(dir);
         }
-        let mut res = request_input(id, Some(src), None, None, target);
+        let mut res = request_input(id, Some(layout), None, None, target);
         if res
             .as_ref()
             .is_ok_and(|v| v["applied"] == true && v["verified"] == true)
-            && let Some(Ok(mval)) = mirror_to_physical(id, src)
+            && layout.current()
+            && let Some(Ok(mval)) = mirror::submit(id, src, layout.text)
             && let Ok(ref mut val) = res
         {
             if mval["applied"] == true && mval["verified"] == true {
@@ -307,9 +336,11 @@ fn submit_layout(id: u32, path: Option<&Path>, target: Option<i32>) -> Res<Value
             // An activation on the physical relay cannot attest to the virtual slot.
             val["mirrorActivated"] = json!(mval["activated"] == true);
         }
-        return res;
+        if !layout.current() {
+            return Ok(obsolete());
+        }
+        res
     }
-    request_input(id, path, None, None, target)
 }
 
 pub fn enable_empty_game(u: &Studio, id: u32) {
@@ -351,7 +382,8 @@ fn live_game_input() {
         read(id),
         path.file_name()
     );
-    let result = submit_layout(id, Some(&path), None);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let result = submit_layout(id, Some((&path, &text)), None);
     println!("game={} result={result:?}", read(id));
     assert_eq!(controls(), before);
     assert_eq!(read(id)["prior"], 2);
@@ -593,10 +625,7 @@ fn guarded_submit(
             return Ok(json!({"connected":true,"preferSteam":true}));
         }
     }
-    if !std::fs::read_to_string(path).is_ok_and(|text| text == expected) {
-        return Ok(json!({"connected":true,"preferSteam":true}));
-    }
-    submit_layout(id, Some(path), target)
+    submit_layout(id, Some((path, expected)), target)
 }
 fn resolve_steam_vdf(url: &str, game: bool, id: u32) -> Option<(PathBuf, String, bool)> {
     let norm = url.trim().replace('\\', "/");

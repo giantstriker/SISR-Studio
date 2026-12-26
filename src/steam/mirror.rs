@@ -53,12 +53,15 @@ pub(super) fn cleanup_stale_internal_files(dir: &Path) {
 }
 
 pub(super) fn mirror_to_physical(id: u32, src: &Path) -> Option<Res<Value>> {
-    send_mirror(id, src, None)
+    send_mirror(id, src, None, false)
 }
 pub(super) fn repair(id: u32, src: &Path, expected: &str) -> Option<Res<Value>> {
-    send_mirror(id, src, Some(expected))
+    send_mirror(id, src, Some(expected), true)
 }
-fn send_mirror(id: u32, src: &Path, expected: Option<&str>) -> Option<Res<Value>> {
+pub(super) fn submit(id: u32, src: &Path, expected: &str) -> Option<Res<Value>> {
+    send_mirror(id, src, Some(expected), false)
+}
+fn send_mirror(id: u32, src: &Path, expected: Option<&str>, repair: bool) -> Option<Res<Value>> {
     if src
         .file_stem()
         .and_then(|n| n.to_str())
@@ -79,19 +82,19 @@ fn send_mirror(id: u32, src: &Path, expected: Option<&str>) -> Option<Res<Value>
     } else {
         mirrored
     };
-    if expected.is_none() {
+    if !repair {
         cleanup_stale_internal_files(dir);
     }
     static MIRROR_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = MIRROR_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dst = dir.join("_studio_physical.vdf");
     let tmp = dir.join(format!("_studio_physical.{}.{seq}.tmp", std::process::id()));
-    let wrote = publish(src, &text, &dst, &tmp, &mirrored, expected.is_some());
+    let wrote = publish(src, &text, &dst, &tmp, &mirrored, repair);
     if wrote {
         let t0 = std::time::Instant::now();
         let mres = request_input(
             id,
-            Some(&dst),
+            Some(Layout { path: &dst, text: &mirrored, source: Some((src, &text)) }),
             None,
             Some(json!({"physicalMirror": true})),
             None,

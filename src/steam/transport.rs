@@ -86,11 +86,16 @@ fn request(c: &Handle, path: &str, ws: bool) -> Res<Handle> {
 }
 pub(super) fn request_input(
     app: u32,
-    file: Option<&Path>,
+    revision: Option<Layout<'_>>,
     label: Option<i32>,
     gate: Option<Value>,
     target: Option<i32>,
 ) -> Res<Value> {
+    let file = revision.map(|layout| layout.path);
+    let stale = || revision.is_some_and(|layout| !layout.current());
+    if stale() {
+        return Ok(obsolete());
+    }
     // Editor actions require a live selected game. A per-app preference also
     // needs to be restored after that game exits, using its explicit ID.
     let is_mirror = gate.as_ref().is_some_and(|v| v["physicalMirror"] == true);
@@ -119,7 +124,7 @@ pub(super) fn request_input(
         g.clone()
     } else if let Some(mode) = label {
         json!({"rename":mode})
-    } else if let Some(path) = file {
+    } else if let Some(Layout { path, text, .. }) = revision {
         let root = catalog::apps().ok_or("Steam 账号不可用")?;
         let folder = path.parent().ok_or("无效路径")?;
         let name = folder
@@ -141,8 +146,7 @@ pub(super) fn request_input(
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or("无效文件名")?;
-        let text = std::fs::read_to_string(path).map_err(|_| "无法读取已保存的布局")?;
-        let vdf_type = crate::vdf::read(&text)
+        let vdf_type = crate::vdf::read(text)
             .ok()
             .map(|r| r.text("controller_type").trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
@@ -166,8 +170,8 @@ pub(super) fn request_input(
             "physical": gate.as_ref().and_then(|v| v.get("physical")),
             "local": format!("autosave://{}", path.display().to_string().replace('\\', "/")),
             "cloud": format!("usercloud://{name}/{stem}"),
-            "modes": source_modes(&text)?,
-            "presetNames": preset_names(&text)?,
+            "modes": source_modes(text)?,
+            "presetNames": preset_names(text)?,
         });
         if is_mirror {
             obj["physicalMirror"] = json!(true);
@@ -241,6 +245,9 @@ pub(super) fn request_input(
         // Connecting to Steam may have taken seconds. Revalidate before
         // dispatch, never retarget the queued operation to a newer game.
         guard_game()?;
+        if stale() {
+            return Ok(obsolete());
+        }
         if WinHttpWebSocketSend(ws.0, 2, payload.as_ptr(), payload.len() as u32) != 0 {
             return Err("Steam 布局请求失败".into());
         }
@@ -305,8 +312,45 @@ pub(super) fn request_input(
                     }
                 }
             }
+            if revision.is_some() {
+                guard_game()?;
+                if stale() {
+                    return Ok(obsolete());
+                }
+                result["fileRevisionMatched"] = json!(true);
+            }
             return Ok(result);
         }
         Err("Steam 布局查询超时".into())
     }
+}
+
+#[test]
+fn reject_same_path_same_time_changed_binding_before_contacting_steam() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("sisr-versions-{}-{}", std::process::id(), crate::version()));
+    fs::create_dir(&dir).unwrap();
+    let src = dir.join("layout.vdf");
+    let peer = dir.join("_studio_physical.vdf");
+    let a = r#"binding "key_press T""#;
+    let b = r#"binding "key_press Z""#;
+    fs::write(&src, a).unwrap();
+    fs::write(&peer, a).unwrap();
+    let item = Layout { path: &peer, text: a, source: Some((&src, a)) };
+    assert!(item.current());
+    for path in [&src, &peer] {
+        let time = modified(path).unwrap();
+        fs::write(path, b).unwrap();
+        fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        assert_eq!(modified(path), Some(time));
+        assert!(!item.current());
+        let reply = request_input(0, Some(item), None, None, None).unwrap();
+        assert_eq!(reply["fileChanged"], true);
+        assert_ne!(reply["verified"], true);
+        assert_eq!(fs::read_to_string(path).unwrap(), b);
+        fs::write(path, a).unwrap();
+    }
+    fs::remove_file(&src).unwrap();
+    assert!(!item.current());
+    fs::remove_dir_all(dir).unwrap();
 }
