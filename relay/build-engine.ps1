@@ -72,6 +72,18 @@ try {
     $hook = 'defer stopUnblockRead()'
     $at = $src.IndexOf($hook)
     if ($at -lt 0 -or $at -ne $src.LastIndexOf($hook) -or $at -lt $src.IndexOf('func (s *Server) handleUrbStream(')) { throw 'Review updated VIIPER USB stream lifecycle' }
+    # handleUrbStream discovers its bus asynchronously. Iterate a locked
+    # ID snapshot and recheck each pointer instead of racing RemoveBus.
+    $lookup = 'var owningBus *virtualbus.VirtualBus' + "`n"
+    $lookup += "`t" + 'for _, b := range s.busses {'
+    $lookupAt = $src.IndexOf($lookup)
+    $streamAt = $src.IndexOf('func (s *Server) handleUrbStream(')
+    if ($streamAt -lt 0 -or $lookupAt -lt $streamAt -or $lookupAt -ge $at -or $lookupAt -ne $src.LastIndexOf($lookup)) {
+        throw 'Review updated VIIPER USB bus ownership lookup'
+    }
+    $safeLookup = 'var owningBus *virtualbus.VirtualBus' + "`n`t" + 'for _, id := range s.ListBuses() {'
+    $safeLookup += "`n`t`t" + 'b := s.GetBus(id)' + "`n`t`t" + 'if b == nil { continue }'
+    $src = $src.Replace($lookup, $safeLookup)
     $hostFile = Join-Path $target 'studio_usb_server.go'
     [IO.File]::WriteAllText($hostFile, $src.Replace($hook, $hook + [char]10 + '    defer endStudioHost(ctx)'))
     $files[$usb] = $hostFile

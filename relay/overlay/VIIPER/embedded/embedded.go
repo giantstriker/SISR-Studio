@@ -126,10 +126,14 @@ func startEndpoint(ctx context.Context, logger *slog.Logger, usbAddr string, att
 		}
 		// Final sweep after in-flight calls have drained.
 		ep.devices.Lock()
+		ep.discardPending()
 		for _, id := range usbSrv.ListBuses() {
 			serveErr = errors.Join(serveErr, drainBus(usbSrv, id))
 		}
 		ep.devices.Unlock()
+		// Every Open registered before the barrier sees session cancellation.
+		// An endpoint is complete only once the in-memory pipes have exited.
+		ep.streams.Wait()
 		ch <- serveErr
 	}()
 	return ep, ch, nil

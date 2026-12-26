@@ -16,7 +16,7 @@ try {
     $env:GIH_SWITCH_SHA256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $helper).Hash
     & ./tools/cli/build.ps1
     $outputHelper = Join-Path $root 'tools/mapped-output/GIH.Mapped.exe'
-    $mappedSources = Get-Item tools/mapped-output/*.go, tools/mapped-output/import.go.inc, tools/mapped-output/build.ps1, relay/overlay/VIIPER/embedded/embedded.go
+    $mappedSources = Get-Item tools/mapped-output/*.go, tools/mapped-output/import.go.inc, tools/mapped-output/build.ps1, relay/build-engine.ps1, relay/overlay/VIIPER/embedded/*.go
     if (!(Test-Path $outputHelper) -or ($mappedSources | Where-Object { $_.LastWriteTimeUtc -gt (Get-Item $outputHelper).LastWriteTimeUtc })) { & ./tools/mapped-output/build.ps1 }
     $env:GIH_MAPPED_SHA256=(Get-FileHash -Algorithm SHA256 -LiteralPath $outputHelper).Hash
     # GNU resource and linker tools need a short path without spaces.

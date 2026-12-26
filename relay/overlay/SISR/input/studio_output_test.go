@@ -5,6 +5,7 @@ package input
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -117,5 +118,157 @@ func TestRevalidationOnlyReplacesStaleSteamHandleWithPhysicalProof(t *testing.T)
 	}
 	if !b.revalidate(now, b.path, id) || b.allows(id, 0) || !b.allows(id, 98) {
 		t.Fatal("verified source failed to remap")
+	}
+}
+
+type pendingEndpoint struct {
+	viiperclient.LocalEndpoint
+	failOpen bool
+	opened   chan struct{}
+	removed  chan struct{}
+	peer     net.Conn
+}
+
+func (p *pendingEndpoint) Call(ctx context.Context, path, body string) (string, error) {
+	switch path {
+	case "bus/create":
+		return "{\"busId\":7}", nil
+	case "bus/7/add":
+		return "{\"busId\":7,\"devId\":\"2\",\"type\":\"xbox360\"}", nil
+	case "bus/7/remove":
+		if body == "2" && ctx.Err() == nil {
+			close(p.removed)
+			return "{\"busId\":7,\"devId\":\"2\"}", nil
+		}
+	}
+	return "", fmt.Errorf("unexpected request %q %q", path, body)
+}
+func (p *pendingEndpoint) Open(ctx context.Context, id uint32, key string) (net.Conn, error) {
+	defer close(p.opened)
+	if p.failOpen {
+		return nil, context.Canceled
+	}
+	client, peer := net.Pipe()
+	p.peer = peer
+	return client, nil
+}
+
+func TestStudioCreationReleasesAbandonedDevice(t *testing.T) {
+	for _, failure := range []bool{true, false} {
+		t.Run(map[bool]string{true: "failed_open", false: "canceled_before_handoff"}[failure], func(t *testing.T) {
+			p := &pendingEndpoint{failOpen: failure, opened: make(chan struct{}), removed: make(chan struct{})}
+			v := &viiperBridge{client: viiperclient.NewLocal(p), scheduled: map[sdl.GamepadID]*createDeviceEntry{}}
+			v.embeddedServer.Store(true)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			pads, errors := v.CreateDevice(ctx, 0, "xbox360")
+			select {
+			case <-p.opened:
+			case <-time.After(time.Second):
+				t.Fatal("creation never reached open")
+			}
+			if !failure {
+				defer p.peer.Close()
+				// Simulate a result queued just before the SDL consumer leaves.
+				if cap(pads) > 0 {
+					until := time.Now().Add(time.Second)
+					for len(pads) == 0 && time.Now().Before(until) {
+						time.Sleep(time.Millisecond)
+					}
+				}
+				cancel()
+			}
+			select {
+			case err := <-errors:
+				if err == nil {
+					t.Fatal("abandoned device reported success")
+				}
+			case <-time.After(time.Second):
+				select {
+				case pad := <-pads:
+					_ = pad.Close()
+				default:
+				}
+				t.Fatal("abandoned creation did not finish")
+			}
+			select {
+			case <-p.removed:
+			default:
+				t.Fatal("device export survived failure")
+			}
+			if !failure {
+				_ = p.peer.SetReadDeadline(time.Now().Add(time.Second))
+				if _, err := p.peer.Read(make([]byte, 1)); err != io.EOF {
+					t.Fatalf("leaked input pipe: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestStudioDeviceSurvivesSuccessfulCreateCancellation(t *testing.T) {
+	p := &pendingEndpoint{opened: make(chan struct{}), removed: make(chan struct{})}
+	v := &viiperBridge{client: viiperclient.NewLocal(p), scheduled: map[sdl.GamepadID]*createDeviceEntry{}}
+	v.embeddedServer.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pads, errors := v.CreateDevice(ctx, 0, "xbox360")
+	select {
+	case pad := <-pads:
+		defer p.peer.Close()
+		cancel() // completion releases only the creation timeout
+		if pad.IsClosed() {
+			t.Fatal("controller was closed despite successful handoff")
+		}
+		if err := pad.Close(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-p.removed:
+		default:
+			t.Fatal("owner failed to release")
+		}
+	case err := <-errors:
+		t.Fatal(err)
+	case <-time.After(time.Second):
+		t.Fatal("handoff timeout")
+	}
+}
+
+func TestStudioShutdownJoinsUnclaimedCreate(t *testing.T) {
+	p := &pendingEndpoint{opened: make(chan struct{}), removed: make(chan struct{})}
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	v := &viiperBridge{client: viiperclient.NewLocal(p), scheduled: map[sdl.GamepadID]*createDeviceEntry{}, shutdown: stop, embeddedDone: done}
+	v.embeddedServer.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, errs := v.CreateDevice(ctx, 0, "xbox360")
+	select {
+	case <-p.opened:
+		defer p.peer.Close()
+	case <-time.After(time.Second):
+		t.Fatal("missing control pipe")
+	}
+	close(stop)
+	done <- nil
+	if err := v.WaitForShutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if v.IsCreateDeviceScheduled(0) || len(errs) != 1 || <-errs != context.Canceled {
+		t.Fatal("creator survived shutdown")
+	}
+	select {
+	case <-p.removed:
+		t.Fatal("late remove reached stopped session")
+	default:
+	}
+	_, errs = v.CreateDevice(context.Background(), 0, "dualsense")
+	if len(errs) != 1 || <-errs != context.Canceled {
+		t.Fatal("creation accepted after shutdown")
+	}
+	_ = p.peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := p.peer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("shutdown left a pipe open: %v", err)
 	}
 }

@@ -64,6 +64,7 @@ type viiperBridge struct {
 	cfg              *config.Viiper
 
 	scheduled                  map[sdl.GamepadID]*createDeviceEntry
+	creationsDone              chan struct{}
 	viiperServerSpawnAttempted bool
 	shutdown                   <-chan struct{}
 
@@ -80,14 +81,33 @@ func (v *viiperBridge) CreateDevice(ctx context.Context, gamepadID sdl.GamepadID
 	v.mtx.Lock()
 	defer v.mtx.Unlock()
 
-	deviceChan := make(chan *viiperdevice.Device, 1)
+	// The Studio session uses slot zero and a single SDL consumer. Hand over
+	// ownership synchronously: a buffered success could arrive after the
+	// consumer canceled and finished its last non-blocking drain.
+	studio := gamepadID == 0 && v.embeddedServer.Load()
+	capacity := 1
+	if studio {
+		capacity = 0
+	}
+	deviceChan := make(chan *viiperdevice.Device, capacity)
 	errorChan := make(chan error, 1)
+	if v.embeddedShutdown() {
+		errorChan <- context.Canceled
+		return deviceChan, errorChan
+	}
 	if meh, ok := v.scheduled[gamepadID]; ok {
+		if studio {
+			errorChan <- errors.New("Studio controller creation already in progress")
+			return deviceChan, errorChan
+		}
 		meh.deviceType = deviceType
 		meh.createdChans = append(meh.createdChans, deviceChan)
 		meh.errorChans = append(meh.errorChans, errorChan)
 		return deviceChan, errorChan
 	} else {
+		if len(v.scheduled) == 0 {
+			v.creationsDone = make(chan struct{})
+		}
 		v.scheduled[gamepadID] = &createDeviceEntry{
 			deviceType:   deviceType,
 			createdChans: []chan *viiperdevice.Device{deviceChan},
@@ -99,6 +119,9 @@ func (v *viiperBridge) CreateDevice(ctx context.Context, gamepadID sdl.GamepadID
 			v.mtx.Lock()
 			defer v.mtx.Unlock()
 			delete(v.scheduled, gamepadID)
+			if len(v.scheduled) == 0 {
+				close(v.creationsDone)
+			}
 		}()
 
 		busID, err := v.ensureBus(ctx)
@@ -119,14 +142,6 @@ func (v *viiperBridge) CreateDevice(ctx context.Context, gamepadID sdl.GamepadID
 		}
 
 		s, r, err := v.client.AddDeviceAndConnect(ctx, busID, deviceType, nil)
-		if err != nil {
-			v.mtx.Lock()
-			defer v.mtx.Unlock()
-			for _, ch := range v.scheduled[gamepadID].errorChans {
-				ch <- err
-			}
-			return
-		}
 		closeFunc := func() error {
 			// Embedded shutdown closes the whole USB bus, including all child devices.
 			// Do not issue a late remove against a stopped or newly restarted listener.
@@ -136,7 +151,32 @@ func (v *viiperBridge) CreateDevice(ctx context.Context, gamepadID sdl.GamepadID
 			_, err := v.client.DeviceRemoveCtx(context.Background(), r.BusID, r.DevID)
 			return err
 		}
+		if err != nil {
+			if r != nil {
+				// DeviceAdd succeeded but the control stream did not open.
+				err = errors.Join(err, closeFunc())
+			}
+			v.mtx.Lock()
+			defer v.mtx.Unlock()
+			for _, ch := range v.scheduled[gamepadID].errorChans {
+				ch <- err
+			}
+			return
+		}
 		vd := viiperdevice.New(s, r, closeFunc)
+		if studio {
+			// Never hold the schedule mutex while waiting for the SDL poll.
+			select {
+			case deviceChan <- vd:
+			case <-ctx.Done():
+				_ = vd.Close()
+				errorChan <- ctx.Err()
+			case <-v.shutdown:
+				_ = vd.Close()
+				errorChan <- context.Canceled
+			}
+			return
+		}
 		v.mtx.Lock()
 		defer v.mtx.Unlock()
 		if err := ctx.Err(); err != nil {
@@ -368,10 +408,25 @@ func (v *viiperBridge) WaitForShutdown() error {
 	if v.embeddedDone == nil {
 		return nil
 	}
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
 	select {
 	case err := <-v.embeddedDone:
-		return err
-	case <-time.After(3 * time.Second):
+		// Shutdown rejects new creations. Wait for the last owner to
+		// finish closing any unclaimed device before the DLL returns.
+		v.mtx.Lock()
+		done := v.creationsDone
+		v.mtx.Unlock()
+		if done == nil {
+			return err
+		}
+		select {
+		case <-done:
+			return err
+		case <-deadline.C:
+			return errors.Join(err, errors.New("timed out closing pending controller creation"))
+		}
+	case <-deadline.C:
 		return errors.New("timed out releasing embedded USB/IP devices")
 	}
 }
