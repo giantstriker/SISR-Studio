@@ -63,8 +63,12 @@ def prepare(out, cargo_log):
         run(out/f'{name}-build.log', rust/'bin/rustc.exe', '--edition=2024', '-Dwarnings',
             '--test', '--sysroot', rust, '-C', 'linker=rust-lld', '-C', 'linker-flavor=ld.lld',
             '-C', 'link-self-contained=yes', '-o', out/f'{name}-tests.exe', ROOT/source, env=compiler_env)
+    # On Windows a child-only PATH does not select the initial executable.
+    # Prefer the checkout's tools even when the invoking shell has no Go/GCC.
+    gcc = BUILD/'tools/w64devkit/bin/gcc.exe'
     for level in (0, 2):
-        run(out/f'gih-{level}-build.log', 'gcc.exe', '-Wall', '-Wextra', '-Werror',
+        run(out/f'gih-{level}-build.log', gcc if gcc.is_file() else 'gcc.exe',
+            '-Wall', '-Wextra', '-Werror',
             f'-O{level}', '-DmainCRTStartup=main', '-D__int64=long long',
             'GIH/PolicyTests.c', '-o',
             out/f'gih-{level}.exe', env=compiler_env)
@@ -105,7 +109,7 @@ def relay_race(out, rounds):
             if Path(files.get(key, '')) != source:
                 raise ValueError(f'Outdated overlay for {source.name}')
         env['GOWORK'] = str((helper if cwd == helper else stage)/'go.work')
-        log = run(out/f'{name}.jsonl', 'go.exe', 'test', f'-overlay={overlay}', '-tags=studio',
+        log = run(out/f'{name}.jsonl', go_root/'bin/go.exe', 'test', f'-overlay={overlay}', '-tags=studio',
                   '-race', '-shuffle=on', '-json', '-timeout=20m', '-parallel=4', '-p=2',
                   f'-count={rounds}', *packages, cwd=cwd, env=env, limit=1500)
         tests = [json.loads(line) for line in log.splitlines() if line.startswith('{')]
