@@ -55,6 +55,19 @@ pub(super) enum PollAction {
     FollowupSync,
 }
 
+fn transition_allowed(target: switcher::ShieldMode, pending_release: i32) -> bool {
+    pending_release == 0 || target == switcher::ShieldMode::None
+}
+
+#[test]
+fn release_failure_blocks_new_shielding_but_always_permits_restoration() {
+    use switcher::ShieldMode::*;
+    for target in [None, HidHide, Gih] {
+        assert!(transition_allowed(target, 0));
+        assert_eq!(transition_allowed(target, 1), target == None);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     session: session::Access,
@@ -172,6 +185,9 @@ impl Panel {
         target: switcher::ShieldMode,
         clear_archive: bool,
     ) -> Result<(), String> {
+        if !transition_allowed(target, u.get_pending_release_mask()) {
+            return Err("上次虚拟手柄尚未释放，请检查设备后重试".into());
+        }
         if self.is_transitioning() {
             return Err("屏蔽模式切换正在后台执行中，请稍候".into());
         }
@@ -254,6 +270,7 @@ impl Panel {
 
         // 1. Auto-start saved shielding preference once initial hardware scan settles.
         if !game_mode
+            && u.get_pending_release_mask() == 0
             && u.get_startup_check().is_empty()
             && pref != switcher::ShieldMode::None
             && !self.manual_native_override
@@ -279,6 +296,13 @@ impl Panel {
                 self.pending_switch = None;
                 if game_mode {
                     target = switcher::ShieldMode::None;
+                }
+                if !transition_allowed(target, u.get_pending_release_mask()) {
+                    self.target_in_flight = None;
+                    self.manual_native_override = true;
+                    self.resync_at.clear();
+                    notify(u, -1, "虚拟手柄释放未确认，已取消屏蔽切换，请检查设备后重试");
+                    return (true, PollAction::ScrubSyncOnly);
                 }
                 match switcher::transition_to(target, clear_archive) {
                     Ok(()) => {
@@ -337,6 +361,14 @@ impl Panel {
                 self.source_cloaked = false;
                 self.resync_at.clear();
                 return (true, action);
+            }
+            if u.get_pending_release_mask() != 0 {
+                self.source_cloaked = matches!(&outcome, Ok(switcher::ShieldMode::Gih | switcher::ShieldMode::HidHide));
+                self.resync_at.clear();
+                u.set_paused(true);
+                let status = outcome.err().unwrap_or_else(|| "屏蔽切换完成".into());
+                notify(u, -1, format!("{status} · 虚拟手柄释放未确认，输出保持暂停"));
+                return (true, PollAction::ScrubSyncOnly);
             }
             match outcome {
                 Ok(switcher::ShieldMode::Gih) => {
@@ -531,6 +563,7 @@ impl Panel {
             return Ok(());
         }
         if key == "accesssource" || key == "accesshidhide" {
+            crate::engine::confirm_release_for_retry(u)?;
             let target_mode = if key == "accesshidhide" {
                 switcher::ShieldMode::HidHide
             } else {
@@ -539,6 +572,7 @@ impl Panel {
             return self.request_shield_mode(u, target_mode);
         }
         if key == "accessusb" {
+            crate::engine::confirm_release_for_retry(u)?;
             let busy = || output_busy(u) || pending_mode.get().is_some();
             if let Some(reason) = self.take_blocker(busy()) {
                 return Err(reason.into());

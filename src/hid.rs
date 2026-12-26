@@ -666,13 +666,21 @@ fn output_device(id: &str) -> Option<i32> {
 // Query present USB device interfaces, not Steam's virtual XInput slot.
 // Source A has the same VID/PID as a DS4 output and must be excluded.
 pub(crate) fn windows_outputs() -> Option<Vec<i32>> {
+    windows_release_candidates(0)
+}
+
+pub(crate) fn windows_release_candidates(strict_mask: i32) -> Option<Vec<i32>> {
     let usb = Guid { a: 0xa5dcbf10, b: 0x6530, c: 0x11d2, d: [0x90,0x1f,0,0xc0,0x4f,0xb9,0x51,0xed] };
     let mut models = Vec::new();
     for path in checked_paths(usb, std::ptr::null())? {
         let Some((node,_)) = path.strip_prefix(r"\\?\").and_then(|s|s.split_once("#{")) else { continue };
         let id = node.replace('#',"\\").to_ascii_uppercase();
-        if let Some(model) = output_device(&id) && is_usbip_node(&id) {
-            models.push(model);
+        if let Some(model) = output_device(&id) {
+            match usbip_origin(&id) {
+                Some(true) => models.push(model),
+                None if strict_mask & (1 << model) != 0 => return None,
+                _ => {}
+            }
         }
     }
     Some(models)
@@ -688,22 +696,31 @@ fn distinguish_the_source_from_the_six_game_outputs() {
 }
 
 fn is_usbip_node(id: &str) -> bool {
+    usbip_origin(id).unwrap_or(false)
+}
+
+// On retry, a device that vanished during enumeration has an unknown
+// origin. Confirm its absence in a later snapshot before re-attaching.
+fn usbip_origin(id: &str) -> Option<bool> {
     unsafe {
         let mut node = 0;
         let mut b = [0u16; 4096];
         if CM_Locate_DevNodeW(&mut node, wide(&id).as_ptr(), 0) != 0 {
-            return false;
+            return None;
         }
         for _ in 0..24 {
             let mut next = 0;
             if CM_Get_Parent(&mut next, node, 0) != 0 {
-                break;
+                return None;
             }
             node = next;
             if CM_Get_Device_IDW(node, b.as_mut_ptr(), b.len() as u32, 0) != 0 {
-                return false;
+                return None;
             }
             let parent = unwide(&b).to_ascii_uppercase();
+            if parent.starts_with(r"HTREE\ROOT\") || parent.starts_with(r"PCI\") {
+                return Some(false);
+            }
             if parent.starts_with("ROOT\\USB\\") {
                 let mut len = (b.len() * 2) as u32;
                 if CM_Get_DevNode_Registry_PropertyW(
@@ -713,17 +730,16 @@ fn is_usbip_node(id: &str) -> bool {
                     b.as_mut_ptr(),
                     &mut len,
                     0,
-                ) == 0
-                    && let Some(slice) = b.get(..len as usize / 2)
-                    && String::from_utf16_lossy(slice)
-                        .split('\0')
-                        .any(|s| s.eq_ignore_ascii_case(r"ROOT\USBIP_WIN2\UDE"))
-                {
-                    return true;
+                ) != 0 || len % 2 != 0 {
+                    return None;
                 }
+                let slice = b.get(..len as usize / 2)?;
+                return Some(String::from_utf16_lossy(slice)
+                        .split('\0')
+                        .any(|s| s.eq_ignore_ascii_case(r"ROOT\USBIP_WIN2\UDE")));
             }
         }
-        false
+        None
     }
 }
 

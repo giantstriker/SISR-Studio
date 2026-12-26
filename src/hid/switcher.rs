@@ -641,8 +641,6 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
     });
     *ACTIVE_LEASE.lock().unwrap_or_else(|e| e.into_inner()) = Some(lease_thread);
     result?;
-    // Give the newly enumerated source pad time to reach SDL.
-    thread::sleep(Duration::from_millis(450));
     let live = ACTIVE_LEASE.lock().unwrap_or_else(|e| e.into_inner())
         .as_ref().is_some_and(|task| !task.is_finished());
     if !live || recovery_pending() || !taking() || active_shield_mode() != target {
@@ -671,7 +669,11 @@ fn wait_for_shield(
 ) -> Res<()> {
     let start = Instant::now();
     let mut sent = false;
+    let mut stable_since = None;
     while start.elapsed() < timeout {
+        if CLOSING.load(SeqCst) {
+            return Err("应用正在退出，已取消屏蔽接管".into());
+        }
         match unsafe { WaitForSingleObject(child.as_raw_handle(), 25) } {
             WAIT_TIMEOUT => {}
             WAIT_OBJECT_0 => {
@@ -690,7 +692,17 @@ fn wait_for_shield(
         }
         if sent {
             match unsafe { WaitForSingleObject(applied.as_raw_handle(), 0) } {
-                WAIT_OBJECT_0 => return Ok(()),
+                WAIT_OBJECT_0 => {
+                    // The first Ready may precede driver application and re-enumeration.
+                    // Keep observing the child and source during the SDL settling window.
+                    if !source_ready() {
+                        stable_since = None;
+                    } else if stable_since.get_or_insert_with(Instant::now).elapsed()
+                        >= Duration::from_millis(450)
+                    {
+                        return Ok(());
+                    }
+                }
                 WAIT_TIMEOUT => {}
                 _ => return Err("无法读取屏蔽助手确认信号".into()),
             }
@@ -966,6 +978,25 @@ mod tests {
         assert!(wait_for_shield(&child, &ready, &applied, Duration::from_secs(2), || true).is_ok());
         assert_ne!(unsafe { SetEvent(child.as_raw_handle()) }, 0);
         assert!(wait_for_shield(&child, &ready, &applied, timeout, || true).is_err());
+    }
+
+    #[test]
+    fn a_source_lost_after_ready_cannot_finish_a_shield_transition() {
+        let child = named_confirmation("TransientChild").unwrap();
+        let ready = named_confirmation("TransientReady").unwrap();
+        let applied = named_confirmation("TransientApplied").unwrap();
+        assert_ne!(unsafe { SetEvent(applied.as_raw_handle()) }, 0);
+        let mut checks = 0;
+        let lost = wait_for_shield(&child, &ready, &applied, Duration::from_millis(650), || {
+            checks += 1;
+            checks <= 2
+        });
+        assert!(lost.is_err());
+        assert!(checks > 2);
+        let mut recovered = false;
+        wait_for_shield(&child, &ready, &applied, Duration::from_secs(2), || {
+            std::mem::replace(&mut recovered, true)
+        }).unwrap();
     }
 
     #[test]

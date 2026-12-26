@@ -247,6 +247,7 @@ impl Desk {
                         });
                     });
                 } else {
+                    crate::engine::confirm_release_for_retry(u)?;
                     u.set_paused(false);
                     self.prepare_access(u);
                     u.invoke_toggle();
@@ -377,6 +378,9 @@ impl Desk {
                     return Err("请先保存、另存或撤销当前布局的修改".into());
                 }
                 let game = k != "global";
+                if !game {
+                    crate::engine::confirm_release_for_retry(u)?;
+                }
                 let target = match k {
                     "selectgame" => Some(
                         v.parse::<u32>()

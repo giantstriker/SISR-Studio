@@ -308,6 +308,7 @@ export component Studio inherits Window {
     in property <bool> running;
     in property <bool> output-active;
     in property <bool> paused;
+    in property <int> pending-release-mask;
     in property <bool> stopping;
     in property <int> output-stage;
     in-out property <string> input-name;

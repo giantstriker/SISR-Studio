@@ -261,6 +261,9 @@ pub struct Engine {
     queued_mode: Option<(i32, i32)>,
     stopping: bool,
     switch_failed: bool,
+    // Include both sides of an unconfirmed switch. The UI already shows
+    // the requested family and need not describe the last attached device.
+    release_candidates: i32,
     last_stop: Option<std::time::Instant>,
     stop_warning_at: Option<Instant>,
     token: Option<Arc<Token>>,
@@ -395,6 +398,7 @@ mod lifecycle_tests {
             queued_mode: None,
             stopping: false,
             switch_failed: false,
+            release_candidates: 0,
             last_stop: None,
             stop_warning_at: None,
             token: None,
@@ -492,6 +496,44 @@ fn stop_retries_are_bounded() {
     for i in 0..100 {
         let now = start + std::time::Duration::from_millis(i * 40);
         assert_eq!(stop_due(&mut last, now), i % 10 == 0);
+    }
+}
+
+fn release_confirmed(mask: i32, connected: Option<&[i32]>) -> bool {
+    mask == 0 || connected.is_some_and(|models| {
+        models.iter().all(|&id| (0..MODES.len() as i32).contains(&id) && mask & (1 << id) == 0)
+    })
+}
+
+/// Only explicit user actions may clear a failed release. Never query PnP
+/// in the rendering loop or for a normal pause/resume.
+pub(crate) fn confirm_release_for_retry(w: &Studio) -> Result<(), String> {
+    let mask = w.get_pending_release_mask();
+    if mask == 0 {
+        return Ok(());
+    }
+    if !release_confirmed(mask, crate::hid::windows_release_candidates(mask).as_deref()) {
+        return Err("仍未确认上次虚拟手柄已释放，请检查设备连接后重试".into());
+    }
+    w.set_pending_release_mask(0);
+    Ok(())
+}
+
+#[test]
+fn a_failed_release_requires_an_explicit_absence_for_each_candidate() {
+    assert!(release_confirmed(0, None));
+    for prior in 0..6 {
+        for next in 0..6 {
+            let mask = (1 << prior) | (1 << next);
+            assert!(!release_confirmed(mask, None));
+            assert!(!release_confirmed(mask, Some(&[prior])));
+            assert!(!release_confirmed(mask, Some(&[next])));
+            assert!(!release_confirmed(mask, Some(&[prior, next])));
+            assert!(!release_confirmed(mask, Some(&[-1])));
+            assert!(release_confirmed(mask, Some(&[])));
+            let foreign = (0..6).find(|i| *i != prior && *i != next).unwrap();
+            assert!(release_confirmed(mask, Some(&[foreign])));
+        }
     }
 }
 
@@ -638,6 +680,9 @@ impl Engine {
             w.set_status("正在停止输出".into());
             return Ok(());
         }
+        if w.get_pending_release_mask() != 0 {
+            return Err("上次虚拟手柄释放未确认，请点击开启输出重试".into());
+        }
         if crate::hid::switcher::blocks_output() {
             return Err("WinUSB 使用独立的本地布局输出。要由 Steam 执行映射，请先恢复 HID。".into());
         }
@@ -684,6 +729,7 @@ impl Engine {
         })?;
         self.token = Some(token);
         self.run = Some(run);
+        self.release_candidates = 1 << device;
         self.switch_failed = false;
         crate::ps::commit(device);
         w.set_running(true);
@@ -729,6 +775,7 @@ impl Engine {
         let task = lease.spawn("relay-switch", move |token| {
             switch_verified(api, arg, device, token)
         })?;
+        self.release_candidates |= 1 << device;
         self.switch = Some((family, device, task));
         Ok(())
     }
@@ -844,7 +891,10 @@ impl Engine {
         self.poll_stop();
         if let Some((i, device, result)) = self.take_switch(!w.get_game_mode() && !w.get_paused()) {
             self.switch_failed = !matches!(result,0|1);
-            if !self.switch_failed { crate::ps::commit(device); }
+            if !self.switch_failed {
+                self.release_candidates = 1 << device;
+                crate::ps::commit(device);
+            }
             if let Some((qi, qdev)) = self.queued_mode.take() {
                 match self.start_switch(qi, qdev) {
                     Ok(()) => {
@@ -882,7 +932,9 @@ impl Engine {
                 return;
             }
             if code == 4 {
-                crate::notify(w, -1, "虚拟手柄释放失败，已取消自动重启，请检查设备和 engine.log");
+                w.set_pending_release_mask(self.release_candidates);
+                w.set_paused(true);
+                crate::notify(w, -1, "虚拟手柄释放失败，已暂停自动重启，请检查设备后点击开启输出重试");
             } else if code != 0 {
                 crate::notify(
                     w,
