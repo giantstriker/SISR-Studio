@@ -261,6 +261,17 @@ fn install(file: &Path, exe: &Path, expected: &(u32, String)) -> Res<()> {
     }
     fs::rename(temp, file).map_err(|e| e.to_string())
 }
+pub fn register_offline() -> Res<u64> {
+    let file = path().ok_or("请先登录 Steam")?;
+    let source = fs::read(&file).map_err(|e| format!("无法读取 Steam 快捷方式 · {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let (id, _) = update(&source, &exe)?;
+    let title = slot(&source)?.title;
+    let _ = install(&file, &exe, &(id, title));
+    let _ = art::install();
+    Ok(((id as u64) << 32) | (2 << 24))
+}
+
 pub fn start(u: &Studio) -> Res<()> {
     if u.get_dirty() || u.get_timeline() || u.get_running() {
         return Err("请先保存更改并停止当前输出".into());
@@ -455,4 +466,23 @@ mod branding_tests {
         let first = shortcuts(&[other]).len() - 2;
         assert_eq!(source[..first], updated[..first]);
     }
+}
+
+pub(crate) fn launch_registered()->Res<u32>{
+ let source=fs::read(path().ok_or("请先登录 Steam")?).map_err(|e|e.to_string())?;
+ let exe=std::env::current_exe().map_err(|e|e.to_string())?;
+ let info=slot(&source)?;
+ let id=info.app;
+ let field=|key:&str|->Res<&str>{
+    let mut matches=info.fields.iter().filter(|(k,_)|k==key);
+    let range=matches.next().ok_or("快捷方式缺少字段")?.1.clone();
+    if matches.next().is_some(){return Err("快捷方式字段重复".into())}
+    std::str::from_utf8(&source[range]).map_err(|e|e.to_string())
+ };
+ if !field("exe")?.trim_matches('"').eq_ignore_ascii_case(&exe.to_string_lossy())
+    || !matches!(field("launchoptions")?.trim(),""|"--engine --studio-relay"){
+    return Err("请先在界面更新 Steam 快捷方式".into())
+ }
+ desktop::launch(&PathBuf::from(format!("steam://rungameid/{}",((id as u64)<<32)|(2<<24))))?;
+ Ok(id)
 }

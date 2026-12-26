@@ -20,6 +20,15 @@ import (
 // DefaultVersion is reported by the in-process server when no version was injected via ldflags.
 const DefaultVersion = "v0.9.0"
 
+// StartMapped isolates each temporary session from stale fixed-port clients.
+func StartMapped(ctx context.Context, logger *slog.Logger) (*viiperclient.Client, <-chan error, uint16, error) {
+	ep, done, err := startEndpoint(ctx, logger, "127.0.0.1:0", true)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return viiperclient.NewLocal(ep), done, ep.server.USB().GetListenPort(), nil
+}
+
 // Start returns a session-scoped in-memory client. Only the USB/IP driver uses TCP.
 func Start(ctx context.Context, logger *slog.Logger) (*viiperclient.Client, <-chan error, error) {
 	client, done, err := start(ctx, logger, "127.0.0.1:3241", true)
@@ -38,6 +47,9 @@ func start(ctx context.Context, logger *slog.Logger, usbAddr string, attach bool
 	if err != nil {
 		return nil, nil, err
 	}
+	if attach {
+		ep.outputPort = ep.server.USB().GetListenPort()
+	}
 	return viiperclient.NewLocal(ep), done, nil
 }
 
@@ -55,6 +67,11 @@ func startEndpoint(ctx context.Context, logger *slog.Logger, usbAddr string, att
 		AutoAttachLocalClient:       attach,
 		ConnectionTimeout:           connectionTimeout,
 		PlatformOpts:                defaultPlatformOpts(),
+	}
+	if attach && usbAddr == "127.0.0.1:3241" {
+		// Reclaim any orphaned VIIPER VHCI ports from a prior crashed/timed-out
+		// session on the fixed port (never touching Virtual Controller A gihsrcds4).
+		releasePortsForService(3241, logger)
 	}
 	logger.Info("Starting VIIPER USB-IP server", "addr", usbCfg.Addr)
 	usbSrv := usb.New(usbCfg, logger, nil)
@@ -82,6 +99,7 @@ func startEndpoint(ctx context.Context, logger *slog.Logger, usbAddr string, att
 	if attach && !api.CheckAutoAttachPrerequisites(apiCfg.AutoAttachWindowsNative, logger) {
 		logger.Warn("VIIPER auto-attach prerequisites not met (is the USBIP driver installed?)")
 	}
+	listenPort := usbSrv.GetListenPort()
 	session, cancel := context.WithCancel(ctx)
 	ep := &endpoint{session: session, server: apiSrv, logger: logger}
 	ch := make(chan error, 1)
@@ -89,20 +107,57 @@ func startEndpoint(ctx context.Context, logger *slog.Logger, usbAddr string, att
 		var serveErr error
 		select {
 		case <-ctx.Done():
+			cancel()
 			_ = usbSrv.Close()
-			serveErr = <-usbErr
+			if attach {
+				releasePortsForService(listenPort, logger)
+			}
+			// Remove buses before acquiring ep.devices so any in-flight
+			// attachViaIOCTL holding ep.devices is unblocked immediately.
+			for _, id := range usbSrv.ListBuses() {
+				serveErr = errors.Join(serveErr, drainBus(usbSrv, id))
+			}
+			serveErr = errors.Join(serveErr, <-usbErr)
 		case serveErr = <-usbErr:
+			cancel()
+			if attach {
+				releasePortsForService(listenPort, logger)
+			}
 		}
-		cancel()
-		// Close stops only the listener. Removing this server's own buses
-		// cancels each device context, waking established USB/IP URB reads.
-		// Publish completion only after in-flight attachments have drained.
+		// Final sweep after in-flight calls have drained.
 		ep.devices.Lock()
 		for _, id := range usbSrv.ListBuses() {
-			serveErr = errors.Join(serveErr, usbSrv.RemoveBus(id))
+			serveErr = errors.Join(serveErr, drainBus(usbSrv, id))
 		}
 		ep.devices.Unlock()
 		ch <- serveErr
 	}()
 	return ep, ch, nil
+}
+
+// Cancel each imported device before freeing its bus number. A concurrent
+// host disconnect may already have removed a device or the whole bus.
+func drainBus(server *usb.Server, id uint32) error {
+	bus := server.GetBus(id)
+	if bus == nil {
+		return nil
+	}
+	var result error
+	for _, dev := range bus.Devices() {
+		if err := bus.Remove(dev); err != nil {
+			for _, remaining := range bus.Devices() {
+				if remaining == dev {
+					result = errors.Join(result, err)
+					break
+				}
+			}
+		}
+	}
+	if server.GetBus(id) != bus {
+		return result
+	}
+	if err := server.RemoveBus(id); err != nil && server.GetBus(id) != nil {
+		result = errors.Join(result, err)
+	}
+	return result
 }

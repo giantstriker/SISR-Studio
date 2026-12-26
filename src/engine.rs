@@ -8,8 +8,8 @@ use std::{
     thread::{self, JoinHandle},
 };
 const SDL: &str = "8B2FA39BB73EB72431AFE9DD3599D1E36CCB95973CDB9DBBA8450464CC6DA9D1";
-const CORE: &str = "E814EA20D87623D069B70E1572518F85654756025C058A70AEBC4F7CACAE7827";
-const MODES: [&str; 5] = ["xbox360", "dualshock4", "ns2pro","dualsense","dualsenseedge"];
+const CORE: &str = "53337B9D6F2BF0DD1DE4077B97D72EAC268C81ED258E23B7DEC6455C3B5514B1";
+const MODES: [&str; 6] = ["xbox360", "dualshock4", "ns2pro", "dualsense", "dualsenseedge", "ns1pro"];
 #[link(name = "crypt32")]
 unsafe extern "system" {
     fn CryptHashCertificate2(
@@ -24,6 +24,8 @@ unsafe extern "system" {
 }
 pub fn verified(file: &str) -> Result<PathBuf, String> {
     let expected = match file {
+        "GIH.Mapped.exe" => option_env!("GIH_MAPPED_SHA256").filter(|s| s.len()==64).ok_or("缺少已校验的映射输出组件")?,
+        "GIH.Switch.exe" => option_env!("GIH_SWITCH_SHA256").filter(|s| s.len()==64).ok_or("此构建未包含已校验的恢复组件")?,
         "Engine/vcruntime140.dll" => {
             "79FFF492268D30DD8A9B0D36AD40F9FB1128FE9C94F3B1FB5059F31A38584055"
         }
@@ -34,6 +36,9 @@ pub fn verified(file: &str) -> Result<PathBuf, String> {
         "Engine/SDL3.dll" | "Engine/StudioPads.dll" => SDL,
         "Drivers/USBip-0.9.8.1-x64.exe" => {
             "38CAD6D4432B52D5BB9409D9AD03B72FDFFC4ADA4CD3A48FBECA1A2752A8518A"
+        }
+        "Drivers/HidHide-1.5.230-x64.exe" => {
+            "F4BBBCB82E6258641B887C74BC81C4C5F66E4AA811808DFC304347687B7605F6"
         }
         _ => return Err("未知组件".into()),
     };
@@ -115,6 +120,23 @@ struct Api {
     rumble: unsafe extern "C" fn()->u64,
     snapshot: unsafe extern "C" fn(*mut u8, i32) -> i32,
 }
+fn writable_engine_log() -> PathBuf {
+    let candidates = [
+        crate::root().join("engine.log"),
+        crate::root().join("Data").join("engine.log"),
+        std::env::temp_dir().join("SISR-Studio-engine.log"),
+    ];
+    for p in &candidates {
+        if let Some(dir) = p.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        if fs::OpenOptions::new().create(true).append(true).open(p).is_ok() {
+            return p.clone();
+        }
+    }
+    candidates[2].clone()
+}
+
 pub fn effects()->[u8;32]{
     let mut bytes=[0;32];
     if let Ok(api)=load() && unsafe{(api.effects)(bytes.as_mut_ptr(),32)}==1 {bytes} else {[0;32]}
@@ -216,9 +238,178 @@ fn exclusive() {
 pub struct Engine {
     run: Option<JoinHandle<i32>>,
     switch: Option<(i32,i32, JoinHandle<i32>)>,
+    queued_mode: Option<(i32, i32)>,
     stopping: bool,
+    switch_failed: bool,
+    last_stop: Option<std::time::Instant>,
     token: Option<Token>,
+    recovery: Recovery,
+    startup_stall: StartupWatchdog,
+    restarting: bool,
 }
+// Retry initial/post-switch Engine sessions that stall below stage=4 when SDL
+// enumerates Virtual Controller A while its HID descriptor is still settling.
+#[derive(Clone, Copy, Default)]
+struct StartupWatchdog {
+    since: Option<std::time::Instant>,
+    retries: u8,
+}
+impl StartupWatchdog {
+    const MAX_RETRIES: u8 = 4;
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2600);
+
+    fn observe(&mut self, now: std::time::Instant, stage: i32, eligible: bool) -> bool {
+        if stage == 4 {
+            *self = Self::default();
+            return false;
+        }
+        if !eligible || self.retries >= Self::MAX_RETRIES {
+            self.since = None;
+            return false;
+        }
+        let start = *self.since.get_or_insert(now);
+        if now.saturating_duration_since(start) < Self::TIMEOUT {
+            return false;
+        }
+        self.since = None;
+        self.retries += 1;
+        true
+    }
+}
+
+#[test]
+fn startup_watchdog_recovers_initial_stage1_stalls_and_resets_at_stage4() {
+    let mut wd = StartupWatchdog::default();
+    let t0 = std::time::Instant::now();
+    let ms = |m| t0 + std::time::Duration::from_millis(m);
+    assert!(!wd.observe(ms(0), 1, true));
+    assert!(!wd.observe(ms(2500), 1, true));
+    assert!(wd.observe(ms(2650), 1, true));
+    assert_eq!(wd.retries, 1);
+    // Once stage=4 connects, retry counter resets cleanly for future mode switches.
+    assert!(!wd.observe(ms(3200), 4, true));
+    assert_eq!(wd.retries, 0);
+    // Bounded to MAX_RETRIES when persistently stalled.
+    let mut t = 4000u64;
+    for expected in 1..=StartupWatchdog::MAX_RETRIES {
+        assert!(!wd.observe(ms(t), 1, true));
+        t += 2700;
+        assert!(wd.observe(ms(t), 1, true));
+        assert_eq!(wd.retries, expected);
+        t += 100;
+    }
+    assert!(!wd.observe(ms(t), 1, true));
+    assert!(!wd.observe(ms(t + 5000), 1, true));
+}
+// Retry a stalled SDL discovery once per verified loss. Never restart
+// on an ordinary Steam slot change or while the physical USB pad is absent.
+#[derive(Default)]
+struct Recovery {
+    armed: bool,
+    since: Option<std::time::Instant>,
+}
+impl Recovery {
+    fn due(&mut self, now: std::time::Instant, stage: i32, eligible: bool) -> bool {
+        if stage == 4 { self.armed = true; }
+        if !self.armed || stage != 1 || !eligible {
+            self.since = None;
+            return false;
+        }
+        if now.duration_since(*self.since.get_or_insert(now)).as_secs() < 5 {
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+}
+
+#[test]
+fn only_one_restart_after_stalled_replug() {
+    let mut state = Recovery::default();
+    let t = std::time::Instant::now();
+    let at = |s| t + std::time::Duration::from_secs(s);
+    for (s, stage, connected) in [(0,1,true),(7,1,true),(8,4,true),(9,2,true),(15,2,true),(16,1,false),(30,1,true),(34,1,true)] {
+        assert!(!state.due(at(s), stage, connected));
+    }
+    assert!(state.due(at(35), 1, true));
+    assert!(!state.due(at(36), 1, true));
+    assert!(!state.due(at(50), 1, true));
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::{sync::mpsc, time::{Duration, Instant}};
+
+    #[test]
+    fn switch_interrupts_the_replug_timer() {
+        let mut recovery = Recovery::default();
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        assert!(!recovery.due(at(0), 4, true));
+        assert!(!recovery.due(at(1), 1, true));
+        assert!(!recovery.due(at(5), 1, false));
+        assert!(!recovery.due(at(13), 1, true));
+        assert!(!recovery.due(at(17), 1, true));
+        assert!(recovery.due(at(18), 1, true));
+        assert!(!recovery.due(at(25), 1, true));
+    }
+
+    fn finished(task: &JoinHandle<i32>) {
+        while !task.is_finished() {
+            thread::yield_now();
+        }
+    }
+
+    fn session(run: JoinHandle<i32>) -> Engine {
+        Engine {
+            run: Some(run),
+            switch: None,
+            queued_mode: None,
+            stopping: false,
+            switch_failed: false,
+            last_stop: None,
+            token: None,
+            recovery: Recovery::default(),
+            startup_stall: StartupWatchdog::default(),
+            restarting: false,
+        }
+    }
+
+    #[test]
+    fn outstanding_sender_blocks_a_new_relay_session() {
+        let (tx, rx) = mpsc::channel();
+        let mut engine = session(thread::spawn(|| 1));
+        engine.switch = Some((2, 2, thread::spawn(move || rx.recv().unwrap())));
+        finished(engine.run.as_ref().unwrap());
+        assert_eq!(engine.take_exit(), None);
+        assert!(engine.changing());
+        tx.send(-4).unwrap();
+        finished(&engine.switch.as_ref().unwrap().2);
+        assert_eq!(engine.take_switch(), None);
+        assert_eq!(engine.take_exit(), Some(1));
+        assert!(!engine.changing());
+    }
+
+    #[test]
+    fn only_a_live_session_accepts_mode_results() {
+        let (tx, rx) = mpsc::channel();
+        let mut engine = session(thread::spawn(move || rx.recv().unwrap()));
+        for stopping in [false, true] {
+            engine.stopping = stopping;
+            for result in [-4, 0, 1] {
+                engine.switch = Some((1, 4, thread::spawn(move || result)));
+                finished(&engine.switch.as_ref().unwrap().2);
+                assert_eq!(engine.take_switch(), (!stopping).then_some((1, 4, result)));
+                assert!(!engine.changing());
+            }
+        }
+        tx.send(0).unwrap();
+        finished(engine.run.as_ref().unwrap());
+        assert_eq!(engine.take_exit(), Some(0));
+    }
+}
+
 pub fn steam_session() -> bool {
     ["SteamAppId", "SteamGameId"].iter().any(|k| {
         std::env::var(k)
@@ -227,21 +418,104 @@ pub fn steam_session() -> bool {
             .is_some_and(|v| v > 0)
     })
 }
+fn stop_due(last: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    if last.is_some_and(|t| now.duration_since(t).as_millis() < 400) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+#[test]
+fn stop_retries_are_bounded() {
+    let start = std::time::Instant::now();
+    let mut last = None;
+    for i in 0..100 {
+        let now = start + std::time::Duration::from_millis(i * 40);
+        assert_eq!(stop_due(&mut last, now), i % 10 == 0);
+    }
+}
+
+fn matches_output(device: i32, relay: i32, windows: Option<&[i32]>) -> bool {
+    relay == device + 1 && windows == Some(&[device][..])
+}
+
+#[test]
+fn switching_rejects_stale_duplicate_and_missing_devices() {
+    assert!(matches_output(3,4,Some(&[3])));
+    assert!(!matches_output(3,2,Some(&[3])));
+    assert!(!matches_output(3,4,Some(&[1,3])));
+    assert!(!matches_output(3,4,None));
+    assert!(!matches_output(3,4,Some(&[])));
+}
+
+fn switch_verified(api: &'static Api, arg: CString, device: i32) -> i32 {
+    let code = unsafe { (api.switch)(arg.as_ptr()) };
+    if code < 0 { return code; }
+    let start = std::time::Instant::now();
+    let mut stable = 0;
+    loop {
+        let relay = connected_virtual();
+        let windows = crate::hid::windows_outputs();
+        if matches_output(device, relay, windows.as_deref()) {
+            stable += 1;
+            if stable == 2 {
+                if !cfg!(test) { crate::runtime_log::append(&crate::root().join("Data/output-switch.log"),
+                    &format!("target={device} relay={} windows={windows:?} result={code}", relay-1)); }
+                return code;
+            }
+        } else { stable = 0; }
+        if start.elapsed() >= std::time::Duration::from_secs(3) {
+            if !cfg!(test) { crate::runtime_log::append(&crate::root().join("Data/output-switch.log"),
+                &format!("unconfirmed target={device} relay={} windows={windows:?} result={code}",relay-1)); }
+            return -5;
+        }
+        thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 impl Engine {
+    fn request_auto_restart(&mut self, w: &Studio, status: &'static str) -> bool {
+        if self.run.is_none() || self.stopping {
+            return false;
+        }
+        let Ok(api) = load() else {
+            return false;
+        };
+        self.stopping = true;
+        self.restarting = true;
+        w.set_stopping(true);
+        w.set_output_stage(0);
+        w.set_output_active(false);
+        self.last_stop = Some(std::time::Instant::now());
+        unsafe { (api.stop)() };
+        w.set_status(status.into());
+        true
+    }
+
     pub fn toggle(&mut self, w: &Studio) -> Result<(), String> {
+        self.restarting = false;
+        self.recovery = Recovery::default();
+        self.startup_stall = StartupWatchdog::default();
         if self.run.is_some() {
             if self.stopping {
                 return Ok(());
             }
+            let api = load()?;
             self.stopping = true;
             w.set_stopping(true);
             w.set_output_stage(0);
-            unsafe { (load()?.stop)() };
+            w.set_output_active(false);
+            self.last_stop = Some(std::time::Instant::now());
+            unsafe { (api.stop)() };
             w.set_status("正在停止输出".into());
             return Ok(());
         }
+        if crate::hid::switcher::blocks_output() {
+            return Err("WinUSB 使用独立的本地布局输出。要由 Steam 执行映射，请先恢复 HID。".into());
+        }
         if w.get_game_mode() {
-            return Err("游戏模式使用 Steam 原生映射。如需虚拟手柄输出，请切换至全局模式。".into());
+            return Err("Steam 游戏模式使用 Steam 原生映射。如需虚拟输出手柄，请切换至全局模式。".into());
         }
         if !["SteamAppId", "SteamGameId"]
             .iter()
@@ -260,8 +534,8 @@ impl Engine {
         }
         let api = load()?;
         let device=crate::ps::wanted(w.get_mode());
+        let mode = MODES.get(device as usize).ok_or("未知手柄")?;
         crate::ps::commit(device);
-        let mode = MODES[device as usize];
         let args = serde_json::json!([
             format!("--default-controller-type={mode}"),
             format!("--gyro-passthrough={}", w.get_passthrough()),
@@ -269,11 +543,11 @@ impl Engine {
             "--back-button-passthrough=true",
             "--allow-steam-desktop-layout=false",
             "--immediate-sensor-updates=true",
-            "--keyboard-mouse-emulation=false",
+            format!("--keyboard-mouse-emulation={}", crate::desktop::kbm_enabled()),
             "--no-steam=false",
             "--api.listen-address=127.0.0.1:1900",
             "--update-notify=none",
-            format!("--log.file={}", crate::root().join("engine.log").display())
+            format!("--log.file={}", writable_engine_log().display())
         ]);
         let json = CString::new(args.to_string()).map_err(|e| e.to_string())?;
         self.token = Some(token);
@@ -284,30 +558,75 @@ impl Engine {
         w.set_status("正在等待 Steam 手柄映射".into());
         Ok(())
     }
-    pub fn changing(&self) -> bool { self.switch.is_some() }
+    pub fn failed_switch(&self) -> bool { self.switch_failed }
+    pub fn changing(&self) -> bool { self.switch.is_some() || self.queued_mode.is_some() }
     pub fn mode(&mut self, w: &Studio, i: i32) -> Result<(), String> {
-        let device=crate::ps::target(i,w.get_game_mode());
+        let device = crate::ps::target(i, w.get_game_mode());
         let mode = MODES.get(device as usize).ok_or("未知手柄")?;
-        if self.switch.is_some() || self.stopping {
-            return Err("请等待上次操作完成".into());
+        if self.stopping || self.run.as_ref().is_some_and(|t| t.is_finished()) {
+            self.queued_mode = None;
+            return Err("输出正在停止，请稍后再切换".into());
         }
+        self.switch_failed = false;
+        // Optimistic 0ms UI update so rapid mode clicks feel instantaneous.
+        w.set_mode(i);
         if self.run.is_none() {
+            self.queued_mode = None;
             crate::ps::commit(device);
-            w.set_mode(i);
+            return Ok(());
+        }
+        if self.switch.is_some() {
+            // Latest-wins coalescing: queue the newest target while in-flight FFI finishes.
+            self.queued_mode = Some((i, device));
+            w.set_status("正在切换输出".into());
             return Ok(());
         }
         let api = load()?;
         let arg = CString::new(*mode).unwrap();
         self.switch = Some((
-            i,device,
-            thread::spawn(move || unsafe { (api.switch)(arg.as_ptr()) }),
+            i,
+            device,
+            thread::spawn(move || switch_verified(api, arg, device)),
         ));
         w.set_status("正在切换输出".into());
         Ok(())
     }
+    // Relay teardown returns -4 to pending requests, the same code used by a
+    // live session waiting for USB. Never apply a result from a closing run.
+    fn take_switch(&mut self) -> Option<(i32, i32, i32)> {
+        if !self.switch.as_ref().is_some_and(|(_, _, t)| t.is_finished()) {
+            return None;
+        }
+        let (mode, device, task) = self.switch.take()?;
+        let result = task.join().unwrap_or(-99);
+        if self.stopping || self.run.as_ref().is_none_or(|t| t.is_finished()) {
+            return None;
+        }
+        Some((mode, device, result))
+    }
+
+    fn take_exit(&mut self) -> Option<i32> {
+        // The Go request channel outlives each relay session. A sender can
+        // wait up to two seconds for a receiver. Keep the run and its token
+        // until that sender exits so the next session cannot accept it.
+        if self.switch.is_some() || !self.run.as_ref().is_some_and(|t| t.is_finished()) {
+            return None;
+        }
+        let code = self.run.take()?.join().unwrap_or(-99);
+        self.token = None;
+        self.last_stop = None;
+        let was_stopping = std::mem::replace(&mut self.stopping, false);
+        Some(if was_stopping && code == 1 { 0 } else { code })
+    }
+
     pub fn tick(&mut self, w: &Studio) {
+        let exited = self.run.as_ref().is_some_and(|t| t.is_finished());
+        if exited && self.switch.is_some() && !self.stopping {
+            self.stopping = true;
+            w.set_stopping(true);
+        }
         if self.run.is_some() {
-            let stage = if self.stopping {
+            let stage = if self.stopping || exited {
                 0
             } else {
                 load().map_or(0, |api| unsafe { (api.stage)() })
@@ -315,45 +634,103 @@ impl Engine {
             if stage != w.get_output_stage() {
                 w.set_output_stage(stage);
             }
+            // Always observe interruptions. A long switch or a pause must
+            // not count towards five continuous seconds of missing input.
+            let has_source = crate::hid::mapped::source_active() || w.get_physical_count() == 1;
+            let base_eligible = !self.stopping
+                && !exited
+                && !w.get_game_mode()
+                && !w.get_paused()
+                && self.switch.is_none()
+                && w.get_target_mode() < 0
+                && !crate::hid::switcher::blocks_output()
+                && !crate::hid::switcher::transitioning();
+            let now = std::time::Instant::now();
+            if self.recovery.due(now, stage, base_eligible && has_source)
+                && self.request_auto_restart(w, "重新连接实体手柄，正在恢复原输出型号")
+            {
+                return;
+            }
+            if self.startup_stall.observe(
+                now,
+                stage,
+                base_eligible && (crate::hid::mapped::source_active() || w.get_physical_count() > 0),
+            ) && self.request_auto_restart(w, "正在重新绑定 Steam 虚拟手柄映射通道…")
+            {
+                return;
+            }
             let active = stage == 4;
+            let standby = crate::hid::mapped::source_bridge()
+                && !crate::hid::winusb::physical_connected();
             if active != w.get_output_active() {
                 w.set_output_active(active);
                 if active {
-                    w.set_status("已连接实体手柄，正在转发 Steam 映射".into());
+                    if standby {
+                        w.set_status("预备屏蔽与虚拟手柄已就绪，等待插入实体手柄".into());
+                    } else {
+                        w.set_status("已连接实体手柄，正在转发 Steam 映射".into());
+                    }
                 } else if !self.stopping && self.switch.is_none() {
                     w.set_status("已暂停输出，正在等待 Steam 手柄映射".into());
                 }
+            } else if active && crate::hid::mapped::source_bridge() {
+                let cur = w.get_status();
+                if !standby && cur == "预备屏蔽与虚拟手柄已就绪，等待插入实体手柄" {
+                    w.set_status("已连接实体手柄，正在转发 Steam 映射".into());
+                } else if standby && cur == "已连接实体手柄，正在转发 Steam 映射" {
+                    w.set_status("预备屏蔽与虚拟手柄已就绪，等待插入实体手柄".into());
+                }
             }
         }
-        if self.stopping {
+        if self.stopping && !exited && stop_due(&mut self.last_stop, std::time::Instant::now()) {
             if let Ok(api) = load() {
                 unsafe { (api.stop)() }
             }
         }
-        if self.switch.as_ref().is_some_and(|(_, _, t)| t.is_finished()) {
-            let (i,device,t) = self.switch.take().unwrap();
-            let result = t.join().unwrap_or(-99);
-            if matches!(result,-4|0|1){crate::ps::commit(device);}
-            if result == 0 || result == -4 {
+        if let Some((i, device, result)) = self.take_switch()
+            && !w.get_game_mode() && !w.get_paused()
+        {
+            self.switch_failed = !matches!(result,0|1);
+            if !self.switch_failed { crate::ps::commit(device); }
+            if let Some((qi, qdev)) = self.queued_mode.take()
+                && !self.stopping
+                && let Some(qmode) = MODES.get(qdev as usize)
+                && let Ok(api) = load()
+            {
+                let arg = CString::new(*qmode).unwrap();
+                self.switch = Some((
+                    qi,
+                    qdev,
+                    thread::spawn(move || switch_verified(api, arg, qdev)),
+                ));
+                w.set_mode(qi);
+                w.set_status("正在切换输出".into());
+            } else if result == 0 {
                 w.set_mode(i);
                 w.set_status("已选择手柄类型，正在等待 Steam 手柄映射".into())
             } else if result == 1 {
                 w.set_mode(i);
-                w.set_status("虚拟手柄切换成功".into())
+                w.set_status("Windows 已识别目标虚拟手柄".into())
             } else {
                 w.set_status(
                     format!("未能切换虚拟手柄，请检查设备连接后重试（错误代码 {result}）").into(),
                 )
             }
         }
-        if self.run.as_ref().is_some_and(|t| t.is_finished()) {
-            let code = self.run.take().unwrap().join().unwrap_or(-99);
-            self.token = None;
-            self.stopping = false;
+        if let Some(code) = self.take_exit() {
+            self.queued_mode = None;
             w.set_stopping(false);
             w.set_output_stage(0);
             w.set_running(false);
             w.set_output_active(false);
+            if std::mem::take(&mut self.restarting) && !w.get_game_mode() && !w.get_paused() {
+                let preserved_stall = self.startup_stall;
+                if let Err(err) = self.toggle(w) {
+                    crate::notify(w, -1, format!("重新连接失败 · {err}"));
+                }
+                self.startup_stall = preserved_stall;
+                return;
+            }
             if code != 0 {
                 crate::notify(
                     w,
@@ -374,24 +751,70 @@ impl Drop for Engine {
                     if run.is_finished() {
                         break;
                     }
-                    unsafe { (api.stop)() };
+                    // Retry if shutdown raced with relay startup. Keep polling at 40 ms.
+                    if stop_due(&mut self.last_stop, std::time::Instant::now()) {
+                        unsafe { (api.stop)() };
+                    }
                     thread::sleep(std::time::Duration::from_millis(40));
                 }
             }
         }
     }
 }
-pub fn summary() -> String {
-    let Ok(api) = load() else {
-        return "unavailable".into();
-    };
+fn snapshot() -> Result<serde_json::Value, &'static str> {
+    let api = load().map_err(|_| "unavailable")?;
     let mut buf = vec![0u8; 65536];
     let n = unsafe { (api.snapshot)(buf.as_mut_ptr(), buf.len() as i32) };
     if n <= 0 || n as usize > buf.len() {
-        return "offline".into();
+        return Err("offline");
     }
-    let Ok(data) = serde_json::from_slice::<serde_json::Value>(&buf[..n as usize]) else {
-        return "invalid".into();
+    serde_json::from_slice(&buf[..n as usize]).map_err(|_| "invalid")
+}
+
+// One-based MODES ID, zero for no unique, open VIIPER device. Neither
+// Steam's own virtual slot nor the configured output is connection evidence.
+fn observed_virtual(data: &serde_json::Value) -> i32 {
+    if let Some(model) = data["USBModel"].as_str() {
+        return MODES.iter().position(|known| *known == model).map_or(0, |i| i as i32 + 1);
+    }
+    let Some(devices) = data["Devices"].as_array() else { return 0 };
+    let mut open = devices.iter().map(|d| &d["viiper_device"]).filter(|v| !v.is_null());
+    let Some(device) = open.next() else { return 0 };
+    if open.next().is_some() {
+        return 0;
+    }
+    device["type"].as_str()
+        .and_then(|name| MODES.iter().position(|known| known.eq_ignore_ascii_case(name)))
+        .map_or(0, |index| index as i32 + 1)
+}
+
+// SisrSnapshot can wait up to 200 ms. Only call from a worker.
+pub(crate) fn connected_virtual() -> i32 {
+    snapshot().map_or(0, |data| observed_virtual(&data))
+}
+
+#[test]
+fn virtual_model_uses_one_open_relay_device_only() {
+    use serde_json::json;
+    for (i, mode) in MODES.iter().enumerate() {
+        assert_eq!(observed_virtual(&json!({"USBModel":mode,"Devices":[]})), i as i32 + 1);
+        let data = json!({"Devices":[{"steam_virtual_device":{"type":"xbox360"}},{"viiper_device":{"type":mode}}]});
+        assert_eq!(observed_virtual(&data), i as i32 + 1);
+    }
+    for rows in [
+        json!([]),
+        json!([{"real_device":{"type":"dualshock4"},"steam_virtual_device":{"type":"xbox360"}}]),
+        json!([{"viiper_device":{"type":"unknown"}}]),
+        json!([{"viiper_device":{"type":"dualshock4"}},{"viiper_device":{"type":"dualsense"}}]),
+    ] {
+        assert_eq!(observed_virtual(&json!({"Devices":rows})), 0);
+    }
+}
+
+pub fn summary() -> String {
+    let data = match snapshot() {
+        Ok(data) => data,
+        Err(error) => return error.into(),
     };
     let Some(devs) = data["Devices"].as_array() else {
         return "no devices".into();

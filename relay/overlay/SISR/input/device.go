@@ -13,6 +13,7 @@ type Device struct {
 	RealGamepad         *sdl.Gamepad
 	SteamVirtualGamepad *sdl.Gamepad
 	ViiperDevice        *viiperdevice.Device
+	borrowed            *StudioOutput
 
 	source sourceBinding
 	mtx    sync.Mutex
@@ -51,14 +52,7 @@ func (d *Device) Close() {
 		d.SteamVirtualGamepad.Close()
 		d.SteamVirtualGamepad = nil
 	}
-	if d.ViiperDevice != nil {
-		slog.Debug("Closing VIIPER device", "info", d.ViiperDevice.Info())
-		err := d.ViiperDevice.Close()
-		if err != nil {
-			slog.Error("Failed to close VIIPER device", "error", err)
-		}
-		d.ViiperDevice = nil
-	}
+	d.detachOutput()
 }
 
 func (d *Device) SetViiperDevice(vd *viiperdevice.Device) {
@@ -70,10 +64,10 @@ func (d *Device) SetViiperDevice(vd *viiperdevice.Device) {
 		}
 	}
 	d.ViiperDevice = vd
-	go d.handleFeedback(vd)
+	go readFeedback(vd, func() *Device { return d }, false)
 }
 
-func (d *Device) handleFeedback(vd *viiperdevice.Device) {
+func readFeedback(vd *viiperdevice.Device, owner func() *Device, studio bool) {
 	// Release a blocked writer if the feedback decoder exits unexpectedly.
 	defer vd.Close()
 	for {
@@ -85,9 +79,22 @@ func (d *Device) handleFeedback(vd *viiperdevice.Device) {
 			}
 			// The Rust host owns motor output. Sending the same feedback to the
 			// Steam slot as well can double effects or keep a motor running.
-			vd.CaptureRumble(fb)
-			if ps, ok := fb.(*dualshock4.OutputState); ok && ps != nil && ps.UpdateFlags&dualshock4.UpdateFlagLED != 0 {
-				d.handleLightbar(vd, ps)
+			// Studio publishes only the current ready output via feedbackOwner.
+			// Motor feedback belongs to that output even between Steam bindings.
+			if studio {
+				vd.CaptureRumble(fb)
+			}
+			if d := owner(); d != nil {
+				d.Lock()
+				if d.ViiperDevice == vd && d.source.active && owner() == d {
+					if !studio {
+						vd.CaptureRumble(fb)
+					}
+					if ps, ok := fb.(*dualshock4.OutputState); ok && ps != nil && ps.UpdateFlags&dualshock4.UpdateFlagLED != 0 {
+						d.handleLightbar(vd, ps)
+					}
+				}
+				d.Unlock()
 			}
 		case e := <-vd.FeedbackErrCh:
 			if e != nil {
@@ -102,8 +109,6 @@ func (d *Device) handleFeedback(vd *viiperdevice.Device) {
 }
 
 func (d *Device) handleLightbar(vd *viiperdevice.Device, os *dualshock4.OutputState) {
-	d.mtx.Lock()
-	defer d.mtx.Unlock()
 	gp := d.SteamVirtualGamepad
 	if gp == nil || vd != d.ViiperDevice || vd.IsClosed() {
 		return

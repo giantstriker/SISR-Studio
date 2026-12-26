@@ -61,14 +61,24 @@ func (ds *deviceStore) OpenGamePad(id sdl.GamepadID) (*Device, error) {
 		return nil, nil
 	}
 	now := time.Now()
-	source := sourceBinding{path: gp.Path(), model: model(gp), check: ds.checkSource}
-	if source.model.valid() && source.physical(now) {
-		dev = &Device{RealGamepad: gp, source: source}
-		if ds.gyroPassthrough {
-			enableSensors(gp, id)
-		}
-	} else if steamHandle != 0 {
+	source := sourceBinding{
+		path:      gp.Path(),
+		model:     model(gp),
+		check:     ds.checkSource,
+		gihSource: isGihSourceSerial(gp.Serial()),
+	}
+	if steamHandle != 0 && source.path == "" {
 		dev = ds.candidate(source.model, steamHandle)
+	}
+	if dev == nil {
+		if source.model.valid() && source.physical(now) {
+			dev = &Device{RealGamepad: gp, source: source}
+			if ds.gyroPassthrough {
+				enableSensors(gp, id)
+			}
+		} else if steamHandle != 0 {
+			dev = ds.candidate(source.model, steamHandle)
+		}
 	}
 	if dev == nil {
 		gp.Close()
@@ -107,6 +117,7 @@ func (ds *deviceStore) CloseGamePad(id sdl.GamepadID) error {
 		dev.RealGamepad.Close()
 		dev.RealGamepad = nil
 		dev.SteamVirtualGamepad = nil
+		dev.source.handle = 0
 	} else {
 		if dev.RealGamepad != nil && dev.RealGamepad.ID() == id {
 			slog.Info(
@@ -128,6 +139,7 @@ func (ds *deviceStore) CloseGamePad(id sdl.GamepadID) error {
 			)
 			dev.SteamVirtualGamepad.Close()
 			dev.SteamVirtualGamepad = nil
+			dev.source.handle = 0
 		}
 	}
 
@@ -135,12 +147,8 @@ func (ds *deviceStore) CloseGamePad(id sdl.GamepadID) error {
 	if idx := slices.Index(ds.deviceIdxOrder, id); idx >= 0 {
 		ds.deviceIdxOrder = slices.Delete(ds.deviceIdxOrder, idx, idx+1)
 	}
-	if (dev.RealGamepad == nil || dev.SteamVirtualGamepad == nil) && dev.ViiperDevice != nil {
-		// Neither half of a disconnected pair can keep an output alive.
-		if err := dev.ViiperDevice.Close(); err != nil {
-			slog.Warn("Closing disconnected output", "error", err)
-		}
-		dev.ViiperDevice = nil
+	if dev.RealGamepad == nil || dev.SteamVirtualGamepad == nil {
+		dev.CheckOutputSource()
 	}
 	if dev.RealGamepad == nil && dev.SteamVirtualGamepad == nil {
 		slog.Info("Device has no more gamepads, cleaning up...", "id", id)

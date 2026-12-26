@@ -29,14 +29,14 @@ impl Row {
         self.revision += 1;
         self.summary.clear();
         for chip in self.model.iter().take(32) {
-            self.summary.push(if !chip.preview {
-                'V'
-            } else if chip.keyboard {
+            self.summary.push(if chip.keyboard {
                 'K'
             } else if chip.mouse {
                 'M'
-            } else {
+            } else if chip.preview {
                 'P'
+            } else {
+                'V'
             });
             self.summary.push(if chip.held { '+' } else { '-' });
         }
@@ -53,6 +53,7 @@ struct Sampler {
     physical: Row,
     output: Row,
     bytes: u64,
+    next_flag_check: Instant,
 }
 impl Sampler {
     fn open() -> Option<Self> {
@@ -86,9 +87,17 @@ impl Sampler {
             physical: Row::default(),
             output: Row::default(),
             bytes,
+            next_flag_check: start,
         })
     }
     fn sample(&mut self, w: &Studio) -> std::io::Result<()> {
+        let now = Instant::now();
+        if now >= self.next_flag_check {
+            self.next_flag_check = now + Duration::from_secs(1);
+            if !crate::root().join("Data/live-rows.flag").is_file() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+        }
         let layout = (w.get_file(), w.get_layout_game_id());
         if self.layout.as_ref() != Some(&layout) {
             self.layout = Some(layout);
@@ -109,14 +118,8 @@ impl Sampler {
             w.get_right_y(),
         ]
         .map(|v| (v.clamp(-1., 1.) * 10.).round() as i8);
-        let count = w
-            .get_device()
-            .split_whitespace()
-            .next()
-            .and_then(|n| n.parse::<u16>().ok())
-            .unwrap_or(0);
         let line = format!(
-            "scope={} mode={} layout={} set={} bindings={} dirty={} sync={} monitor={} running={} stopping={} paused={} stage={} active={} seen={} pads={} btn={pressed:08X} stick={axes:?} touch={}{}{} mouse_sticks={} physical={}:{} virtual={}:{}",
+            "scope={} mode={} layout={} set={} bindings={} dirty={} sync={} monitor={} running={} stopping={} paused={} stage={} active={} seen={} pads={} virtual_model={} readback={} btn={pressed:08X} stick={axes:?} touch={}{}{} mouse_sticks={} physical={}:{} virtual={}:{}",
             if w.get_game_mode() { "game" } else { "global" },
             w.get_mode(),
             self.layout_number,
@@ -131,7 +134,9 @@ impl Sampler {
             w.get_output_stage(),
             w.get_output_active(),
             w.get_output_seen(),
-            count,
+            w.get_physical_count(),
+            w.get_virtual_model(),
+            w.get_virtual_readback(),
             w.get_touch_left() as u8,
             w.get_touch_right() as u8,
             w.get_touch_click() as u8,

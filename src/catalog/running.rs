@@ -303,7 +303,7 @@ impl Games {
         if !force
             && self
                 .checked
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(650))
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(300))
         {
             return;
         }

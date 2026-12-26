@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/Alia5/VIIPER/device"
+	_ "github.com/Alia5/VIIPER/device/ns1pro"
 	"github.com/Alia5/VIIPER/internal/server/api"
+	"github.com/Alia5/VIIPER/internal/server/usb"
 	"github.com/Alia5/VIIPER/viiperclient"
 	"log/slog"
 	"net"
@@ -14,10 +16,11 @@ import (
 )
 
 type endpoint struct {
-	devices sync.Mutex
-	session context.Context
-	server  *api.Server
-	logger  *slog.Logger
+	devices    sync.Mutex
+	outputPort uint16
+	session    context.Context
+	server     *api.Server
+	logger     *slog.Logger
 }
 
 func (e *endpoint) Call(ctx context.Context, path, body string) (string, error) {
@@ -45,7 +48,7 @@ func (e *endpoint) Call(ctx context.Context, path, body string) (string, error) 
 				return "", fmt.Errorf("invalid controller request")
 			}
 			switch *req.Type {
-			case "ns2pro", "dualshock4", "xbox360", "dualsense", "dualsenseedge":
+			case "ns1pro", "ns2pro", "dualshock4", "xbox360", "dualsense", "dualsenseedge":
 			default:
 				return "", fmt.Errorf("unsupported Studio output")
 			}
@@ -62,6 +65,11 @@ func (e *endpoint) Call(ctx context.Context, path, body string) (string, error) 
 	defer stop()
 	var response api.Response
 	err := h(&api.Request{Ctx: reqCtx, Params: params, Payload: body}, &response, e.logger)
+	// Only the global output server owns this port. The independent
+	// mapped source and test endpoints leave outputPort zero.
+	if err == nil && e.outputPort != 0 && strings.HasSuffix(path, "/remove") && strings.HasPrefix(path, "bus/") && path != "bus/remove" {
+		releasePortsForService(e.outputPort, e.logger)
+	}
 	return response.JSON, err
 }
 
@@ -91,7 +99,7 @@ func (e *endpoint) Open(ctx context.Context, id uint32, key string) (net.Conn, e
 		}
 		client, server := net.Pipe()
 		stopSession := context.AfterFunc(e.session, func() { _ = server.Close() })
-		stopDevice := context.AfterFunc(life, func() { _ = server.Close() })
+		stopDevice := context.AfterFunc(usb.StudioHost(life), func() { _ = server.Close() })
 		go func() {
 			defer stopSession()
 			defer stopDevice()

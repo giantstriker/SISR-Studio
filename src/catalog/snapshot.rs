@@ -1,6 +1,7 @@
 use super::{children, is_link, mapped};
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -70,82 +71,206 @@ pub(crate) fn manifest(dir: &Path) -> Option<Value> {
         return None;
     }
     let meta: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    ((meta["source"] == crate::PRODUCT_NAME || meta["source"] == "SteamInputStudio-Rust")
-        && meta["format"] == 1)
-        .then_some(meta)
+    if meta["source"] != crate::PRODUCT_NAME && meta["source"] != "SteamInputStudio-Rust" {
+        return None;
+    }
+    match meta["format"].as_u64()? {
+        1 if meta.get("folders").is_none() => {}
+        2 => {
+            let folders = meta["folders"].as_object()?;
+            let (mut names, mut ids) = (HashSet::new(), HashSet::new());
+            for (name, id) in folders {
+                let id = id.as_str()?;
+                if !component(name)
+                    || !component(id)
+                    || name.eq_ignore_ascii_case("meta.json")
+                    || !names.insert(name.to_lowercase())
+                    || !ids.insert(id.to_lowercase())
+                {
+                    return None;
+                }
+            }
+            if folders.is_empty() {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(meta)
+}
+
+// Steam folders are either decimal AppIDs or shortcut names. They must
+// remain exactly one ordinary Windows path component, even in a hand-edited
+// manifest. Reuse the same reserved-name and character rules as new VDFs.
+fn component(name: &str) -> bool {
+    name.trim() == name && super::named::stem(name).is_ok()
+}
+
+pub(super) fn safe_path(path: &Path) -> bool {
+    !path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+        && !path.ancestors().any(is_link)
+}
+
+fn label(title: &str, id: &str, used: &serde_json::Map<String, Value>) -> String {
+    let mut stem = String::new();
+    let mut size = 0;
+    for ch in title.trim().chars() {
+        size += ch.len_utf16();
+        if size > 96 {
+            break;
+        }
+        stem.push(if ch.is_control() || "\\/:*?\"<>|".contains(ch) {
+            '_'
+        } else {
+            ch
+        });
+    }
+    let clean = stem.trim_end_matches([' ', '.']);
+    let clean = if clean.is_empty() { id } else { clean };
+    let base = if component(clean) && !clean.eq_ignore_ascii_case("meta.json") {
+        clean.to_owned()
+    } else if component(&format!("_{clean}")) {
+        format!("_{clean}")
+    } else {
+        id.to_owned()
+    };
+    let mut name = base.clone();
+    let mut n = 1;
+    while name.eq_ignore_ascii_case("meta.json")
+        || used.keys().any(|s| s.to_lowercase() == name.to_lowercase())
+    {
+        n += 1;
+        name = format!("{base} ({n})");
+    }
+    name
+}
+
+fn id_for<'a>(meta: &'a Value, name: &'a str) -> Option<&'a str> {
+    if !component(name) {
+        return None;
+    }
+    if meta["format"] == 1 {
+        Some(name)
+    } else {
+        meta["folders"].get(name)?.as_str()
+    }
+}
+
+/// Translate a displayed snapshot file back to its original Steam folder.
+/// Never guess an ID from a title, including a title made entirely of digits.
+pub fn folder_id(snapshot: &Path, file: &Path) -> Option<String> {
+    let group = file.parent()?;
+    if group.parent() != Some(snapshot)
+        || super::is_internal_layout(file)
+        || !safe_path(file)
+        || !file.is_file()
+        || !component(file.file_name()?.to_str()?)
+        || !file.extension()?.eq_ignore_ascii_case("vdf")
+    {
+        return None;
+    }
+    let meta = manifest(snapshot)?;
+    id_for(&meta, group.file_name()?.to_str()?).map(str::to_owned)
+}
+
+pub(super) fn manual(
+    root: &Path,
+    backups: &Path,
+    rows: Vec<super::Folder>,
+) -> Result<Option<(PathBuf, usize)>, String> {
+    if !safe_path(root) || !safe_path(backups) || backups.starts_with(root) {
+        return Err("请检查账号和备份目录".into());
+    }
+    let account = root
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .filter(|s| s.parse::<u32>().is_ok())
+        .ok_or("无法确认账号")?;
+    let mut folders = serde_json::Map::new();
+    let mut reserved = None;
+    let mut count = 0;
+    for row in rows {
+        let Some(id) = row
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| component(s))
+        else {
+            continue;
+        };
+        if row.path.parent() != Some(root) || is_link(&row.path) {
+            continue;
+        }
+        let name = label(&row.name, id, &folders);
+        for file in row.files {
+            if file.parent() != Some(&row.path) || is_link(&row.path) {
+                continue;
+            }
+            let Some(leaf) = file
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| component(s))
+            else {
+                continue;
+            };
+            let Ok(doc) = mapped(&file) else {
+                continue;
+            };
+            let (snap, _) = match &reserved {
+                Some(existing) => existing,
+                None => reserved.insert(reserve(backups)?),
+            };
+            let dest = snap.join(&name);
+            if !folders.contains_key(&name) {
+                fs::create_dir(&dest).map_err(|e| e.to_string())?;
+                folders.insert(name.clone(), Value::from(id));
+            }
+            if is_link(&dest) || is_link(snap) {
+                return Err("备份目录已被替换".into());
+            }
+            let target = dest.join(leaf);
+            write_new(&target, &doc.profile.text)?;
+            if fs::read_to_string(&target).as_deref().ok() != Some(doc.profile.text.as_str()) {
+                return Err("校验备份失败".into());
+            }
+            count += 1;
+        }
+    }
+    let Some((dest, created_ms)) = reserved else {
+        return Ok(None);
+    };
+    let meta = serde_json::json!({"format":2,"folders":folders,"files":count,"source":crate::PRODUCT_NAME,"account":account,"created_ms":created_ms});
+    write_new(&dest.join("meta.json"), &meta.to_string())?;
+    Ok(Some((dest, count)))
+}
+
+pub(super) fn deleted_file(
+    dir: &Path,
+    source: &Path,
+    account: &str,
+    ms: u64,
+) -> Result<PathBuf, String> {
+    let id = source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| component(s))
+        .ok_or("应用目录无效")?;
+    if !safe_path(dir) || !safe_path(source) {
+        return Err("备份目录或源目录无效".into());
+    }
+    let mut folders = serde_json::Map::new();
+    let name = label(&super::title(id), id, &folders);
+    folders.insert(name.clone(), Value::from(id));
+    let meta = serde_json::json!({"format":2,"folders":folders,"files":1,"source":crate::PRODUCT_NAME,"account":account,"created_ms":ms,"deleted":true});
+    write_new(&dir.join("meta.json"), &meta.to_string())?;
+    Ok(dir.join(name))
 }
 
 const LEGACY: &str = "NonStandard";
 
-pub(super) fn archive_original(
-    src: &Path,
-    expected: &str,
-    backups: &Path,
-    target: Option<&Path>,
-) -> Result<(), String> {
-    let app = src.parent().ok_or("缺少应用目录")?;
-    let config = app.parent().ok_or("缺少配置目录")?;
-    let account = config
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|n| n.to_str())
-        .ok_or("账号无效")?;
-    if is_link(backups) || backups.starts_with(config) || account.parse::<u32>().is_err() {
-        return Err("请检查账号和备份目录".into());
-    }
-    let (dir, ms) = reserve(&backups.join(LEGACY))?;
-    let dest = dir
-        .join(app.file_name().ok_or("缺少应用名")?)
-        .join(src.file_name().ok_or("缺少文件名")?);
-    let mut meta = serde_json::json!({"format":1,"files":1,"source":crate::PRODUCT_NAME,"account":account,"created_ms":ms,"legacy":true});
-    if src.file_stem().and_then(|s| s.to_str()).is_some_and(super::family_name::legacy_ps)
-        && let Some(stem) = target.and_then(Path::file_stem).and_then(|s| s.to_str())
-    {
-        meta["ps_family"] = super::family_name::base(stem).into();
-    }
-    write_new(&dir.join("meta.json"), &meta.to_string())?;
-    super::batch::archive(src, expected, &dest)
-}
-
-// Only consult this index for an unavailable legacy Steam URL. Do not scan
-// archived files when drawing the list or opening a current layout.
-pub(super) fn ps_target(backups: &Path, dir: &Path, stem: &str) -> Option<String> {
-    let originals = backups.join(LEGACY);
-    if is_link(backups) || is_link(&originals) {
-        return None;
-    }
-    let account = dir.parent()?.parent()?.file_name()?.to_str()?;
-    let app = dir.file_name()?;
-    let base = super::family_name::base(stem).to_lowercase();
-    [originals, backups.join("Archive").join(LEGACY)]
-        .into_iter()
-        .filter(|dir| !dir.ancestors().any(is_link))
-        .flat_map(|dir| children(&dir))
-        .filter_map(|snap| {
-            let folder = snap.join(app);
-            let source = folder.join(format!("{stem}.vdf"));
-            if is_link(&folder) || is_link(&source) || !source.is_file() {
-                return None;
-            }
-            let meta = manifest(&snap)?;
-            if meta["legacy"] != true || meta["account"] != account {
-                return None;
-            }
-            let target = meta["ps_family"].as_str()?;
-            let lower = target.to_lowercase();
-            if lower != base {
-                let number = lower
-                    .strip_prefix(&format!("{base} ("))?
-                    .strip_suffix(')')?;
-                if !(2..=999).contains(&number.parse::<u32>().ok()?) {
-                    return None;
-                }
-            }
-            Some((meta["created_ms"].as_u64()?, snap, target.to_owned()))
-        })
-        .max()
-        .map(|(_, _, name)| name)
-}
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Category {
     Manual,
@@ -339,14 +464,246 @@ pub fn list(base: &Path, account: Option<&str>) -> Vec<Snapshot> {
 }
 
 pub fn files(dir: &Path) -> Vec<PathBuf> {
+    if !safe_path(dir) {
+        return Vec::new();
+    }
+    let Some(meta) = manifest(dir) else {
+        return Vec::new();
+    };
     let mut result: Vec<_> = children(dir)
         .into_iter()
-        .filter(|p| p.is_dir())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|name| id_for(&meta, name).is_some())
+        })
         .flat_map(|p| children(&p))
-        .filter(|p| mapped(p).is_ok())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(component)
+                && mapped(p).is_ok()
+        })
         .collect();
     result.sort();
     result
+}
+
+pub(super) fn paste(
+    root: &Path,
+    base: &Path,
+    snap: &Path,
+    src: &Path,
+    dest: &Path,
+    mode: i32,
+    current: impl Fn() -> bool,
+) -> Result<crate::Editor, String> {
+    let account = root
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .filter(|s| s.parse::<u32>().is_ok())
+        .ok_or("账号无效")?;
+    let parent = snap.parent().ok_or("快照路径无效")?;
+    let deleted = parent == base.join("Deleted");
+    let legacy = parent == base.join(LEGACY);
+    let safe = || {
+        current()
+            && dest.parent() == Some(root)
+            && !base.starts_with(root)
+            && !root.starts_with(base)
+            && safe_path(dest)
+            && safe_path(src)
+            && (parent == base || deleted || legacy)
+            && snapshot_name(snap).is_some()
+            && (0..3).contains(&mode)
+            && dest.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
+                component(s)
+                    && (s
+                        .parse::<u32>()
+                        .is_ok_and(|id| super::game_id(id).as_deref() == Some(s))
+                        || s.eq_ignore_ascii_case(&crate::shortcut::layout_folder())
+                        || (s.parse::<u32>().is_err()
+                            && !crate::shortcut::studio_title(s)
+                            && dest.is_dir()
+                            && children(dest).iter().any(|p| mapped(p).is_ok())))
+            })
+    };
+    if !safe() || folder_id(snap, src).is_none() {
+        return Err("备份或目标目录已改变，请重新选择".into());
+    }
+    let meta = manifest(snap).ok_or("无效快照清单")?;
+    let contents = files(snap);
+    if meta["account"] != account
+        || meta["files"] != contents.len()
+        || (meta["legacy"] == true) != legacy
+        || (meta["deleted"] == true) != deleted
+        || !contents.iter().any(|p| p == src)
+    {
+        return Err("快照不完整、来源不匹配或不属于当前账号".into());
+    }
+    let original = fs::read(src).map_err(|e| e.to_string())?;
+    let orig_folder = folder_id(snap, src);
+    let doc = super::publish_copy(src, dest, mode, || {
+        safe()
+            && manifest(snap).as_ref() == Some(&meta)
+            && fs::read(src).as_ref().ok() == Some(&original)
+    })?;
+    if let (Some(folder), Some(dst_path)) = (orig_folder.as_deref(), doc.path.as_deref()) {
+        let _ = crate::motion_ms::profiles::copy_sidecar_from_snapshot(
+            &crate::root(),
+            snap,
+            folder,
+            src,
+            dst_path,
+        );
+    }
+    Ok(doc)
+}
+
+pub(super) fn paste_into(
+    root: &Path,
+    base: &Path,
+    src_snap: Option<&Path>,
+    src: &Path,
+    dest_snap: &Path,
+    dest_folder: &Path,
+    current: impl Fn() -> bool,
+) -> Result<PathBuf, String> {
+    let account = root
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .filter(|s| s.parse::<u32>().is_ok())
+        .ok_or("账号无效")?;
+    let dest_parent = dest_snap.parent().ok_or("快照路径无效")?;
+    if dest_parent == base.join(LEGACY) {
+        return Err("旧版原件快照不支持粘贴，请切换到手动备份快照".into());
+    }
+    let dest_deleted = dest_parent == base.join("Deleted");
+    if !current()
+        || base.starts_with(root)
+        || root.starts_with(base)
+        || !safe_path(root)
+        || !safe_path(base)
+        || !safe_path(src)
+        || !safe_path(dest_snap)
+        || !safe_path(dest_folder)
+        || !(dest_parent == base || dest_deleted)
+        || snapshot_name(dest_snap).is_none()
+        || dest_folder.parent() != Some(dest_snap)
+        || !dest_folder.is_dir()
+    {
+        return Err("复制来源或目标快照已改变，请重新选择".into());
+    }
+    let src_folder_id = if let Some(snap) = src_snap {
+        let parent = snap.parent().ok_or("源快照路径无效")?;
+        let deleted = parent == base.join("Deleted");
+        let legacy = parent == base.join(LEGACY);
+        if !safe_path(snap)
+            || !(parent == base || deleted || legacy)
+            || snapshot_name(snap).is_none()
+        {
+            return Err("已复制的源快照无效，请重新复制".into());
+        }
+        let Some(fid) = folder_id(snap, src) else {
+            return Err("已复制的源文件已改变，请重新复制".into());
+        };
+        let meta = manifest(snap).ok_or("源快照清单无效")?;
+        let contents = files(snap);
+        if meta["account"] != account
+            || meta["files"] != contents.len()
+            || (meta["legacy"] == true) != legacy
+            || (meta["deleted"] == true) != deleted
+            || !contents.iter().any(|p| p == src)
+        {
+            return Err("源快照已变化或不属于当前账号，请重新复制".into());
+        }
+        Some(fid)
+    } else {
+        let from = src.parent().ok_or("源目录无效")?;
+        if from.parent() != Some(root) {
+            return Err("只能粘贴从「当前配置」或「快照配置」复制的布局".into());
+        }
+        None
+    };
+    let mut meta = manifest(dest_snap).ok_or("目标快照清单无效")?;
+    if meta["legacy"] == true {
+        return Err("旧版原件快照不支持粘贴，请切换到手动备份快照".into());
+    }
+    let contents = files(dest_snap);
+    if meta["account"] != account
+        || meta["files"] != contents.len()
+        || (meta["deleted"] == true) != dest_deleted
+    {
+        return Err("目标快照不完整或不属于当前账号".into());
+    }
+    let folder_name = dest_folder
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("快照游戏目录无效")?;
+    let dest_game_id = id_for(&meta, folder_name)
+        .ok_or("快照中的游戏目录无效")?
+        .to_owned();
+    let doc = mapped(src)?;
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("文件名无效")?;
+    for n in 1..=1000 {
+        let name = if n == 1 {
+            stem.to_owned()
+        } else {
+            format!("{stem} ({n})")
+        };
+        let filename = format!("{name}.vdf");
+        if super::named::stem(&filename)? != name {
+            return Err("布局文件名无效".into());
+        }
+        let target = dest_folder.join(&filename);
+        if target.try_exists().map_err(|e| e.to_string())? {
+            continue;
+        }
+        if is_link(&target) {
+            return Err("不能向链接文件粘贴布局".into());
+        }
+        let virtual_live = root.join(&dest_game_id).join(&filename);
+        let text = super::retarget(&doc.base, &virtual_live, stem)?;
+        let text = super::named::customize(&text, &name, &virtual_live)?;
+        if !current() || manifest(dest_snap).as_ref() != Some(&meta) {
+            return Err("粘贴期间快照状态已变化，请重试".into());
+        }
+        write_new(&target, &text)?;
+        if fs::read_to_string(&target).as_deref().ok() != Some(text.as_str())
+            || mapped(&target).is_err()
+        {
+            let _ = fs::remove_file(&target);
+            return Err("快照副本校验失败，已取消粘贴".into());
+        }
+        meta["files"] = (contents.len() + 1).into();
+        let tmp = dest_snap.join(format!("meta.{}.{}.tmp", std::process::id(), crate::version()));
+        if let Err(e) = write_new(&tmp, &meta.to_string()) {
+            let _ = fs::remove_file(&target);
+            return Err(format!("快照清单写入失败，已取消粘贴：{e}"));
+        }
+        if let Err(e) = fs::rename(&tmp, dest_snap.join("meta.json")) {
+            let _ = fs::remove_file(&tmp);
+            let _ = fs::remove_file(&target);
+            return Err(format!("快照清单更新失败，已取消粘贴：{e}"));
+        }
+        let src_snap_info = src_snap.zip(src_folder_id.as_deref());
+        let _ = crate::motion_ms::profiles::copy_sidecar_to_snapshot(
+            &crate::root(),
+            src_snap_info,
+            src,
+            dest_snap,
+            &dest_game_id,
+            &target,
+        );
+        return Ok(target);
+    }
+    Err("目标快照目录中的副本过多".into())
 }
 
 // Archive just one VDF. The live directory and backup directory may be on different volumes.
@@ -370,8 +727,15 @@ pub fn trash(
         return Err("配置目录已改变或指向链接，已取消删除".into());
     }
     let original = mapped(file)?.profile.text;
+    let mut id = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| component(s))
+        .ok_or("目录名无效")?
+        .to_owned();
     let mut update = None;
     if let Some(snapshot) = snap {
+        id = folder_id(snapshot, file).ok_or("快照中的游戏目录已改变")?;
         if snapshot.parent() != Some(backups)
             && !(snapshot.parent() == Some(backups.join("Deleted").as_path())
                 && !is_link(&backups.join("Deleted")))
@@ -394,7 +758,7 @@ pub fn trash(
         update = Some((snapshot.join("meta.json"), meta.to_string()));
     }
     let (base, _) = reserve(&backups.join("Deleted"))?;
-    let folder = base.join(dir.file_name().ok_or("目录名无效")?);
+    let folder = base.join(id);
     fs::create_dir(&folder).map_err(|e| e.to_string())?;
     let out = folder.join(file.file_name().ok_or("文件名无效")?);
     if let Some((meta, text)) = update {
@@ -469,6 +833,172 @@ mod tests {
             fs::remove_dir_all(&self.0).unwrap();
         }
     }
+    fn row(root: &Path, id: &str, name: &str, entries: &[(&str, &str)]) -> super::super::Folder {
+        let path = root.join(id);
+        fs::create_dir_all(&path).unwrap();
+        let files = entries
+            .iter()
+            .map(|(leaf, text)| {
+                let p = path.join(leaf);
+                fs::write(&p, text).unwrap();
+                p
+            })
+            .collect();
+        super::super::Folder {
+            rank: 2,
+            name: name.into(),
+            path,
+            files,
+        }
+    }
+
+    #[test]
+    fn named_snapshot_round_trips_collisions_and_omits_empty_or_invalid_files() {
+        let f = Fixture::new();
+        let (root, b) = (f.config(), f.backups());
+        let empty = row(
+            &root,
+            "10",
+            "空",
+            &[
+                ("zero.vdf", ""),
+                ("broken.vdf", "controller_mappings {"),
+                ("empty.vdf", "controller_mappings { preset { id 0 } }"),
+            ],
+        );
+        assert!(manual(&root, &b, vec![empty]).unwrap().is_none());
+        assert!(!b.exists());
+        let rows = vec![
+            row(
+                &root,
+                "42",
+                "G:Test.",
+                &[("test.vdf", TEXT), ("blank.vdf", "")],
+            ),
+            row(&root, "43", "g/Test", &[("test.vdf", TEXT)]),
+            row(&root, "44", "空", &[]),
+            row(&root, "45", "NUL", &[("test.vdf", TEXT)]),
+            row(&root, "46", "42", &[("test.vdf", TEXT)]),
+            row(&root, "sisrstudio", "SISR Studio", &[("test.vdf", TEXT)]),
+        ];
+        let (snap, n) = manual(&root, &b, rows).unwrap().unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(files(&snap).len(), 5);
+        assert!(!snap.join("空").exists());
+        for (name, id) in [
+            ("G_Test", "42"),
+            ("g_Test (2)", "43"),
+            ("_NUL", "45"),
+            ("42", "46"),
+            ("SISR Studio", "sisrstudio"),
+        ] {
+            let file = snap.join(name).join("test.vdf");
+            assert_eq!(folder_id(&snap, &file).as_deref(), Some(id));
+            let plans = super::super::stage_restore(&snap, &[file], &root).unwrap();
+            assert_eq!(plans[0].0, root.join(id).join("test.vdf"));
+        }
+        let recovery = trash(&root, &b, Some(&snap), &snap.join("42/test.vdf")).unwrap();
+        assert!(recovery.ends_with("46/test.vdf"));
+        assert_eq!(manifest(&snap).unwrap()["files"], 4);
+        assert_eq!(files(&snap).len(), 4);
+    }
+
+    #[test]
+    fn named_snapshot_never_guesses_unknown_folders_or_accepts_escape_components() {
+        let f = Fixture::new();
+        let (root, b) = (f.config(), f.backups());
+        let rows = vec![row(&root, "42", "Title", &[("test.vdf", TEXT)])];
+        let (snap, _) = manual(&root, &b, rows).unwrap().unwrap();
+        let file = snap.join("Title/test.vdf");
+        let mut meta = manifest(&snap).unwrap();
+        let foreign = f.sample(&snap, "unlisted.vdf");
+        assert!(folder_id(&snap, &foreign).is_none());
+        assert!(super::super::stage_restore(&snap, &[foreign], &root).is_err());
+        for bad in [
+            "..",
+            "C:\\Windows",
+            "\\\\host\\dir",
+            "CON",
+            "A:ads",
+            "foo\\bar",
+            "foo/bar",
+            "42.",
+        ] {
+            meta["folders"]["Title"] = bad.into();
+            fs::write(snap.join("meta.json"), meta.to_string()).unwrap();
+            assert!(folder_id(&snap, &file).is_none());
+            assert!(files(&snap).is_empty());
+            assert!(trash(&root, &b, Some(&snap), &file).is_err());
+        }
+        meta["folders"] = serde_json::json!({"Title":"42", "Other":"42"});
+        fs::write(snap.join("meta.json"), meta.to_string()).unwrap();
+        assert!(manifest(&snap).is_none());
+    }
+
+    #[test]
+    fn paste_from_snapshot_keeps_existing_files_and_checks_account_and_source() {
+        let f = Fixture::new();
+        let (root, b) = (f.config(), f.backups());
+        let rows = vec![row(&root, "42", "Title", &[("test__PS.vdf", TEXT)])];
+        let (snap, _) = manual(&root, &b, rows).unwrap().unwrap();
+        let file = snap.join("Title/test__PS.vdf");
+        let dest = root.join("42");
+        assert!(paste(&root, &b, &snap, &file, &dest, 1, || false).is_err());
+        assert!(paste(&root, &b, &snap, &file, &root.join("../43"), 1, || true).is_err());
+        assert!(
+            paste(
+                &root,
+                &b,
+                &snap,
+                &dest.join("test__PS.vdf"),
+                &dest,
+                1,
+                || true
+            )
+            .is_err()
+        );
+        let other = f.0.join("101/config");
+        assert!(paste(&other, &b, &snap, &file, &other.join("42"), 1, || true).is_err());
+        let e = paste(&root, &b, &snap, &file, &dest, 1, || true).unwrap();
+        assert_eq!(e.path, Some(dest.join("test__PS (2).vdf")));
+        assert_eq!(children(&dest).len(), 2);
+        let other = root.join("43");
+        let e = paste(&root, &b, &snap, &file, &other, 0, || true).unwrap();
+        assert_eq!(e.path, Some(other.join("test__PS.vdf")));
+        assert_eq!(children(&other).len(), 1);
+        assert_eq!(fs::read_to_string(&file).unwrap(), TEXT);
+        assert_eq!(fs::read_to_string(dest.join("test__PS.vdf")).unwrap(), TEXT);
+    }
+
+    #[test]
+    fn old_and_new_deleted_folder_indexes_resolve_exact_ids() {
+        let f = Fixture::new();
+        let dir = f.backups().join("Deleted/100");
+        fs::create_dir_all(&dir).unwrap();
+        let saved = deleted_file(&dir, &f.config().join("42"), "100", 100).unwrap();
+        fs::create_dir(&saved).unwrap();
+        let file = saved.join("test.vdf");
+        fs::write(&file, TEXT).unwrap();
+        assert_eq!(folder_id(&dir, &file).as_deref(), Some("42"));
+        let legacy = f.backups().join("Deleted/101");
+        let old = f.sample(&legacy, "test__Xbox.vdf");
+        let meta = serde_json::json!({"format":1,"source":"SteamInputStudio-Rust","account":"100","files":1,"deleted":true});
+        write_new(&legacy.join("meta.json"), &meta.to_string()).unwrap();
+        assert_eq!(folder_id(&legacy, &old).as_deref(), Some("42"));
+        let copy = paste(
+            &f.config(),
+            &f.backups(),
+            &legacy,
+            &old,
+            &f.config().join("730"),
+            0,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(copy.path, Some(f.config().join("730/test__Xbox.vdf")));
+        assert_eq!(children(&f.config().join("730")).len(), 1);
+    }
+
     #[test]
     fn current_and_legacy_snapshots_share_the_restore_validator() {
         let fixture = Fixture::new();
@@ -668,5 +1198,59 @@ mod tests {
         assert!(super::super::select_into(&external, &new, false).is_err());
         assert!(super::super::select_into(&external, &new, true).unwrap().1);
         assert!(external.exists());
+    }
+
+    #[test]
+    fn paste_into_snapshot_supports_live_and_snapshot_sources_and_rejects_legacy() {
+        let f = Fixture::new();
+        let (root, b) = (f.config(), f.backups());
+        let rows = vec![row(&root, "42", "Title", &[("base.vdf", TEXT)])];
+        let (snap, _) = manual(&root, &b, rows).unwrap().unwrap();
+        let dest_folder = snap.join("Title");
+        let live_src = root.join("42/base.vdf");
+
+        // 1. Live -> Snapshot creates numbered copy and increments manifest files
+        let pasted1 = paste_into(&root, &b, None, &live_src, &snap, &dest_folder, || true).unwrap();
+        assert_eq!(pasted1, dest_folder.join("base (2).vdf"));
+        assert_eq!(manifest(&snap).unwrap()["files"], 2);
+        assert_eq!(files(&snap).len(), 2);
+
+        // 2. Snapshot -> Snapshot creates next numbered copy and stays restorable
+        let pasted2 =
+            paste_into(&root, &b, Some(&snap), &pasted1, &snap, &dest_folder, || true).unwrap();
+        assert_eq!(pasted2, dest_folder.join("base (2) (2).vdf"));
+        assert_eq!(manifest(&snap).unwrap()["files"], 3);
+        let plans = super::super::stage_restore(&snap, &[pasted2.clone()], &root).unwrap();
+        assert_eq!(plans[0].0, root.join("42/base (2) (2).vdf"));
+
+        // 3. Legacy NonStandard snapshot refuses paste cleanly without changing files
+        let legacy_snap = b.join(LEGACY).join("1797918368099");
+        let legacy_file = f.sample(&legacy_snap, "old.vdf");
+        fs::write(
+            legacy_snap.join("meta.json"),
+            serde_json::json!({
+                "source": crate::PRODUCT_NAME,
+                "format": 1,
+                "account": "100",
+                "files": 1,
+                "legacy": true,
+                "created_ms": 1797918368099u64
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            paste_into(
+                &root,
+                &b,
+                None,
+                &live_src,
+                &legacy_snap,
+                legacy_file.parent().unwrap(),
+                || true,
+            )
+            .is_err()
+        );
+        assert_eq!(files(&legacy_snap).len(), 1);
     }
 }

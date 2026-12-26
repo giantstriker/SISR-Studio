@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 
 	"github.com/Alia5/VIIPER/device"
 	"github.com/Alia5/VIIPER/internal/server/api"
@@ -19,7 +20,10 @@ func init() {
 
 type handler struct{}
 
-var serials = map[string]struct{}{}
+var (
+	serialsMtx sync.Mutex
+	serials    = map[string]struct{}{}
+)
 
 func (h *handler) CreateDevice(o *device.CreateOptions) (usb.Device, error) {
 	if o == nil {
@@ -37,6 +41,7 @@ func (h *handler) CreateDevice(o *device.CreateOptions) (usb.Device, error) {
 	if serial == "" {
 		serial = DefaultSerial
 	}
+	serialsMtx.Lock()
 	if _, ok := serials[serial]; ok {
 		if len(serial) < 2 {
 			serial = DefaultSerial
@@ -52,6 +57,7 @@ func (h *handler) CreateDevice(o *device.CreateOptions) (usb.Device, error) {
 
 	metaState.SerialNumber = serial
 	serials[serial] = struct{}{}
+	serialsMtx.Unlock()
 
 	b, err := json.Marshal(metaState)
 	if err != nil {
@@ -77,7 +83,9 @@ func (h *handler) StreamHandler() api.StreamHandlerFunc {
 			if serial == "" {
 				return
 			}
+			serialsMtx.Lock()
 			delete(serials, serial)
+			serialsMtx.Unlock()
 			slog.Debug("ns2pro disconnected, serial released", "serial", serial)
 		}()
 

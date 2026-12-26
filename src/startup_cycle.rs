@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Step {
     Enter,
@@ -14,6 +15,7 @@ enum Step {
     Done,
 }
 
+#[cfg(test)]
 fn advance(step: Step, game: bool, ready: bool, expired: bool, busy: bool) -> Step {
     match step {
         Step::Enter => Step::Wait,
@@ -34,14 +36,18 @@ fn global(w: &Studio) -> Result<(), String> {
     if !engine::steam_session() {
         return Err("全局输出需要从 Steam 启动 SISR Studio".into());
     }
-    if let Err(e) = steam::output_gate(false) {
-        w.set_paused(true);
-        return Err(e);
-    }
     w.set_paused(false);
     if !w.get_running() && !w.get_stopping() {
         w.invoke_toggle();
     }
+    let weak = w.as_weak();
+    std::thread::spawn(move || {
+        if let Err(e) = steam::output_gate(false) {
+            let _ = weak.upgrade_in_event_loop(move |w| {
+                notify(&w, -1, format!("恢复 Steam 输入状态未确认 · {e}"));
+            });
+        }
+    });
     if !w.get_running() {
         return Err(w.get_status().to_string());
     }
@@ -51,86 +57,87 @@ fn global(w: &Studio) -> Result<(), String> {
 // The temporary mode owns no editor, pending paste or saved preference.
 // Only the restored mode may follow or apply a user's layout.
 pub fn start(w: &Studio, game: bool) -> std::rc::Rc<Timer> {
+    crate::hid::init_monitor();
     let timer = std::rc::Rc::new(Timer::default());
+    if game {
+        w.set_game_mode(true);
+        w.set_startup_check("".into());
+        if crate::hid::winusb::attached()
+            || crate::hid::mapped::source_bridge()
+            || crate::hid::switcher::taking()
+        {
+            crate::hid::mapped::disable_source_bridge();
+            let _ = crate::hid::switcher::restore();
+        }
+        return timer;
+    }
     let stop = std::rc::Rc::downgrade(&timer);
     let weak = w.as_weak();
-    let phase = Cell::new(Step::Enter);
     let since = Cell::new(Instant::now());
-    let started = Cell::new(false);
-    let confirmed = Cell::new(false);
-    let pending = std::cell::RefCell::new(None::<std::thread::JoinHandle<bool>>);
-    let target = if game { Some(crate::ps::wanted(w.get_mode())) } else { None };
-    w.set_startup_check("正在检查 Steam 手柄连接…".into());
-    timer.start(TimerMode::Repeated, Duration::from_millis(120), move || {
+    w.set_game_mode(false);
+    w.set_startup_check("正在检测实体手柄…".into());
+    timer.start(TimerMode::Repeated, Duration::from_millis(60), move || {
         let Some(w) = weak.upgrade() else { return };
-        let busy = w.get_running() || w.get_stopping();
-        let elapsed = since.get().elapsed();
-        let mut expired = elapsed >= Duration::from_secs(5);
-        match phase.get() {
-            Step::Enter => {
-                w.set_game_mode(!game);
-                if game {
-                    w.set_startup_check("全局模式 · 正在连接虚拟手柄…".into());
-                    started.set(global(&w).is_ok());
-                } else {
-                    w.set_startup_check("游戏模式 · 正在检查实体手柄…".into());
-                }
-            }
-            Step::Wait => {
-                let ready = !game
-                    || (w.get_running()
-                        && !w.get_stopping()
-                        && w.get_output_stage() == 4
-                        && w.get_target_mode() < 0
-                        && Some(crate::ps::wanted(w.get_mode())) == target);
-                let mut job = pending.borrow_mut();
-                if job.as_ref().is_some_and(|j| j.is_finished()) {
-                    confirmed.set(job.take().unwrap().join().unwrap_or(false) && ready);
-                }
-                if game && (!started.get() || !busy) {
-                    expired = true;
-                }
-                if !game && elapsed >= Duration::from_millis(1200) {
-                    expired = true;
-                }
-                if ready && !confirmed.get() && !expired && job.is_none() {
-                    let id = steam::app(!game).or_else(|| steam::app(false));
-                    if let Some(id) = id {
-                        *job = Some(std::thread::spawn(move || steam::startup_probe(id, target)));
-                    } else if !game {
-                        expired = true;
-                    }
-                }
-                if game && (confirmed.get() || expired) && busy {
-                    w.set_startup_check("正在停止临时输出，恢复游戏模式…".into());
-                    if started.get() && !w.get_stopping() {
-                        w.invoke_toggle();
-                    }
-                }
-            }
-            Step::Drain => {}
-            Step::Restore => {
-                w.set_game_mode(game);
-                w.set_startup_check("".into());
-                if game && busy {
-                    notify(&w, -1, "已恢复游戏模式，虚拟输出仍在停止中");
-                } else if !game {
-                    if let Err(e) = global(&w) {
-                        notify(&w, -1, e);
-                    }
-                } else if !confirmed.get() {
-                    notify(&w, 0, "已恢复游戏模式，未确认临时虚拟手柄连接");
-                }
-                if let Some(timer) = stop.upgrade() {
-                    timer.stop();
-                }
-            }
-            Step::Done => return,
+        if !crate::hid::first_scan_done() && since.get().elapsed() < Duration::from_millis(600) {
+            return;
         }
-        let next = advance(phase.get(), game, confirmed.get(), expired, busy);
-        if phase.replace(next) != next {
-            since.set(Instant::now());
+        w.set_startup_check("".into());
+        if let Some(t) = stop.upgrade() {
+            t.stop();
         }
+        if w.get_game_mode() {
+            return;
+        }
+        if crate::hid::switcher::shield_pref_enabled() && crate::desktop::drivers_ready() {
+            // `access::Panel::poll` drives the unified zero-exit clean-slate shielding
+            // transition pipeline and starts `Engine` + Steam sync as soon as `output_ready()` settles.
+        } else if let Err(e) = global(&w) {
+            notify(&w, -1, e);
+        }
+        // Auto-recover virtual output if stopped or stuck after startup/shielding transitions.
+        let retry_weak = w.as_weak();
+        let retry_timer = std::rc::Rc::new(Timer::default());
+        let keep_retry = retry_timer.clone();
+        let attempts = Cell::new(0u8);
+        let pending_restart = Cell::new(false);
+        retry_timer.start(TimerMode::Repeated, Duration::from_millis(1200), move || {
+            let Some(w) = retry_weak.upgrade() else {
+                keep_retry.stop();
+                return;
+            };
+            if w.get_game_mode() || w.get_paused() {
+                keep_retry.stop();
+                return;
+            };
+            if w.get_stopping()
+                || crate::hid::switcher::blocks_output()
+                || crate::hid::switcher::transitioning()
+            {
+                return;
+            }
+            if pending_restart.get() {
+                pending_restart.set(false);
+                if !w.get_running() {
+                    let _ = global(&w);
+                }
+                return;
+            }
+            if w.get_running() && (w.get_output_active() || w.get_output_stage() == 4) {
+                keep_retry.stop();
+                return;
+            }
+            if attempts.get() >= 3 {
+                keep_retry.stop();
+                return;
+            }
+            attempts.set(attempts.get() + 1);
+            if !w.get_running() {
+                let _ = global(&w);
+                return;
+            }
+            pending_restart.set(true);
+            w.invoke_toggle();
+        });
     });
     timer
 }

@@ -1,17 +1,15 @@
 pub mod removal;
-pub mod startup;
 mod batch;
 mod family_name;
 pub use family_name::visible_for_mode;
-pub use output::archive_confirmed;
 pub use output::save_family;
 mod output;
-pub use output::for_output;
+pub use output::{for_output, for_selection};
 mod named;
 mod running;
 pub mod snapshot;
 use crate::Editor;
-pub use named::create_named;
+pub use named::{create_named, ensure_default_game_vdf};
 pub(crate) use running::still_selected;
 pub use running::{game_lock, running_games, select_game, selected_game};
 use std::{
@@ -35,6 +33,12 @@ unsafe extern "system" {
 }
 const HKCU: isize = -2147483647;
 const HKLM: isize = -2147483646;
+pub(crate) fn registered_steam_exe() -> Option<PathBuf> {
+    [r"Software\WOW6432Node\Valve\Steam",r"Software\Valve\Steam"].into_iter()
+        .filter_map(|key| reg(HKLM,key,"InstallPath",2))
+        .map(|v| PathBuf::from(String::from_utf16_lossy(&v).trim_end_matches('\0')).join("steam.exe"))
+        .find(|p| p.is_absolute() && p.is_file())
+}
 fn reg(hive: isize, sub: &str, k: &str, flag: u32) -> Option<Vec<u16>> {
     let sub: Vec<_> = format!("{sub}\0").encode_utf16().collect();
     let key: Vec<_> = format!("{k}\0").encode_utf16().collect();
@@ -66,7 +70,11 @@ pub fn active() -> u32 {
     number("", "RunningAppID")
 }
 // Steam 内部应用和非 Steam 快捷方式不应成为游戏模式的写入目标。
-fn game_id(id: u32) -> Option<String> {
+pub(crate) fn input_account() -> u32 { number("\\ActiveProcess", "ActiveUser") }
+
+pub(crate) fn input_games() -> Vec<u32> { running::ids() }
+
+pub(crate) fn game_id(id: u32) -> Option<String> {
     match id {
         0 | 769 | 241100 | 250820 | 413080 | 413090 | 443510 | 588460 | 0x80000000..=u32::MAX => {
             None
@@ -187,10 +195,27 @@ fn children(dir: &Path) -> Vec<PathBuf> {
         .filter(|p| !is_link(p))
         .collect()
 }
+pub const INTERNAL_PHYSICAL_STEM: &str = "_studio_physical";
+
+pub fn is_internal_stem(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    lower == INTERNAL_PHYSICAL_STEM
+        || lower.starts_with("_studio_physical_")
+        || lower == "_studio_virtual"
+        || lower.starts_with("_studio_virtual_")
+}
+
+pub fn is_internal_layout(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(is_internal_stem)
+}
+
 fn mapped(path: &Path) -> Result<Editor, String> {
-    if !path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("vdf"))
+    if is_internal_layout(path)
+        || !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("vdf"))
         || !path.is_file()
         || is_link(path)
     {
@@ -342,34 +367,14 @@ fn inventory_rows(rows: Vec<Folder>) -> (Entries, Entries) {
 pub fn backup() -> Result<String, String> {
     let base = crate::desktop::backup_dir();
     let root = apps().ok_or("Steam 账号不可用")?;
-    let files: Vec<_> = live_folders(&root)
-        .into_iter()
-        .flat_map(|row| row.files)
-        .collect();
-    if files.is_empty() {
+    let Some((dest, n)) = snapshot::manual(&root, &base, live_folders(&root))? else {
         return Ok("没有可备份的布局".into());
-    }
-    let (dest, created_ms) = snapshot::reserve(&base)?;
-    let mut n = 0;
-    for file in files {
-        let doc = mapped(&file)?;
-        let dir = dest.join(file.parent().unwrap().file_name().unwrap());
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let target = dir.join(file.file_name().unwrap());
-        fs::File::create_new(&target)
-            .and_then(|mut f| f.write_all(doc.profile.text.as_bytes()))
-            .map_err(|e| e.to_string())?;
-        if fs::read_to_string(target).ok().as_ref() != Some(&doc.profile.text) {
-            return Err("校验备份失败".into());
-        }
-        n += 1;
-    }
+    };
+    let _ = crate::motion_ms::profiles::backup_sidecars_to_snapshot(&crate::root(), &dest);
     let account = root
         .parent()
         .and_then(|p| p.file_name()?.to_str())
         .ok_or("无法确认账号")?;
-    let meta = serde_json::json!({"format":1,"files":n,"source":crate::PRODUCT_NAME,"account":account,"created_ms":created_ms});
-    snapshot::write_new(&dest.join("meta.json"), &meta.to_string())?;
     let keep = crate::desktop::prefs()["Retention"]
         .as_i64()
         .unwrap_or(30)
@@ -486,6 +491,9 @@ thread_local! {
 }
 
 pub fn remember_paste(path: &Path) {
+    if is_internal_layout(path) {
+        return;
+    }
     if let Some(dir) = path.parent() {
         PASTED.with_borrow_mut(|m| { m.insert(dir.to_owned(), path.to_owned()); });
     }
@@ -498,54 +506,96 @@ pub fn take_paste(game: bool) -> Option<PathBuf> {
 
 pub fn paste_layout(src: &Path, dest: &Path, mode: i32) -> Result<Editor, String> {
     let root = apps().ok_or("Steam 账号不可用")?;
-    paste_family(&root, src, dest, mode, || apps().as_ref() == Some(&root))
+    paste_one(&root, src, dest, mode, || apps().as_ref() == Some(&root))
 }
 
-fn paste_family(root: &Path, src: &Path, dest: &Path, mode: i32, current: impl Fn() -> bool) -> Result<Editor, String> {
+pub fn paste_snapshot(snap: &Path, src: &Path, dest: &Path, mode: i32) -> Result<Editor, String> {
+    let root = apps().ok_or("Steam 账号不可用")?;
+    let base = crate::desktop::backup_dir();
+    snapshot::paste(&root, &base, snap, src, dest, mode, || {
+        apps().as_ref() == Some(&root) && crate::desktop::backup_dir() == base
+    })
+}
+
+pub fn paste_to_snapshot(
+    src_snap: Option<&Path>,
+    src: &Path,
+    dest_snap: &Path,
+    dest_folder: &Path,
+) -> Result<PathBuf, String> {
+    let root = apps().ok_or("Steam 账号不可用")?;
+    let base = crate::desktop::backup_dir();
+    snapshot::paste_into(&root, &base, src_snap, src, dest_snap, dest_folder, || {
+        apps().as_ref() == Some(&root) && crate::desktop::backup_dir() == base
+    })
+}
+
+fn paste_one(root: &Path, src: &Path, dest: &Path, mode: i32, current: impl Fn() -> bool) -> Result<Editor, String> {
     let from = src.parent().ok_or("源目录无效")?;
     if from.parent() != Some(root) || dest.parent() != Some(root)
-        || from.as_os_str().eq_ignore_ascii_case(dest.as_os_str())
         || [root, from, src, dest].into_iter().any(is_link) || !current() {
         return Err("复制来源或目标已改变，请重新选择".into());
     }
+    publish_copy(src, dest, mode, current)
+}
+
+fn publish_copy(src: &Path, dest: &Path, mode: i32, current: impl Fn() -> bool) -> Result<Editor, String> {
     let doc = mapped(src)?;
     let stem = src.file_stem().and_then(|s| s.to_str()).ok_or("文件名无效")?;
-    let base = family_name::base(stem);
+    // Existing Studio suffixes are part of a user's filename. Only a
+    // collision with this exact VDF requires a numbered copy.
     for n in 1..=1000 {
-        let name = if n == 1 { base.to_owned() } else { format!("{base} ({n})") };
-        let mut paths = vec![dest.join(format!("{name}.vdf")), dest.join(format!("{name}__PS4.vdf"))];
-        for i in 0..3 { paths.push(output::path_for(dest, &name, i)?); }
-        if paths.iter().any(|p| p.try_exists().unwrap_or(true)) { continue; }
-        let selected = output::path_for(dest, &name, mode)?;
+        let name = if n == 1 { stem.to_owned() } else { format!("{stem} ({n})") };
+        let selected = dest.join(format!("{name}.vdf"));
+        if selected.try_exists().map_err(|e| e.to_string())? {
+            continue;
+        }
+        if is_link(&selected) {
+            return Err("不能向链接文件粘贴布局".into());
+        }
         let text = retarget(&doc.base, &selected, stem)?;
-        return output::create(dest, &name, &text, mode, current).map(|(doc, _)| doc);
+        let created = output::create(dest, &name, &text, mode, current).map(|(doc, _)| doc)?;
+        crate::motion_ms::copy_profile_sidecar(src, &selected);
+        return Ok(created);
     }
     Err("目标目录中的副本过多".into())
 }
 
 #[test]
-fn paste_allocates_a_complete_fresh_family_for_studio_and_games() {
-    let root = std::env::temp_dir().join(format!("studio-paste-{}", std::process::id()));
+fn paste_creates_one_vdf_and_numbers_only_exact_filename_collisions() {
+    let root = std::env::temp_dir().join(format!("studio-paste-{}-{}", std::process::id(), crate::version()));
     let src = root.join("100/训练__PS4.vdf");
-    for dest in [root.join(STUDIO), root.join("730")] {
+    let template = include_str!("../examples/demo.vdf");
     fs::create_dir_all(src.parent().unwrap()).unwrap();
-    fs::create_dir_all(&dest).unwrap();
-    fs::write(&src, include_str!("../examples/demo.vdf")).unwrap();
-    let old = dest.join("训练__Xbox.vdf");
-    fs::write(&old, "keep").unwrap();
-    fs::write(dest.join("训练 (2).vdf"), "keep").unwrap();
-    for mode in 0..3 {
-        let doc = paste_family(&root, &src, &dest, mode, || true).unwrap();
-        let base = format!("训练 ({})", mode + 3);
-        assert_eq!(doc.path.unwrap(), output::path_for(&dest, &base, mode).unwrap());
-        for (i, (_, kind)) in output::types(dest == root.join("730")).iter().enumerate() {
-            let path = output::path_for(&dest, &base, i as i32).unwrap();
-            let file = mapped(&path).unwrap();
-            assert_eq!(crate::vdf::read(&file.base).unwrap().text("controller_type"), *kind);
+    fs::write(&src, template).unwrap();
+    for dest in [root.join(STUDIO), root.join("730")] {
+        fs::create_dir_all(&dest).unwrap();
+        let old = dest.join("训练__Xbox.vdf");
+        fs::write(&old, "keep").unwrap();
+        fs::write(dest.join("训练.vdf"), "keep").unwrap();
+        let mut copies = Vec::new();
+        for mode in 0..3 {
+            let doc = paste_one(&root, &src, &dest, mode, || true).unwrap();
+            let name = if mode == 0 { "训练__PS4".to_owned() } else { format!("训练__PS4 ({})", mode + 1) };
+            let path = dest.join(format!("{name}.vdf"));
+            assert_eq!(doc.path.as_ref(), Some(&path));
+            assert_eq!(children(&dest).len(), 3 + mode as usize);
+            let kind = output::types(dest == root.join("730"))[mode as usize].1;
+            let root = crate::vdf::read(&doc.base).unwrap();
+            assert_eq!(root.text("controller_type"), kind);
+            assert_eq!(root.text("title"), name);
+            for (path, old) in &copies {
+                assert_eq!(&fs::read_to_string(path).unwrap(), old);
+            }
+            copies.push((path, doc.base));
         }
+        assert_eq!(fs::read_to_string(old).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(dest.join("训练.vdf")).unwrap(), "keep");
     }
-    assert_eq!(fs::read_to_string(old).unwrap(), "keep");
-    }
+    // Same-directory paste is also supported and numbers the copy cleanly.
+    let same = paste_one(&root, &src, src.parent().unwrap(), 0, || true).unwrap();
+    assert_eq!(same.path.as_deref(), Some(root.join("100/训练__PS4 (2).vdf").as_path()));
+    assert_eq!(fs::read_to_string(src).unwrap(), template);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -596,6 +646,9 @@ pub fn target(game: bool) -> Option<PathBuf> {
     }
 }
 pub fn is_current_layout(path: &Path, game: bool) -> bool {
+    if is_internal_layout(path) {
+        return false;
+    }
     let Some(dir) = target(game) else {
         return false;
     };
@@ -633,6 +686,85 @@ fn select_into(src: &Path, dest: &Path, imported: bool) -> Result<(Editor, bool)
 pub fn preferred(game: bool) -> Option<PathBuf> {
     preferred_in(&target(game)?)
 }
+
+pub fn adopt_autosave(
+    ed: &mut Editor,
+    autosave_path: &Path,
+    mode: i32,
+    game: bool,
+    backups: &Path,
+) -> Result<bool, String> {
+    adopt_autosave_in(ed, autosave_path, mode, game, backups, |p| {
+        is_current_layout(p, game)
+    })
+}
+
+fn adopt_autosave_in(
+    ed: &mut Editor,
+    autosave_path: &Path,
+    mode: i32,
+    game: bool,
+    backups: &Path,
+    current: impl Fn(&Path) -> bool,
+) -> Result<bool, String> {
+    if is_internal_layout(autosave_path) || is_link(autosave_path) || !autosave_path.is_file() {
+        return Err("无效的自动保存布局".into());
+    }
+    let raw = fs::read_to_string(autosave_path).map_err(|e| e.to_string())?;
+    let Some(cur_path) = ed.path.clone().filter(|p| current(p)) else {
+        return Ok(false);
+    };
+    let kind = output::types(game)
+        .get(mode as usize)
+        .map(|entry| entry.1)
+        .ok_or_else(|| "未知手柄类型".to_string())?;
+    if cur_path
+        .as_os_str()
+        .eq_ignore_ascii_case(autosave_path.as_os_str())
+    {
+        let typed_raw = output::typed(&raw, kind)?;
+        if typed_raw == ed.base {
+            return Ok(false);
+        }
+        let doc = mapped(autosave_path)?;
+        if doc.profile.controller == kind {
+            *ed = doc;
+            return Ok(true);
+        }
+        let next_profile = crate::profile::Profile::parse(typed_raw)?;
+        let prev = std::mem::replace(&mut ed.profile, next_profile);
+        match ed.sync(true, backups) {
+            Ok(crate::sync::Change::Written | crate::sync::Change::Read) => {
+                ed.version = crate::version();
+                return Ok(true);
+            }
+            Ok(crate::sync::Change::No) => return Ok(false),
+            Err(e) => {
+                ed.profile = prev;
+                return Err(e);
+            }
+        }
+    }
+    let rendered = output::render(&raw, &cur_path, kind)?;
+    if rendered == ed.base {
+        return Ok(false);
+    }
+    let next_profile =
+        crate::profile::Profile::parse_selected(rendered.clone(), ed.profile.layer.as_deref())
+            .or_else(|_| crate::profile::Profile::parse(rendered))?;
+    let prev = std::mem::replace(&mut ed.profile, next_profile);
+    match ed.sync(true, backups) {
+        Ok(crate::sync::Change::Written | crate::sync::Change::Read) => {
+            ed.version = crate::version();
+            Ok(true)
+        }
+        Ok(crate::sync::Change::No) => Ok(false),
+        Err(e) => {
+            ed.profile = prev;
+            Err(e)
+        }
+    }
+}
 fn preferred_in(dir: &Path) -> Option<PathBuf> {
     // On Windows DirEntry has the modification time from directory enumeration.
     // Walk newest first, falling through only when the candidate isn't a layout.
@@ -641,7 +773,7 @@ fn preferred_in(dir: &Path) -> Option<PathBuf> {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if !path.extension()?.eq_ignore_ascii_case("vdf") {
+            if is_internal_layout(&path) || !path.extension()?.eq_ignore_ascii_case("vdf") {
                 return None;
             }
             let meta = entry.metadata().ok()?;
@@ -683,12 +815,16 @@ pub fn template_for(mode: i32, game: bool) -> Result<Editor, String> {
 pub struct RestorePlan {
     source: crate::profile::Profile,
     original: Option<Editor>,
+    snap_dir: PathBuf,
 }
 pub fn stage_restore(
     snap: &Path,
     files: &[PathBuf],
     dest: &Path,
 ) -> Result<Vec<(PathBuf, RestorePlan)>, String> {
+    if !snapshot::safe_path(dest) || !snapshot::safe_path(snap) {
+        return Err("快照或还原目录包含链接或无效路径".into());
+    }
     let mut plans = Vec::new();
     for f in files {
         let group = f.parent().ok_or("无效快照路径")?;
@@ -700,7 +836,7 @@ pub fn stage_restore(
         {
             return Err("无效快照文件".into());
         }
-        let folder = dest.join(group.file_name().ok_or("目录名无效")?);
+        let folder = dest.join(snapshot::folder_id(snap, f).ok_or("快照中缺少有效的游戏目录对应关系")?);
         let target = folder.join(f.file_name().ok_or("文件名无效")?);
         if is_link(&folder) || is_link(&target) || is_link(dest) {
             return Err("不支持还原到链接目录".into());
@@ -713,14 +849,18 @@ pub fn stage_restore(
         plans.push((
             target,
             RestorePlan {
-                source: Editor::load(f)?.profile,
+                source: mapped(f)?.profile,
                 original,
+                snap_dir: snap.to_owned(),
             },
         ));
     }
     Ok(plans)
 }
 pub fn restore_file(path: &Path, plan: RestorePlan, backups: &Path) -> Result<(), String> {
+    if !snapshot::safe_path(path) {
+        return Err("还原路径已改变或指向链接".into());
+    }
     if let Some(mut ed) = plan.original {
         ed.profile = plan.source;
         if matches!(ed.sync(true, backups)?, crate::sync::Change::Read) {
@@ -737,6 +877,11 @@ pub fn restore_file(path: &Path, plan: RestorePlan, backups: &Path) -> Result<()
             return Err("还原后校验失败".into());
         }
     }
+    let _ = crate::motion_ms::profiles::restore_sidecar_from_snapshot(
+        &crate::root(),
+        &plan.snap_dir,
+        path,
+    );
     Ok(())
 }
 #[test]
@@ -749,6 +894,8 @@ fn snapshot_rotation() {
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     let data = include_str!("../examples/demo.vdf");
     fs::write(&file, data).unwrap();
+    let meta = serde_json::json!({"source":crate::PRODUCT_NAME,"format":1,"files":1,"account":"100"});
+    fs::write(snap.join("meta.json"), meta.to_string()).unwrap();
     let mut plan = stage_restore(&snap, std::slice::from_ref(&file), &dest).unwrap();
     assert!(stage_restore(&dest, std::slice::from_ref(&file), &dest).is_err());
     let (out, p) = plan.pop().unwrap();
@@ -761,6 +908,7 @@ fn snapshot_rotation() {
     let dir = base.join("archive/20");
     fs::remove_file(dir.join("布局.vdf")).unwrap();
     fs::remove_dir(dir).unwrap();
+    fs::remove_file(base.join("archive/meta.json")).unwrap();
     fs::remove_dir(base.join("archive")).unwrap();
     fs::remove_dir(base).unwrap()
 }
@@ -843,6 +991,9 @@ fn preferred_skips_newer_invalid_files() {
     for (age, name, text) in [
         (60, "old.vdf", data),
         (30, "best.VDF", data),
+        (25, "_STUDIO_PHYSICAL.VDF", data),
+        (24, "_studio_physical_1798161248_3.vdf", data),
+        (23, "_studio_virtual_1798161248_3.vdf", data),
         (20, "empty.vdf", ""),
         (10, "broken.vdf", "controller_mappings {"),
         (0, "new.txt", data),
@@ -890,7 +1041,7 @@ fn catalog_keeps_analog_layouts_and_disambiguates_games() {
         [0, 1, 1, 2, 2]
     );
     assert!(games[1..3].iter().all(|r| r.files.is_empty()));
-    assert!(paste_family(&root, &root.join("11/layout.VDF"), &root.join("20"), 0, || true).is_err());
+    assert!(paste_one(&root, &root.join("11/layout.VDF"), &root.join("20"), 0, || true).is_err());
     assert!(!root.join("20").exists());
     assert!(game_id(0).is_none() && game_id(241100).is_none() && game_id(u32::MAX).is_none());
     for id in ["10", "11", "12", "工具"] {
@@ -899,4 +1050,46 @@ fn catalog_keeps_analog_layouts_and_disambiguates_games() {
         fs::remove_dir(dir).unwrap();
     }
     fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn adopt_autosave_merges_steam_edits_into_named_layout_idempotently() {
+    let root = std::env::temp_dir().join(format!(
+        "studio-adopt-autosave-{}-{}",
+        std::process::id(),
+        crate::version()
+    ));
+    let dir = root.join("sisr studio");
+    let backups = root.join("backups");
+    fs::create_dir_all(&dir).unwrap();
+    let template = include_str!("../examples/demo.vdf");
+    let user_path = dir.join("三角洲标准123_0 - 副本.vdf");
+    let initial = output::render(template, &user_path, "controller_ps4").unwrap();
+    fs::write(&user_path, &initial).unwrap();
+    let mut ed = Editor::load(&user_path).unwrap();
+
+    // Simulate Steam saving an autosave edit on either idx 1 (020bf619a500.vdf) or idx 0 (c1ea054cd4a1.vdf)
+    let autosave = dir.join("020bf619a500.vdf");
+    let edited_by_steam = initial
+        .replace(
+            "\"url\"\t\t\"usercloud://sisr studio/三角洲标准123_0 - 副本\"",
+            "\"url\"\t\t\"autosave://c:/steam/sisr studio/020bf619a500.vdf\"",
+        )
+        .replacen("button_a", "key_press SPACE", 1);
+    fs::write(&autosave, &edited_by_steam).unwrap();
+
+    assert!(adopt_autosave_in(&mut ed, &autosave, 1, false, &backups, |_| true).unwrap());
+    assert_eq!(ed.path.as_ref(), Some(&user_path));
+    assert_eq!(ed.base, ed.profile.text);
+    assert_eq!(fs::read_to_string(&user_path).unwrap(), ed.base);
+    let parsed = crate::vdf::read(&ed.base).unwrap();
+    assert_eq!(parsed.text("title"), "三角洲标准123_0 - 副本");
+    assert_eq!(parsed.text("url"), "usercloud://sisr studio/三角洲标准123_0 - 副本");
+    assert!(ed.base.contains("key_press SPACE"));
+
+    // Repeat call with unchanged autosave bytes must be a no-op (no ping-pong).
+    let ver = ed.version;
+    assert!(!adopt_autosave_in(&mut ed, &autosave, 1, false, &backups, |_| true).unwrap());
+    assert_eq!(ed.version, ver);
+    fs::remove_dir_all(root).unwrap();
 }

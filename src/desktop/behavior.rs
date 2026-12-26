@@ -172,7 +172,13 @@ pub(super) fn header(f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) ->
         "disabled" | "" => 3,
         _ => 0,
     };
-    let action = if lane == 3 { "qbehavior" } else { "qsettings" };
+    let action = if lane == 3 {
+        "qbehavior"
+    } else if linked.is_none() && motion::supported(&mode) {
+        "qadvanced"
+    } else {
+        "qsettings"
+    };
     let diagram = f.btn(x, 144 + offset, 140, 108, "", action, INPUT);
     diagram.kind = if is_pad { 12 } else { 11 };
     diagram.pad = if is_pad {
@@ -218,9 +224,8 @@ pub(super) fn header(f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) ->
         .bold = true;
     f.text(x + 154, 176 + offset, 252, 24, hint, 12, INK);
     if linked.is_none() && motion::supported(&mode) {
-        f.btn(x + 154, 214 + offset, 119, 31, "普通设置", action, KEY);
-        f.btn(x + 279, 214 + offset, 124, 31, "    高级设置", "qadvanced", KEY);
-        f.icon(x + 288, 214 + offset, 24, 31, "\u{e713}", "qadvanced", CYAN);
+        f.btn(x + 154, 214 + offset, 249, 31, "    高级设置", "qadvanced", KEY);
+        f.icon(x + 228, 214 + offset, 24, 31, "\u{e713}", "qadvanced", CYAN);
     } else {
         f.btn(x + 154, 214 + offset, 249, 31,
             if lane == 3 { "选择行为" } else if is_pad { "触控板设置" } else { "摇杆设置" },

@@ -7,6 +7,10 @@ pub(super) enum Kind {
     Toggle,
     Choice(&'static [S]),
     Picker,
+    MsBanner,
+    MsGripToolbar,
+    MsCurveCanvas,
+    MsStabButtons,
 }
 pub(super) struct Field {
     pub(super) label: S,
@@ -72,6 +76,30 @@ pub(super) fn picker() -> Field {
     }
 }
 impl Field {
+    pub(super) fn ms_banner() -> Self {
+        Self {
+            kind: Kind::MsBanner,
+            ..section("中转手柄状态")
+        }
+    }
+    pub(super) fn ms_grip_toolbar() -> Self {
+        Self {
+            kind: Kind::MsGripToolbar,
+            ..section("握姿与校准操作")
+        }
+    }
+    pub(super) fn ms_curve_canvas() -> Self {
+        Self {
+            kind: Kind::MsCurveCanvas,
+            ..section("响应曲线画布")
+        }
+    }
+    pub(super) fn ms_stab_buttons() -> Self {
+        Self {
+            kind: Kind::MsStabButtons,
+            ..section("防抖触发实体键")
+        }
+    }
     pub(super) fn when(mut self, key: S, values: &'static [i32]) -> Self {
         self.condition = Some((key, values));
         self
@@ -80,6 +108,10 @@ impl Field {
         match self.kind {
             Kind::Section => 46,
             Kind::Picker => 286,
+            Kind::MsBanner => 78,
+            Kind::MsGripToolbar => 54,
+            Kind::MsCurveCanvas => 268,
+            Kind::MsStabButtons => 122,
             Kind::Slider(_, _, hint) => {
                 if hint.is_empty() {
                     80
@@ -130,24 +162,49 @@ pub(super) fn supported(mode: &str) -> bool {
     matches!(mode, "mouse_region" | "flickstick" | "joystick_mouse" | "joystick_move" | "absolute_mouse" | "mouse_joystick" | "dpad" | "scrollwheel" | "2dscroll" | "four_buttons")
 }
 fn page(p: &Profile, set: usize, g: &str) -> Option<Page> {
+    page_with_ms(p, set, g, 0)
+}
+fn page_with_ms(p: &Profile, set: usize, g: &str, ms_pt: usize) -> Option<Page> {
     let (_, raw_mode) = p.describe_group(set, g)?;
     let mode = p.quick_mode(set,g).unwrap_or(raw_mode);
     let pad = g.contains("触控板");
     let analog = pad || g.contains("摇杆") || g=="gyro";
-    let (title, fields) = match mode.as_str() {
-        "gyro_to_mouse" if g == "gyro" => ("陀螺仪转鼠标设置", gyro_fields::fields()),
-        "mouse_region" => ("鼠标区域设置", region_fields::fields(g == "gyro")),
-        "flickstick" => ("快速转向摇杆设置", flick_fields::fields()),
-        "gyro_to_joystick" | "gyro_to_joystick_deflection" | "gyro_to_camera_angles" if g=="gyro" =>
-            (match mode.as_str() {"gyro_to_joystick"=>"陀螺仪转摇杆视角设置","gyro_to_joystick_deflection"=>"陀螺仪转摇杆偏移设置",_=>"陀螺仪转相机角度设置"},gyro_extra::fields(&mode)),
-        "joystick_mouse" | "joystick_move" | "absolute_mouse" | "mouse_joystick" if analog =>
-            (match mode.as_str(){"joystick_mouse"=>"摇杆鼠标设置","joystick_move"=>"摇杆设置","absolute_mouse"=>"鼠标设置",_=>"触控板转摇杆设置"},stick_fields::fields(&mode,pad)),
-        "dpad" | "scrollwheel" | "2dscroll" | "four_buttons" if analog => {
-            let mut v=pad_fields::fields(&mode,pad);
-            if g=="gyro" {v.splice(0..0,[section("陀螺仪按键"),picker()]);}
-            (match mode.as_str(){"dpad"=>"十字键设置","scrollwheel"=>"滚轮设置","2dscroll"=>"方向性滑动设置",_=>"按键板设置"},v)
+    let ms_active = g == "gyro"
+        && crate::motion_ms::enabled()
+        && matches!(
+            mode.as_str(),
+            "gyro_to_mouse"
+                | "gyro_to_joystick"
+                | "gyro_to_camera_angles"
+                | "gyro_to_joystick_deflection"
+        );
+    let ms_cfg = ms_active.then(crate::motion_ms::config);
+    let (title, fields) = if let Some(ref cfg) = ms_cfg {
+        (
+            match mode.as_str() {
+                "gyro_to_mouse" => "MS 中转引擎 · 陀螺仪转鼠标",
+                "gyro_to_joystick" => "MS 中转引擎 · 转摇杆视角",
+                "gyro_to_joystick_deflection" => "MS 中转引擎 · 转摇杆偏移",
+                _ => "MS 中转引擎 · 转相机角度",
+            },
+            ms_gyro_ui::fields(&mode, cfg, ms_pt),
+        )
+    } else {
+        match mode.as_str() {
+            "gyro_to_mouse" if g == "gyro" => ("陀螺仪转鼠标设置", gyro_fields::fields()),
+            "mouse_region" => ("鼠标区域设置", region_fields::fields(g == "gyro")),
+            "flickstick" => ("快速转向摇杆设置", flick_fields::fields()),
+            "gyro_to_joystick" | "gyro_to_joystick_deflection" | "gyro_to_camera_angles" if g=="gyro" =>
+                (match mode.as_str() {"gyro_to_joystick"=>"陀螺仪转摇杆视角设置","gyro_to_joystick_deflection"=>"陀螺仪转摇杆偏移设置",_=>"陀螺仪转相机角度设置"},gyro_extra::fields(&mode)),
+            "joystick_mouse" | "joystick_move" | "absolute_mouse" | "mouse_joystick" if analog =>
+                (match mode.as_str(){"joystick_mouse"=>"摇杆鼠标设置","joystick_move"=>"摇杆设置","absolute_mouse"=>"鼠标设置",_=>"触控板转摇杆设置"},stick_fields::fields(&mode,pad)),
+            "dpad" | "scrollwheel" | "2dscroll" | "four_buttons" if analog => {
+                let mut v=pad_fields::fields(&mode,pad);
+                if g=="gyro" {v.splice(0..0,[section("陀螺仪按键"),picker()]);}
+                (match mode.as_str(){"dpad"=>"十字键设置","scrollwheel"=>"滚轮设置","2dscroll"=>"方向性滑动设置",_=>"按键板设置"},v)
+            }
+            _ => return None,
         }
-        _ => return None,
     };
     let mut rows = vec![];
     let mut height = 0;
@@ -172,6 +229,11 @@ fn page(p: &Profile, set: usize, g: &str) -> Option<Page> {
 
         if let Some((key, on)) = f.condition {
             let current = values.get(key).copied().unwrap_or_else(|| {
+                if let Some(ref cfg) = ms_cfg
+                    && let Some(mv) = ms_gyro_ui::read_ms_value(cfg, ms_pt, key)
+                {
+                    return mv;
+                }
                 p.read_setting(set, 0, g, key)
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0)
@@ -182,6 +244,10 @@ fn page(p: &Profile, set: usize, g: &str) -> Option<Page> {
         }
         let v = if f.key.is_empty() {
             0
+        } else if let Some(ref cfg) = ms_cfg
+            && let Some(mv) = ms_gyro_ui::read_ms_value(cfg, ms_pt, f.key)
+        {
+            mv
         } else {
             p.read_setting(set, 0, g, f.key)
                 .and_then(|s| s.parse().ok())
@@ -223,18 +289,20 @@ impl Page {
 }
 impl Desk {
     pub(super) fn motion_max(&self, p: &Profile, u: &Studio) -> Option<i32> {
-        if !self.motion_advanced { return None; }
-        Some(page(p, u.get_set_index() as usize, &self.group)?.max(u.get_frame_h()))
+        if !self.motion_advanced && !(self.group == "gyro" && crate::motion_ms::enabled()) {
+            return None;
+        }
+        Some(page_with_ms(p, u.get_set_index() as usize, &self.group, self.ms_selected_pt)?.max(u.get_frame_h()))
     }
     pub(super) fn motion_draw(&self, f: &mut Frame, u: &Studio, p: &Profile) -> bool {
         let set = u.get_set_index() as usize;
-        let Some(page) = page(p, set, &self.group) else {
+        let Some(page) = page_with_ms(p, set, &self.group, self.ms_selected_pt) else {
             return false;
         };
         let scroll = self.menu_scroll.clamp(0, page.max(f.h));
         let left = (f.w / 5).clamp(215, 298);
         let x = left + 30;
-        let w = f.w - x - 26;
+        let w = f.w - x - 34;
         let group = if self.group == "gyro" {
             "陀螺仪"
         } else {
@@ -345,6 +413,7 @@ impl Desk {
                     b.align = 0;
                     b.font = 14;
                     if self.motion_choice == k {
+                        b.edge = col(BLUE);
                         popup = Some((k, items, y, val));
                     }
                 }
@@ -369,6 +438,20 @@ impl Desk {
                         f.text(x + 14, y + 63, w - 24, 24, hint, 12, DIM);
                     }
                 }
+                Kind::MsBanner => {
+                    ms_gyro_ui::draw_banner(f, x, y, w);
+                }
+                Kind::MsGripToolbar => {
+                    ms_gyro_ui::draw_grip_toolbar(f, x, y, w);
+                }
+                Kind::MsCurveCanvas => {
+                    let cfg = crate::motion_ms::config();
+                    ms_gyro_ui::draw_curve_canvas(f, &cfg, self.ms_selected_pt, x, y, w);
+                }
+                Kind::MsStabButtons => {
+                    let cfg = crate::motion_ms::config();
+                    ms_gyro_ui::draw_stab_buttons(f, &cfg, x, y, w);
+                }
                 _ => {}
             }
         }
@@ -386,22 +469,63 @@ impl Desk {
         }
         f.tile(0, 44, f.w, 1, EDGE);
         f.tile(0, f.h - 32, f.w, 32, BASE).action = "block".into();
-        f.btn(12, f.h - 31, 154, 29, "‹ 返回简易布局", "dismiss", KEY);
+        f.tile(0, f.h - 32, f.w, 1, EDGE);
+        f.btn(12, f.h - 30, 154, 27, "‹ 返回简易布局", "dismiss", KEY);
         f.text(
             x,
             f.h - 32,
-            w,
+            (f.w - 368 - x).max(120),
             32,
             "拖动滑块调整，单击数值可精确输入",
             12,
             DIM,
         );
+        let sync_badge = if u.get_target_mode() >= 0 {
+            "切换中…"
+        } else if u.get_sync_result() == -2 && u.get_syncing() {
+            "同步已暂停"
+        } else if u.get_dirty() {
+            if u.get_syncing() {
+                "待同步"
+            } else {
+                "待保存"
+            }
+        } else {
+            match u.get_sync_result() {
+                2 => "同步中…",
+                4 => "等待输出",
+                3 => "已应用",
+                1 => "已选中布局",
+                -1 => "未确认 · 重试",
+                _ if u.get_syncing() => "同步已开启",
+                _ => "手动模式",
+            }
+        };
+        let badge = f.btn(
+            f.w - 356,
+            f.h - 29,
+            84,
+            25,
+            sync_badge,
+            if u.get_sync_result() == -1 && !u.get_dirty() {
+                "retrylayout"
+            } else {
+                ""
+            },
+            ROW,
+        );
+        badge.radius = 12;
+        badge.font = 11;
+        f.toggle(f.w - 264, f.h - 26, u.get_syncing(), "sync");
+        f.text(f.w - 218, f.h - 32, 56, 32, "实时同步", 12, WHITE);
+        f.btn(f.w - 154, f.h - 29, 66, 25, "保存改动", "savechanges", KEY).font = 12;
+        f.btn(f.w - 82, f.h - 29, 68, 25, "应用改动", "apply", BLUE).font = 12;
         if let Some((key, items, y, v)) = popup {
             f.tile(0, 44, f.w, f.h - 44, 0x44000000).action = "mlist:".into();
-            let start = (y + 44).min(f.h - 40 - items.len() as i32 * 36).max(48);
+            let start = (y + 42).min(f.h - 40 - items.len() as i32 * 36).max(48);
             for (i, label) in items.iter().enumerate() {
                 if label.is_empty(){continue;}
-                f.btn(
+                let item = f.btn(
                     x + w - 282,
                     start + i as i32 * 36,
                     270,
@@ -410,7 +534,11 @@ impl Desk {
                     format!("mselect:{key}:{i}"),
                     if i as i32 == v { 0x165782 } else { KEY },
                 );
+                item.edge = col(0x303844);
             }
+        }
+        if self.ms_calib_open {
+            ms_gyro_ui::draw_calib_modal(f, f.w, f.h);
         }
         true
     }
@@ -422,7 +550,8 @@ impl Desk {
         k: &str,
         v: &str,
     ) -> Result<(), String> {
-        let pg = page(&state.borrow().profile, set, &self.group).ok_or("当前行为已改变")?;
+        let pg = page_with_ms(&state.borrow().profile, set, &self.group, self.ms_selected_pt)
+            .ok_or("当前行为已改变")?;
         if k == "mnav" {
             self.menu_scroll = v
                 .parse::<i32>()
@@ -431,7 +560,11 @@ impl Desk {
             return Ok(());
         }
         if k == "mlist" {
-            self.motion_choice = v.into();
+            if !v.is_empty() && self.motion_choice == v {
+                self.motion_choice.clear();
+            } else {
+                self.motion_choice = v.into();
+            }
             return Ok(());
         }
         if k == "mvalue" {
@@ -461,9 +594,95 @@ impl Desk {
             return Err("超出可用范围".into());
         }
         self.motion_choice.clear();
+        if key.starts_with("ms_") {
+            if key == "ms_curve" {
+                self.ms_selected_pt = 0;
+            }
+            ms_gyro_ui::write_ms_value(key, n, self.ms_selected_pt)?;
+            u.set_status("已实时更新中转手柄 MS 陀螺仪参数".into());
+            return Ok(());
+        }
         apply_change(u, state, set, |p| {
             p.write_setting(set, 0, &self.group, key, &n.to_string())
         })
+    }
+
+    pub(super) fn ms_extra_action(&mut self, u: &Studio, k: &str, v: &str) -> Result<(), String> {
+        if k == "mscurve" {
+            let mut parts = v.split(':');
+            let op = parts.next().unwrap_or("");
+            let nx = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let ny = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            ms_gyro_ui::handle_canvas_pointer(&mut self.ms_selected_pt, op, nx, ny)?;
+            return Ok(());
+        }
+        if let Some(bit_str) = v.strip_prefix("stab:") {
+            let bit = bit_str.parse::<u16>().map_err(|_| "无效的按键标记")?;
+            crate::motion_ms::update_config(|c| {
+                c.stability_buttons ^= bit & 0x03FF;
+                Ok(())
+            })?;
+            return Ok(());
+        }
+        match v {
+            "reset_hold" => {
+                crate::motion_ms::reset_hold_angles()?;
+                notify(u, 1, "已将习惯握持角全部重置为 0°");
+            }
+            "open_calib" => {
+                self.ms_calib_open = true;
+                crate::motion_ms::start_manual_calibration(3.0);
+            }
+            "start_calib" => {
+                crate::motion_ms::start_manual_calibration(3.0);
+            }
+            "clear_calib" => {
+                crate::motion_ms::clear_zero_bias();
+                notify(u, 0, "已清除手动静止零偏");
+            }
+            "close_calib" => {
+                crate::motion_ms::cancel_manual_calibration();
+                self.ms_calib_open = false;
+            }
+            "pt_prev" => {
+                self.ms_selected_pt = self.ms_selected_pt.saturating_sub(1);
+            }
+            "pt_next" => {
+                let cfg = crate::motion_ms::config();
+                let len = if cfg.accel.curve == crate::motion_ms::curves::CurveKind::Bezier {
+                    cfg.accel.bezier_points.len()
+                } else {
+                    cfg.accel.custom_points.len()
+                };
+                if len > 0 {
+                    self.ms_selected_pt = (self.ms_selected_pt + 1).min(len - 1);
+                }
+            }
+            "pt_add" => {
+                ms_gyro_ui::insert_anchor_at(&mut self.ms_selected_pt, None)?;
+                u.set_status("已在曲线中插入新锚点".into());
+            }
+            "pt_del" => {
+                ms_gyro_ui::delete_selected_anchor(&mut self.ms_selected_pt)?;
+                u.set_status("已删除选中的曲线中间锚点".into());
+            }
+            "pt_reset" => {
+                crate::motion_ms::update_config(|c| {
+                    if c.accel.curve == crate::motion_ms::curves::CurveKind::Bezier {
+                        c.accel.bezier_points =
+                            crate::motion_ms::curves::default_bezier_points();
+                    } else {
+                        c.accel.custom_points =
+                            crate::motion_ms::curves::default_custom_points();
+                    }
+                    Ok(())
+                })?;
+                self.ms_selected_pt = 0;
+                u.set_status("已恢复默认响应曲线控制点".into());
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -508,5 +727,28 @@ mod tests {
         assert!(pg.field("gyro_natural_sensitivity").is_err());
         let p=p.select_gyro(0,1).unwrap();
         assert_eq!(page(&p,0,"gyro").unwrap().field("gyro_natural_sensitivity").unwrap().1,372);
+    }
+    #[test]
+    fn live_sync_stays_unblocked_in_group_and_props_settings() {
+        for open in ["", "group", "props", "option", "groupmode", "vibration", "cursor", "picker"] {
+            assert!(
+                !super::popup_blocks_live_sync(open, ""),
+                "{open} should not block live VDF sync"
+            );
+            assert!(
+                super::popup_blocks_live_sync(open, "mnumber:sensitivity"),
+                "active text prompt must pause background file timer"
+            );
+        }
+        for blocking in ["newlayout", "confirmremove", "files", "filemenu", "psmodels", "nsmodels", "mode"] {
+            assert!(
+                super::popup_blocks_live_sync(blocking, ""),
+                "{blocking} must block live VDF sync while dialog is open"
+            );
+        }
+        let ui_src = include_str!("../ui.rs");
+        assert!(ui_src.contains("t.action!=\"mlist:\""));
+        assert!(ui_src.contains("t.kind!=14 && t.kind!=15"));
+        assert!(ui_src.contains("(t.action!=\"dismiss\" || (t.w<190 && t.h<=60))"));
     }
 }

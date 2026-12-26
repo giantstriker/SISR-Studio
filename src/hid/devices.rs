@@ -88,7 +88,7 @@ pub(super) fn product_id(upper: &str) -> Option<(u16, u16)> {
 
 // Common generic Windows names such as "Wireless Controller" do not distinguish
 // DualShock and DualSense. IDs match the SDL usb_ids.h bundled in this project.
-fn model(id: Option<(u16, u16)>) -> &'static str {
+pub(super) fn model(id: Option<(u16, u16)>) -> &'static str {
     match id {
         Some((0x054c, 0x05c4 | 0x09cc)) => "DualShock 4 (PS4)",
         Some((0x054c, 0x0ce6)) => "DualSense (PS5)",

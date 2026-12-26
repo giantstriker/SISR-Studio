@@ -1187,10 +1187,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gamepad-hidhide"
-version = "0.2.0"
-
-[[package]]
 name = "gethostname"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3498,6 +3494,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
+name = "sisr-studio"
+version = "0.1.1-alpha"
+dependencies = [
+ "libloading",
+ "png",
+ "serde_json",
+ "slint",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "skia-bindings"
 version = "0.157.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3742,18 +3749,6 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "sisr-studio"
-version = "0.1.0"
-dependencies = [
- "gamepad-hidhide",
- "libloading",
- "png",
- "serde_json",
- "slint",
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "strict-num"

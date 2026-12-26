@@ -16,13 +16,13 @@ SISR Studio is an unofficial enhanced fork of [Alia5/SISR](https://github.com/Al
 
 ## Offline installation
 
-Choose a package under **Assets** on the [v0.1.0-alpha release page](https://github.com/giantstriker/SISR-Studio/releases/tag/v0.1.0-alpha). GitHub's **Source code** archives are for [building from source](BUILD.md).
+Use the local GIH [build](BUILD.md). Public upstream packages omit these changes.
 
-**Back up your files before first launch or upgrade.** If you already use Studio, release controller restrictions and exit normally. Copy your important Steam Input layouts and any existing Studio `Data` directory to a safe location. At normal startup Studio checks the current account's games and Studio shortcut, fills in missing controller variants, migrates legacy `__PS4.vdf` names to `__PS.vdf` and moves verified nonstandard originals into the backup folder.
+**Back up your files before first launch or upgrade.** If you already use Studio, release controller restrictions and exit normally. Copy your important Steam Input layouts and any existing Studio `Data` directory to a safe location.
 
 | Package | Steps | Drivers and permissions |
 | --- | --- | --- |
-| Installer `SISR-Studio-Setup.exe` | Run as your usual desktop user. Setup installs into `%LOCALAPPDATA%\Programs\SISR Studio` by default and adds desktop and Start menu shortcuts. | Setup checks for and installs missing USB/IP and original HidHide drivers. It skips HidHide if HidHide or Gamepad HidHide is registered. Each system driver may request elevation separately. |
+| Installer `SISR Studio GIH Setup.exe` | Run as your usual desktop user. Setup installs into `%LOCALAPPDATA%\Programs\SISR Studio GIH` by default and adds desktop and Start menu shortcuts. | Setup checks for and installs USB/IP when missing. Windows may request elevation. GIH requires separate installation. |
 | Portable `SISRStudio-Win64.zip` | Extract the whole archive to a permanent writable folder. Keep `Engine`, `Drivers`, `assets` and `Licenses` beside `SISR Studio.exe`, then run it. | Local editing needs no drivers. For Global output, install USB/IP from **Component management** (组件管理) if missing. This package includes no controller access driver. |
 
 1. Restart Windows after first installing drivers. In **Component management**, run **Check again** (重新检测). If setup could not confirm driver installation, check the `Drivers` directory or run setup again after restarting. Installing a driver alone leaves access restrictions off.
@@ -39,8 +39,8 @@ The table follows the left sidebar from top to bottom. Chinese labels are includ
 | --- | --- |
 | Button mapping (按键映射) | Select a layout, edit bindings and preview input. |
 | Controller vibration (手柄振动) | Test vibration and adjust motor strength. |
-| Controller access (手柄访问) | Limit which applications can open a physical controller. |
-| Backups (配置备份) | Copy, normalize, back up and restore layouts. |
+| Controller access (手柄访问) | Limit which applications can read physical controller input. |
+| Backups (配置备份) | Copy, back up and restore layouts. |
 | App settings (应用设置) | Set the Steam client and backup directories. |
 | Component management (组件管理) | Check dependencies, install USB/IP and enable Steam layout sync. |
 
@@ -51,7 +51,7 @@ The table follows the left sidebar from top to bottom. Chinese labels are includ
 5. **Apply your changes.** Studio starts with draft editing by default. Choose **Apply changes** (应用改动) or press **Ctrl+S** to write to the current file. **Live sync** (实时同步) applies across layouts. Studio remembers that switch and the last mode after restart. Examples and backup previews never write back automatically.
 6. **Check the result.** A saved file, a layout accepted by Steam and input received by a game are separate outcomes. Check the active layout in Steam and test the binding in the intended application. If the game receives duplicate inputs, review [controller access](#controller-access).
 
-Global mode supports Xbox 360, DualShock 4, DualSense, DualSense Edge and Switch 2 Pro. Use the arrow next to PS to override automatic detection. Game mode uses the physical controller. All three PS models share the `__PS.vdf` file. DualSense and Edge use Steam’s `controller_ps5` type.
+Global mode supports Xbox 360, DualShock 4, DualSense, DualSense Edge and Switch 2 Pro. Use the arrow next to PS to override automatic detection. Game mode uses the physical controller. DualSense and Edge use Steam’s `controller_ps5` type.
 
 ### Alpha limitations
 
@@ -103,23 +103,11 @@ If the status remains **Waiting for controller** (等待手柄), launch Studio f
 
 ## Controller access
 
-Use this feature if a game sees both the physical and virtual controller. In **Controller access**, review the verified physical device and allowed applications. Select the device, choose **Enable access restrictions** (启用访问限制) and confirm. Steam and Studio retain access to the selected physical controller. Other applications can still open the virtual controller.
+GIH is an experimental HID filter for one wired DualShock 4 (USB 054C:09CC). The portable package and installer exclude the driver. Without a separately installed, compatible driver, physical input remains unrestricted.
 
-Restrictions apply to new connections. Restart a game that already opened the physical device. Windows may still list the device. After you confirm, Studio remembers the device instance and driver type. A normal exit releases the restriction. The next launch restores it for the same device or waits for reconnection. Manually pausing or releasing cancels automatic activation. Studio leaves settings alone if the driver changes, rules conflict or recovery is pending.
+Start Steam, connect the controller and enable GIH in **Controller access**. Approve the management prompt and verify that the panel reports an active session. GIH grants input reads to the selected Studio and Steam processes during the session. Steam Input performs mapping and VIIPER provides virtual output. This filter does not conceal the device identity.
 
-### Gamepad HidHide v2
-
-Studio checks for v2 first. Each controller has an independent application list. Managing it requires administrator privileges. Pausing lets other apps connect while Studio retains control of the rule. Releasing the rule, unplugging the controller or closing the last management handle ends that controller's restriction. If another client owns the controller, release it there first.
-
-### Original HidHide compatibility mode
-
-Studio checks for an existing original HidHide installation **only when the v2 control interface is absent**. If v2 is busy, inaccessible or incompatible, Studio reports the error and stops the operation.
-
-The original driver shares its device and application lists across the system. Studio manages one verified controller at a time. Both lists must be empty before a new session can start or Studio can temporarily disable inverted mode. Existing rules block changes.
-
-**Pause is unavailable.** To finish or change controllers, choose **Restore original settings** (恢复原设置). Check the device list, application list, filtering switch and inverted mode.
-
-If a session leaves `Data/controller-compat-v1.bin`, keep the record. Open **Controller access → Check and restore…** (检查并恢复…), review the details and confirm manually. The controller can be disconnected. Studio stops recovery if another program has changed the rules.
+Stop the session before unplugging or closing Studio. The driver releases the restriction if renewals stop for three seconds. Check the panel after a restart or reconnection. Test the game and a separate reader before relying on isolation.
 
 ## Layouts and backups
 
@@ -134,24 +122,18 @@ Selecting a VDF in the upper-left menu submits it to Steam in the background eve
 
 Studio backs up a layout before the first write. If both your draft and the file on disk change, Studio stops writing. Choose **··· → Save a copy** (另存副本) to preserve your edits. Use **Ctrl+Z** to undo and **Ctrl+Y** to redo. Avoid editing one layout in two programs at once.
 
-- In **Backups**, click once to select a file. Double-click to open a live layout or preview a snapshot copy. Right-click it and choose **Apply to current mapping** (应用到当前映射) to use another game's layout for the current game or Global mode.
+- In **Backups**, click once to select a file. Double-click a layout in the current target to adapt and apply it. Double-clicking a snapshot or another game’s file opens a preview. Right-click it and choose **Apply to current mapping** (应用到当前映射) to use another game's layout for the current game or Global mode.
 - To copy a layout, right-click the file and select **Copy**, then right-click the destination game and select **Paste**. A copy does not overwrite an existing file. Cross-game application and imports reuse an identical same-name file or number the new copy if its contents differ.
 - Right-click a layout in the layout menu, game list or snapshot and choose **Open containing folder** (打开所在目录) to locate the file.
 - Snapshots appear newest first in local time. New folder names include the date and time down to milliseconds. Older numeric folders still work. Restore an entire snapshot or right-click one file to restore just that layout. Restoration changes the corresponding live files.
-- The **Manual backups** and **Deleted backups** panels scroll independently. Choose **Nonstandard layouts** (非规范布局) in the upper panel to inspect originals, then **Return to manual backups** (返回手动备份). The retention limit in **App settings** applies separately to each list. For example, saving a limit of 30 keeps up to 30 manual snapshots and 30 deletion snapshots. Older snapshots move to `Archive` and `Archive/Deleted`, respectively. Originals in `NonStandard` count toward neither limit.
-- Before deleting a layout from the layout menu or Backups, check every file in the confirmation dialog. Studio moves the matching Xbox, PS and NS family in that folder to `Deleted` under the backup directory. Restore it from the **Deleted** (已删除) snapshot. Deleting a snapshot copy affects only that copy. Empty snapshots disappear. Steam Cloud may download a deleted local file again.
+- The **Manual backups** and **Deleted backups** panels scroll independently. Choose **Legacy originals** (旧版原件) in the upper panel to inspect originals, then **Return to manual backups** (返回手动备份). The retention limit in **App settings** applies separately to each list. For example, saving a limit of 30 keeps up to 30 manual snapshots and 30 deletion snapshots. Older snapshots move to `Archive` and `Archive/Deleted`, respectively. Originals in `NonStandard` count toward neither limit.
+- Before deleting a layout from the layout menu or Backups, check every file in the confirmation dialog. Studio moves the selected layout to `Deleted` under the backup directory. Restore it from the **Deleted** (已删除) snapshot. Deleting a snapshot copy affects only that copy. Empty snapshots disappear. Steam Cloud may download a deleted local file again.
 
-Switching controller models alone leaves no permanent backup. When saving layouts in a batch, Studio reuses a backup in `session` only if both batches contain exactly the same files with identical names and contents.
+Switching controller models alone leaves no permanent backup. When you save mapping edits, Studio keeps a copy of the previous contents in `session`.
 
-### Normalizing controller layouts
+### Switching controllers
 
-After adding a VDF manually or in Steam, choose **Backups → Normalize** (配置备份 → 规范化) to repeat the startup check without restarting Studio. It scans the active account's game folders and the current Studio shortcut folder. Desktop layouts, existing snapshots and other accounts are left alone.
-
-For example, `Training.vdf` becomes `Training__Xbox.vdf`, `Training__PS.vdf` and `Training__NS.vdf`. Existing families only receive missing versions. A different layout with the same name gets a number such as `Training (2)__PS.vdf`. If the existing members disagree, Studio skips the family and reports the conflict.
-
-During normalization, Studio migrates legacy `__PS4.vdf` layouts to `__PS.vdf`. Existing snapshots keep their original filenames.
-
-After verification, Studio moves the original file under its original name to `NonStandard` in the backup directory. Look in the **Nonstandard layouts** (非规范布局) snapshot or choose **Open backup folder** (打开备份目录).
+Each layout uses one VDF. The picker lists all valid layouts for the current target. Selecting a layout or switching controllers updates Steam’s `controller_type` in that file while preserving its name and bindings. Existing files with suffixes such as `__Xbox`, `__PS` and `__NS` remain independent. Saving or deleting affects only the selected file. External imports are adapted in the destination folder, leaving the source intact.
 
 ## Sticks, touchpads and gyro
 

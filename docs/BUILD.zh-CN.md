@@ -2,12 +2,10 @@
 
 [English](BUILD.md) · [中文使用指南](user-guide.md)
 
-准备好 Git for Windows、PowerShell 和 Windows 自带的 `tar.exe`。请用 Git 克隆仓库，构建脚本需要读取 Git 对象来校验 SISR 和 VIIPER 的源码版本。以下命令在 PowerShell 中运行。
+准备好 Git for Windows、PowerShell 和 Windows 自带的 `tar.exe`。请使用本地 GIH 开发目录并保留其中的 Git 元数据和 SDL 头文件，构建脚本需要读取 Git 对象来校验 SISR 和 VIIPER 的源码版本。以下命令在 PowerShell 中运行。
 
 ```powershell
-git clone https://github.com/giantstriker/SISR-Studio.git
-Set-Location SISR-Studio
-git submodule update --init --depth 1 upstream/SISR/deps/SDL
+Set-Location "sisr studio gih"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify-upstream.ps1
 ```
 
@@ -32,7 +30,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build-rust.ps1 -Online
 
 首次运行时，`-Online` 允许 Cargo 按锁文件下载依赖。脚本随后离线运行工作区测试并生成 `target/release/sisr-studio.exe`。这一步可在手柄引擎编译前完成。只做编译检查时可加 `-Check`，该选项不能与 `-Publish` 同用。`-Format` 会运行 `cargo fmt` 并修改源文件。
 
-请保留 [vendor/gamepad-hidhide](../vendor/gamepad-hidhide/) 目录。Cargo 会把其中的 `gamepad_hidhide_v2` Rust 客户端静态链接进主程序。编译 Studio 无需额外的客户端 DLL、命令行工具、WDK 或内核驱动。
+GIH 用户态代码位于 `src/hid/gih.rs`。构建 Studio 不需要 WDK。单独编译过滤驱动并运行策略测试可执行 `./GIH/Verify.ps1 -Tools <工具目录>`。本地生成的 .sys 未签名，构建脚本不会安装驱动。
 
 ## 构建完整的本地发布目录
 
@@ -52,7 +50,7 @@ SDL 需要 x64 Microsoft VC 14.52.37025 运行库。下载脚本默认从本机�
 
 工具链变化或引擎源码修改可能导致哈希变化。可用 `-StageOnly` 让引擎脚本在测试和编译后停在暂存阶段，查看 `.build/rust-ui/go/sisrcore.dll`、导出头文件 `sisrcore.h` 和脚本输出的 SHA-256。先核对源码、导出函数、依赖版本及测试结果，确认变更来源后再更新 `CORE`，并重新执行正式引擎构建和发布步骤。不要为通过校验而接受来源不明的二进制文件。
 
-手柄视图从本机 Steam 读取图片。手柄备用 PNG、私人参考截图、个人数据和运行时二进制文件均不随 Git 仓库提供。发布包包含 [Gamepad HidHide 许可和声明](../Licenses/Gamepad-HidHide.txt)。手柄访问控制需要 Windows 已安装兼容驱动。Studio 优先使用 Gamepad HidHide v2，仅在找不到 v2 控制端点时尝试原版 HidHide。构建脚本不会下载或分发这两种驱动，也无需外部配置客户端。
+手柄视图从本机 Steam 读取图片。GIH 访问控制需要单独安装兼容的已签名驱动，便携版和安装程序均不附带过滤驱动。
 
 依赖已缓存且 `Engine` 和 `Drivers` 文件齐全后，可运行 `.\build.cmd` 离线执行 Rust 测试并更新发布目录。修改 Go 覆盖文件后，请先单独运行 `.\relay\build-engine.ps1` 重建引擎。已有 Go 依赖缓存时可省略 `-Online`。
 
@@ -65,11 +63,11 @@ python tools/qa/verify-release.py
 python tools/qa/verify-portable.py
 ```
 
-第一个脚本检查原生导入项、文件哈希、程序图标及 Steam 库图片，按文件清单创建 `releases/packages/SISRStudio-Win64.zip`，并写入 `verification/rust/artifacts.json`。它会检查两个原生手柄访问端点，拒绝旧版 HidHide 安装器和外部配置工具。
+第一个脚本检查原生导入项、文件哈希、程序图标、GIH 管理入口及 Steam 库图片，按文件清单创建 `releases/packages/SISRStudio-Win64.zip`，并写入 `verification/rust/artifacts.json`。
 
 第二个脚本确认驱动目录只含 USB/IP 安装器，将 ZIP 解压到临时目录，再用只包含 Windows 系统目录的 `PATH` 启动程序，运行环境探测和界面测试。结果保存在 `verification/rust/`，渲染截图保存在 `verification/rendered/`。如在 `verification/reference/` 提供完整的 54 张参考图，脚本会对比其中 46 个仍由 Studio 显示的界面。其余 8 个编辑页面现由 Steam 打开。
 
-探测结果可以显示 `Gamepad HidHide v2` 或 `HidHide 兼容模式`。脚本还会核对旧版偏好和恢复记录是否保持原样，并确认探测未创建兼容模式恢复文件。后端名称只能说明探测结果，无法证明访问规则已经生效。
+探测结果应以 `GIH` 开头。后端名称只能说明程序已集成 GIH，无法证明访问规则已经生效。
 
 常规自动化测试使用模拟手柄输入。Steam 实际输出、驱动行为、游戏兼容性和实体手柄时序仍需另行实测。
 

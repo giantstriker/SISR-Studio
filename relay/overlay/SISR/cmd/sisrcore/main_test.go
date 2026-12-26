@@ -10,7 +10,7 @@ import (
 )
 
 func TestStudioControllerOptions(t *testing.T) {
-	for _, mode := range []string{"ns2pro", "dualshock4", "xbox360", "dualsense", "dualsenseedge"} {
+	for _, mode := range []string{"ns1pro", "ns2pro", "dualshock4", "xbox360", "dualsense", "dualsenseedge"} {
 		var c cli.CLI
 		parser, err := kong.New(&c, kong.Name("SISR"), kong.Exit(func(int) {}))
 		if err != nil {

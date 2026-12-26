@@ -2,7 +2,13 @@ use crate::{
     profile::Profile,
     vdf::{self, Entry, quote},
 };
-fn put(text: &str, section: &Entry, key: &str, value: &str) -> Result<Profile, String> {
+fn put_selected(
+    text: &str,
+    layer: Option<&str>,
+    section: &Entry,
+    key: &str,
+    value: &str,
+) -> Result<Profile, String> {
     let mut out = text.to_owned();
     if let Some(e) = section.get(key) {
         if e.value.is_none() {
@@ -17,16 +23,36 @@ fn put(text: &str, section: &Entry, key: &str, value: &str) -> Result<Profile, S
     } else {
         return Err("无法写入此节点".into());
     }
-    Profile::parse(out)
+    Profile::parse_selected(out, layer)
+}
+fn put(text: &str, section: &Entry, key: &str, value: &str) -> Result<Profile, String> {
+    put_selected(text, None, section, key, value)
 }
 const CURSOR: [&str; 2] = [
     "action_set_trigger_cursor_show",
     "action_set_trigger_cursor_hide",
 ];
-// Steam stores a switch/cursor destination as the preset ID plus one, not
-// the position in the editor's list. Deleting a preset must leave gaps intact.
+// Steam EControllerPresetType: 32765 (0x7ffd) = PrevActionSet, 32767 (0x7fff) = None.
+const CURSOR_PREVIOUS: &str = "32765";
+const CURSOR_NONE_STEAM: &str = "32767";
+// Steam stores CHANGE_PRESET destinations as preset.id + 1, whereas global
+// cursor triggers (action_set_trigger_cursor_show / _hide) index 1-based into
+// the "actions" block declaration order (followed by "action_layers").
 fn preset_ref(value: &str) -> Option<u32> {
     value.trim().parse::<u32>().ok()?.checked_sub(1)
+}
+fn cursor_trigger_id(root: &Entry, base: &[crate::profile::Set], base_idx: usize) -> Option<u32> {
+    let set = base.get(base_idx)?;
+    let preset = root.all("preset").find(|p| p.text("id") == set.id)?;
+    if let Some(actions) = root.get("actions").filter(|a| !a.children.is_empty()) {
+        let name = preset.text("name");
+        return actions
+            .children
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(name))
+            .and_then(|ord| (ord as u32).checked_add(1));
+    }
+    set.id.parse::<u32>().ok()?.checked_add(1)
 }
 fn switches_to(raw: &str, id: u32) -> bool {
     let mut fields = raw.split(',').next().unwrap_or_default().split_whitespace();
@@ -55,12 +81,12 @@ fn child_of(node: &Entry, id: u32, name: &str) -> bool {
     })
 }
 
-type SetEdit = (std::ops::Range<usize>, &'static str);
+type SetEdit = (std::ops::Range<usize>, String);
 fn remove_switches(node: &Entry, id: u32, edits: &mut Vec<SetEdit>) {
     if node.name.eq_ignore_ascii_case("bindings") {
         for b in node.all("binding") {
             if b.value.as_deref().is_some_and(|raw| switches_to(raw, id)) {
-                edits.push((b.key_start..b.span.end, ""));
+                edits.push((b.key_start..b.span.end, String::new()));
             }
         }
     }
@@ -72,43 +98,56 @@ fn remove_switches(node: &Entry, id: u32, edits: &mut Vec<SetEdit>) {
 }
 
 impl Profile {
+    pub fn base_set_count(&self) -> usize {
+        self.sets
+            .len()
+            .saturating_sub(usize::from(self.layer.is_some()))
+    }
     pub fn cursor(&self) -> [i32; 2] {
         let Ok(root) = vdf::read(&self.text) else {
             return [0, 0];
         };
+        let base = &self.sets[..self.base_set_count()];
         CURSOR.map(|key| {
-            root.get("settings")
-                .and_then(|s| preset_ref(s.text(key)))
-                .and_then(|id| {
-                    self.sets
-                        .iter()
-                        .position(|s| s.id.parse::<u32>().ok() == Some(id))
+            let Some(raw) = root.get("settings").map(|s| s.text(key).trim()) else {
+                return 0;
+            };
+            if raw.is_empty() || raw == "0" || raw == CURSOR_NONE_STEAM {
+                return 0;
+            }
+            if raw == CURSOR_PREVIOUS {
+                return 1;
+            }
+            raw.parse::<u32>()
+                .ok()
+                .and_then(|n| {
+                    (0..base.len()).find(|&i| cursor_trigger_id(&root, base, i) == Some(n))
                 })
-                .map_or(0, |i| i as i32 + 1)
+                .map_or(0, |i| i as i32 + 2)
         })
     }
     pub fn set_cursor(&self, kind: usize, index: usize) -> Result<Self, String> {
         let key = CURSOR.get(kind).ok_or("光标状态错误")?;
-        let value = if index == 0 {
-            0
-        } else {
-            self.sets
-                .get(index - 1)
-                .and_then(|s| s.id.parse::<u32>().ok())
-                .and_then(|n| n.checked_add(1))
-                .ok_or("无效的操作集")?
-        }
-        .to_string();
         let root = vdf::read(&self.text)?;
+        let value = if index == 0 {
+            CURSOR_NONE_STEAM.to_owned()
+        } else if index == 1 {
+            CURSOR_PREVIOUS.to_owned()
+        } else {
+            let base = &self.sets[..self.base_set_count()];
+            cursor_trigger_id(&root, base, index - 2)
+                .ok_or("无效的操作集")?
+                .to_string()
+        };
         if let Some(s) = root.get("settings") {
-            put(&self.text, s, key, &value)
+            put_selected(&self.text, self.layer.as_deref(), s, key, &value)
         } else {
             let mut out = self.text.clone();
             out.insert_str(
                 root.span.end - 1,
                 &format!("\n\"settings\" {{ \"{key}\" \"{value}\" }}\n"),
             );
-            Self::parse(out)
+            Self::parse_selected(out, self.layer.as_deref())
         }
     }
     fn delete_set(&self, root: &Entry, preset: &Entry) -> Result<Self, String> {
@@ -136,23 +175,42 @@ impl Profile {
         {
             return Err("此操作集含有操作集层。请先移除关联的操作集层，再删除此操作集。".into());
         }
-        let mut edits: Vec<SetEdit> = vec![(preset.key_start..preset.span.end, "")];
-        if !name.is_empty()
+        let mut edits: Vec<SetEdit> = vec![(preset.key_start..preset.span.end, String::new())];
+        let removed_from_actions = !name.is_empty()
             && !root.all("preset").any(|p| {
                 p.key_start != preset.key_start && p.text("name").eq_ignore_ascii_case(name)
-            })
-        {
+            });
+        if removed_from_actions {
             for actions in root.all("actions") {
                 for a in actions.all(name) {
-                    edits.push((a.key_start..a.span.end, ""));
+                    edits.push((a.key_start..a.span.end, String::new()));
                 }
             }
         }
+        let base = &self.sets[..self.base_set_count()];
+        let deleted_trig = base
+            .iter()
+            .position(|s| s.id == key)
+            .and_then(|idx| cursor_trigger_id(root, base, idx));
+        let actions_count = root.get("actions").map_or(0, |a| a.children.len() as u32);
         for settings in root.all("settings") {
             for field in CURSOR {
                 for rule in settings.all(field) {
-                    if rule.value.as_deref().and_then(preset_ref) == Some(id) {
-                        edits.push((rule.span.clone(), "\"0\""));
+                    if let (Some(target), Some(val)) = (
+                        deleted_trig,
+                        rule.value
+                            .as_deref()
+                            .and_then(|v| v.trim().parse::<u32>().ok()),
+                    ) {
+                        if val == target {
+                            edits.push((rule.span.clone(), quote(CURSOR_NONE_STEAM)));
+                        } else if removed_from_actions
+                            && actions_count > 0
+                            && val > target
+                            && val <= actions_count
+                        {
+                            edits.push((rule.span.clone(), quote(&(val - 1).to_string())));
+                        }
                     }
                 }
             }
@@ -171,7 +229,7 @@ impl Profile {
                     .all("preset")
                     .any(|p| p.key_start != preset.key_start && linked(p))
             {
-                edits.push((group.key_start..group.span.end, ""));
+                edits.push((group.key_start..group.span.end, String::new()));
             } else {
                 remove_switches(group, id, &mut edits);
             }
@@ -179,7 +237,7 @@ impl Profile {
         edits.sort_by_key(|(range, _)| range.start);
         let mut text = self.text.clone();
         for (range, replacement) in edits.into_iter().rev() {
-            text.replace_range(range, replacement);
+            text.replace_range(range, &replacement);
         }
         Self::parse_selected(text, self.layer.as_deref())
     }
@@ -208,9 +266,27 @@ impl Profile {
         }
         let name = p.text("name");
         if root.get("actions").is_none() {
+            let mut seed = String::new();
+            for base_set in &self.sets[..self.base_set_count()] {
+                if let Some(bp) = root.all("preset").find(|bp| bp.text("id") == base_set.id) {
+                    let bname = bp.text("name");
+                    if !bname.is_empty() {
+                        let btitle = if bname.eq_ignore_ascii_case("Default") {
+                            "Default"
+                        } else {
+                            base_set.title.as_str()
+                        };
+                        seed.push_str(&format!(
+                            " {} {{ \"title\" {} \"legacy_set\" \"1\" }}",
+                            quote(bname),
+                            quote(btitle)
+                        ));
+                    }
+                }
+            }
             let mut s = self.text.clone();
-            s.insert_str(root.span.end - 1, "\n\"actions\" {}\n");
-            return Profile::parse(s)?.manage_set(idx, op, title);
+            s.insert_str(root.span.end - 1, &format!("\n\"actions\" {{{seed} }}\n"));
+            return Profile::parse_selected(s, self.layer.as_deref())?.manage_set(idx, op, title);
         }
         let actions = root
             .get("actions")
@@ -273,10 +349,10 @@ fn independent() {
         .unwrap();
     assert_ne!(p.sets[0].rows[0].output, p.sets[2].rows[0].output);
     assert_eq!(p.sets[2].title, "新名字");
-    let p = p.set_cursor(0, 3).unwrap();
-    assert_eq!(p.cursor(), [3, 0]);
+    let p = p.set_cursor(0, 4).unwrap().set_cursor(1, 1).unwrap();
+    assert_eq!(p.cursor(), [4, 1]);
     let reduced = p.manage_set(2, 2, "").unwrap();
-    assert_eq!(reduced.cursor(), [0, 0]);
+    assert_eq!(reduced.cursor(), [0, 1]);
     assert_eq!(reduced.sets.len(), 2);
     assert!(reduced.held_switch(0, "上方键").is_some());
 }
@@ -286,8 +362,8 @@ fn delete_middle_set_keeps_sparse_ids_shared_groups_and_other_layer() {
     let source = r#"controller_mappings {
         actions { Default { title "默认" } Bag { title "背包" } Other { title "瞄准" } }
         action_layers { Zoom { title "放大" parent_set_name Other } }
-        settings { action_set_trigger_cursor_show 5 action_set_trigger_cursor_hide 10 extra 5 }
-        settings { action_set_trigger_cursor_hide 5 action_set_trigger_cursor_show 5 }
+        settings { action_set_trigger_cursor_show 2 action_set_trigger_cursor_hide 3 extra 5 }
+        settings { action_set_trigger_cursor_hide 2 action_set_trigger_cursor_show 2 }
         group { id 7 inputs {
             button_y { activators {
                 Start_Press { bindings {
@@ -314,12 +390,12 @@ fn delete_middle_set_keeps_sparse_ids_shared_groups_and_other_layer() {
         preset { id 13 name Zoom parent_preset 9 group_source_bindings { 9 "gyro inactive" 11 "joystick active" } }
     }"#;
     let before = Profile::parse(source.to_owned()).unwrap();
-    assert_eq!(before.cursor(), [2, 3]);
+    assert_eq!(before.cursor(), [3, 4]);
     let after = before.manage_set(1, 2, "").unwrap();
     assert_eq!(after.sets.len(), 2);
     assert_eq!(after.sets[1].id, "9");
     assert_eq!(after.sets[1].title, "瞄准");
-    assert_eq!(after.cursor(), [0, 2]);
+    assert_eq!(after.cursor(), [0, 3]);
     assert_eq!(after.switch_target(0, "上方键", true), Some((1, 1)));
     assert_eq!(after.sets[0].rows[2].preset, Some(49));
     let root = vdf::read(&after.text).unwrap();
@@ -329,7 +405,12 @@ fn delete_middle_set_keeps_sparse_ids_shared_groups_and_other_layer() {
         ["7", "9", "11"]
     );
     assert_eq!(root.get("settings").unwrap().text("extra"), "5");
-    assert_eq!(root.all("settings").last().unwrap().text(CURSOR[1]), "0");
+    assert_eq!(root.get("settings").unwrap().text(CURSOR[0]), CURSOR_NONE_STEAM);
+    assert_eq!(root.get("settings").unwrap().text(CURSOR[1]), "2");
+    assert_eq!(
+        root.all("settings").last().unwrap().text(CURSOR[1]),
+        CURSOR_NONE_STEAM
+    );
     for removed in ["进背包", "返回背包", "层内"] {
         assert!(!after.text.contains(removed));
     }
@@ -375,6 +456,108 @@ fn deleting_set_protects_default_only_set_and_children() {
     )
     .unwrap();
     assert!(duplicated.manage_set(1, 2, "").is_err());
+}
+
+#[test]
+fn cursor_encoding_matches_steam_preset_types_sparse_ids_and_active_layers() {
+    // Verify "0", absent, and Steam's "32767" (k_EControllerPresetType_None) all read as 0 ("无"),
+    // while "32765" (k_EControllerPresetType_PreviousSet) reads/writes as 1 ("上一操作集").
+    let none_zero = Profile::parse(
+        r#"controller_mappings {
+            settings { action_set_trigger_cursor_show "0" action_set_trigger_cursor_hide "32767" }
+            preset { id 0 name Default }
+        }"#
+        .into(),
+    )
+    .unwrap();
+    assert_eq!(none_zero.cursor(), [0, 0]);
+
+    let prev = none_zero.set_cursor(0, 1).unwrap().set_cursor(1, 2).unwrap();
+    assert_eq!(prev.cursor(), [1, 2]);
+    let root = vdf::read(&prev.text).unwrap();
+    assert_eq!(root.get("settings").unwrap().text(CURSOR[0]), "32765");
+    assert_eq!(root.get("settings").unwrap().text(CURSOR[1]), "1");
+
+    let cleared = prev.set_cursor(0, 0).unwrap().set_cursor(1, 0).unwrap();
+    assert_eq!(cleared.cursor(), [0, 0]);
+    let root = vdf::read(&cleared.text).unwrap();
+    assert_eq!(root.get("settings").unwrap().text(CURSOR[0]), "32767");
+    assert_eq!(root.get("settings").unwrap().text(CURSOR[1]), "32767");
+
+    // Sparse base preset IDs (0, 5, 6) interleaved with action layers (1..=4),
+    // matching real Steam layouts such as 三角洲标准123_0 - 副本.vdf.
+    let sparse_vdf = r#"controller_mappings {
+        actions {
+            Default { title "Default" legacy_set "1" }
+            StudioSet5 { title "33" legacy_set "1" }
+            StudioSet6 { title "44" legacy_set "1" }
+        }
+        action_layers {
+            Preset_1000001 { title "HEAL" legacy_set "1" set_layer "1" parent_set_name "Default" }
+            Preset_1000002 { title "SKILL" legacy_set "1" set_layer "1" parent_set_name "Default" }
+            Preset_1000003 { title "gun2" legacy_set "1" set_layer "1" parent_set_name "Default" }
+            Preset_1000004 { title "gun3" legacy_set "1" set_layer "1" parent_set_name "Default" }
+        }
+        preset { id "0" name "Default" group_source_bindings {} }
+        preset { id "1" name "Preset_1000001" parent_preset "0" group_source_bindings {} }
+        preset { id "2" name "Preset_1000002" parent_preset "0" group_source_bindings {} }
+        preset { id "3" name "Preset_1000003" parent_preset "0" group_source_bindings {} }
+        preset { id "4" name "Preset_1000004" parent_preset "0" group_source_bindings {} }
+        preset { id "5" name "StudioSet5" group_source_bindings {} }
+        preset { id "6" name "StudioSet6" group_source_bindings {} }
+    }"#;
+    let layered = Profile::parse_selected(sparse_vdf.into(), Some("1")).unwrap();
+    assert_eq!(layered.sets.len(), 4);
+    assert_eq!(layered.base_set_count(), 3);
+    assert_eq!(layered.cursor(), [0, 0]);
+
+    // Appended action layer (index 3 -> UI target 5) must be rejected as a cursor target.
+    assert!(layered.set_cursor(0, 5).is_err());
+
+    // Chaining set_cursor(0, ...)?.set_cursor(1, ...) while editing a layer must preserve self.layer
+    // and map UI indices [2, 3, 4] -> 1-based "actions" ordinals ["1", "2", "3"] (matching Steam C++).
+    for (ui_idx, expected_vdf) in [(2, "1"), (3, "2"), (4, "3")] {
+        let updated = layered
+            .set_cursor(0, 1)
+            .unwrap()
+            .set_cursor(1, ui_idx)
+            .unwrap();
+        assert_eq!(updated.layer.as_deref(), Some("1"));
+        assert_eq!(updated.sets.len(), 4);
+        assert_eq!(updated.base_set_count(), 3);
+        assert_eq!(updated.cursor(), [1, ui_idx as i32]);
+        let parsed = vdf::read(&updated.text).unwrap();
+        assert_eq!(parsed.get("settings").unwrap().text(CURSOR[0]), "32765");
+        assert_eq!(
+            parsed.get("settings").unwrap().text(CURSOR[1]),
+            expected_vdf
+        );
+    }
+
+    // Ordinals 4..=7 belong to "action_layers" (Preset_1000001..4) and must never match base sets.
+    for layer_ord in ["4", "5", "6", "7"] {
+        let layer_ref_vdf = sparse_vdf.replace(
+            "controller_mappings {",
+            &format!(
+                r#"controller_mappings {{ settings {{ action_set_trigger_cursor_show "{layer_ord}" }}"#
+            ),
+        );
+        let layer_ref = Profile::parse_selected(layer_ref_vdf, Some("1")).unwrap();
+        assert_eq!(layer_ref.cursor(), [0, 0]);
+    }
+
+    // Adding a set to a template without an "actions" block seeds "Default" first so ordinals 1 and 2 both work.
+    let seeded = none_zero
+        .manage_set(0, 1, "狙击")
+        .unwrap()
+        .set_cursor(0, 2)
+        .unwrap()
+        .set_cursor(1, 3)
+        .unwrap();
+    assert_eq!(seeded.cursor(), [2, 3]);
+    let seeded_root = vdf::read(&seeded.text).unwrap();
+    assert_eq!(seeded_root.get("settings").unwrap().text(CURSOR[0]), "1");
+    assert_eq!(seeded_root.get("settings").unwrap().text(CURSOR[1]), "2");
 }
 const GYRO: [&str; 8] = [
     "",
@@ -443,6 +626,12 @@ impl Profile {
             } else if l.value.as_deref() == Some("gyro active") {
                 out.replace_range(l.span.clone(), "\"gyro inactive\"")
             }
+        }
+        if mode != 0
+            && crate::motion_ms::enabled()
+            && let Ok((converted, true)) = crate::motion_ms::enforce_vdf_lossless_base(&out)
+        {
+            out = converted;
         }
         Self::parse(out)
     }

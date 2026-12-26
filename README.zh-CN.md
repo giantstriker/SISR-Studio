@@ -1,10 +1,19 @@
-# SISR Studio
+# SISR Studio GIH
+
+[源码导航与目录说明](docs/SOURCE-MAP.zh-CN.md)
+
+[开发规范、目标与错误路线清单](docs/DEVELOPMENT.zh-CN.md)
+
+[Steam 实机记录](docs/SteamMap-live.zh-CN.md) · [命令行调试](docs/CLI.zh-CN.md) · [手柄截流、恢复与测试说明](docs/WinUSB.zh-CN.md) · [独立恢复工具](Switcher/README.md)
+
+
+[0.1.1 Alpha 更新与修复说明](docs/releases/v0.1.1-alpha.md#zh)
 
 [English](README.md) · **简体中文** · [中文使用指南](docs/user-guide.md)
 
 SISR Studio 是面向 Windows x64 的 Steam Input 手柄映射编辑器，也是 [Alia5/SISR](https://github.com/Alia5/SISR) 的非官方增强分支。你可以直接编辑 Steam 游戏的手柄布局，也可以让从其他平台启动的游戏接收映射后的手柄信号。
 
-[Windows x64 发布版 · v0.1.0-alpha](https://github.com/giantstriker/SISR-Studio/releases/tag/v0.1.0-alpha) · [从源码构建](docs/BUILD.zh-CN.md) · [上游与改动说明](docs/upstream.md) · [GPL-3.0 许可证](LICENSE)
+[从源码构建](docs/BUILD.zh-CN.md) · [上游与改动说明](docs/upstream.md) · [GPL-3.0 许可证](LICENSE)
 
 ## 选择使用模式
 
@@ -15,7 +24,7 @@ SISR Studio 是面向 Windows x64 的 Steam Input 手柄映射编辑器，也是
 
 如果你主要玩非 Steam 游戏，只需把 SISR Studio 作为非 Steam 游戏添加一次，为该入口启用 Steam Input，再从 Steam 库启动 Studio。其他游戏照常启动。实际兼容性取决于游戏支持的输入方式和设备规则。
 
-全局模式提供 Xbox 360、DualShock 4、DualSense、DualSense Edge 和 Switch 2 Pro 五种输出。点击 PS 旁的箭头可指定型号，默认自动识别。游戏模式使用实体手柄。三种 PS 型号共用 `__PS.vdf` 文件，DualSense 和 Edge 使用 Steam 的 `controller_ps5` 类型。
+全局模式提供 Xbox 360、DualShock 4、DualSense、DualSense Edge 和 Switch 2 Pro 五种输出。点击 PS 旁的箭头可指定型号，默认自动识别。游戏模式使用实体手柄。DualSense 和 Edge 使用 Steam 的 `controller_ps5` 类型。
 
 实体手柄和虚拟手柄可分别使用不同的 Steam 布局。直接读取虚拟设备的程序可能收到 Steam 二次映射前的转发信号。即使 Steam 已接受布局，也请在目标程序中确认实际效果。
 
@@ -32,7 +41,7 @@ SISR Studio 是面向 Windows x64 的 Steam Input 手柄映射编辑器，也是
 
 ## 第一次使用
 
-1. 前往 [v0.1.0-alpha 发布页](https://github.com/giantstriker/SISR-Studio/releases/tag/v0.1.0-alpha)，或按[构建说明](docs/BUILD.zh-CN.md)从源码生成程序。便携版请完整解压后运行 `SISR Studio.exe`，保留同目录的运行组件。源码构建的程序位于 `releases/rust`。程序无需 .NET。
+1. 请在此 GIH 开发目录中按[构建说明](docs/BUILD.zh-CN.md)从源码生成程序。便携版请完整解压后运行 `SISR Studio.exe`，保留同目录的运行组件。源码构建的程序位于 `releases/rust`。程序无需 .NET。
 2. 连接实体手柄。实时映射需要 Steam Input，全局模式的虚拟手柄输出还需要 USB/IP 驱动。已有的 Steam 快捷方式请保留名称和编号，以免失去原布局关联。
 3. 打开「配置备份」保存当前布局。想先熟悉编辑器，可以打开[示例布局](examples/demo.vdf)。
 4. 在「按键映射」中点击手柄上的按键，选择触发方式和输出。开启实时同步后，修改会自动提交。关闭实时同步时，点击「应用改动」提交。避免同时在两个编辑器中修改同一份 VDF。
@@ -47,13 +56,11 @@ SISR Studio 是面向 Windows x64 的 Steam Input 手柄映射编辑器，也是
 
 要使用自适应扳机，请在全局模式选择 DualSense 或 DualSense Edge 输出，开启游戏振动，并连接一只可识别的实体 DualSense 或 Edge。游戏需要主动发送扳机效果。马达强度滑块不调节扳机阻力。虚拟设备支持普通和增强 HID 振动，尚无用于传输高清触觉波形的 USB 音频端点。
 
-## 配置规范化与备份
+## 单文件布局与备份
 
-启动时会检查当前 Steam 账户下的游戏布局和 Studio 入口。新增布局后，可用「配置备份 → 规范化」重新检查。程序会补齐 `__Xbox.vdf`、`__PS.vdf`、`__NS.vdf` 三个版本，遇到同名冲突时为新组添加编号。校验完成后，原始非规范文件会移入备份目录的 `NonStandard` 文件夹。桌面布局、已有快照和其他账户不参与处理。
+每个布局只使用一份 VDF。左上角列出当前目标的所有有效布局。选择布局或切换手柄型号时，Studio 会在当前文件中更新 Steam 的 `controller_type`，保留文件名和按键映射。旧版带 `__Xbox`、`__PS`、`__NS` 等后缀的文件各自独立，保存和删除仅影响选中的文件。导入外部文件时，先复制到目标目录再适配，外部原件保持不变。
 
-规范化时，Studio 会将旧版 `__PS4.vdf` 迁移为 `__PS.vdf`。已有备份快照保留原文件名。
-
-仅切换手柄型号不会留下永久备份。批量保存布局时，如果 `session` 中已有一批备份的文件名和内容与本次完全一致，Studio 会复用整批备份。
+新建的手动快照和删除备份按游戏名分目录，跳过空文件夹。清单记录每个目录对应的 Steam 位置，旧快照仍可读取。在「配置备份」中先选择目标游戏，再从右栏选择快照中的游戏和 VDF，点击「复制到左侧」即可在当前目录生成一份配置。同名时自动追加编号。「还原全部」会还原整份快照中的所有游戏。
 
 「配置备份」分两个独立列表显示手动备份和已删除的布局。「应用设置」中的保留份数分别应用于两个列表。例如，设为 30 份时，手动备份和删除备份各保留最近 30 份，超出的旧快照移入 `Archive`。`NonStandard` 中的非规范布局原件不占用任何一类的保留份数。
 
@@ -61,17 +68,14 @@ SISR Studio 是面向 Windows x64 的 Steam Input 手柄映射编辑器，也是
 
 全局转发要求可验证的实体手柄和匹配的 Steam Input 连接。键盘录入仅用于为手柄选择键盘输出，不能用键鼠驱动虚拟手柄。连接丢失或无法确认配对时，转发可能暂停。
 
-限制实体手柄访问属于可选功能。便携版不附带访问控制驱动。[离线安装包](tools/installer/README.md)内含原版 HidHide 安装程序，检测到已注册的 HidHide 或 GamepadHidHide 时跳过安装。
+GIH 是实验性 HID 过滤驱动，目前只面向一只 USB 有线 DualShock 4（054C:09CC）。安装包和便携包均不含此驱动。未单独安装兼容驱动时，实体手柄输入不受限制。
 
-| 驱动 | 规则与恢复 |
-| --- | --- |
-| Gamepad HidHide v2 | 每只手柄独立设置应用列表，支持暂停。拔出手柄或关闭最后一个控制句柄后释放规则。 |
-| 原版 HidHide 兼容模式 | 同时管理一只已验证的实体手柄。仅在现有设备列表和应用列表都为空时修改全局设置。使用「恢复原始设置」解除限制。 |
+先启动 Steam 并连接手柄，在「手柄访问」中启用 GIH，同意管理进程的提权请求后，核对页面是否显示限制已生效。会话期间，GIH 只允许指定的 Studio 和 Steam 进程读取手柄输入。Steam Input 继续执行映射，VIIPER 提供虚拟输出。设备身份信息仍可能被其他程序枚举。
 
-若异常退出后出现恢复提示，请在手柄访问页核对记录并请求恢复。恢复记录保存在 `Data/controller-compat-v1.bin`。遇到外部规则冲突时，Studio 会保留现有设置。已经打开手柄的程序可能需要重启才能识别访问变化。
+拔出手柄或退出 Studio 前请停止会话。停止续期三秒后，驱动会解除限制。重启或重连后请重新核对状态。使用前应通过独立读取程序和游戏实测隔离效果。
 
 ## 项目结构与许可
 
-[Rust 和 Slint 前端](src/)负责编辑布局及管理设备。[手柄访问客户端](vendor/gamepad-hidhide/)静态编入应用。[SISR](upstream/SISR/) 和 [VIIPER](upstream/VIIPER/) 保留上游源码，分支改动通过[构建覆盖文件](relay/overlay/)接入。[构建脚本](relay/build-engine.ps1)在构建前后检查上游源码完整性。
+[Rust 和 Slint 前端](src/)负责编辑布局及管理设备。[GIH](GIH/) 目录包含过滤驱动源码及策略测试。[SISR](upstream/SISR/) 和 [VIIPER](upstream/VIIPER/) 保留上游源码，分支改动通过[构建覆盖文件](relay/overlay/)接入。[构建脚本](relay/build-engine.ps1)在构建前后检查上游源码完整性。
 
 本项目保留 SISR 提交历史，新增代码及组合应用采用 [GPL-3.0-only](LICENSE)。SISR 与 VIIPER 保留 Peter Repukat 的版权和上游 GPL-3.0-or-later 声明。其他组件见[第三方许可](docs/THIRD-PARTY.md)。本项目由社区独立维护，与 Alia5 和 Valve 没有官方隶属关系。

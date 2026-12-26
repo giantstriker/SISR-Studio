@@ -319,6 +319,75 @@ function setupGameInput(prior, {confirmAfter=1, ...options}={}) {
     return {...mock,state,settings,lookups};
 }
 
+test('per-app override needs no connected pad or active editor and verifies each write',async()=>{
+    for (const prior of [0,1,2]) {
+        const {bridge,window}=setup();
+        delete window.ControllerStore;
+        delete window.SteamClient.Input;
+        const cached=new Map([[42,'old'],[66,'untouched']]);
+        window.controllerConfiguratorStore={m_mapCurrentSelectedConfigs:new Map([[1,cached]])};
+        const writes=[];
+        let notify,closed=0;
+        window.SteamClient.Apps={
+            RegisterForAppDetails(app,callback) {
+                assert.equal(app,42);
+                notify=callback;
+                callback({unAppID:42,eEnableThirdPartyControllerConfiguration:prior});
+                return {unregister(){closed++;}};
+            },
+            SetThirdPartyControllerConfiguration(app,value) {
+                writes.push([app,value]);
+                notify({unAppID:app,eEnableThirdPartyControllerConfiguration:value});
+            }
+        };
+        const read=await bridge(42,{gameOverride:'read'});
+        assert.deepEqual([read.ok,read.app,read.value],[true,42,prior]);
+        const mismatch=await bridge(42,{gameOverride:'set',expected:(prior+1)%3,value:prior});
+        assert.equal(mismatch.changed,true);
+        assert.equal((await bridge(42,{gameOverride:'set',expected:prior,value:prior})).ok,true);
+        assert.deepEqual(writes,[]);
+        assert.equal(cached.has(42),true);
+        const value=(prior+1)%3;
+        const write=await bridge(42,{gameOverride:'set',expected:prior,value});
+        assert.deepEqual([write.ok,write.app,write.prior,write.value],[true,42,prior,value]);
+        assert.deepEqual(writes,[[42,value]]);
+        assert.deepEqual([...cached],[[66,'untouched']]);
+        assert.equal(closed,4);
+    }
+});
+
+test('per-app override rejects foreign readback and never retries over a manual change',async()=>{
+    for (const [callbackApp,readback] of [[66,0],[42,1],[42,2]]) {
+        const {window,bridge}=setup();
+        let notify,closed=0;
+        const writes=[];
+        window.SteamClient.Apps={
+            RegisterForAppDetails(app,callback) {
+                notify=callback;
+                callback({unAppID:app,eEnableThirdPartyControllerConfiguration:1});
+                return {unregister(){closed++;}};
+            },
+            SetThirdPartyControllerConfiguration(app,value) {
+                writes.push([app,value]);
+                notify({unAppID:callbackApp,eEnableThirdPartyControllerConfiguration:readback});
+            }
+        };
+        const reply=await bridge(42,{gameOverride:'set',expected:1,value:0});
+        assert.equal(reply.ok,false);
+        assert.equal(closed,1);
+        assert.deepEqual(writes,[[42,0]]);
+    }
+});
+
+test('per-app override does not touch non-games, virtual targets or invalid preferences',async()=>{
+    const {bridge,settings,lookups}=setupGameInput(1);
+    for (const [id,target,expected,value] of [[769,null,1,0],[241100,null,1,0],[2970255736,null,1,0],
+        [42,0,1,0],[42,null,-1,0],[42,null,1,3],[42,null,1,null]]) {
+        assert.equal((await bridge(id,{gameOverride:'set',expected,value},target)).ok,false);
+    }
+    assert.deepEqual([settings,lookups],[[],[]]);
+});
+
 test('game mode enables Steam Input only for the requested game and waits for preference 2',async()=>{
     for (const prior of [0,1,2]) {
         const {bridge,settings,lookups,state,reads,writes}=setupGameInput(prior,{confirmAfter:3,previous:{bConfigurationEnabled:true}});
@@ -542,4 +611,22 @@ test('virtual names use verified serial aliases, preserve physical and custom na
             assert.notEqual(real.strName,labels[mode]);
         }
     }
+});
+
+test('missing Steam methods stop selection before clearing an existing layout', async () => {
+    for (const name of ['GetConfigForAppAndController','SetSelectedConfigForApp']) {
+        const {window,bridge,writes}=setup({});
+        let cleared=false;
+        delete window.SteamClient.Input[name];
+        window.SteamClient.Input.ClearSelectedConfigForApp=()=>{cleared=true};
+        assert.equal((await bridge(42,choice)).incompatible,name);
+        assert.equal(cleared,false);
+        assert.deepEqual(writes,[]);
+    }
+});
+test('legacy controller list works when the method is absent', async () => {
+    const {window,bridge}=setup({});
+    window.ControllerStore.GetControllers=null;
+    window.ControllerStore.m_controllerList=[device];
+    assert.equal((await bridge(42,choice)).verified,true);
 });

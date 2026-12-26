@@ -5,6 +5,7 @@ use crate::{
 };
 use slint::ModelRc;
 use std::ffi::{CStr, c_char, c_void};
+use std::time::{Duration, Instant};
 type Pad = *mut c_void;
 type HasSensor = unsafe extern "C" fn(Pad, i32) -> bool;
 type ReadFinger =
@@ -69,6 +70,118 @@ enum PreviewSource {
     Sdl { first: u32, count: usize },
 }
 
+pub(crate) fn model_name(id: i32) -> &'static str {
+    match id {
+        1 => "Xbox 360",
+        2 => "DualShock 4",
+        3 => "Switch 2 Pro",
+        4 => "DualSense",
+        5 => "DualSense Edge",
+        6 => "Switch Pro",
+        _ => "",
+    }
+}
+
+pub(crate) fn physical_mode_from_name(name: &str) -> Option<i32> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("个实体手柄") {
+        return None;
+    }
+    if lower.contains("dualshock")
+        || lower.contains("dualsense")
+        || lower.contains("ps4")
+        || lower.contains("ps5")
+        || lower.contains("playstation")
+        || lower.contains("sony")
+    {
+        Some(1)
+    } else if lower.contains("switch")
+        || lower.contains("nintendo")
+        || lower.contains("joy-con")
+        || lower.contains("joycon")
+        || lower.contains("ns1")
+        || lower.contains("ns2")
+    {
+        Some(2)
+    } else if lower.contains("xbox") || lower.contains("xinput") || lower.contains("microsoft") {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn detected_physical_mode(w: &Studio) -> Option<i32> {
+    if crate::hid::winusb::physical_connected()
+        && let Some(label) = crate::hid::winusb::physical_label()
+        && let Some(m) = physical_mode_from_name(label)
+    {
+        return Some(m);
+    }
+    if w.get_physical_count() > 0 {
+        return physical_mode_from_name(w.get_physical_model().as_str());
+    }
+    None
+}
+
+#[test]
+fn physical_mode_from_name_maps_all_controller_families() {
+    assert_eq!(physical_mode_from_name("Xbox 360"), Some(0));
+    assert_eq!(physical_mode_from_name("Xbox One Controller"), Some(0));
+    assert_eq!(physical_mode_from_name("DualShock 4"), Some(1));
+    assert_eq!(physical_mode_from_name("DualSense Wireless Controller"), Some(1));
+    assert_eq!(physical_mode_from_name("PS5 Controller (HID)"), Some(1));
+    assert_eq!(physical_mode_from_name("Switch Pro"), Some(2));
+    assert_eq!(physical_mode_from_name("Nintendo Switch 2 Pro"), Some(2));
+    assert_eq!(physical_mode_from_name("2 个实体手柄"), None);
+    assert_eq!(physical_mode_from_name(""), None);
+}
+
+// XInput-only slots can lack a serial. In that case use the relay's actual
+// open device, never the mode button, to identify the connected output.
+#[derive(Default)]
+struct RelayModel {
+    query: Option<std::thread::JoinHandle<i32>>,
+    started: Option<Instant>,
+    session: Option<i32>,
+    model: i32,
+}
+
+impl RelayModel {
+    fn poll(&mut self, active: Option<i32>, observed: Option<i32>) -> i32 {
+        if observed.is_some() || active.is_none() || self.session != active {
+            // Discard stale completions on stop, mode change or direct readback.
+            *self = Self::default();
+            if let Some(model) = observed {
+                return model;
+            }
+            if active.is_none() {
+                return 0;
+            }
+            self.session = active;
+        }
+        if self.query.as_ref().is_some_and(|job| job.is_finished()) {
+            self.model = self.query.take().and_then(|j| j.join().ok()).unwrap_or(0);
+        }
+        if self.query.is_none()
+            && self.started.is_none_or(|last| last.elapsed() >= Duration::from_millis(750))
+        {
+            self.started = Some(Instant::now());
+            self.query = std::thread::Builder::new()
+                .name("controller-status".into())
+                .spawn(crate::engine::connected_virtual).ok();
+        }
+        self.model
+    }
+}
+
+#[test]
+fn stop_or_verified_readback_discards_cached_relay_model() {
+    let mut relay = RelayModel { session: Some(1), model: 4, ..Default::default() };
+    assert_eq!(relay.poll(None, None), 0);
+    assert_eq!(relay.poll(Some(1), Some(5)), 5);
+    assert_eq!(relay.poll(None, None), 0);
+}
+
 impl PreviewSource {
     fn current(devices: &[OpenPad], raw_fresh: bool) -> Self {
         let mut physical = devices.iter().filter(|d| d.physical);
@@ -96,6 +209,52 @@ impl PreviewSource {
             }
         }
     }
+}
+
+// HID and SDL often describe the same device. A verified HID collection may
+// exist even when Steam prevents another program receiving reports from it.
+fn physical_details(
+    inventory: &[(String, String)],
+    source: PreviewSource,
+    sdl_name: Option<&str>,
+) -> (usize, String) {
+    let reported = match source {
+        PreviewSource::Waiting => 0,
+        PreviewSource::Sdl { count, .. } => count,
+        _ => 1,
+    };
+    let count = inventory.len().max(reported);
+    if count == 0 {
+        return (0, String::new());
+    }
+    if count > 1 {
+        // Identical models and mixed controllers are both possible. Never
+        // present whichever device enumerated first as the active source.
+        return (count, format!("{count} 个实体手柄"));
+    }
+    if let Some((id, path)) = inventory.first() {
+        return (count, crate::hid::physical_name(id, path));
+    }
+    let name = match source {
+        PreviewSource::RawPs4 => "DualShock 4",
+        PreviewSource::RawPs5 => "PS5 手柄",
+        _ => sdl_name.map(str::trim)
+            .filter(|name| !name.is_empty() && !name.contains(['\\', '#', '\n', '\r']))
+            .unwrap_or("游戏手柄"),
+    };
+    (count, name.chars().take(64).collect())
+}
+
+#[test]
+fn reported_model_counts_a_verified_device_once_without_condensing_multiple_sources() {
+    let edge = (r"HID\VID_054C&PID_0DF2\PAD".to_owned(), String::new());
+    let ds4 = (r"HID\VID_054C&PID_09CC\PAD".to_owned(), String::new());
+    let sdl = PreviewSource::Sdl { first: 4, count: 1 };
+    assert_eq!(physical_details(std::slice::from_ref(&edge), sdl, Some("Wireless Controller")),
+        (1, "DualSense Edge".into()));
+    assert_eq!(physical_details(&[edge, ds4], sdl, None), (2, "2 个实体手柄".into()));
+    assert_eq!(physical_details(&[], PreviewSource::Waiting, Some("DualSense")),
+        (0, String::new()));
 }
 
 // SDL_sensor.h: GYRO and the independent left/right Joy-Con gyros.
@@ -169,11 +328,14 @@ pub struct Pads {
     axis: unsafe extern "C" fn(Pad, i32) -> i16,
     serial: unsafe extern "C" fn(Pad) -> *const c_char,
     path: unsafe extern "C" fn(Pad) -> *const c_char,
+    path_for_id: Option<unsafe extern "C" fn(u32) -> *const c_char>,
     name: unsafe extern "C" fn(Pad) -> *const c_char,
     free: unsafe extern "C" fn(Pad),
     quit: unsafe extern "C" fn(u32),
     devices: Vec<OpenPad>,
     display_only: Option<(u32, Pad, i32)>,
+    display_model: Option<i32>,
+    relay_model: RelayModel,
     raw: crate::hid::Preview,
     output: crate::hid::OutputPreview,
     preview_source: Option<PreviewSource>,
@@ -225,10 +387,16 @@ impl Pads {
                 name: sym!("GetGamepadName"),
                 serial: sym!("GetGamepadSerial"),
                 path: sym!("GetGamepadPath"),
+                path_for_id: l
+                    .get::<unsafe extern "C" fn(u32) -> *const c_char>(b"SDL_GetJoystickPathForID\0")
+                    .ok()
+                    .map(|s| *s),
                 free: sym!("free"),
                 quit: sym!("QuitSubSystem"),
                 devices: vec![],
                 display_only: None,
+                display_model: None,
+                relay_model: RelayModel::default(),
                 raw: Default::default(),
                 output: Default::default(),
                 preview_source: None,
@@ -245,11 +413,43 @@ impl Pads {
     // Revalidate the live handle on both lookup and send. A disconnect drops
     // the session, even if its replacement uses the same USB path or serial.
     fn rumble_pad(&self) -> Option<&OpenPad> {
-        let target = self.rumble_target.as_ref()?;
-        let dev = self
-            .devices
-            .iter()
-            .find(|d| d.physical && d.id == target.id)?;
+        if let Some(target) = self.rumble_target.as_ref() {
+            let dev = self
+                .devices
+                .iter()
+                .find(|d| d.physical && d.id == target.id)?;
+            let p = dev.handle;
+            unsafe {
+                if !(self.connected)(p) || (self.is_virtual)(dev.id) {
+                    return None;
+                }
+                let serial = (self.serial)(p);
+                let serial = if serial.is_null() {
+                    ""
+                } else {
+                    CStr::from_ptr(serial).to_str().ok()?
+                };
+                let path = (self.path)(p);
+                if path.is_null() {
+                    return ((self.instance)(p) == target.id && studio_mode(serial).is_none())
+                        .then_some(dev);
+                }
+                return target
+                    .matches(
+                        (self.instance)(p),
+                        CStr::from_ptr(path).to_str().ok()?,
+                        serial,
+                    )
+                    .then_some(dev);
+            }
+        }
+        // Fallback when SDL_GetGamepadPath is NULL (e.g. XInput-only physical pad)
+        // and exactly one physical SDL gamepad is open.
+        let mut physical = self.devices.iter().filter(|d| d.physical);
+        let dev = physical.next()?;
+        if physical.next().is_some() {
+            return None;
+        }
         let p = dev.handle;
         unsafe {
             if !(self.connected)(p) || (self.is_virtual)(dev.id) {
@@ -262,16 +462,12 @@ impl Pads {
                 CStr::from_ptr(serial).to_str().ok()?
             };
             let path = (self.path)(p);
-            if path.is_null() {
-                return None;
-            }
-            target
-                .matches(
-                    (self.instance)(p),
-                    CStr::from_ptr(path).to_str().ok()?,
-                    serial,
-                )
-                .then_some(dev)
+            let path_str = if path.is_null() {
+                ""
+            } else {
+                CStr::from_ptr(path).to_str().ok()?
+            };
+            (!is_virtual_bus_path(path_str) && studio_mode(serial).is_none()).then_some(dev)
         }
     }
 
@@ -341,22 +537,34 @@ impl Pads {
         true
     }
     pub fn rumble_id(&self) -> Option<u32> {
+        if crate::hid::mapped::motor_route() {
+            return (crate::hid::winusb::physical_connected() && !crate::hid::switcher::restoring()).then_some(0);
+        }
         self.rumble_pad()
             .map(|dev| dev.id)
             .or_else(|| self.wired.as_ref().map(|_| 0))
     }
 
-    pub fn rumble_physical(&mut self, left: u16, right: u16, ms: u32) -> Result<(), String> {
-        let Some(dev) = self.rumble_pad() else {
-            return self.wired_pulse(left, right, ms);
-        };
+    pub fn rumble_physical(&mut self, left: u16, right: u16, ms: u32) -> Result<Option<u64>, String> {
         let (left, right, ms) = rumble_pulse(left, right, ms);
-        // The normal 16 ms poll calls SDL_UpdateGamepads, including expiration
-        // of a pulse if the relay goes silent. Never retry on another handle.
-        if unsafe { (self.rumble)(dev.handle, left, right, ms) } {
-            Ok(())
+        if crate::hid::mapped::motor_route() {
+            if self.rumble_id()!=Some(0) {return Err("实体手柄已断开".into());}
+            return Ok(Some(crate::hid::mapped::push_rumble((left >> 8) as u8, (right >> 8) as u8)));
+        }
+        let mut any_ok = false;
+        // Send only to open physical SDL gamepad handles so virtual pads are never rumbled.
+        for dev in self.devices.iter().filter(|d| d.physical) {
+            if unsafe { (self.rumble)(dev.handle, left, right, ms) } {
+                any_ok = true;
+            }
+        }
+        // Always also send directly over raw USB HID to the physical DS4/DualSense
+        // in case SDL_RumbleGamepad returned true without driving the physical motors.
+        let wired = self.wired_pulse(left, right, ms);
+        if wired.is_ok() || any_ok {
+            Ok(None)
         } else {
-            self.wired_pulse(left, right, ms)
+            wired.map(|_|None)
         }
     }
 
@@ -423,14 +631,19 @@ impl Pads {
             })
             .count();
         format!(
-            "SDL devices={} verified physical={verified} raw PS4 fresh={raw}/50 directions seen={active:?} gyro_available={} gyro_sensor_api={} output_monitor={:?} rumble_target={}",
+            "SDL devices={} verified physical={verified} raw Sony fresh={raw}/50 directions seen={active:?} gyro_available={} gyro_sensor_api={} output_monitor={:?} rumble_target={} physical_count={} physical_model={:?} virtual_connected={} virtual_model={:?} virtual_readback={}",
             self.devices.iter().filter(|d| d.physical).count(),
             w.get_gyro_available(),
             self.has_sensor.is_some(),
             (0..3)
                 .find(|&mode| self.output_preview(mode).is_some())
                 .map(|mode| ["Xbox", "PS", "NS"][mode as usize]),
-            self.rumble_id().is_some()
+            self.rumble_id().is_some(),
+            w.get_physical_count(),
+            w.get_physical_model(),
+            w.get_virtual_model() != 0,
+            model_name(w.get_virtual_model()),
+            w.get_virtual_readback()
         )
     }
     // Virtual output is never passed to the physical preview or action-set tracking.
@@ -465,13 +678,21 @@ impl Pads {
     pub fn poll(&mut self, w: &Studio) {
         unsafe {
             (self.update)();
-            if self.ticks % 96 == 0 {
+            let raw_period = if crate::hid::switcher::taking() && !crate::hid::winusb::output_ready() {
+                12
+            } else {
+                96
+            };
+            if self.ticks % raw_period == 0 {
                 self.raw.scan()
             }
             let rescan = self.ticks % 45 == 0;
             let mut enumerated = false;
-            self.output
-                .poll(w.get_output_active() && w.get_mode() == 1, rescan);
+            self.output.poll(
+                (crate::hid::mapped::started() && !crate::hid::mapped::source_bridge())
+                    || (w.get_output_active() && w.get_mode() == 1),
+                rescan,
+            );
             if rescan {
                 let mut n = 0;
                 let ptr = (self.get)(&mut n);
@@ -497,6 +718,35 @@ impl Pads {
                             continue;
                         }
                         if !self.devices.iter().any(|dev| dev.id == id) {
+                            // While GIH shielding is active, never open newly plugged
+                            // physical controllers on the UI thread (SDL_OpenGamepad
+                            // performs synchronous HID feature-report I/O and races
+                            // with GIH.Switch.exe flipping the device to WinUSB).
+                            if crate::hid::mapped::source_bridge()
+                                || crate::hid::switcher::taking()
+                            {
+                                let allowed = self.path_for_id.is_some_and(|get_path| {
+                                    let raw_p = get_path(id);
+                                    if raw_p.is_null() {
+                                        return false;
+                                    }
+                                    let p_str = CStr::from_ptr(raw_p).to_str().unwrap_or_default();
+                                    if p_str.is_empty() {
+                                        return false;
+                                    }
+                                    let up = p_str.to_ascii_uppercase();
+                                    is_gih_source(p_str, "")
+                                        || up.contains("USBIP")
+                                        || up.contains("VIIPER")
+                                        || matches!(
+                                            crate::hid::preview_origin(p_str),
+                                            Origin::UsbIp(_)
+                                        )
+                                });
+                                if !allowed {
+                                    continue;
+                                }
+                            }
                             let p = (self.open)(id);
                             if !p.is_null() {
                                 self.devices.push(OpenPad {
@@ -529,29 +779,47 @@ impl Pads {
                 // handles before reading any input on every enumeration.
                 if rescan {
                     let path = (self.path)(p);
-                    let origin = if path.is_null() {
+                    let path_str = if path.is_null() {
+                        ""
+                    } else {
+                        CStr::from_ptr(path).to_str().unwrap_or_default()
+                    };
+                    let origin = if path_str.is_empty() {
                         Origin::Unknown
                     } else {
-                        CStr::from_ptr(path)
-                            .to_str()
-                            .map_or(Origin::Unknown, crate::hid::preview_origin)
+                        crate::hid::preview_origin(path_str)
                     };
-                    dev.physical = origin == Origin::Physical;
                     let serial = (self.serial)(p);
                     let serial = if serial.is_null() {
                         ""
                     } else {
                         CStr::from_ptr(serial).to_str().unwrap_or_default()
                     };
-                    if route_output(
-                        &mut self.display_only,
-                        dev,
-                        origin,
-                        serial,
-                        w.get_mode(),
-                        |p| (self.close)(p),
-                    ) {
-                        return false;
+                    let source_bridge = crate::hid::mapped::source_bridge();
+                    if is_gih_source(path_str, serial) {
+                        dev.physical = source_bridge;
+                    } else {
+                        dev.physical = !source_bridge && origin == Origin::Physical;
+                        if route_output(
+                            &mut self.display_only,
+                            dev,
+                            origin,
+                            serial,
+                            w.get_mode(),
+                            |p| (self.close)(p),
+                        ) {
+                            return false;
+                        }
+                        // Physical Xbox/XInput (IG_00..IG_03 or NULL path) and
+                        // third-party controllers may return Unknown from preview_origin.
+                        // Never classify non-gihsrcds4 USBIP/VIIPER or steamxbox/ROOT\SYSTEM virtual slots as physical.
+                        if !source_bridge
+                            && origin == Origin::Unknown
+                            && !(self.is_virtual)(dev.id)
+                            && !is_virtual_bus_path(path_str)
+                        {
+                            dev.physical = true;
+                        }
                     }
                 }
                 // Keep unresolved handles available for a later scan but never
@@ -593,9 +861,35 @@ impl Pads {
                 }
                 true
             });
-            if rescan {
-                let inventory = crate::hid::pads();
-                crate::ps::observe(&inventory);
+            // A stale SDL slot must not make the next requested model look
+            // connected. Check live handles even when enumeration failed.
+            if let Some((_, p, _)) = self.display_only
+                && !(self.connected)(p)
+            {
+                (self.close)(p);
+                self.display_only = None;
+            }
+            if self.display_only.is_none() || rescan {
+                self.display_model = self.display_only.and_then(|(_, p, _)| {
+                    let serial = (self.serial)(p);
+                    if serial.is_null() { return None; }
+                    studio_model(CStr::from_ptr(serial).to_str().ok()?)
+                });
+            }
+            let active = (!w.get_game_mode() && w.get_running()
+                && !w.get_stopping() && !w.get_paused())
+                .then(|| crate::ps::active(w.get_mode()));
+            let observed = self.output.model().or(self.display_model);
+            let virtual_model = self.relay_model.poll(active, observed);
+            if w.get_virtual_readback() != observed.is_some() {
+                w.set_virtual_readback(observed.is_some());
+            }
+            if w.get_virtual_model() != virtual_model {
+                w.set_virtual_model(virtual_model);
+            }
+            let inventory = rescan.then(crate::hid::pads);
+            if let Some(inventory) = inventory.as_ref() {
+                crate::ps::observe(inventory);
                 let wired = match inventory.as_slice() {
                     [(_, path)] if crate::hid::wired_ds4(path) => Some(path.clone()),
                     _ => None,
@@ -605,7 +899,7 @@ impl Pads {
                     self.wired = wired;
                 }
                 self.rumble_target = if enumerated {
-                    RumbleTarget::discover(&self.devices, || inventory)
+                    RumbleTarget::discover(&self.devices, || inventory.clone())
                 } else {
                     None
                 };
@@ -640,9 +934,40 @@ impl Pads {
                     let s = (self.name)(dev.handle);
                     (!s.is_null()).then(|| CStr::from_ptr(s).to_string_lossy())
                 });
-                let label = source.label(name.as_deref());
+                let inventory = inventory.unwrap_or_else(crate::hid::pads);
+                let prearmed_standby = crate::hid::mapped::source_bridge()
+                    && !crate::hid::winusb::physical_connected();
+                let (count, model, label) = if prearmed_standby {
+                    (0usize, String::new(), "预备屏蔽 · 等待手柄插入".to_string())
+                } else if crate::hid::mapped::source_bridge()
+                    && crate::hid::winusb::physical_connected()
+                {
+                    let hw = crate::hid::winusb::physical_label().unwrap_or("实体手柄");
+                    let tag = if crate::hid::switcher::is_hidhide_only() {
+                        "HidHide"
+                    } else {
+                        "WinUSB"
+                    };
+                    (1usize, hw.to_string(), format!("1  ·  {hw} ({tag})"))
+                } else {
+                    let (count, model) = physical_details(&inventory, source, name.as_deref());
+                    let label = if source == PreviewSource::RawPs4 && crate::hid::winusb::live() {
+                        "1  ·  DualShock 4 (WinUSB)".to_string()
+                    } else if count == 0 {
+                        source.label(None)
+                    } else {
+                        format!("{count}  ·  {model}")
+                    };
+                    (count, model, label)
+                };
                 if w.get_device().as_str() != label {
                     w.set_device(label.into());
+                }
+                if w.get_physical_count() != count as i32 {
+                    w.set_physical_count(count as i32);
+                }
+                if w.get_physical_model().as_str() != model {
+                    w.set_physical_model(model.into());
                 }
                 self.preview_source = Some(source);
             }
@@ -706,24 +1031,84 @@ pub const NAMES: [&str; stick::COUNT] = [
     stick::DIRECTIONS[6],
     stick::DIRECTIONS[7],
 ];
-fn studio_mode(serial: &str) -> Option<i32> {
-    if crate::ps::serial(serial) {
-        return Some(1);
+fn is_gih_source(path: &str, serial: &str) -> bool {
+    let matches = |s: &str| {
+        let norm = s.to_ascii_lowercase().replace([':', '-'], "");
+        norm.contains("c1ea054cd4a1")
+            || norm.contains("a1d44c05eac1")
+            || norm.contains("gihsrcds4")
+    };
+    matches(path) || matches(serial)
+}
+
+fn is_virtual_bus_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("usbip")
+        || lower.contains("viiper")
+        || lower.contains("root\\system")
+        || lower.contains("root#system")
+        || lower.contains("steamxbox")
+}
+
+fn studio_model(serial: &str) -> Option<i32> {
+    if let Some(ps_id) = crate::ps::model_from_serial(serial) {
+        return Some(ps_id);
+    }
+    let clean = serial.trim().to_ascii_lowercase().replace([':', '-'], "");
+    if clean
+        .strip_prefix("1111020bf619a50")
+        .or_else(|| clean.strip_prefix("020bf619a50"))
+        .is_some_and(|v| v.len() == 1 && v.as_bytes()[0].is_ascii_hexdigit())
+    {
+        return Some(2);
     }
     match serial.trim().to_ascii_lowercase().as_str() {
-        // SDL's wired DS4 feature report uses hyphen-separated bytes.
-        "020bf619a500" | "02-0b-f6-19-a5-00" | "1111020bf619a500" => Some(1),
-        "viiperns2pro" => Some(2),
+        "viiperns2pro" => Some(3),
         // VIIPER may assign 01..0F while an older NS device is detaching.
         s if s
             .strip_prefix("viiper-ns2pro-0")
             .is_some_and(|v| v.len() == 1 && v.as_bytes()[0].is_ascii_hexdigit()) =>
         {
-            Some(2)
+            Some(3)
         }
-        "296013f" | "45e-28e-9e782ab" => Some(0),
+        "viiperns1pro01" | "viiperns1pro" => Some(6),
+        s if s
+            .strip_prefix("viiper-ns1pro-0")
+            .is_some_and(|v| v.len() == 1 && v.as_bytes()[0].is_ascii_hexdigit()) =>
+        {
+            Some(6)
+        }
+        "296013f" | "45e-28e-9e782ab" => Some(1),
         _ => None,
     }
+}
+
+fn studio_mode(serial: &str) -> Option<i32> {
+    studio_model(serial).map(|v| match v {
+        1 => 0,
+        3 | 6 => 2,
+        _ => 1,
+    })
+}
+
+#[test]
+fn controller_serial_selects_actual_ps_model_independent_of_layout() {
+    for (serial, id) in [
+        ("1111020bf619a500", 2),
+        ("1111020bf619a501", 2),
+        ("1111020BF619A50F", 2),
+        ("A5:FA:9C:CF:92:00", 4),
+        ("A5:FA:9C:CF:92:01", 4),
+        ("E55701GTD1190A500", 4),
+        ("00-92-CF-9C-FE-A5", 5),
+        ("01-92-CF-9C-FE-A5", 5),
+        ("E55E01GTD1190A500", 5),
+        ("E55E01GTD1190A50F", 5),
+    ] {
+        assert_eq!(studio_mode(serial), Some(1));
+        assert_eq!(studio_model(serial), Some(id));
+    }
+    assert_eq!(studio_model("Wireless Controller"), None);
 }
 
 // True transfers the handle out of physical input. During a rapid change the
@@ -736,8 +1121,12 @@ fn route_output(
     mode: i32,
     close: impl FnOnce(Pad),
 ) -> bool {
-    let Some(kind) = studio_mode(serial) else {
-        return false;
+    let kind = match studio_mode(serial) {
+        Some(kind) => kind,
+        None => match origin {
+            Origin::UsbIp(0) if serial.trim().is_empty() => 0,
+            _ => return false,
+        },
     };
     if origin == Origin::Physical || matches!(origin, Origin::UsbIp(model) if model != kind) {
         return false;
@@ -875,10 +1264,15 @@ fn studio_serial() {
     assert_eq!(studio_mode("VIIPER-NS2PRO-10"), None);
     assert_eq!(studio_mode("VIIPER-NS2PRO-"), None);
     assert_eq!(studio_mode("02-0B-F6-19-A5-00"), Some(1));
-    assert_eq!(studio_mode("02-0B-F6-19-A5-01"), None);
+    assert_eq!(studio_mode("02-0B-F6-19-A5-01"), Some(1));
+    assert_eq!(studio_mode("02-0B-F6-19-A5-0F"), Some(1));
+    assert_eq!(studio_mode("02-0B-F6-19-A5-10"), None);
     assert_eq!(studio_mode("020BF619A500"), Some(1));
+    assert_eq!(studio_mode("020BF619A501"), Some(1));
     assert!(studio_device("VIIPERNS2PRO"));
     assert!(studio_device("1111020BF619A500"));
+    assert!(studio_device("1111020BF619A501"));
+    assert!(!studio_device("1111020BF619A510"));
     assert!(studio_device("296013F"));
     assert!(!studio_device(""));
     assert!(!studio_device("02abcdef0000"))
@@ -956,6 +1350,17 @@ fn delayed_serial_moves_open_handle_to_output_and_switches_without_waiting_for_u
     ));
     assert_eq!(slot, Some((3, pad(3).handle, 2)));
     assert_eq!(closed, vec![1, 4]);
+    // USB/IP XInput Xbox 360 interfaces without a serial string still route to mode 0.
+    assert!(route_output(
+        &mut slot,
+        &pad(5),
+        Origin::UsbIp(0),
+        "",
+        0,
+        |p: Pad| closed.push(p.addr()),
+    ));
+    assert_eq!(slot, Some((5, pad(5).handle, 0)));
+    assert_eq!(closed, vec![1, 4, 3]);
 }
 
 #[test]

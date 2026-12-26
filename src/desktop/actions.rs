@@ -1,0 +1,1500 @@
+//! Dispatch desktop commands from the current UI state.
+use super::*;
+
+impl Desk {
+    pub(super) fn action(
+        &mut self,
+        u: &Studio,
+        state: &State,
+        id: &str,
+        mouse: i32,
+    ) -> Result<(), String> {
+        if !u.get_startup_check().is_empty() && !matches!(id, "quit" | "min" | "max") {
+            return Ok(());
+        }
+        if u.get_busy() {
+            return Ok(());
+        }
+        let (k, v) = id.split_once(':').unwrap_or((id, ""));
+        let n = v.parse::<i32>().unwrap_or_default();
+        let j = n as usize;
+        let row = u.get_selected() as usize;
+        if mouse == 2 && !matches!(k, "block" | "layout" | "snapfile") {
+            return Ok(());
+        }
+        if mouse == 1
+            && !matches!(
+                k,
+                "livepane"
+                    | "snappane"
+                    | "layout"
+                    | "snapfile"
+                    | "pick"
+                    | "set"
+                    | "sets"
+                    | "pad"
+                    | "row"
+                    | "bind"
+            )
+        {
+            return Ok(());
+        }
+        if !u.get_layout_loaded()
+            && matches!(
+                k,
+                "sets" | "setmenu" | "cursor" | "set" | "pickdelete" | "fromset"
+            )
+        {
+            return Ok(());
+        }
+        if k == "rumb" && u.get_page() == rumble::PAGE && self.popup.is_empty() {
+            return self.rumble_action(u, k, v);
+        }
+        if self.popup == "newlayout" {
+            return self.template_action(u, state, k, v);
+        }
+        if !self.edit.is_empty() && !matches!(k, "ok" | "escape" | "cancelentry" | "dismiss") {
+            return Ok(());
+        }
+        if matches!(k, "rename" | "cloneset" | "newset" | "clearset" | "fromset") && !v.is_empty() {
+            u.invoke_change_set(n);
+        }
+        let i = u.get_set_index() as usize;
+        if k == "region-guide" {
+            if self.popup == "group"
+                && self.motion_advanced
+                && self.edit.is_empty()
+                && motion::region_values(&state.borrow().profile, i, &self.group).is_some()
+            {
+                self.guide.enabled = !self.guide.enabled;
+                if !self.guide.enabled {
+                    self.guide.hide();
+                }
+            }
+            return Ok(());
+        }
+        let old = self.popup.clone();
+        let in_group_sync = old == "group"
+            && matches!(
+                k,
+                "sync" | "savechanges" | "apply" | "retrylayout" | "undo" | "redo"
+            );
+        let return_gyro = u.get_input_name() == "陀螺仪"
+            && (matches!(k, "gyrokey" | "gyrobehavior")
+                || (self.group == "gyro"
+                    && (in_group_sync
+                        || matches!(
+                            k,
+                            "slide" | "mslide" | "mselect" | "option_to" | "resetgroup" | "ok"
+                        ))));
+        // Group settings redraw the editor. Keep the movement tab open on dismissal.
+        let return_input = (in_group_sync
+            || matches!(
+                k,
+                "slide" | "mslide" | "mselect" | "option_to" | "resetgroup"
+            )
+            || (k == "ok"
+                && (self.edit_cmd.starts_with("numeric:")
+                    || self.edit_cmd.starts_with("mnumber:"))))
+        .then(|| u.get_input_name())
+        .filter(|input| behavior::source(input) == Some(self.group.as_str()));
+        if !in_group_sync
+            && !(old == "props" && matches!(k, "sync" | "savechanges" | "apply" | "retrylayout"))
+            && !matches!(
+                k,
+                "ok" | "cancelentry"
+                    | "dismiss"
+                    | "escape"
+                    | "picktab"
+                    | "picksearch"
+                    | "key"
+                    | "single"
+                    | "special"
+                    | "flag"
+                    | "numeric"
+                    | "mnav"
+                    | "mlist"
+                    | "mslide"
+                    | "mvalue"
+                    | "mselect"
+                    | "mscurve"
+                    | "msbtn"
+                    | "pageup"
+                    | "pagedown"
+                    | "slide"
+                    | "gyrokey"
+                    | "gyrobehavior"
+                    | "resetgroup"
+                    | "timing"
+                    | "renamecmd"
+                    | "savelabel"
+            )
+        {
+            self.popup.clear()
+        }
+        if mouse == 1
+            && matches!(k, "pick" | "layout" | "snapfile" | "livepane" | "snappane")
+            && u.get_context_x() >= 0
+            && u.get_context_y() >= 0
+        {
+            self.menu_xy = (u.get_context_x(), u.get_context_y());
+        } else if let Some(t) = u.get_tiles().iter().find(|t| t.action == id) {
+            self.menu_xy = (t.x, t.y + t.h)
+        }
+        let mut menu = String::new();
+        if k == "pick" {
+            self.check_layout_pick(u, j)?;
+        } else if old == "filemenu" && matches!(k, "applyfile" | "openlayoutdir" | "trash") {
+            self.check_layout_pick(u, self.copied.ok_or("请先选择布局")?)?;
+        }
+        let had_choice = !self.motion_choice.is_empty();
+        if k != "mlist" && k != "mselect" {
+            self.motion_choice.clear();
+        }
+        match k {
+            "mnav" | "mlist" | "mslide" | "mvalue" | "mselect" if old == "group" => {
+                self.motion_action(u, state, i, k, v)?
+            }
+            "mscurve" | "msbtn" if old == "group" => self.ms_extra_action(u, k, v)?,
+            "pageup" | "pagedown" => {
+                if self.edit.is_empty() && !self.ms_calib_open {
+                    let dir = if k == "pageup" { -1 } else { 1 };
+                    let page_step = (u.get_frame_h() - 120).max(240);
+                    let max = match self.popup.as_str() {
+                        "group" => {
+                            self.motion_max(&state.borrow().profile, u)
+                                .unwrap_or_else(|| {
+                                    (advanced::controls(&self.group).len() as i32 * 74 + 510
+                                        - u.get_frame_h())
+                                    .max(0)
+                                })
+                        }
+                        "props" => (1300 - u.get_frame_h()).max(0),
+                        _ => 0,
+                    };
+                    if max > 0 {
+                        self.menu_scroll = (self.menu_scroll + dir * page_step).clamp(0, max);
+                    }
+                }
+            }
+            "min" => u.window().set_minimized(true),
+            "max" => u.window().set_maximized(!u.window().is_maximized()),
+            "quit" => unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    GetActiveWindow(),
+                    0x10,
+                    0,
+                    0,
+                );
+            },
+            "escape" | "dismiss" | "cancelentry" => {
+                if !self.edit.is_empty() {
+                    self.edit.clear();
+                    u.set_entry("".into())
+                } else if self.listen {
+                    self.listen = false
+                } else if self.ms_calib_open {
+                    crate::motion_ms::cancel_manual_calibration();
+                    self.ms_calib_open = false
+                } else if k == "escape" && had_choice {
+                    // Closed only the open dropdown menu inside group settings.
+                } else if !self.popup.is_empty() {
+                    self.removal = None;
+                    self.popup.clear();
+                    self.filter.clear();
+                    self.key_mode = 0;
+                } else if u.get_timeline() {
+                    u.invoke_macro_action(1, 0);
+                    self.scroll = 0
+                } else {
+                    u.set_input_name("".into());
+                    u.set_selected(-1);
+                }
+            }
+            "output" if u.get_game_mode() => return Err("Steam 游戏模式使用 Steam 原生输入".into()),
+            "output"
+                if !u.get_running()
+                    && !u.get_game_mode()
+                    && !["SteamAppId", "SteamGameId"]
+                        .iter()
+                        .any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty())) =>
+            {
+                shortcut::start(u)?
+            }
+            "register" => shortcut::start(u)?,
+            "output" => {
+                if u.get_stopping() {
+                    return Ok(());
+                }
+                let weak = u.as_weak();
+                if u.get_running() {
+                    self.live.borrow_mut().cancel();
+                    u.set_paused(true);
+                    u.set_sync_result(0);
+                    u.invoke_toggle();
+                    std::thread::spawn(move || {
+                        let gate = crate::steam::output_gate(true);
+                        let _ = weak.upgrade_in_event_loop(move |u| {
+                            if let Err(e) = gate {
+                                notify(
+                                    &u,
+                                    -1,
+                                    format!("已请求停止虚拟手柄，Steam 原生映射暂停未确认 · {e}"),
+                                );
+                            } else {
+                                notify(&u, 0, "已暂停本应用的 Steam 输入，正在停止虚拟手柄");
+                            }
+                        });
+                    });
+                } else {
+                    u.set_paused(false);
+                    self.prepare_access(u);
+                    u.invoke_toggle();
+                    let ed = state.borrow();
+                    if u.get_running()
+                        && ed.base == ed.profile.text
+                        && let Some(path) = &ed.path
+                    {
+                        self.live.borrow_mut().send(u, path, ed.version);
+                    }
+                    std::thread::spawn(move || {
+                        if let Err(e) = crate::steam::output_gate(false) {
+                            let _ = weak.upgrade_in_event_loop(move |u| {
+                                notify(&u, -1, format!("恢复 Steam 输入状态未确认 · {e}"));
+                            });
+                        }
+                    });
+                }
+            }
+            "skin" => {
+                if !u.get_game_mode() {
+                    u.invoke_change_mode(n);
+                }
+            }
+            "psmodels" => {
+                if !u.get_game_mode() {
+                    menu = "psmodels".into();
+                }
+            }
+            "psmodel" if old == "psmodels" => {
+                if u.get_game_mode() {
+                    return Ok(());
+                }
+                if u.get_stopping() || self.pending_mode.get().is_some() {
+                    return Err("手柄正在切换或停止，请稍后再选择型号".into());
+                }
+                {
+                    let ed = state.borrow();
+                    if u.get_dirty() || ed.sync_blocked || ed.profile.text != ed.base {
+                        return Err("请先保存或撤销当前修改，再切换 PS 手柄型号".into());
+                    }
+                }
+                ps_model::select(v)?;
+                if u.get_mode() != 1 || crate::ps::changed(u.get_game_mode()) {
+                    u.invoke_change_mode(1);
+                }
+            }
+            "nsmodels" => {
+                if !u.get_game_mode() {
+                    menu = "nsmodels".into();
+                }
+            }
+            "nsmodel" if old == "nsmodels" => {
+                if u.get_game_mode() {
+                    return Ok(());
+                }
+                if u.get_stopping() || self.pending_mode.get().is_some() {
+                    return Err("手柄正在切换或停止，请稍后再选择型号".into());
+                }
+                {
+                    let ed = state.borrow();
+                    if u.get_dirty() || ed.sync_blocked || ed.profile.text != ed.base {
+                        return Err("请先保存或撤销当前修改，再切换 NS 手柄型号".into());
+                    }
+                }
+                ps_model::ns_select(v)?;
+                if u.get_mode() != 2 || crate::ps::ns_changed(u.get_game_mode()) {
+                    u.invoke_change_mode(2);
+                }
+            }
+            "nav" => {
+                u.set_page(n);
+                self.scroll = 0;
+                if n == 1 {
+                    self.access.refresh()
+                }
+                if n == 2 {
+                    u.invoke_refresh();
+                    self.snapshots()
+                }
+                if n == 4 {
+                    self.detect()
+                }
+            }
+            "refresh" => {
+                if u.get_page() == 1 {
+                    self.access.refresh()
+                }
+                self.detect();
+                u.invoke_refresh();
+                self.snapshots()
+            }
+            "view" if n == 0 => {
+                if n == 0 && state.borrow().profile.layer.is_some() {
+                    u.invoke_change_set(0)
+                }
+                self.scroll = 0;
+                self.filter.clear()
+            }
+            "files" => {
+                self.running_games = if u.get_game_mode() {
+                    catalog::running_games()
+                } else {
+                    vec![]
+                };
+                u.invoke_refresh();
+                self.visible_files.get_mut().rows.clear();
+                menu = k.into()
+            }
+            "mode" => {
+                self.running_games = catalog::running_games();
+                menu = k.into();
+            }
+            "more" | "gyroopts" | "actkind" | "vmbind" | "pair" | "fromset" => menu = k.into(),
+            "sets" => {
+                self.context_set = None;
+                menu = if mouse == 1 { "setmenu" } else { "sets" }.into()
+            }
+            "selectgame" | "game" | "global" => {
+                if u.get_stopping() || self.pending_mode.get().is_some() {
+                    return Err("正在切换或释放手柄，请稍后再切换工作模式".into());
+                }
+                let unsaved = {
+                    let ed = state.borrow();
+                    ed.saved != ed.profile.text
+                };
+                if u.get_dirty() || u.get_timeline() || unsaved {
+                    return Err("请先保存、另存或撤销当前布局的修改".into());
+                }
+                let game = k != "global";
+                let target = match k {
+                    "selectgame" => Some(
+                        v.parse::<u32>()
+                            .ok()
+                            .filter(|id| *id > 0)
+                            .ok_or("无效的游戏编号")?,
+                    ),
+                    "game" if !u.get_game_mode() => Some(0),
+                    _ => None,
+                };
+                let prior = target.map(|_| catalog::selected_game().unwrap_or(0));
+                if let Some(id) = target {
+                    catalog::select_game(id)?;
+                }
+                let load = || {
+                    if game && u.get_paused() {
+                        u.set_paused(false);
+                        std::thread::spawn(|| {
+                            let _ = crate::steam::output_gate(false);
+                        });
+                    }
+                    if let Some(id) = target
+                        && id != 0
+                        && !catalog::still_selected(id)
+                    {
+                        return Err("所选游戏已退出，请重新选择正在运行的游戏。".into());
+                    }
+                    load_mode(
+                        u,
+                        &mut state.borrow_mut(),
+                        &mut self.live.borrow_mut(),
+                        game,
+                    )
+                };
+                if let Err(e) = load() {
+                    if let Some(id) = prior {
+                        let _ = catalog::select_game(id);
+                    }
+                    return Err(e);
+                }
+                if game {
+                    if u.get_running() && !u.get_stopping() {
+                        u.invoke_toggle();
+                    }
+                    self.access.enter_game_mode(u);
+                }
+                remember(u, "GameMode", game);
+                if k == "global" && crate::engine::steam_session() {
+                    let shielding = self.access.enter_global_mode(u);
+                    if !shielding && !u.get_running() {
+                        u.set_paused(false);
+                        if !crate::hid::mapped::source_bridge() {
+                            self.prepare_access(u);
+                        }
+                        u.invoke_toggle();
+                        let weak = u.as_weak();
+                        std::thread::spawn(move || {
+                            if let Err(e) = crate::steam::output_gate(false) {
+                                let _ = weak.upgrade_in_event_loop(move |u| {
+                                    notify(&u, -1, format!("恢复 Steam 输入状态未确认 · {e}"));
+                                });
+                            }
+                        });
+                    }
+                }
+            }
+            "create" => self.open_template_dialog(u)?,
+            "undo" => {
+                if !u.get_timeline() && !state.borrow().history.is_empty() {
+                    u.invoke_undo()
+                }
+            }
+            "redo" => {
+                if !u.get_timeline() {
+                    let mut e = state.borrow_mut();
+                    if let Some(text) = e.redo.pop() {
+                        let stack = std::mem::take(&mut e.redo);
+                        e.apply(u, i, Profile::parse(text), "已重做");
+                        e.redo = stack
+                    }
+                }
+            }
+            "retrylayout" => {
+                let ed = state.borrow();
+                let path = ed.path.as_ref().ok_or("请先选择布局")?;
+                if ed.profile.text != ed.base
+                    || std::fs::read_to_string(path).ok().as_ref() != Some(&ed.base)
+                {
+                    return Err("布局已改变，请先检查并保存当前配置".into());
+                }
+                self.live.borrow_mut().send(u, path, ed.version);
+            }
+            "sync" => u.invoke_sync_toggle(),
+            "open" => u.invoke_open_file(),
+            "pick" if mouse == 1 => {
+                self.copied = Some(j);
+                menu = "filemenu".into()
+            }
+            "openlayoutdir" | "reveal" | "revealbackup" => {
+                let index = self.copied.ok_or("请先选择布局")?;
+                let path = if k == "revealbackup" {
+                    self.snapshot_files.get(index).ok_or("快照已改变")?.clone()
+                } else {
+                    self.layout_path(index)?
+                };
+                open(path.parent().ok_or("布局目录不存在")?)?;
+            }
+            "pick" => self.pick_layout(u, state, LayoutChoice::Apply(j))?,
+            "import" => self.pick_layout(u, state, LayoutChoice::Import)?,
+            "applyfile" => self.pick_layout(
+                u,
+                state,
+                LayoutChoice::Apply(self.copied.ok_or("请选择布局")?),
+            )?,
+            "trash" if matches!(old.as_str(), "onefile" | "copy" | "filemenu") => {
+                self.stage_removal(old == "onefile")?;
+                menu = "confirmremove".into();
+            }
+            "confirmdelete" if old == "confirmremove" => {
+                match self.removal.take().ok_or("请重新选择要删除的项目")? {
+                    Removal::File { plan, snapshot } => {
+                        self.trash_layout(u, state, plan, snapshot.as_deref())?
+                    }
+                    Removal::Set { id, name, version } => {
+                        let mut ed = state.borrow_mut();
+                        if ed.version != version {
+                            return Err("布局已改变，请重新选择操作集".into());
+                        }
+                        let target = ed
+                            .profile
+                            .sets
+                            .iter()
+                            .position(|s| s.id == id)
+                            .ok_or("操作集已改变")?;
+                        let next = ed.profile.manage_set(target, 2, "")?;
+                        let index = if i == target {
+                            0
+                        } else {
+                            i - usize::from(target < i)
+                        };
+                        ed.apply(u, index, Ok(next), "已删除操作集");
+                        notify(u, 1, format!("已删除操作集「{name}」 · 可按 Ctrl+Z 撤销"));
+                    }
+                }
+            }
+            "save" => u.invoke_save(),
+            "savechanges" | "apply" => {
+                let apply = k == "apply";
+                if !apply && self.live.borrow().pending_write() {
+                    return Err("正在提交布局，请稍后再保存".into());
+                }
+                if u.get_timeline() {
+                    u.invoke_macro_action(2, 0)
+                } else if state.borrow().path.is_none() {
+                    u.invoke_save()
+                } else {
+                    let mut e = state.borrow_mut();
+                    if !self.settings.confirm
+                        || ask(&format!(
+                            "是否将更改保存到 {}？首次保存前将自动备份原文件。",
+                            e.file
+                        ))
+                    {
+                        if u.get_game_mode()
+                            && u.get_layout_game_id()
+                                != catalog::selected_game().unwrap_or(0) as i32
+                        {
+                            return Err("原游戏已退出，请另存布局副本".into());
+                        }
+                        catalog::save_family(
+                            &mut e,
+                            u.get_game_mode(),
+                            u.get_mode(),
+                            &self.settings.backup().join("session"),
+                        )?;
+                        u.invoke_refresh();
+                        if apply {
+                            u.set_status("布局已保存并验证".into());
+                            if let Some(p) = &e.path {
+                                self.live.borrow_mut().send(u, p, e.version)
+                            }
+                        } else {
+                            self.live.borrow_mut().cancel();
+                            u.set_sync_result(0);
+                            u.set_status("已保存到本地，未向 Steam 请求应用".into());
+                            notify(u, 1, "已保存改动");
+                        }
+                        e.draw(u, i);
+                    }
+                }
+            }
+            "reload" | "revert" => {
+                let mut e = state.borrow_mut();
+                if !u.get_dirty() || ask("是否重新加载布局？尚未保存的更改将丢失。")
+                {
+                    if let Some(path) = e.path.as_ref() {
+                        *e = Editor::load(path)?
+                    } else {
+                        e.profile = Profile::parse(e.saved.clone())?;
+                        e.history.clear();
+                        e.redo.clear();
+                        e.version = version();
+                    }
+                    e.draw(u, i);
+                    u.set_status("已重新加载布局".into());
+                }
+            }
+            "native" => {
+                if self.native_editor.is_none() {
+                    let game = u.get_game_mode();
+                    let app = if game {
+                        catalog::selected_game()
+                            .filter(|id| {
+                                *id as i32 == u.get_layout_game_id() && catalog::still_selected(*id)
+                            })
+                            .ok_or("请先选择正在运行的 Steam 游戏")?
+                    } else {
+                        shortcut::id().ok_or("未在 Steam 库中找到本应用的快捷方式")?
+                    };
+                    let mode = (!game).then(|| crate::ps::active(u.get_mode()));
+                    self.native_editor =
+                        Some(std::thread::spawn(move || steam::open_editor(app, mode)));
+                    u.set_status("正在请求 Steam 打开控制器布局…".into());
+                }
+            }
+            "qcenter" => u.invoke_hot("中触控板".into()),
+            "qpad" => u.invoke_hot("左触控板".into()),
+            "qbind" | "qsens" | "qdevice" | "qbehavior" | "qinput" | "qsettings" | "qadvanced"
+            | "qvalue" | "qshift" | "qclearshift" | "qmod" | "qaltvalue" | "qnew" | "qlink"
+            | "qlinkto" | "qslot" | "qadd" | "qremove" => {
+                self.behavior_action(u, state, k, v, j, &mut menu)?
+            }
+            "pad" => {
+                let name = NAMES[j];
+                if j >= stick::FIRST
+                    && let Some(g) = behavior::source(name)
+                {
+                    let mode = state.borrow().profile.quick_mode(i, g).unwrap_or_default();
+                    u.invoke_hot(behavior::selection(g, &mode, name).into());
+                } else {
+                    u.invoke_hot(name.into());
+                }
+                if mouse == 1 && behavior::source(name).is_none() {
+                    menu = "picker".into();
+                }
+            }
+            "source" | "newcmd" => {
+                u.invoke_hot(v.into());
+                if k == "newcmd" {
+                    u.set_selected(-1);
+                    menu = "picker".into()
+                }
+            }
+            "row" | "props" | "bind" => {
+                u.invoke_select_row(n);
+                if mouse == 1 || k == "props" {
+                    menu = "props".into()
+                } else if k == "bind" {
+                    menu = "picker".into()
+                }
+            }
+            "chord" => menu = k.into(),
+            "modifier" => {
+                self.modifier = j;
+                if u.get_trigger_index() == 5 && u.get_selected() >= 0 {
+                    apply_change(u, state, i, |p| {
+                        p.write_setting(i, row, "", "chord_button", CHORD[j].0)
+                    })?;
+                    u.invoke_select_row(row as i32)
+                }
+            }
+            "trig" => {
+                u.invoke_choose_trigger(n);
+                if n == 5 {
+                    self.modifier = state
+                        .borrow()
+                        .profile
+                        .read_setting(i, u.get_selected() as usize, "", "chord_button")
+                        .and_then(|s| CHORD.iter().position(|c| s == c.0))
+                        .unwrap_or(if u.get_input_name() == "左肩键" {
+                            1
+                        } else {
+                            0
+                        });
+                }
+            }
+            "keys" => u.invoke_switch_tab(n),
+            "listen" => self.listen = !self.listen,
+            "closequick" => {
+                u.set_input_name("".into());
+                u.set_selected(-1);
+                self.listen = false
+            }
+            "clear" => {
+                let name = u.get_input_name();
+                let trigger = u.get_trigger_index();
+                u.invoke_clear();
+                u.set_input_name(name);
+                u.invoke_choose_trigger(trigger.clamp(0, 5))
+            }
+            "extra" => {
+                if u.get_input_name().is_empty() {
+                    return Err("请先选择按键".into());
+                }
+                u.set_selected(-1);
+                menu = "picker".into()
+            }
+            "picker" => menu = k.into(),
+            "picktab" => {
+                self.sub = j;
+                self.filter.clear()
+            }
+            "picksearch" | "search" => self.prompt(u, k, "搜索按键或指令", &self.filter.clone()),
+            "key" => {
+                let (label, cmd) = all_choices(display_mode(u))
+                    .get(j)
+                    .cloned()
+                    .ok_or("无效指令")?;
+                self.assign(u, state, &label, &cmd)?
+            }
+            "special" => {
+                let (label, cmd, ..) = picker::TABS[self.sub][j];
+                match (self.sub, j) {
+                    (3, 7 | 8) => self.prompt(u, cmd, "坐标 X, Y", "0, 0"),
+                    (4, 0..=3) => {
+                        let target = state
+                            .borrow()
+                            .profile
+                            .sets
+                            .get(j)
+                            .ok_or("请先创建对应的操作集")?
+                            .id
+                            .parse::<u32>()
+                            .map_err(|_| "操作集编号无效")?
+                            .checked_add(1)
+                            .ok_or("编号溢出")?;
+                        self.assign(
+                            u,
+                            state,
+                            label,
+                            &format!("controller_action CHANGE_PRESET {target} 1 1"),
+                        )?
+                    }
+                    (4, 4..=6) => {
+                        self.active = j;
+                        menu = "layers".into()
+                    }
+                    _ => self.assign(u, state, label, cmd)?,
+                }
+            }
+            "use_layer" => {
+                let (label, cmd, ..) = picker::TABS[4][self.active];
+                let target = n.checked_add(1).ok_or("编号溢出")?;
+                self.assign(u, state, label, &format!("{cmd} {target}"))?
+            }
+            "single" => {
+                let target = state.borrow().profile.sets[j]
+                    .id
+                    .parse::<u32>()
+                    .map_err(|_| "操作集编号无效")?
+                    .checked_add(1)
+                    .ok_or("编号超出范围")?;
+                self.assign(
+                    u,
+                    state,
+                    "切换操作集",
+                    &format!("controller_action CHANGE_PRESET {target} 0 0"),
+                )?
+            }
+
+            "quickgyro" | "gyro" => {
+                u.set_input_name("陀螺仪".into());
+                u.set_selected(-1);
+            }
+            "sensor" => u.set_passthrough(!u.get_passthrough()),
+            "gyrokey" | "gyrobehavior"
+                if u.get_gyro() > 0
+                    && (u.get_input_name() == "陀螺仪"
+                        || (old == "group" && self.group == "gyro")) =>
+            {
+                apply_change(u, state, i, |p| {
+                    if k == "gyrokey" {
+                        gyro::edit(p, i, u.get_mode(), v)
+                    } else if matches!(v, "0" | "1" | "2") {
+                        p.write_setting(i, 0, "gyro", "gyro_button_invert", v)
+                    } else {
+                        Err("无效的陀螺仪启动行为".into())
+                    }
+                })?;
+            }
+            "gmode" => {
+                let quick = u.get_input_name() == "陀螺仪";
+                u.invoke_gyro_mode(n);
+                if quick {
+                    u.set_input_name("陀螺仪".into());
+                    u.set_selected(-1);
+                }
+            }
+            "cursor" => {
+                self.showing = [u.get_shown(), u.get_hidden()];
+                menu = k.into()
+            }
+            "target" => {
+                self.inline_cursor = old.is_empty();
+                if self.inline_cursor {
+                    self.showing = [u.get_shown(), u.get_hidden()];
+                }
+                self.active = j;
+                menu = k.into()
+            }
+            "choosecursor" => {
+                self.showing[self.active] = n;
+                if self.inline_cursor {
+                    u.invoke_cursor(self.active as i32, n);
+                } else {
+                    menu = "cursor".into()
+                }
+            }
+            "cursorok" => apply_change(u, state, i, |p| {
+                p.set_cursor(0, self.showing[0] as usize)?
+                    .set_cursor(1, self.showing[1] as usize)
+            })?,
+            "pairto" => u.invoke_pair(n),
+            "unpair" => apply_change(u, state, i, |p| p.unpair(i, &u.get_input_name()))?,
+            "layer" => {
+                let mut e = state.borrow_mut();
+                e.profile = Profile::parse_selected(e.profile.text.clone(), Some(v))?;
+                e.draw(u, e.profile.sets.len() - 1);
+                self.scroll = 0;
+                u.set_status("正在编辑操作集层".into())
+            }
+            "set" | "setmenu" => {
+                if mouse == 1 || k == "setmenu" {
+                    self.context_set = if v.is_empty() { None } else { Some(j) };
+                    menu = "setmenu".into()
+                } else if !v.is_empty() {
+                    u.invoke_change_set(n);
+                }
+                self.scroll = 0;
+            }
+            "pickdelete" => menu = k.into(),
+            "rename" => self.prompt(u, k, "重命名操作集", &state.borrow().profile.sets[i].title),
+            "newset" | "cloneset" | "addlayer" => {
+                if state.borrow().profile.layer.is_some() {
+                    return Err("请先选择主操作集".into());
+                }
+                if k == "addlayer" {
+                    u.invoke_change_set(n)
+                }
+                self.prompt(
+                    u,
+                    k,
+                    match k {
+                        "cloneset" => "复制为新操作集",
+                        "addlayer" => "添加操作集层",
+                        _ => "新建空白操作集",
+                    },
+                    "",
+                )
+            }
+            "clearset" => {
+                if ask("是否清空当前操作集的所有按键映射？") {
+                    apply_change(u, state, i, |p| p.clear_set(i))?
+                }
+            }
+            "copyfrom" => {
+                if ask("是否将所选操作集的映射复制到当前操作集？") {
+                    apply_change(u, state, i, |p| p.copy_into(i, j))?
+                }
+            }
+            "delset" => {
+                let target = if v.is_empty() { i } else { j };
+                let ed = state.borrow();
+                let set = ed.profile.sets.get(target).ok_or("操作集不存在")?;
+                if set.id == "0" || ed.profile.sets.len() < 2 {
+                    return Err("请保留默认操作集".into());
+                }
+                if ed.profile.layer.is_some() {
+                    return Err("请先退出操作集层编辑".into());
+                }
+                self.removal = Some(Removal::Set {
+                    id: set.id.clone(),
+                    name: set.title.clone(),
+                    version: ed.version,
+                });
+                menu = "confirmremove".into();
+            }
+            "option" => {
+                self.option = v.into();
+                menu = k.into()
+            }
+            "groupmode" => {
+                self.group = v.to_owned();
+                menu = k.into()
+            }
+            "groupvalue" => {
+                let (mode, _) = advanced::MODES.get(j).ok_or("不支持所选模式")?;
+                apply_change(u, state, i, |p| {
+                    p.write_setting(i, row, &self.group, "mode", mode)
+                })?
+            }
+            "vibration" => menu = k.into(),
+            "vibrate" => {
+                apply_change(u, state, i, |p| {
+                    p.write_setting(i, row, "", "haptic_intensity", v)
+                })?;
+                u.invoke_select_row(row as i32);
+                menu = "props".into()
+            }
+            "option_to" => {
+                apply_change(u, state, i, |p| {
+                    p.write_setting(i, row, &self.group, &self.option, v)
+                })?;
+                menu = "group".into()
+            }
+            "group" | "advanced" => {
+                self.motion_advanced = k == "advanced";
+                self.group = v.to_owned();
+                menu = "group".into()
+            }
+            "resetgroup" => apply_change(u, state, i, |p| {
+                let mut q = Profile::parse(p.text.clone())?;
+                for &(_, key, def, _) in advanced::controls(&self.group) {
+                    q = q.write_setting(i, row, &self.group, key, &def.to_string())?
+                }
+                Ok(q)
+            })?,
+            "flag" => {
+                let val = state.borrow().profile.read_setting(i, row, "", v);
+                apply_change(u, state, i, |p| {
+                    p.write_setting(
+                        i,
+                        row,
+                        "",
+                        v,
+                        if val.as_deref() == Some("1") {
+                            "0"
+                        } else {
+                            "1"
+                        },
+                    )
+                })?;
+                u.invoke_select_row(row as i32)
+            }
+            "rawtime" => {
+                let (key, val) = v.split_once(':').ok_or("时间参数无效")?;
+                apply_change(u, state, i, |p| p.write_setting(i, row, "", key, val))?;
+                u.invoke_select_row(row as i32);
+                self.popup = "props".into()
+            }
+            "slide" => {
+                let (name, val) = v.split_once(':').ok_or("无效参数")?;
+                if name.starts_with("ms_") {
+                    let num = val.parse::<i32>().map_err(|_| "选项无效")?;
+                    ms_gyro_ui::write_ms_value(name, num, self.ms_selected_pt)?;
+                    u.set_status("已实时更新中转手柄 MS 陀螺仪开关".into());
+                } else {
+                    apply_change(u, state, i, |p| {
+                        p.write_setting(i, row, &self.group, name, val)
+                    })?
+                }
+            }
+            "timing" | "numeric" => {
+                let val = state.borrow().profile.read_setting(
+                    i,
+                    row,
+                    if k == "timing" { "" } else { &self.group },
+                    v,
+                );
+                self.prompt(
+                    u,
+                    id,
+                    "修改设置",
+                    &val.unwrap_or_else(|| advanced::bounds(v).2.to_string()),
+                )
+            }
+            "changeact" => {
+                apply_change(u, state, i, |p| {
+                    let q = p.update_cmd(i, row, k, v)?;
+                    if j == 5 {
+                        q.write_setting(i, row, "", "chord_button", CHORD[self.modifier].0)
+                    } else {
+                        Ok(q)
+                    }
+                })?;
+                u.invoke_select_row(row as i32);
+                menu = "props".into()
+            }
+            "savelabel" | "ok" if self.edit.is_empty() && self.popup == "props" => {
+                let value = u.get_entry();
+                apply_change(u, state, i, |p| {
+                    p.update_cmd(i, row, "renamecmd", value.trim())
+                })?;
+                u.invoke_select_row(row as i32)
+            }
+            "renamecmd" => self.prompt(u, k, "重命名指令", ""),
+            "macro" => {
+                self.scroll = 0;
+                u.invoke_macro_action(0, 0)
+            }
+            "macroadd" => menu = "picker".into(),
+            "delayadd" => u.invoke_macro_action(3, 0),
+            "delaybase" => self.prompt(u, k, "默认延迟（毫秒）", &u.get_delay()),
+            "ma" => {
+                u.invoke_macro_action(n, 0);
+                if n == 2 {
+                    self.scroll = 0
+                }
+            }
+            "prev" | "next" => {
+                u.invoke_macro_action(8, u.get_block() + if k == "prev" { -1 } else { 1 })
+            }
+            "lane" => u.invoke_macro_action(7, n),
+            "preview" => self.preview = Some(Instant::now()),
+            "block" if mouse == 2 => {
+                if let Some(s) = u.get_blocks().row_data(u.get_block() as usize) {
+                    if let Some(ms) = s.strip_suffix(" ms") {
+                        self.prompt(u, "ms", "修改延迟（毫秒）", ms)
+                    } else {
+                        self.key_mode = 1;
+                        menu = "picker".into()
+                    }
+                }
+            }
+            "simul" => {
+                self.key_mode = 2;
+                menu = "picker".into()
+            }
+            "newmenu" => {
+                self.active = j;
+                self.prompt(u, k, "新建虚拟菜单", ["径向菜单", "触摸菜单", "快捷栏"][j])
+            }
+            "menu" => self.selected_menu = j,
+            "vmrename" => self.prompt(u, k, "重命名虚拟菜单", ""),
+            "vmpick" => {
+                self.key_mode = 3;
+                self.selected_item = j;
+                menu = "picker".into()
+            }
+            "vmdel" | "vmadd" | "vmremove" | "vmup" | "vmdown" | "vmto" => {
+                if k != "vmdel" || ask("是否删除此菜单及其所有绑定？") {
+                    apply_change(u, state, i, |p| {
+                        p.virtual_edit(i, self.selected_menu, j, k, v)
+                    })?;
+                    if k == "vmdel" {
+                        self.selected_menu = 0
+                    }
+                }
+            }
+
+            "folder" => {
+                self.folder = n;
+                self.current_scroll = 0;
+                self.selected_current = None;
+                if self.selected_backup.is_none() {
+                    self.match_snapshot_game();
+                }
+            }
+            "livepane" if mouse == 1 => menu = "pastelive".into(),
+            "livepane" => {}
+            "snappane" if mouse == 1 => menu = "pastesnap".into(),
+            "snappane" => {}
+            "snapgame" => menu = "snapgames".into(),
+            "snapgroup" => self.choose_snapshot_game(j),
+            "copylive" => self.copy_live_layout(u)?,
+            "copysnap" => self.copy_snapshot_layout(u)?,
+            "pastelive" => self.paste_into_live(u)?,
+            "pastesnap" => self.paste_into_snapshot(u)?,
+            "layout" if mouse != 2 => {
+                self.selected_current = Some(self.layout_path(j)?);
+                if mouse == 1 {
+                    self.copied = Some(j);
+                    menu = "copy".into();
+                }
+            }
+            "layout" => self.pick_layout(u, state, LayoutChoice::Open(j))?,
+            "snapfile" if mouse != 2 => {
+                if !self.snapshot_indices().contains(&j) {
+                    return Err("请重新选择快照文件".into());
+                }
+                self.selected_backup = Some(self.snapshot_files[j].clone());
+                if mouse == 1 {
+                    self.copied = Some(j);
+                    menu = "onefile".into();
+                }
+            }
+            "snapfile" => self.pick_layout(u, state, LayoutChoice::Snapshot(j))?,
+            "backup" => {
+                u.invoke_manage(2);
+                self.snapshots()
+            }
+            "snap" => self.select_snapshot(j),
+            "snaplegacy" | "snapmanual" => self.show_legacy(k == "snaplegacy"),
+            "snapup" | "snapdown" => {
+                self.backup_lists
+                    .scroll(u.get_frame_h(), j, if k == "snapup" { -1 } else { 1 });
+            }
+            "delsnap" => {
+                if let Some(row) = self.snapshots.get(self.snap as usize)
+                    && ask(&format!(
+                        "是否归档「{}」？快照将移至备份目录下的 Archive 文件夹。",
+                        row.label
+                    ))
+                {
+                    let archived = row.dir.clone();
+                    catalog::snapshot::archive_selected(
+                        &self.settings.backup(),
+                        self.checked_snapshot()?,
+                    )?;
+                    if matches!(&self.clipboard, Some(CopiedLayout::Snapshot { snap, .. }) if *snap == archived)
+                    {
+                        self.clipboard = None;
+                    }
+                    self.snapshots();
+                    u.set_status("快照已归档".into());
+                }
+            }
+            "restore" | "restoreone" => {
+                if !self.snapshot_files.is_empty()
+                    && self.snap >= 0
+                    && ask(if k == "restoreone" {
+                        "是否还原此布局？还原前将备份当前配置。"
+                    } else {
+                        "是否还原所选快照？还原前将备份当前配置，随后覆盖同名布局文件。"
+                    })
+                {
+                    if u.get_dirty() {
+                        return Err("请先保存当前配置".into());
+                    }
+                    let snap = self.checked_snapshot()?;
+                    let dest = catalog::apps().ok_or("无法识别当前 Steam 账号")?;
+                    let meta = catalog::snapshot::manifest(snap).ok_or("未找到有效快照清单")?;
+                    let account = dest
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|s| s.to_str())
+                        .ok_or("无法确认账号")?;
+                    if meta["account"] != account || meta["files"] != self.snapshot_files.len() {
+                        return Err("快照不完整或属于其他账号，未还原".into());
+                    }
+                    // Stage before the pre-restore backup can rotate the selected snapshot into Archive.
+                    let files = if k == "restoreone" {
+                        std::slice::from_ref(
+                            self.snapshot_files
+                                .get(self.copied.ok_or("请选择一份布局")?)
+                                .ok_or("快照已改变")?,
+                        )
+                    } else {
+                        self.snapshot_files.as_slice()
+                    };
+                    let batch = catalog::stage_restore(snap, files, &dest)?;
+                    catalog::backup()?;
+                    let n = batch.len();
+                    for (path, profile) in batch {
+                        catalog::restore_file(
+                            &path,
+                            profile,
+                            &self.settings.backup().join("session"),
+                        )?
+                    }
+                    crate::motion_ms::reload_active_sidecar();
+                    self.snapshots();
+                    u.invoke_refresh();
+                    u.set_status(format!("已还原 {n} 份布局").into())
+                }
+            }
+            "manage" => {
+                u.invoke_manage(n);
+                self.settings.log = u.get_status().to_string()
+            }
+            "saveprefs" => {
+                self.settings.save()?;
+                self.detect();
+                u.invoke_refresh();
+                match catalog::snapshot::enforce_retention(
+                    &self.settings.backup(),
+                    self.settings.keep,
+                ) {
+                    Ok(()) => u.set_status("设置已保存".into()),
+                    Err(e) => notify(u, -1, format!("设置已保存，备份归档未完成 · {e}")),
+                }
+                self.snapshots();
+            }
+            "detect" => {
+                self.settings.steam = catalog::detected()
+                    .unwrap_or_default()
+                    .display()
+                    .to_string();
+                self.detect()
+            }
+            "browse" => {
+                if let Some(path) = browse() {
+                    if v == "steamdir" {
+                        if !Path::new(&path).join("steam.exe").is_file() {
+                            return Err("未找到 Steam 客户端".into());
+                        }
+                        self.settings.steam = path
+                    } else {
+                        self.settings.dir = path
+                    }
+                }
+            }
+            "steamdir" | "backupdir" => {
+                let a = k;
+                self.prompt(
+                    u,
+                    a,
+                    "输入目录路径",
+                    &if a == "steamdir" {
+                        self.settings.steam.clone()
+                    } else {
+                        self.settings.dir.clone()
+                    },
+                )
+            }
+            "retention" => self.prompt(u, k, "保留快照份数", &self.settings.keep.to_string()),
+            "keep" => self.settings.keep = n,
+            "confirm" => self.settings.confirm = !self.settings.confirm,
+            "kbm_toggle" => {
+                let next = !kbm_enabled();
+                set_kbm_enabled(next);
+                if next && kbm_block_real_enabled() {
+                    crate::hid::kbm_guard::start_120s();
+                    u.set_status(
+                        "已开启 VIIPER 键鼠接管，真实键鼠已屏蔽 120 秒（到期自动恢复）".into(),
+                    );
+                } else {
+                    crate::hid::kbm_guard::stop();
+                    u.set_status(
+                        if next {
+                            "已开启 VIIPER 虚拟 USB 键鼠接管（重启输出后生效）"
+                        } else {
+                            "已关闭 VIIPER 虚拟 USB 键鼠接管并恢复真实键鼠"
+                        }
+                        .into(),
+                    );
+                }
+            }
+            "kbm_block_toggle" => {
+                let next = !kbm_block_real_enabled();
+                set_kbm_block_real_enabled(next);
+                if next && kbm_enabled() {
+                    crate::hid::kbm_guard::start_120s();
+                    u.set_status("已开启 120 秒真实键鼠屏蔽，倒计时结束后自动恢复".into());
+                } else if !next {
+                    crate::hid::kbm_guard::stop();
+                    u.set_status("已关闭 120 秒真实键鼠屏蔽".into());
+                }
+            }
+            "ms_gyro_toggle" => {
+                let next = !crate::motion_ms::enabled();
+                crate::motion_ms::persist_enabled_flag(next);
+                remember(u, crate::motion_ms::PREF_KEY, next);
+                if next {
+                    let count = crate::motion_ms::enforce_all_catalog_vdfs().unwrap_or(0);
+                    let mut sync_needed = false;
+                    {
+                        let mut ed = state.borrow_mut();
+                        if let Ok((converted, true)) =
+                            crate::motion_ms::enforce_vdf_lossless_base(&ed.profile.text)
+                            && let Ok(parsed) = Profile::parse_selected(
+                                converted.clone(),
+                                ed.profile.layer.as_deref(),
+                            )
+                        {
+                            let was_clean = ed.profile.text == ed.base;
+                            ed.profile = parsed;
+                            if was_clean {
+                                if let Some(ref path) = ed.path {
+                                    let _ = fs::write(path, &converted);
+                                }
+                                ed.base = converted.clone();
+                                ed.saved = converted;
+                                sync_needed = ed.path.is_some();
+                            }
+                            ed.draw(u, i);
+                        } else if ed.path.is_some() && ed.profile.text == ed.base {
+                            sync_needed = true;
+                        }
+                    }
+                    if sync_needed {
+                        let mut ed = state.borrow_mut();
+                        self.live.borrow_mut().select(u, &mut ed, false);
+                    }
+                    notify(
+                        u,
+                        1,
+                        format!(
+                            "已开启 MS 进阶曲线：全部布局（已转换 {count} 份 VDF）已锁定为 Steam 无损底座，陀螺仪现直接控制中转手柄"
+                        ),
+                    );
+                } else {
+                    notify(
+                        u,
+                        0,
+                        "已关闭 MS 进阶曲线：中转手柄恢复原始传感器直通，陀螺仪设置恢复编辑 Steam VDF",
+                    );
+                }
+            }
+            "open_ms_gyro" => {
+                u.set_page(0);
+                self.scroll = 0;
+                self.menu_scroll = 0;
+                {
+                    let mut ed = state.borrow_mut();
+                    if ed.profile.gyro(i) == 0
+                        && let Ok(next_p) = ed.profile.select_gyro(i, 1)
+                    {
+                        ed.apply(u, i, Ok(next_p), "已启用陀螺仪转鼠标（Steam 无损底座）");
+                    }
+                }
+                u.set_input_name("陀螺仪".into());
+                u.set_selected(-1);
+                self.motion_advanced = true;
+                self.group = "gyro".into();
+                menu = "group".into();
+            }
+            "steamfolder" => open(Path::new(&self.settings.steam))?,
+            "clearlog" => self.settings.log.clear(),
+            "cef" => {
+                if !self.flags[3]
+                    && ask(
+                        "是否为布局同步启用 Steam 远程调试？本应用将在 Steam 目录中创建调试标记文件。重启 Steam 后生效。",
+                    )
+                {
+                    let dir = catalog::steam().ok_or("没有找到 Steam")?;
+                    fs::File::create_new(dir.join(".cef-enable-remote-debugging"))
+                        .map_err(|e| e.to_string())?;
+                    self.detect()
+                }
+            }
+            "install" | "installusbip" | "repairusbip" | "installhidhide" | "repairhidhide" => {
+                if self.installer.is_none() {
+                    self.detect();
+                    if !self.flags[1] {
+                        return Err("请重新解压完整的便携包".into());
+                    }
+                    let is_hidhide = matches!(k, "installhidhide" | "repairhidhide");
+                    let ok_confirm = if k == "repairusbip" {
+                        ask("重新安装 USB/IP 会暂时中断虚拟手柄连接，是否继续？")
+                    } else if k == "repairhidhide" {
+                        ask("重新安装 HidHide 将清理原有配置并重装驱动，是否继续？")
+                    } else {
+                        true
+                    };
+                    if ok_confirm {
+                        self.installer = Some(std::thread::spawn(move || {
+                            if is_hidhide {
+                                install_hidhide()
+                            } else {
+                                install_usbip()
+                            }
+                        }));
+                        self.settings.log = if is_hidhide {
+                            "正在离线安装/重装 HidHide 屏蔽驱动，请按系统提示确认。".into()
+                        } else {
+                            "正在离线安装/重装 USB/IP 虚拟总线驱动，请按系统提示确认。".into()
+                        };
+                    }
+                }
+            }
+            "accessenable" | "accessrelease" | "accessrefresh" | "accessusb" | "accessrestore"
+            | "accesssource" | "accesshidhide" | "accessrecover" | "accessforget"
+                if u.get_page() == 1 =>
+            {
+                let snapshot = if k == "accessusb" {
+                    let editor = state.borrow();
+                    editor.path.as_ref().map(|_| editor.profile.text.clone())
+                } else {
+                    None
+                };
+                self.access
+                    .process(u, k, &self.pending_mode, snapshot.as_deref())?;
+            }
+            "ok" if !self.edit.is_empty() => {
+                let cmd = self.edit_cmd.clone();
+                let raw = u.get_entry();
+                let value = raw.trim();
+                let (cmd, param) = cmd.split_once(':').unwrap_or((&cmd, ""));
+                if value.is_empty() && !matches!(cmd, "renamecmd" | "picksearch" | "search") {
+                    return Err("请输入内容".into());
+                }
+                let num = || {
+                    value
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|n| *n >= 0)
+                        .ok_or("请输入非负整数")
+                };
+                match cmd {
+                    "controller_action MOUSE_POSITION" | "controller_action mouse_delta" => {
+                        let (a, b) = value
+                            .split_once(',')
+                            .ok_or("请用英文逗号分隔 X 和 Y 坐标")?;
+                        let x = a.trim().parse::<i32>().map_err(|_| "请输入有效的 X 坐标")?;
+                        let y = b.trim().parse::<i32>().map_err(|_| "请输入有效的 Y 坐标")?;
+                        u.set_entry("".into());
+                        self.assign(u, state, "鼠标移动", &format!("{cmd} {x} {y}"))?
+                    }
+                    "rename" => apply_change(u, state, i, |p| p.manage_set(i, 0, value))?,
+                    "newset" | "cloneset" => {
+                        let target = state.borrow().profile.sets.len();
+                        apply_change(u, state, target, |p| {
+                            let q = p.manage_set(i, 1, value)?;
+                            if cmd == "newset" {
+                                q.clear_set(target)
+                            } else {
+                                Ok(q)
+                            }
+                        })?
+                    }
+                    "addlayer" => apply_change(u, state, i, |p| p.add_layer(i, value))?,
+                    "mnumber" => {
+                        self.motion_action(u, state, i, cmd, &format!("{param}:{value}"))?
+                    }
+                    "timing" | "numeric" => {
+                        let g = if cmd == "timing" { "" } else { &self.group };
+                        let (min, max, _) = if g.is_empty() {
+                            advanced::bounds(param)
+                        } else {
+                            (
+                                0,
+                                advanced::controls(g)
+                                    .iter()
+                                    .find(|(_, k, _, _)| *k == param)
+                                    .map_or(1000, |c| c.3),
+                                0,
+                            )
+                        };
+                        if !(min..=max).contains(&num()?) {
+                            return Err(format!("请输入 {min}–{max} 之间的整数"));
+                        }
+                        apply_change(u, state, i, |p| p.write_setting(i, row, g, param, value))?;
+                        if g.is_empty() {
+                            u.invoke_select_row(row as i32)
+                        }
+                    }
+                    "renamecmd" => {
+                        apply_change(u, state, i, |p| p.update_cmd(i, row, cmd, value))?;
+                        u.invoke_select_row(row as i32)
+                    }
+                    "search" | "picksearch" => {
+                        self.filter = value.into();
+                        self.scroll = 0
+                    }
+                    "ms" | "delaybase" => {
+                        let t = num()?;
+                        if t > 1000 {
+                            return Err("请输入 0–1000 毫秒".into());
+                        }
+                        if cmd == "ms" {
+                            u.invoke_macro_action(9, t)
+                        } else {
+                            u.set_delay(value.into())
+                        }
+                    }
+                    "qnew" => self.quick_menu(u, state, i, value)?,
+                    "newmenu" | "vmrename" => {
+                        let idx = if cmd == "newmenu" {
+                            self.active
+                        } else {
+                            self.selected_menu
+                        };
+                        apply_change(u, state, i, |p| p.virtual_edit(i, idx, 0, cmd, value))?;
+                        if cmd == "newmenu" {
+                            self.selected_menu =
+                                state.borrow().profile.menus().len().saturating_sub(1)
+                        }
+                    }
+                    "retention" => self.settings.keep = num()?.clamp(1, 100),
+                    "steamdir" => {
+                        if !Path::new(value).join("steam.exe").is_file() {
+                            return Err("所选目录中未找到 Steam.exe".into());
+                        }
+                        self.settings.steam = value.into()
+                    }
+                    "backupdir" => {
+                        if !Path::new(value).is_absolute() {
+                            return Err("请输入完整的文件夹路径".into());
+                        }
+                        self.settings.dir = value.into()
+                    }
+                    _ => {}
+                }
+                self.edit.clear();
+                u.set_entry("".into())
+            }
+            _ => {}
+        }
+        if return_gyro {
+            u.set_input_name("陀螺仪".into());
+            u.set_selected(-1);
+        }
+        if let Some(input) = return_input
+            && u.get_input_name().is_empty()
+        {
+            u.invoke_hot(input);
+        }
+        if (menu == "props" || self.popup == "props")
+            && self.edit.is_empty()
+            && u.get_selected() >= 0
+        {
+            let e = state.borrow();
+            let (_, label) = e.profile.command_label(i, u.get_selected() as usize);
+            u.set_entry(label.into())
+        }
+        if !menu.is_empty() {
+            if menu == "picker" {
+                self.sub = 0;
+                self.filter.clear();
+                u.set_entry("".into())
+            }
+            self.popup = menu;
+            self.menu_scroll = 0
+        }
+        if old == "picker" && self.popup.is_empty() {
+            self.key_mode = 0
+        }
+        Ok(())
+    }
+}

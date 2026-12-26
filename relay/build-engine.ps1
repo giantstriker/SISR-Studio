@@ -62,8 +62,19 @@ try {
     $end = $src.IndexOf(([string][char]10 + '}'), $begin)
     if ($begin -lt 0 -or $end -lt 0 -or !$src.Substring($begin,$end-$begin).Contains('return attachViaCommand(')) { throw 'Review updated VIIPER attachment code' }
     $native = Join-Path $target 'studio_autoattach_windows.go'
-    [IO.File]::WriteAllText($native, $src.Substring(0,$begin) + 'return attachViaIOCTL(ctx, deviceExportMeta, usbipServerPort, logger)' + $src.Substring($end))
+    $nativeSrc = ($src.Substring(0,$begin) + 'return attachViaIOCTL(ctx, deviceExportMeta, usbipServerPort, logger)' + $src.Substring($end)).Replace('copy(loc.Host[:], "localhost")', 'copy(loc.Host[:], "127.0.0.1")')
+    [IO.File]::WriteAllText($native, $nativeSrc)
     $files[$attach] = $native
+    # Signal a dropped kernel import to this exact Studio control stream.
+    # Keep bus removal serialized in the embedded endpoint (bus IDs are reused).
+    $usb = Join-Path $stage 'VIIPER\internal\server\usb\server.go'
+    $src = [IO.File]::ReadAllText($usb)
+    $hook = 'defer stopUnblockRead()'
+    $at = $src.IndexOf($hook)
+    if ($at -lt 0 -or $at -ne $src.LastIndexOf($hook) -or $at -lt $src.IndexOf('func (s *Server) handleUrbStream(')) { throw 'Review updated VIIPER USB stream lifecycle' }
+    $hostFile = Join-Path $target 'studio_usb_server.go'
+    [IO.File]::WriteAllText($hostFile, $src.Replace($hook, $hook + [char]10 + '    defer endStudioHost(ctx)'))
+    $files[$usb] = $hostFile
     $map = Join-Path $target 'overlay.json'
     [IO.File]::WriteAllText($map, (@{Replace=$files} | ConvertTo-Json -Depth 4))
     $opts = @("-overlay=$map", '-tags=studio')

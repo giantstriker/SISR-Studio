@@ -3,20 +3,32 @@
 use super::*;
 use std::{
     cell::Cell,
-    thread,
     time::{Duration, Instant},
 };
 type Request = Rc<Cell<Option<(i32, u64)>>>;
-type Prepared = Result<(Editor, bool), String>;
-struct Job {
-    target: i32,
-    version: u64,
-    game: bool,
-    task: thread::JoinHandle<Prepared>,
-}
-
 fn current(job: (i32, u64, bool), desired: (i32, u64, bool)) -> bool {
     job == desired
+}
+
+#[derive(Debug, PartialEq)]
+enum LocalAction { Cancel, Wait, Request, Confirm }
+
+fn local_action(same_session: bool, ready: bool, actual: i32, wanted: i32) -> LocalAction {
+    if !same_session { LocalAction::Cancel }
+    else if !ready { LocalAction::Wait }
+    else if actual == wanted { LocalAction::Confirm }
+    else { LocalAction::Request }
+}
+
+#[test]
+fn rapid_switch_only_confirms_the_last_ready_model_in_the_same_session() {
+    use LocalAction::*;
+    assert_eq!(local_action(true, true, 0, 1), Request);
+    assert_eq!(local_action(true, false, 1, 2), Wait);
+    assert_eq!(local_action(true, true, 1, 2), Request);
+    assert_eq!(local_action(true, false, 2, 2), Wait);
+    assert_eq!(local_action(true, true, 2, 2), Confirm);
+    assert_eq!(local_action(false, true, 2, 2), Cancel);
 }
 
 pub fn wire(
@@ -36,12 +48,51 @@ pub fn wire(
         live.clone(),
         state.clone(),
     );
+    // One timer per window. Restarting it discards the previous desired mode.
+    let local = Rc::new(slint::Timer::default());
     w.on_change_mode(move |mode| {
+        if !(0..=2).contains(&mode) { return; }
+        local.stop();
         let Some(ui) = weak.upgrade() else { return };
+        if !crate::hid::mapped::source_bridge()
+            && (crate::hid::mapped::started() || crate::hid::switcher::taking())
+        {
+            use crate::hid::{mapped, switcher, winusb};
+            if switcher::restoring() { return; }
+            let id = mapped::session_id();
+            let weak = ui.as_weak();
+            let timer = Rc::downgrade(&local);
+            let since = Instant::now();
+            notify(&ui, 0, "正在切换虚拟手柄，保留当前映射");
+            local.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
+                let Some(timer) = timer.upgrade() else { return };
+                let Some(ui) = weak.upgrade() else { timer.stop(); return };
+                let same = id == mapped::session_id() && !mapped::source_bridge()
+                    && !switcher::restoring() && switcher::taking();
+                match local_action(same, winusb::output_ready(), mapped::model(), mode) {
+                    LocalAction::Cancel => timer.stop(),
+                    LocalAction::Confirm => {
+                        timer.stop();
+                        ui.set_mode(mode);
+                        notify(&ui, 0, "虚拟手柄已切换");
+                    }
+                    _ if since.elapsed() >= Duration::from_secs(15) => {
+                        timer.stop();
+                        notify(&ui, -1, "未确认虚拟手柄切换，请检查输出");
+                    }
+                    LocalAction::Request => { mapped::request(mode); }
+                    LocalAction::Wait => (),
+                }
+            });
+            return;
+        }
+        if crate::hid::switcher::blocks_output() {
+            notify(&ui, 0, "正在切换 GIH 屏蔽，请稍候");
+            return;
+        }
         let Ok(ed) = session.try_borrow() else { return };
-        if !(0..=2).contains(&mode)
-            || queue.get().map_or(
-                ui.get_mode() == mode && !(mode == 1 && crate::ps::changed(ui.get_game_mode())),
+        if queue.get().map_or(
+                ui.get_mode() == mode && !crate::ps::family_changed(mode, ui.get_game_mode()) && !output.borrow().failed_switch(),
                 |(target, _)| target == mode,
             )
         {
@@ -73,22 +124,37 @@ pub fn wire(
         sync.borrow_mut().cancel();
         queue.set(Some((mode, ed.version)));
         clock.set(Instant::now());
+        ui.set_mode(mode);
         ui.set_target_mode(mode);
         ui.set_sync_result(0);
         ui.set_status(format!("正在切换至 {}…", ["Xbox", "PS", "NS"][mode as usize]).into());
     });
     let weak = w.as_weak();
     let timer = slint::Timer::default();
-    let mut job: Option<Job> = None;
     let mut last_ps = crate::ps::wanted(1);
+    let mut last_ns = crate::ps::wanted(2);
     let mut dispatched = None;
-    let mut prepared: Option<(Editor, bool)> = None;
+    let mut followup_sync: Vec<Instant> = Vec::new();
     timer.start(
         slint::TimerMode::Repeated,
-        Duration::from_millis(40),
+        Duration::from_millis(20),
         move || {
             let Some(ui) = weak.upgrade() else { return };
             let Some((mode, version)) = request.get() else {
+                let now = Instant::now();
+                if !followup_sync.is_empty() && now >= followup_sync[0] {
+                    followup_sync.retain(|t| *t > now);
+                    if !ui.get_modal()
+                        && !ui.get_timeline()
+                        && !ui.get_dirty()
+                        && let Ok(ed) = state.try_borrow()
+                        && !ed.sync_blocked
+                        && let Some(path) = ed.path.clone()
+                        && ed.profile.text == ed.base
+                    {
+                        live.borrow_mut().send(&ui, &path, ed.version);
+                    }
+                }
                 let wanted = crate::ps::target(1, ui.get_game_mode());
                 if regular
                     && last_ps != wanted
@@ -101,6 +167,21 @@ pub fn wire(
                     last_ps = wanted;
                     if ui.get_mode() == 1 && crate::ps::changed(ui.get_game_mode()) {
                         ui.invoke_change_mode(1);
+                        return;
+                    }
+                }
+                let wanted_ns = crate::ps::target(2, ui.get_game_mode());
+                if regular
+                    && last_ns != wanted_ns
+                    && ui.get_startup_check().is_empty()
+                    && !ui.get_dirty()
+                    && !ui.get_timeline()
+                    && !ui.get_stopping()
+                    && !ui.get_modal()
+                {
+                    last_ns = wanted_ns;
+                    if ui.get_mode() == 2 && crate::ps::ns_changed(ui.get_game_mode()) {
+                        ui.invoke_change_mode(2);
                         return;
                     }
                 }
@@ -117,8 +198,9 @@ pub fn wire(
                 }
                 return;
             };
+            followup_sync.clear();
             let game = ui.get_game_mode();
-            if engine.borrow().changing() || job.as_ref().is_some_and(|j| !j.task.is_finished()) {
+            if engine.borrow().changing() {
                 return;
             }
             let Ok(mut ed) = state.try_borrow_mut() else {
@@ -139,94 +221,60 @@ pub fn wire(
                 || ui.get_stopping()
                 || ed.base != ed.profile.text
             {
-                job = None;
-                prepared = None;
                 dispatched = None;
                 fail("布局或输出状态已改变，已取消待应用的切换".into());
                 return;
             }
-            if let Some(j) = job.take() {
-                let applicable = current((j.target, j.version, j.game), (mode, version, game));
-                let result = j
-                    .task
-                    .join()
-                    .unwrap_or_else(|_| Err("布局读取线程异常退出".into()));
-                if !applicable {
-                    return;
-                }
-                match result {
-                    Ok(doc) => prepared = Some(doc),
-                    Err(e) => {
-                        fail(format!("无法切换手柄布局 · {e}"));
-                        return;
-                    }
-                }
-            }
             if let Some(target) = dispatched.take() {
-                if target != mode {
-                    prepared = None;
+                if !current(target, (mode, version, game)) {
                     return;
                 }
-                if ui.get_mode() != mode || (mode == 1 && crate::ps::changed(ui.get_game_mode())) {
-                    prepared = None;
-                    fail("虚拟手柄未完成切换，请重试".into());
+                if engine.borrow().failed_switch() || ui.get_mode() != mode || crate::ps::family_changed(mode, ui.get_game_mode()) {
+                    fail("未确认 Windows 已切换到目标手柄，已暂停布局同步，请重新选择型号".into());
                     return;
                 }
             } else {
-                if last.get().elapsed() < Duration::from_millis(60) {
+                if last.get().elapsed() < Duration::from_millis(15) {
                     return;
                 }
-                if prepared.is_none()
-                    && let Some(path) = ed.path.clone()
-                {
-                    let expected = ed.base.clone();
-                    let legacy = ed.legacy.clone();
-                    job = Some(Job {
-                        target: mode,
-                        version,
-                        game,
-                        task: thread::spawn(move || {
-                            let mut source = Editor::load(&path)?;
-                            if source.base != expected {
-                                return Err("源布局已被其他程序更改".into());
-                            }
-                            source.legacy = legacy;
-                            catalog::for_output(&source, mode, game)
-                        }),
-                    });
+                if let Err(e) = engine.borrow_mut().mode(&ui, mode) {
+                    fail(e);
                     return;
                 }
-                if ui.get_mode() != mode || (mode == 1 && crate::ps::changed(ui.get_game_mode())) {
-                    if let Err(e) = engine.borrow_mut().mode(&ui, mode) {
-                        prepared = None;
-                        fail(e);
-                        return;
-                    }
-                    if engine.borrow().changing() {
-                        dispatched = Some(mode);
-                        return;
-                    }
+                if engine.borrow().changing() {
+                    dispatched = Some((mode, version, game));
+                    return;
                 }
             }
             finish();
-            if let Some((doc, created)) = prepared.take() {
-                let Some(path) = doc.path.as_ref() else {
-                    return;
+            let now = Instant::now();
+            followup_sync = vec![
+                now + Duration::from_millis(900),
+                now + Duration::from_millis(2200),
+            ];
+            if !game && ui.get_mode() == mode {
+                let data_dir = root().join("Data");
+                std::thread::spawn(move || {
+                    let _ = desktop::update_setting(&data_dir, "GlobalOutputMode", mode.into());
+                });
+            }
+            // Commit only once the final requested device has actually switched.
+            if ed.path.is_some() {
+                let (doc, _) = match catalog::for_output(&ed, mode, game) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        fail(format!("手柄已切换，布局未应用 · {e}"));
+                        return;
+                    }
                 };
-                if !catalog::is_current_layout(path, game)
-                    || fs::read_to_string(path).ok().as_ref() != Some(&doc.base)
-                {
-                    fail("切换期间目标布局已改变，未提交至 Steam".into());
+                if doc.path.is_none() {
                     return;
                 }
                 if ed.path != doc.path || ed.base != doc.base {
                     *ed = doc;
                     ed.draw(&ui, ui.get_set_index() as usize);
                 }
-                if created {
-                    ui.invoke_refresh()
-                }
-                live.borrow_mut().select(&ui, &ed, created);
+                live.borrow_mut().select(&ui, &ed, false);
             } else {
                 ui.set_status("已选择手柄类型，等待选择布局".into());
             }

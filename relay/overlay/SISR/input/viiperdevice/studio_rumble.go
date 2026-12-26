@@ -24,6 +24,9 @@ func (d *Device) CaptureRumble(frame encoding.BinaryUnmarshaler) uint64 {
 	}
 	d.captureEffects(frame)
 	strong, weak, ok := motors(frame)
+	if x, yes := frame.(*ns2pro.OutputState); yes && d.deviceInfo != nil && d.Type() == DeviceTypeNS1Pro {
+		strong, weak, ok = pro1Motors(x)
+	}
 	if !ok {
 		return 0
 	}
@@ -91,4 +94,20 @@ func switchMotors(side [16]byte) (strong, weak uint8, ok bool) {
 		return uint8(min(255, ((a*64+32)*255+full/2)/full))
 	}
 	return amplitude(low), amplitude(high), true
+}
+
+// Pro 1 shares the wire envelope, not the Pro 2 sample encoding.
+// Normalize amplitude indices (0..100), ignoring the frequency bits.
+func pro1Motors(x *ns2pro.OutputState) (uint8, uint8, bool) {
+	if x == nil || x.Flags&ns2pro.OutputFlagRumble == 0 {
+		return 0, 0, false
+	}
+	var lo, hi int
+	for _, s := range [2][16]byte{x.LeftRumble, x.RightRumble} {
+		if s[3] >= 0x40 {
+			lo = max(lo, 2*(int(s[3])-64)+int(s[2]>>7))
+		}
+		hi = max(hi, int(s[1]>>1))
+	}
+	return uint8(min(255, (lo*255+50)/100)), uint8(min(255, (hi*255+50)/100)), true
 }

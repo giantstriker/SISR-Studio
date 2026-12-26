@@ -18,15 +18,25 @@ type snapshot struct {
 var studioState atomic.Pointer[snapshot]
 var requested atomic.Bool
 
+// The USB connection survives a lost source. Neither the requested model
+// nor the presence of SDL pairs proves that a USB controller is online.
+func (o *outputSession) usbModel() string {
+	if o != nil && o.output != nil && o.output.Pad != nil && !o.output.Pad.IsClosed() {
+		return string(o.output.Pad.Type())
+	}
+	return ""
+}
+
 // SDL owns all gamepad handles. Readers only touch immutable, serialized state.
-func refreshStudioState(c *cmd.SISRContext) {
+func refreshStudioState(c *cmd.SISRContext, o *outputSession) {
 	if !requested.Swap(false) {
 		return
 	}
 	data, err := json.Marshal(struct {
-		Version string
-		Devices devices.DeviceInfo
-	}{meta.Version, devices.Snapshot(c)})
+		Version  string
+		Devices  devices.DeviceInfo
+		USBModel string
+	}{meta.Version, devices.Snapshot(c), o.usbModel()})
 	if err == nil {
 		studioState.Store(&snapshot{time.Now(), data})
 	}

@@ -85,6 +85,14 @@ func TestLocalSwitch(t *testing.T) {
 // driver is attached. Keep both the control pipe and the imported device open
 // while shutting down, as happens when switching from global to game mode.
 func TestShutdownReleasesImportedGamepad(t *testing.T) {
+	importedGamepad(t, false)
+}
+
+func TestHostDisconnectEndsOnlyItsOwnControlPipe(t *testing.T) {
+	importedGamepad(t, true)
+}
+
+func importedGamepad(t *testing.T, dropHost bool) {
 	for _, kind := range []string{"dualshock4", "ns2pro", "xbox360", "dualsense", "dualsenseedge"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -98,7 +106,7 @@ func TestShutdownReleasesImportedGamepad(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			stream, _, err := client.AddDeviceAndConnect(ctx, bus.BusID, kind, nil)
+			stream, info, err := client.AddDeviceAndConnect(ctx, bus.BusID, kind, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -135,6 +143,30 @@ func TestShutdownReleasesImportedGamepad(t *testing.T) {
 			if response.Command != usbip.OpRepImport || response.Status != 0 {
 				t.Fatalf("USB/IP import failed: %+v", response)
 			}
+			if dropHost {
+				_ = conn.Close()
+				_ = stream.SetReadDeadline(time.Now().Add(2 * time.Second))
+				if _, err := stream.Read(make([]byte, 1)); err != io.EOF && err != io.ErrClosedPipe {
+					t.Fatalf("lost import must close the pipe: %v", err)
+				}
+				if life.Err() != nil {
+					t.Fatal("USB reader bypassed the owner and removed its device")
+				}
+				if _, err := client.DeviceRemoveCtx(ctx, bus.BusID, info.DevID); err != nil {
+					t.Fatal(err)
+				}
+				replacement, _, err := client.AddDeviceAndConnect(ctx, bus.BusID, kind, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer replacement.Close()
+				if err := replacement.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if len(b.Devices()) != 1 || life.Err() == nil {
+					t.Fatal("invalid replacement lifetime")
+				}
+			}
 			cancel()
 			select {
 			case err := <-done:
@@ -149,6 +181,9 @@ func TestShutdownReleasesImportedGamepad(t *testing.T) {
 			}
 			// Drain the rest of the import reply. Only EOF is success; a
 			// deadline error would mean the established socket leaked.
+			if dropHost {
+				return
+			}
 			if _, err := io.Copy(io.Discard, conn); err != nil {
 				t.Fatalf("import socket did not close: %v", err)
 			}

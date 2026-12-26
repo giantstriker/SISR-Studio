@@ -2,95 +2,18 @@
 use crate::{catalog, desktop, ui::Studio};
 use serde_json::{Value, json};
 use std::{
-    ffi::c_void,
     path::{Path, PathBuf},
-    ptr::null,
     thread,
     time::{Duration, Instant},
 };
-type H = *mut c_void;
-#[link(name = "winhttp")]
-unsafe extern "system" {
-    fn WinHttpOpen(
-        agent: *const u16,
-        access: u32,
-        proxy: *const u16,
-        bypass: *const u16,
-        flags: u32,
-    ) -> H;
-    fn WinHttpConnect(session: H, host: *const u16, port: u16, reserved: u32) -> H;
-    fn WinHttpOpenRequest(
-        conn: H,
-        verb: *const u16,
-        path: *const u16,
-        ver: *const u16,
-        refer: *const u16,
-        accept: *const *const u16,
-        flags: u32,
-    ) -> H;
-    fn WinHttpSetTimeouts(h: H, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
-    fn WinHttpSetOption(h: H, option: u32, b: *const u8, n: u32) -> i32;
-    fn WinHttpSendRequest(
-        h: H,
-        headers: *const u16,
-        hn: u32,
-        extra: *const u8,
-        en: u32,
-        total: u32,
-        ctx: usize,
-    ) -> i32;
-    fn WinHttpReceiveResponse(h: H, reserved: *const u8) -> i32;
-    fn WinHttpReadData(h: H, buf: *mut u8, size: u32, n: *mut u32) -> i32;
-    fn WinHttpWebSocketCompleteUpgrade(h: H, ctx: usize) -> H;
-    fn WinHttpWebSocketSend(h: H, ty: u32, b: *const u8, n: u32) -> u32;
-    fn WinHttpWebSocketReceive(h: H, b: *mut u8, n: u32, count: *mut u32, ty: *mut u32) -> u32;
-    fn WinHttpCloseHandle(h: H) -> i32;
-}
+
+mod controller;
+mod mirror;
+mod transport;
+use mirror::{cleanup_stale_internal_files, is_physical_mirror_stem, mirror_to_physical};
+use controller::{controller_type_mismatched, friendly_controller_type, target_controller_type};
+use transport::request_input;
 type Res<T> = Result<T, String>;
-struct Handle(H);
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe {
-            WinHttpCloseHandle(self.0);
-        }
-    }
-}
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
-fn handle(h: H) -> Res<Handle> {
-    if h.is_null() {
-        Err("尚未连接 Steam 布局编辑器".into())
-    } else {
-        Ok(Handle(h))
-    }
-}
-fn request(c: &Handle, path: &str, ws: bool) -> Res<Handle> {
-    unsafe {
-        let r = handle(WinHttpOpenRequest(
-            c.0,
-            wide("GET").as_ptr(),
-            wide(path).as_ptr(),
-            null(),
-            null(),
-            null(),
-            0,
-        ))?;
-        let policy = 0u32;
-        if WinHttpSetOption(r.0, 88, (&policy as *const u32).cast(), 4) == 0 {
-            return Err("无法确认连接仅限本机，已停止同步".into());
-        }
-        if ws && WinHttpSetOption(r.0, 114, null(), 0) == 0 {
-            return Err("无法连接 Steam".into());
-        }
-        if WinHttpSendRequest(r.0, null(), 0, null(), 0, 0, 0) == 0
-            || WinHttpReceiveResponse(r.0, null()) == 0
-        {
-            return Err("Steam 控制器设置尚未就绪，请稍后重试".into());
-        }
-        Ok(r)
-    }
-}
 // Compare the saved VDF with the active groups exposed by Steam's configurator.
 // These are source/mode enum values, not the capability bit masks. Send only
 // numeric identifiers, never commands, labels, or other layout contents.
@@ -118,9 +41,20 @@ fn source_modes(text: &str) -> Res<Vec<(u32, u8, u8, bool)>> {
                 Some("right_joystick") => 12,
                 _ => continue,
             };
-            // The shared layout keeps touch bindings for PS4. Do not ask Steam
-            // to activate a touch surface on the other two virtual models.
-            if matches!(source, 1 | 2 | 11) && matches!(root.text("controller_type"), "controller_xbox360" | "controller_switch2_pro") {
+            // Only emit trackpad modes for trackpad-equipped controller types
+            // (empty controller_type in synthetic test VDFs is left unfiltered).
+            let ct = root.text("controller_type").trim().to_ascii_lowercase();
+            if matches!(source, 1 | 2 | 11)
+                && !ct.is_empty()
+                && !matches!(
+                    ct.as_str(),
+                    "controller_ps4"
+                        | "controller_ps5"
+                        | "controller_ps5_edge"
+                        | "controller_steamcontroller_gordon"
+                        | "controller_neptune"
+                )
+            {
                 continue;
             }
             if parts.next() != Some("active") {
@@ -154,6 +88,19 @@ fn source_modes(text: &str) -> Res<Vec<(u32, u8, u8, bool)>> {
         }
     }
     Ok(modes)
+}
+fn preset_names(text: &str) -> Res<std::collections::HashMap<String, String>> {
+    let root = crate::vdf::read(text)?;
+    let mut names = std::collections::HashMap::new();
+    for preset in root.all("preset") {
+        if let Ok(id) = preset.text("id").parse::<u32>() {
+            let name = preset.text("name").trim();
+            if !name.is_empty() {
+                names.insert(id.to_string(), name.to_owned());
+            }
+        }
+    }
+    Ok(names)
 }
 // Only accept a fresh activation for this controller, app and exact layout.
 fn activation(lines: &str, app: u32, index: u64, url: &str) -> bool {
@@ -208,6 +155,20 @@ fn fresh_activation_must_match_device_app_and_path() {
         "usercloud://test/name"
     ));
 }
+static LAST_EDITOR_OPEN_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn editor_watch_active() -> bool {
+    let last = LAST_EDITOR_OPEN_SECS.load(std::sync::atomic::Ordering::Relaxed);
+    last != 0 && now_unix_secs().saturating_sub(last) <= 600
+}
+
 pub fn open_editor(app: u32, target: Option<i32>) -> Res<bool> {
     if target.is_some() && crate::shortcut::id() != Some(app) {
         return Err("Steam 快捷方式已更改，请重新选择布局".into());
@@ -219,29 +180,108 @@ pub fn open_editor(app: u32, target: Option<i32>) -> Res<bool> {
     if v["requested"] != true {
         return Err("Steam 未接受打开控制器布局的请求，请检查客户端状态".into());
     }
+    LAST_EDITOR_OPEN_SECS.store(now_unix_secs(), std::sync::atomic::Ordering::Relaxed);
     Ok(v["targeted"] == true)
 }
 
-pub fn startup_probe(id: u32, target: Option<i32>) -> bool {
-    request_input(id, None, None, Some(json!({"startupProbe":true})), target)
-        .is_ok_and(|result| result["connected"] == true)
+// A per-game override belongs to the app, not a controller or the currently
+// selected editor. Restore must still work after the game and pad disappear.
+fn game_preference(id: u32, change: Option<(i32, i32)>) -> Res<i32> {
+    if catalog::game_id(id).is_none() {
+        return Err("无效的 Steam 游戏编号，未更改输入设置。".into());
+    }
+    let choice = match change {
+        None => json!({"gameOverride":"read"}),
+        Some((expected @ 0..=2, value @ 0..=2)) => {
+            json!({"gameOverride":"set","expected":expected,"value":value})
+        }
+        Some(_) => return Err("无效的 Steam 输入覆盖值。".into()),
+    };
+    let result = request_input(id, None, None, Some(choice), None)?;
+    if result["changed"] == true {
+        return Err("游戏的 Steam 输入设置已被修改，已保留最新设置。".into());
+    }
+    let value = result["value"].as_i64().filter(|v| (0..=2).contains(v));
+    if result["ok"] != true || result["app"].as_u64() != Some(u64::from(id)) {
+        return Err("Steam 未确认该游戏的输入设置。".into());
+    }
+    let value = value.ok_or("Steam 返回了未知的游戏输入设置。")? as i32;
+    if change.is_some_and(|(expected, target)| {
+        result["prior"].as_i64() != Some(i64::from(expected)) || value != target
+    }) {
+        return Err("Steam 回读的游戏输入设置与请求不一致。".into());
+    }
+    Ok(value)
+}
+
+/// Steam per-game preference. 0 disables, 1 inherits defaults, 2 enables.
+pub fn game_override(id: u32) -> Res<i32> {
+    game_preference(id, None)
+}
+
+pub fn set_game_override(id: u32, expected: i32, value: i32) -> Res<()> {
+    game_preference(id, Some((expected, value))).map(|_| ())
+}
+
+#[test]
+fn invalid_game_overrides_never_contact_steam() {
+    for id in [0, 769, 241100, 413080, 413090, 0x80000000, u32::MAX] {
+        assert!(game_override(id).is_err());
+        assert!(set_game_override(id, 1, 0).is_err());
+    }
+    assert!(set_game_override(42, -1, 0).is_err());
+    assert!(set_game_override(42, 1, 3).is_err());
 }
 
 fn ensure_game_input(id: u32) -> Res<Value> {
-    let result = request_input(id, None, None, Some(json!({"gameInput":true})), None)?;
-    if result["connected"] == false {
-        return Err("Steam 未识别到本地实体手柄，未提交布局。".into());
+    let _guard = crate::isolation::game_edit()?;
+    // After hot-swapping physical controllers, Windows HID detects the new pad
+    // immediately while Steam's ControllerStore needs ~1-3s to finish enumerating it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let result = request_input(id, None, None, Some(json!({"gameInput":true})), None)?;
+        if result["connected"] == false {
+            if Instant::now() < deadline && catalog::still_selected(id) {
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
+            return Err("Steam 未识别到本地实体手柄，未提交布局".into());
+        }
+        if result["ok"] != true || !result["physical"].is_string() || !catalog::still_selected(id) {
+            return Err("未能确认所选游戏已启用 Steam Input，未提交布局".into());
+        }
+        return Ok(result["physical"].clone());
     }
-    if result["ok"] != true || !result["physical"].is_string() || !catalog::still_selected(id) {
-        return Err("未能确认所选游戏已启用 Steam Input，未提交布局。".into());
-    }
-    Ok(result["physical"].clone())
 }
 
 fn submit_layout(id: u32, path: Option<&Path>, target: Option<i32>) -> Res<Value> {
+    if let Some(src) = path
+        && !catalog::is_internal_layout(src)
+    {
+        let _ = crate::motion_ms::heal_vdf_file_in_place(src);
+    }
     if target.is_none() && path.is_some() {
         let physical = ensure_game_input(id)?;
         return request_input(id, path, None, Some(json!({"physical":physical})), None);
+    }
+    if target.is_some()
+        && let Some(src) = path
+    {
+        if let Some(dir) = src.parent() {
+            cleanup_stale_internal_files(dir);
+        }
+        let mut res = request_input(id, Some(src), None, None, target);
+        if let Some(Ok(mval)) = mirror_to_physical(id, src)
+            && let Ok(ref mut val) = res
+        {
+            if mval["applied"] == true && mval["verified"] == true {
+                val["mirrorSynced"] = json!(true);
+            }
+            if mval["activated"] == true && val["applied"] == true && val["verified"] == true {
+                val["activated"] = json!(true);
+            }
+        }
+        return res;
     }
     request_input(id, path, None, None, target)
 }
@@ -282,191 +322,6 @@ fn live_game_input() {
     assert_eq!(result.unwrap()["verified"], true);
 }
 
-fn request_input(
-    app: u32,
-    file: Option<&Path>,
-    label: Option<i32>,
-    gate: Option<Value>,
-    target: Option<i32>,
-) -> Res<Value> {
-    // Only layout reads/writes in game mode have neither an explicit virtual
-    // controller target nor a shortcut-only gate or rename command.
-    let game_request = target.is_none() && label.is_none() && (file.is_some() || gate.as_ref().is_none_or(|v| v["openEditor"] == true || v["gameInput"] == true));
-    let guard_game = || -> Res<()> {
-        if game_request
-            && (!catalog::still_selected(app)
-                || file.is_some_and(|path| !catalog::is_current_layout(path, true)))
-        {
-            return Err("所选游戏已退出、切换或账号已改变，未继续同步。".into());
-        }
-        Ok(())
-    };
-    guard_game()?;
-    let dir = catalog::steam().ok_or("Steam 未找到")?;
-    if !dir.join(".cef-enable-remote-debugging").is_file() || app == 0 {
-        return Err("请在「组件管理」中启用 Steam 布局同步，并重启 Steam".into());
-    }
-    let choice = if let Some(g) = gate.as_ref().filter(|_| file.is_none()) {
-        g.clone()
-    } else if let Some(mode) = label {
-        json!({"rename":mode})
-    } else if let Some(path) = file {
-        let root = catalog::apps().ok_or("Steam 账号不可用")?;
-        let folder = path.parent().ok_or("无效路径")?;
-        let name = folder
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or("无效目录")?;
-        if folder.parent() != Some(&root)
-            || (name != app.to_string()
-                && !crate::shortcut::identity()
-                    .is_some_and(|(id, folder)| id == app && name.eq_ignore_ascii_case(&folder)))
-            || !path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("vdf"))
-            || !path.is_file()
-        {
-            return Err("请选择当前 Steam 账号下与目标游戏或应用对应的布局".into());
-        }
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .ok_or("无效文件名")?;
-        let text = std::fs::read_to_string(path).map_err(|_| "无法读取已保存的布局")?;
-        json!({
-            "stem": stem,
-            "requireGameInput": game_request,
-            "physical": gate.as_ref().and_then(|v| v.get("physical")),
-            "local": format!("autosave://{}", path.display().to_string().replace('\\', "/")),
-            "cloud": format!("usercloud://{name}/{stem}"),
-            "modes": source_modes(&text)?,
-        })
-    } else {
-        Value::Null
-    };
-    // Restrict both discovery and websocket traffic to loopback, no proxy, redirects or user-supplied JS.
-    let mut buf = [0u8; 8192];
-    unsafe {
-        let session = handle(WinHttpOpen(
-            wide(crate::PRODUCT_NAME).as_ptr(),
-            1,
-            null(),
-            null(),
-            0,
-        ))?;
-        if WinHttpSetTimeouts(session.0, 700, 800, 1200, 2400) == 0 {
-            return Err("无法设置超时".into());
-        }
-        let conn = handle(WinHttpConnect(
-            session.0,
-            wide("127.0.0.1").as_ptr(),
-            8080,
-            0,
-        ))?;
-        let r = request(&conn, "/json/list", false)?;
-        let mut data = vec![];
-        loop {
-            let mut n = 0;
-            if WinHttpReadData(r.0, buf.as_mut_ptr(), buf.len() as u32, &mut n) == 0
-                || data.len() > 1024 * 1024
-            {
-                return Err("无法读取 Steam 窗口信息".into());
-            }
-            if n == 0 {
-                break;
-            }
-            data.extend_from_slice(&buf[..n as usize])
-        }
-        let list: Value = serde_json::from_slice(&data).map_err(|_| "Steam 尚未准备好")?;
-        let context = list
-            .as_array()
-            .and_then(|rows| {
-                rows.iter().find(|t| {
-                    t["title"] == "SharedJSContext"
-                        && t["url"]
-                            .as_str()
-                            .is_some_and(|s| s.starts_with("https://steamloopback.host/"))
-                })
-            })
-            .ok_or("Steam 布局编辑器尚未就绪，请稍后重试")?;
-        let id = context["id"]
-            .as_str()
-            .filter(|s| {
-                !s.is_empty()
-                    && s.len() < 90
-                    && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            })
-            .ok_or("无法识别 Steam 布局编辑器窗口")?;
-        let upgrade = request(&conn, &format!("/devtools/page/{id}"), true)?;
-        let ws = handle(WinHttpWebSocketCompleteUpgrade(upgrade.0, 0))?;
-        let log = dir.join("logs/controller.txt");
-        let offset = file
-            .and_then(|_| std::fs::metadata(&log).ok())
-            .map(|m| m.len());
-        let code = include_str!("steam_input.js");
-        let expr = format!("({code})({app},{choice},{})", json!(target));
-        let payload=json!({"id":1,"method":"Runtime.evaluate","params":{"expression":expr,"returnByValue":true,"awaitPromise":true}}).to_string();
-        // Connecting to Steam may have taken seconds. Revalidate before
-        // dispatch, never retarget the queued operation to a newer game.
-        guard_game()?;
-        if WinHttpWebSocketSend(ws.0, 2, payload.as_ptr(), payload.len() as u32) != 0 {
-            return Err("Steam 布局请求失败".into());
-        }
-        data.clear();
-        for _ in 0..48 {
-            let (mut n, mut ty) = (0, 0);
-            if WinHttpWebSocketReceive(ws.0, buf.as_mut_ptr(), buf.len() as u32, &mut n, &mut ty)
-                != 0
-                || !matches!(ty, 2 | 3)
-            {
-                return Err("Steam 未响应".into());
-            }
-            data.extend_from_slice(&buf[..n as usize]);
-            if ty == 3 {
-                continue;
-            }
-            let answer: Value =
-                serde_json::from_slice(&data).map_err(|_| "无法读取 Steam 的响应")?;
-            data.clear();
-            if answer["id"] != 1 {
-                continue;
-            }
-            let v = &answer["result"]["result"]["value"];
-            if !v.is_object() {
-                return Err("暂时无法同步 Steam 布局，请稍后重试".into());
-            }
-            let mut result = v.clone();
-            if let (Some(start), Some(index), Some(url)) =
-                (offset, v["index"].as_u64(), v["selectedURL"].as_str())
-                && v["selected"] == true
-                && v["verified"] == true
-            {
-                use std::io::{Read, Seek, SeekFrom};
-                for attempt in 0..5 {
-                    if attempt > 0 {
-                        thread::sleep(std::time::Duration::from_millis(80));
-                    }
-                    let Ok(mut f) = std::fs::File::open(&log) else {
-                        break;
-                    };
-                    if f.seek(SeekFrom::Start(start)).is_err() {
-                        break;
-                    }
-                    let mut bytes = Vec::new();
-                    if f.take(131072).read_to_end(&mut bytes).is_err() {
-                        break;
-                    }
-                    if activation(&String::from_utf8_lossy(&bytes), app, index, url) {
-                        result["activated"] = json!(true);
-                        break;
-                    }
-                }
-            }
-            return Ok(result);
-        }
-        Err("Steam 布局查询超时".into())
-    }
-}
 pub fn app(game: bool) -> Option<u32> {
     if game {
         catalog::selected_game()
@@ -576,14 +431,109 @@ impl VirtualName {
     }
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn is_newer_than(candidate: &Path, reference: &Path) -> bool {
+    let Ok(cm) = candidate.metadata().and_then(|m| m.modified()) else {
+        return false;
+    };
+    let Ok(rm) = reference.metadata().and_then(|m| m.modified()) else {
+        return true;
+    };
+    cm > rm + Duration::from_millis(500)
+}
+
+fn resolve_steam_vdf(url: &str, game: bool, id: u32) -> Option<(PathBuf, String, bool)> {
+    let norm = url.trim().replace('\\', "/");
+    if norm.is_empty() {
+        return None;
+    }
+    let lower = norm.to_lowercase();
+    let is_autosave = lower.starts_with("autosave://");
+    let stem = lower
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".vdf");
+    if stem.is_empty() || is_physical_mirror_stem(stem) {
+        return None;
+    }
+    let folder = if game {
+        id.to_string()
+    } else {
+        crate::shortcut::layout_folder()
+    };
+    let root = catalog::apps()?;
+    let base = root.join(&folder);
+    if game && !game_url(&lower, id, &base) {
+        return None;
+    }
+    let path = std::fs::read_dir(&base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_file()
+                && !p.is_symlink()
+                && p.extension().is_some_and(|s| s.eq_ignore_ascii_case("vdf"))
+                && p.file_stem()
+                    .is_some_and(|s| s.to_string_lossy().to_lowercase() == stem)
+        })?;
+    if game && !catalog::is_current_layout(&path, true) {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let sig = format!("{lower}#{:016x}", fnv1a64(&bytes));
+    Some((path, sig, is_autosave))
+}
+
+fn expected_cloud_sig(path: &Path, game: bool, id: u32) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let folder = if game {
+        id.to_string()
+    } else {
+        crate::shortcut::layout_folder()
+    };
+    let bytes = std::fs::read(path).ok()?;
+    let lower = format!("usercloud://{folder}/{stem}").to_lowercase();
+    Some(format!("{lower}#{:016x}", fnv1a64(&bytes)))
+}
+
+fn load_external_named(ed: &mut crate::Editor, u: &Studio, path: &Path) -> bool {
+    let Ok(doc) = crate::Editor::load(path) else {
+        return false;
+    };
+    let next = if !u.get_game_mode() {
+        catalog::for_output(&doc, u.get_mode(), false)
+            .map(|pair| pair.0)
+            .unwrap_or(doc)
+    } else {
+        doc
+    };
+    *ed = next;
+    u.set_sync_result(0);
+    ed.draw(u, 0);
+    u.set_status("已切换至 Steam 当前布局。".into());
+    true
+}
+
 #[derive(Default)]
 pub struct Sync {
-    pub migration: catalog::startup::Report,
-    task: Option<thread::JoinHandle<(u32, Option<PathBuf>, Res<Value>)>>,
+    task: Option<thread::JoinHandle<(u32, Option<PathBuf>, Res<Value>, u64)>>,
+    peer_sync: Option<thread::JoinHandle<()>>,
     pending: Option<(u32, PathBuf, u64)>,
     automatic: bool,
     last: Option<std::time::Instant>,
     previous: String,
+    previous_source: String,
     initial: bool,
     reading: bool,
     generation: u64,
@@ -620,6 +570,17 @@ impl Sync {
         self.cancel();
         self.initial = true;
         self.previous.clear();
+        self.previous_source.clear();
+    }
+    /// Scrubs all cached Steam Input VDF signatures & rate-limit state across shielding mode transitions
+    /// so `_studio_physical.vdf` (Virtual A vs Real Pad) and Virtual Controller B resubmit immediately.
+    pub fn scrub_for_mode_switch(&mut self) {
+        self.cancel();
+        self.previous.clear();
+        self.previous_source.clear();
+        self.last_target = None;
+        self.last = None;
+        self.initial = true;
     }
     pub fn select(&mut self, u: &Studio, ed: &crate::Editor, created: bool) {
         let Some(path) = ed.path.as_deref() else {
@@ -637,7 +598,9 @@ impl Sync {
             } else {
                 "正在关联 Steam…"
             };
-            crate::notify_layout(u, 0, format!("{label} {}，{next}", ed.file));
+            // Automatic mode changes also take this path. Keep intermediate
+            // progress in the status bar instead of restarting the toast timer.
+            u.set_status(format!("{label} {}，{next}", ed.file).into());
         } else {
             let reason = if u.get_game_mode() {
                 "当前游戏已切换或退出"
@@ -676,6 +639,7 @@ impl Sync {
             self.interrupted(u);
             self.cancel();
             self.previous.clear();
+            self.previous_source.clear();
             self.initial = !u.get_dirty();
             u.set_sync_result(0);
         }
@@ -684,6 +648,12 @@ impl Sync {
     pub fn send(&mut self, u: &Studio, p: &Path, version: u64) {
         self.track_target(u);
         self.cancel();
+        if p.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(is_physical_mirror_stem)
+        {
+            return;
+        }
         if u.get_paused() {
             u.set_sync_result(4);
             crate::notify(u, 0, "输出已暂停，重新启动输出时应用已保存的布局");
@@ -696,6 +666,10 @@ impl Sync {
                 || (u.get_layout_game_id() == app as i32 && catalog::is_current_layout(p, true)))
         {
             if !game && !output_ready(u.get_running(), u.get_stopping(), u.get_output_stage()) {
+                let src = p.to_path_buf();
+                thread::spawn(move || {
+                    let _ = mirror_to_physical(app, &src);
+                });
                 self.output_wait.observe(false, Instant::now());
                 u.set_sync_result(4);
                 u.set_status("已保留本地布局，虚拟手柄就绪后自动应用。".into());
@@ -725,6 +699,9 @@ impl Sync {
         }
     }
     pub fn tick(&mut self, u: &Studio, ed: &mut crate::Editor) {
+        if self.peer_sync.as_ref().is_some_and(|t| t.is_finished()) {
+            let _ = self.peer_sync.take().unwrap().join();
+        }
         let target = self.track_target(u);
         let ready = output_ready(u.get_running(), u.get_stopping(), u.get_output_stage());
         if u.get_paused() {
@@ -766,7 +743,7 @@ impl Sync {
         }
         if self.task.as_ref().is_some_and(|t| t.is_finished()) {
             self.writing = None;
-            let Ok((id, sent, r)) = self.task.take().unwrap().join() else {
+            let Ok((id, sent, r, elapsed_ms)) = self.task.take().unwrap().join() else {
                 if self.generation != 0 && u.get_sync_result() == 2 {
                     u.set_sync_result(-1);
                 }
@@ -812,9 +789,24 @@ impl Sync {
                 let activated = r.as_ref().is_ok_and(|v| v["activated"] == true)
                     && ed.base == ed.profile.text
                     && std::fs::read_to_string(&p).is_ok_and(|text| text == ed.base);
-                let (mut kind, mut detail) = selection_result(r);
+                let selected_url = r
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v["selectedURL"].as_str())
+                    .map(str::to_owned);
+                let mirror_synced = r.as_ref().is_ok_and(|v| v["mirrorSynced"] == true);
+                let (mut kind, mut detail) = selection_result_timed(r, elapsed_ms);
                 if kind > 0 {
-                    self.previous.clear();
+                    if let Some(url) = selected_url.as_deref()
+                        && let Some((_, sig, _)) = resolve_steam_vdf(url, u.get_game_mode(), id)
+                    {
+                        self.previous = sig;
+                    } else {
+                        self.previous.clear();
+                    }
+                    if mirror_synced {
+                        self.previous_source.clear();
+                    }
                 }
                 // A same-path Steam selection can retain the old running binding.
                 // Refresh only our existing global session; never reset to desktop,
@@ -836,111 +828,274 @@ impl Sync {
                         }
                     }
                 }
-                u.set_sync_result(if kind > 0 && activated { 3 } else { kind });
-                if let Some((_, created, _)) = self.switching.take() {
-                    let local = if created { "已创建" } else { "已打开" };
-                    let msg = if kind > 0 {
-                        if activated {
-                            format!("已应用新配置 · {}", ed.file)
-                        } else {
-                            format!("已选中 {}，尚未确认生效", ed.file)
-                        }
-                    } else {
-                        format!("关联失败 · {detail}。{local}本地布局 {}", ed.file)
-                    };
-                    crate::notify_layout(u, kind, msg);
-                } else {
-                    if activated && kind > 0 {
-                        crate::notify_layout(u, 1, format!("已应用新配置 · {}", ed.file));
-                    } else if kind < 0 {
-                        crate::notify(u, -1, format!("已保存 · {detail}"));
-                    } else {
-                        u.set_status(format!("已保存 · {detail}").into());
-                    }
-                }
-                if kind > 0 && ed.legacy.is_some() && self.pending.is_none()
-                    && ed.profile.text == ed.base && std::fs::read_to_string(&p).is_ok_and(|t|t==ed.base) {
-                    match catalog::archive_confirmed(ed,u.get_game_mode()) {
-                        Ok(true) => { u.invoke_refresh(); u.set_status("原始布局已移至配置备份中的「非规范布局」".into()); }
-                        Ok(false) => {}
-                        Err(e) => crate::notify(u,-1,format!("布局已应用，原件未归档 · {e}")),
-                    }
+                let created = self.switching.take().map(|(_, created, _)| created);
+                let (state, message) =
+                    selection_feedback(kind, activated, created, &ed.file, &detail);
+                u.set_sync_result(state);
+                match state {
+                    3 => crate::notify_layout(u, 1, message),
+                    -1 => crate::notify(u, -1, message),
+                    _ => u.set_status(message.into()),
                 }
             } else if let Ok(v) = r {
                 if target.is_some() && !ready {
                     self.initial |= self.reading;
                     self.previous.clear();
+                    self.previous_source.clear();
                     return;
                 }
                 if v["virtualMissing"] == true {
                     self.previous.clear();
+                    self.previous_source.clear();
                     if self.reading {
                         u.set_status("尚未识别对应虚拟手柄，当前显示本地布局".into());
                     }
                     return;
                 }
-                let url = v["url"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .replace('\\', "/")
-                    .to_lowercase();
-                if !url.is_empty()
-                    && self.previous != url
-                    && !u.get_dirty()
-                    && !u.get_timeline()
-                    && (u.get_syncing() || self.reading)
-                    && self.pending.is_none()
-                {
-                    let stem = url
+                if v["editorBusy"] == true {
+                    self.initial |= self.reading;
+                    return;
+                }
+                let watching =
+                    u.get_syncing() || self.reading || editor_watch_active() || crate::motion_ms::enabled();
+                if !u.get_dirty() && !u.get_timeline() && watching && self.pending.is_none() {
+                    let raw_url = v["url"].as_str().unwrap_or_default();
+                    let raw_stem = raw_url
+                        .replace('\\', "/")
                         .rsplit('/')
                         .next()
                         .unwrap_or("")
-                        .trim_end_matches(".vdf");
-                    let folder = if u.get_game_mode() {
-                        id.to_string()
-                    } else {
-                        crate::shortcut::layout_folder()
-                    };
-                    let Some(root) = catalog::apps() else { return };
-                    let base = root.join(&folder);
-                    if u.get_game_mode() && !game_url(&url, id, &base) {
+                        .trim_end_matches(".vdf")
+                        .to_lowercase();
+                    if !raw_stem.is_empty() && is_physical_mirror_stem(&raw_stem) {
+                        if let Some(cur) = ed
+                            .path
+                            .clone()
+                            .filter(|p| catalog::is_current_layout(p, u.get_game_mode()))
+                        {
+                            self.auto_send(u, &cur, ed.version);
+                        }
                         return;
                     }
-                    if let Some(p) = std::fs::read_dir(&base)
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                        .map(|e| e.path())
-                        .find(|p| {
-                            p.is_file()
-                                && !p.is_symlink()
-                                && p.extension().is_some_and(|s| s.eq_ignore_ascii_case("vdf"))
-                                && p.file_stem()
-                                    .is_some_and(|s| s.to_string_lossy().to_lowercase() == stem)
+                    let game = u.get_game_mode();
+                    let backups = desktop::backup_dir().join("session");
+                    let virt = resolve_steam_vdf(raw_url, game, id);
+                    let src_pad = (!game)
+                        .then(|| {
+                            resolve_steam_vdf(
+                                v["sourceUrl"].as_str().unwrap_or_default(),
+                                false,
+                                id,
+                            )
                         })
-                    {
-                        if u.get_game_mode() && !catalog::is_current_layout(&p, true) {
-                            return;
-                        }
-                        if ed.path.as_ref() != Some(&p) {
-                            if let Ok(next) = crate::Editor::load(&p) {
-                                *ed = next;
+                        .flatten();
+                    let mut handled_src = false;
+                    if let Some((sp, ssig, sauto)) = src_pad {
+                        let src_dirty_base = crate::motion_ms::vdf_needs_lossless_heal(&sp);
+                        let first_src = self.reading || self.previous_source.is_empty();
+                        if first_src {
+                            self.previous_source = ssig;
+                            if sauto && ed.path.as_deref().is_some_and(|cur| is_newer_than(&sp, cur))
+                                && catalog::adopt_autosave(ed, &sp, u.get_mode(), false, &backups)
+                                    .unwrap_or(false)
+                            {
                                 u.set_sync_result(0);
-                                ed.draw(u, 0);
-                                u.set_status("已切换至 Steam 当前布局。".into())
+                                ed.draw(u, u.get_set_index() as usize);
+                                u.set_status("已同步 Steam 控制器布局的更改。".into());
+                                if let Some(cur) = ed.path.clone() {
+                                    if let Some(csig) = expected_cloud_sig(&cur, false, id) {
+                                        self.previous = csig;
+                                    }
+                                    let tgt = target;
+                                    self.peer_sync = Some(thread::spawn(move || {
+                                        let t0 = Instant::now();
+                                        let r = request_input(id, Some(&cur), None, None, tgt);
+                                        log_sync(&r, t0.elapsed().as_millis() as u64);
+                                    }));
+                                }
+                                handled_src = true;
+                            } else if u.get_syncing()
+                                && let Some(cur) =
+                                    ed.path.clone().filter(|p| catalog::is_current_layout(p, false))
+                            {
+                                self.peer_sync = Some(thread::spawn(move || {
+                                    let _ = mirror_to_physical(id, &cur);
+                                }));
+                            }
+                        } else if ssig != self.previous_source {
+                            self.previous_source = ssig;
+                            if sauto
+                                && ed
+                                    .path
+                                    .as_ref()
+                                    .is_some_and(|cur| catalog::is_current_layout(cur, false))
+                            {
+                                if catalog::adopt_autosave(ed, &sp, u.get_mode(), false, &backups)
+                                    .unwrap_or(false)
+                                {
+                                    u.set_sync_result(0);
+                                    ed.draw(u, u.get_set_index() as usize);
+                                    u.set_status("已同步 Steam 控制器布局的更改。".into());
+                                    if let Some(cur) = ed.path.clone() {
+                                        if let Some(csig) = expected_cloud_sig(&cur, false, id) {
+                                            self.previous = csig;
+                                        }
+                                        let tgt = target;
+                                        self.peer_sync = Some(thread::spawn(move || {
+                                            let t0 = Instant::now();
+                                            let r = request_input(id, Some(&cur), None, None, tgt);
+                                            log_sync(&r, t0.elapsed().as_millis() as u64);
+                                        }));
+                                    }
+                                }
+                            } else if load_external_named(ed, u, &sp)
+                                && let Some(cur) = ed.path.clone()
+                            {
+                                if let Some(csig) = expected_cloud_sig(&cur, false, id) {
+                                    self.previous = csig;
+                                }
+                                let tgt = target;
+                                self.peer_sync = Some(thread::spawn(move || {
+                                    let t0 = Instant::now();
+                                    let r = request_input(id, Some(&cur), None, None, tgt);
+                                    log_sync(&r, t0.elapsed().as_millis() as u64);
+                                }));
+                            }
+                            handled_src = true;
+                        }
+                        if src_dirty_base {
+                            let _ = crate::motion_ms::heal_vdf_file_in_place(&sp);
+                            if let Some((_, healed_sig, _)) = resolve_steam_vdf(
+                                v["sourceUrl"].as_str().unwrap_or_default(),
+                                false,
+                                id,
+                            ) {
+                                self.previous_source = healed_sig;
+                            }
+                            if let Some(cur) = ed
+                                .path
+                                .clone()
+                                .filter(|p| catalog::is_current_layout(p, false))
+                            {
+                                u.set_status(
+                                    "检测到陀螺仪底座参数被修改，已自动回正为 MS 无损线性底座。"
+                                        .into(),
+                                );
+                                self.auto_send(u, &cur, ed.version);
+                                handled_src = true;
                             }
                         }
-                        self.previous = url;
-                    } else if (url.starts_with(&format!("usercloud://{}/", folder.to_lowercase()))
-                        || url.starts_with(&format!("autosave://{}/", base.to_string_lossy().replace('\\', "/").to_lowercase())))
-                        && let Some(p)=self.migration.redirect(&base,stem,u.get_mode())
-                        && catalog::is_current_layout(&p,u.get_game_mode())
-                        && let Ok(next)=crate::Editor::load(&p) {
-                        self.previous=url;
-                        *ed=next;
-                        ed.draw(u,0);
-                        self.select(u,ed,false);
-                        return;
+                    }
+                    if !handled_src && let Some((vp, vsig, vauto)) = virt {
+                        let virt_dirty_base = crate::motion_ms::vdf_needs_lossless_heal(&vp);
+                        let first_virt = self.reading || self.previous.is_empty();
+                        if first_virt {
+                            self.previous = vsig;
+                            if vauto {
+                                if ed.path.as_deref().is_some_and(|cur| is_newer_than(&vp, cur))
+                                    && catalog::adopt_autosave(
+                                        ed,
+                                        &vp,
+                                        u.get_mode(),
+                                        game,
+                                        &backups,
+                                    )
+                                    .unwrap_or(false)
+                                {
+                                    u.set_sync_result(0);
+                                    ed.draw(u, u.get_set_index() as usize);
+                                    u.set_status("已同步 Steam 控制器布局的更改。".into());
+                                    if !game && let Some(cur) = ed.path.clone() {
+                                        self.peer_sync = Some(thread::spawn(move || {
+                                            let _ = mirror_to_physical(id, &cur);
+                                        }));
+                                    }
+                                } else if u.get_syncing()
+                                    && let Some(cur) = ed.path.clone().filter(|p| {
+                                        !p.as_os_str().eq_ignore_ascii_case(vp.as_os_str())
+                                            && catalog::is_current_layout(p, game)
+                                    })
+                                {
+                                    self.auto_send(u, &cur, ed.version);
+                                }
+                            } else if ed.path.as_ref() != Some(&vp) {
+                                if load_external_named(ed, u, &vp) {
+                                    if let Some((_, updated_sig, _)) =
+                                        resolve_steam_vdf(raw_url, game, id)
+                                    {
+                                        self.previous = updated_sig;
+                                    }
+                                    if !game && let Some(cur) = ed.path.clone() {
+                                        self.peer_sync = Some(thread::spawn(move || {
+                                            let _ = mirror_to_physical(id, &cur);
+                                        }));
+                                    }
+                                }
+                            } else if !game
+                                && v["sourceUrl"].as_str().unwrap_or_default().is_empty()
+                                && self.peer_sync.is_none()
+                            {
+                                let cur = vp.clone();
+                                self.peer_sync = Some(thread::spawn(move || {
+                                    let _ = mirror_to_physical(id, &cur);
+                                }));
+                            }
+                        } else if vsig != self.previous {
+                            self.previous = vsig;
+                            if vauto
+                                && ed
+                                    .path
+                                    .as_ref()
+                                    .is_some_and(|cur| catalog::is_current_layout(cur, game))
+                            {
+                                if catalog::adopt_autosave(
+                                    ed,
+                                    &vp,
+                                    u.get_mode(),
+                                    game,
+                                    &backups,
+                                )
+                                .unwrap_or(false)
+                                {
+                                    u.set_sync_result(0);
+                                    ed.draw(u, u.get_set_index() as usize);
+                                    u.set_status("已同步 Steam 控制器布局的更改。".into());
+                                    if !game && let Some(cur) = ed.path.clone() {
+                                        self.peer_sync = Some(thread::spawn(move || {
+                                            let _ = mirror_to_physical(id, &cur);
+                                        }));
+                                    }
+                                }
+                            } else if load_external_named(ed, u, &vp) {
+                                if let Some((_, updated_sig, _)) =
+                                    resolve_steam_vdf(raw_url, game, id)
+                                {
+                                    self.previous = updated_sig;
+                                }
+                                if !game && let Some(cur) = ed.path.clone() {
+                                    self.peer_sync = Some(thread::spawn(move || {
+                                        let _ = mirror_to_physical(id, &cur);
+                                    }));
+                                }
+                            }
+                        }
+                        if virt_dirty_base {
+                            let _ = crate::motion_ms::heal_vdf_file_in_place(&vp);
+                            if let Some((_, healed_sig, _)) = resolve_steam_vdf(raw_url, game, id) {
+                                self.previous = healed_sig;
+                            }
+                            if let Some(cur) = ed
+                                .path
+                                .clone()
+                                .filter(|p| catalog::is_current_layout(p, game))
+                            {
+                                u.set_status(
+                                    "检测到陀螺仪底座参数被修改，已自动回正为 MS 无损线性底座。"
+                                        .into(),
+                                );
+                                self.auto_send(u, &cur, ed.version);
+                            }
+                        }
                     }
                 }
             }
@@ -970,7 +1125,8 @@ impl Sync {
             // inspect Steam's stale entry while the output is being replaced.
             return;
         }
-        if self.task.is_some() || (!self.initial && !u.get_syncing() && self.pending.is_none()) {
+        let watching = u.get_syncing() || editor_watch_active() || crate::motion_ms::enabled();
+        if self.task.is_some() || (!self.initial && !watching && self.pending.is_none()) {
             return;
         }
         let Some(id) = app(u.get_game_mode()) else {
@@ -989,8 +1145,10 @@ impl Sync {
         }
         let item = self.pending.take();
         if item.is_none()
-            && !self.initial
-            && (!u.get_syncing() || self.last.is_some_and(|t| t.elapsed().as_millis() < 1300))
+            && (self.peer_sync.is_some()
+                || (!self.initial
+                    && (!watching
+                        || self.last.is_some_and(|t| t.elapsed().as_millis() < 1300))))
         {
             return;
         }
@@ -1010,8 +1168,11 @@ impl Sync {
         self.initial = false;
         self.last = Some(std::time::Instant::now());
         self.task = Some(thread::spawn(move || {
+            let started = Instant::now();
             let r = submit_layout(id, path.as_deref(), target);
-            (id, path, r)
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let _ = slint::invoke_from_event_loop(|| {});
+            (id, path, r, elapsed_ms)
         }))
     }
 }
@@ -1093,6 +1254,17 @@ fn deferred_selection_does_not_lock_local_files_or_survive_cancel() {
     assert!(!sync.needs_fast_tick());
     assert!(!sync.pending_write());
     assert!(sync.pending.is_none());
+
+    sync.previous = "usercloud://sisr studio/test#1234".into();
+    sync.previous_source = "usercloud://sisr studio/_studio_physical#5678".into();
+    sync.last_target = Some((Some(1), None));
+    sync.last = Some(Instant::now());
+    sync.scrub_for_mode_switch();
+    assert!(sync.previous.is_empty());
+    assert!(sync.previous_source.is_empty());
+    assert!(sync.last_target.is_none());
+    assert!(sync.last.is_none());
+    assert!(sync.initial);
 }
 
 fn refresh_global(result: i32, game: bool, running: bool, stage: i32) -> bool {
@@ -1155,11 +1327,63 @@ fn same_named_layout_from_another_game_or_client_is_never_followed() {
     }
 }
 
+// Both explicit selections and automatic re-submissions can return a verified
+// URL with only a cache hit. State 1 is status-only, never a success toast.
+fn selection_feedback(
+    kind: i32,
+    activated: bool,
+    created: Option<bool>,
+    file: &str,
+    detail: &str,
+) -> (i32, String) {
+    if kind < 0 {
+        let message = match created {
+            Some(new) => {
+                let local = if new { "已创建" } else { "已打开" };
+                format!("关联失败 · {detail}。{local}本地布局 {file}")
+            }
+            None => format!("已保存 · {detail}"),
+        };
+        return (-1, message);
+    }
+    if kind == 1 && activated {
+        return (3, format!("已应用新配置 · {file}"));
+    }
+    (1, format!("{file} · {detail}"))
+}
+
+fn log_sync(result: &Res<Value>, elapsed_ms: u64) {
+    if cfg!(test) { return; }
+    let dir = crate::root().join("Data");
+    let _ = std::fs::create_dir_all(&dir);
+    let detail = match result {
+        Ok(v) => format!("ok {v}"),
+        Err(e) => format!("err {e}"),
+    };
+    crate::runtime_log::append(&dir.join("steam-sync.log"), &format!("elapsed_ms={elapsed_ms} {detail}"));
+}
+
+#[cfg(test)]
 fn selection_result(result: Res<Value>) -> (i32, String) {
+    selection_result_timed(result, 0)
+}
+
+fn selection_result_timed(result: Res<Value>, elapsed_ms: u64) -> (i32, String) {
+    log_sync(&result, elapsed_ms);
     match result {
-        Ok(v) if v["applied"] == true && v["verified"] == true => {
+        Ok(v) if v["controllerTypeMismatch"] == true => {
+            let vdf = friendly_controller_type(v["vdfType"].as_str().unwrap_or(""));
+            let target = friendly_controller_type(v["targetType"].as_str().unwrap_or(""));
+            (
+                -1,
+                format!(
+                    "布局手柄类型不匹配：该 VDF 适用于 {vdf}，当前目标手柄为 {target}，未提交至 Steam。"
+                ),
+            )
+        }
+        Ok(v) if v["connected"] == true && v["applied"] == true && v["verified"] == true => {
             if v["checked"].as_u64().unwrap_or_default() > 0 && v["checked"] == v["expected"] {
-                (1, "Steam 已确认布局文件并核对输入行为".into())
+                (1, "Steam 已选中布局并核对输入行为，未核实实际输出".into())
             } else {
                 (1, "Steam 已选中布局，未核实实际输出".into())
             }
@@ -1234,6 +1458,34 @@ fn stale_response() {
 }
 
 #[test]
+fn repeated_cache_hits_remain_status_only_even_after_mode_checks() {
+    let log = "SetSelectedConfigForApp - idx 1 app: sisr studio, 0 CLOUD_sisr studio/fps__NS 0 1\n\
+        Add to Config Cache Request 1 2582837875 - adopting binding 4159\n\
+        Queueing activation for controller: 1 app: -1712129421\n\
+        HID: Add to Config Cache - full cache hit 1 2582837875";
+    let active = activation(log, 2582837875, 1, "usercloud://sisr studio/fps__NS");
+    assert!(!active);
+    let reply = json!({"connected":true,"applied":true,"verified":true,
+                       "selected":true,"checked":2,"expected":2});
+    let (kind, detail) = selection_result(Ok(reply));
+    for created in [Some(false), Some(false), Some(true), None] {
+        let (state, message) = selection_feedback(kind, active, created, "fps__NS.vdf", &detail);
+        assert_eq!(state, 1);
+        assert!(message.contains("已选中") && !message.contains("已应用"));
+    }
+}
+
+#[test]
+fn only_confirmed_activation_can_raise_success_and_refresh_failure_wins() {
+    for created in [Some(false), Some(true), None] {
+        assert_eq!(selection_feedback(1, true, created, "demo.vdf", "").0, 3);
+        let (state, message) = selection_feedback(-1, true, created, "demo.vdf", "刷新失败");
+        assert_eq!(state, -1);
+        assert!(message.contains("刷新失败") && !message.contains("已应用"));
+    }
+}
+
+#[test]
 fn only_verified_choices_report_success() {
     assert_eq!(
         selection_result(Ok(json!({"applied":true,"verified":true,"connected":true}))).0,
@@ -1241,6 +1493,7 @@ fn only_verified_choices_report_success() {
     );
     for reply in [
         json!({"connected":false}),
+        json!({"connected":false,"applied":true,"verified":true}),
         json!({"connected":true,"applied":true}),
         json!({"connected":true,"applied":false,"rejected":true}),
     ] {
@@ -1296,6 +1549,46 @@ fn saved_layout_may_still_be_inactive() {
         assert_eq!(kind, -1);
         assert!(!message.contains("未确认所选布局"));
     }
+}
+
+#[test]
+fn maps_preset_names_and_cleans_only_stale_timestamped_internal_vdfs() {
+    let vdf = r#"controller_mappings {
+        preset { id "0" name "Default" }
+        preset { id "1" name "Preset_1000001" }
+        preset { id "5" name "StudioSet5" }
+    }"#;
+    let names = preset_names(vdf).unwrap();
+    assert_eq!(names.get("0").map(String::as_str), Some("Default"));
+    assert_eq!(names.get("1").map(String::as_str), Some("Preset_1000001"));
+    assert_eq!(names.get("5").map(String::as_str), Some("StudioSet5"));
+
+    let dir = std::env::temp_dir().join(format!(
+        "sisr-cleanup-internal-{}-{}",
+        std::process::id(),
+        crate::version()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in [
+        "用户布局.vdf",
+        "_studio_physical.vdf",
+        "_studio_physical_1798161248_3.vdf",
+        "_studio_virtual_1798161248_3.vdf",
+        "_STUDIO_VIRTUAL.VDF",
+    ] {
+        std::fs::write(dir.join(name), vdf).unwrap();
+    }
+    assert!(!is_physical_mirror_stem("用户布局"));
+    assert!(is_physical_mirror_stem("_studio_physical"));
+    assert!(is_physical_mirror_stem("_studio_physical_1798161248_3"));
+    assert!(is_physical_mirror_stem("_studio_virtual_1798161248_3"));
+    cleanup_stale_internal_files(&dir);
+    assert!(dir.join("用户布局.vdf").is_file());
+    assert!(dir.join("_studio_physical.vdf").is_file());
+    assert!(!dir.join("_studio_physical_1798161248_3.vdf").exists());
+    assert!(!dir.join("_studio_virtual_1798161248_3.vdf").exists());
+    assert!(!dir.join("_STUDIO_VIRTUAL.VDF").exists());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 // Persist the old per-shortcut preference before disabling it, including across a crash.

@@ -1,17 +1,61 @@
 async (app, choice, target = null) => {
     const input = window.SteamClient?.Input;
-    if (!input || !window.ControllerStore) throw Error("Steam Input");
     const store = window.ControllerStore;
     let subscription, details;
     const disabled = {connected:true, applied:false, disabled:true};
     const preference = () => (subscription ? details : window.appDetailsStore?.GetAppDetails(app))?.eEnableThirdPartyControllerConfiguration;
     const pause = () => new Promise(resolve => setTimeout(resolve,80));
     try {
-    if (choice?.gameInput || choice?.requireGameInput) {
+    if (choice?.gameInput || choice?.requireGameInput || choice?.gameOverride !== undefined) {
         if (target !== null || !Number.isInteger(app) || app <= 0 || app >= 0x80000000 ||
             [769,241100,250820,413080,413090,443510,588460].includes(app))
             return {ok:false,disabled:true};
     }
+    // A native app preference is independent of the selected controller,
+    // the active editor and the game's running state. Use fresh app details
+    // for a conditional update, including when restoring after game exit.
+    if (choice?.gameOverride !== undefined) {
+        const apps = window.SteamClient?.Apps;
+        const write = choice.gameOverride === "set";
+        const valid = value => [0,1,2].includes(value);
+        if (!apps || (!write && choice.gameOverride !== "read") ||
+            (write && (!valid(choice.expected) || !valid(choice.value) ||
+                typeof apps.SetThirdPartyControllerConfiguration !== "function"))) return {ok:false};
+        const listen = typeof apps.RegisterForAppDetails === "function";
+        if (listen) {
+            subscription = apps.RegisterForAppDetails(app, d => {
+                if (d?.unAppID === app) details = d;
+            });
+        }
+        const get = () => {
+            const d = listen ? details : window.appDetailsStore?.GetAppDetails(app);
+            if (d?.unAppID === app) return d.eEnableThirdPartyControllerConfiguration;
+        };
+        for (let n=0; n<8 && !valid(get()); ++n) await pause();
+        const prior = get();
+        if (!valid(prior)) return {ok:false};
+        if (!write) return {ok:true,app,value:prior};
+        if (prior !== choice.expected) return {ok:false,app,changed:true,prior};
+        if (prior === choice.value) return {ok:true,app,prior,value:prior};
+        await apps.SetThirdPartyControllerConfiguration(app,choice.value);
+        for (let n=0; n<=14; ++n) {
+            const value = get();
+            if (value === choice.value) {
+                // Steam's general cache clear also closes unrelated editors.
+                window.controllerConfiguratorStore?.m_mapCurrentSelectedConfigs?.forEach?.(entries => entries?.delete?.(app));
+                return {ok:true,app,prior,value};
+            }
+            if (valid(value) && value !== prior) return {ok:false,app,changed:true,prior};
+            if (n<14) await pause();
+        }
+        return {ok:false,app,prior};
+    }
+    const incompatible = api => ({connected:false, applied:false, incompatible:api});
+    if (!input || !store) return incompatible("SteamClient.Input / ControllerStore");
+    if (!choice?.gate && typeof store.GetControllers !== "function" && !store.m_controllerList)
+        return incompatible("ControllerStore.GetControllers");
+    const controllers = () => Array.from((typeof store.GetControllers === "function"
+        ? store.GetControllers() : null) ?? store.m_controllerList ?? []);
     if (choice?.gate) {
         const get = () => window.appDetailsStore?.GetAppDetails(app)?.eEnableThirdPartyControllerConfiguration;
         const prior=get();
@@ -34,23 +78,42 @@ async (app, choice, target = null) => {
         [0x054c, 0x09cc, ["020bf619a500", "1111020bf619a500"]],
         [0x057e, 0x2069, ["viiperns2pro"]],
         [0x054c, 0x0ce6, ["dsa5fa9ccf9200","a5fa9ccf9200","0092cf9cfaa5","e55701gtd1190a500","e55700gtd1190a500"]],
-        [0x054c, 0x0df2, ["dsea5fe9ccf9200","a5fe9ccf9200","0092cf9cfea5","e55e01gtd1190a500","e55e00gtd1190a500"]]
+        [0x054c, 0x0df2, ["dsea5fe9ccf9200","a5fe9ccf9200","0092cf9cfea5","e55e01gtd1190a500","e55e00gtd1190a500"]],
+        [0x057e, 0x2009, ["viiperns1pro01", "viiperns1pro"]]
     ];
     const virtual = profiles.flatMap(p => p[2]);
     const serialOf = c => {
-        const serial = String(c.strSerialNumber ?? "").trim().toLowerCase();
-        if (/^(?:[a-f0-9]{2}[:-]){5}[a-f0-9]{2}$/.test(serial)) return serial.replace(/[:-]/g,"");
-        if (/^viiper-ns2pro-0[0-9a-f]$/.test(serial)) return "viiperns2pro";
-        return serial;
+        let s = String(c.strSerialNumber ?? "").trim().toLowerCase();
+        if (/^(?:[a-f0-9]{2}[:-]){5}[a-f0-9]{2}$/.test(s)) s = s.replace(/[:-]/g,"");
+        if (/^viiper-ns2pro-0[0-9a-f]$/.test(s)) return "viiperns2pro";
+        if (/^viiper-?ns1pro-?0?[0-9a-f]?$/.test(s)) return "viiperns1pro01";
+        if (/^1111020bf619a50[0-9a-f]$/.test(s)) return "1111020bf619a500";
+        if (/^020bf619a50[0-9a-f]$/.test(s)) return "020bf619a500";
+        if (/^(?:ds)?a5fa9ccf920[0-9a-f]$/.test(s)) return "a5fa9ccf9200";
+        if (/^0[0-9a-f]92cf9cfaa5$/.test(s)) return "0092cf9cfaa5";
+        if (/^e5570[01]gtd1190a50[0-9a-f]$/.test(s)) return "e55701gtd1190a500";
+        if (/^(?:dse)?a5fe9ccf920[0-9a-f]$/.test(s)) return "a5fe9ccf9200";
+        if (/^0[0-9a-f]92cf9cfea5$/.test(s)) return "0092cf9cfea5";
+        if (/^e55e0[01]gtd1190a50[0-9a-f]$/.test(s)) return "e55e01gtd1190a500";
+        return s;
     };
+    const isSourceBridge = c => {
+        const s = serialOf(c).replace(/[:-]/g, "");
+        return s.includes("c1ea054cd4a1") || s.includes("a1d44c05eac1") || s.includes("gihsrcds4");
+    };
+    const isVirtualPad = c => !isSourceBridge(c) && (
+        virtual.includes(serialOf(c)) ||
+        String(c.strName ?? "").startsWith("Studio Virtual ") ||
+        String(c.strName ?? "").toLowerCase().startsWith("viiper ")
+    );
     if (Number.isInteger(choice?.rename)) {
         const mode = choice.rename;
         const profile = profiles[mode];
         if (!profile) return {renamed:false};
-        const label = ["Studio Virtual Xbox","Studio Virtual PS4","Studio Virtual NS","Studio Virtual DualSense","Studio Virtual DualSense Edge"][mode];
+        const label = ["Studio Virtual Xbox","Studio Virtual PS4","Studio Virtual NS","Studio Virtual DualSense","Studio Virtual DualSense Edge","Studio Virtual NS Pro"][mode];
         const candidate = () => {
-            const same = Array.from(store.GetControllers?.() ?? store.m_controllerList ?? [])
-                .filter(p => !p.bRemoteDevice && p.unVendorID === profile[0] && p.unProductID === profile[1]);
+            const same = controllers()
+                .filter(p => !p.bRemoteDevice && !isSourceBridge(p) && p.unVendorID === profile[0] && p.unProductID === profile[1]);
             const matches = same.filter(p => profile[2].includes(serialOf(p)));
             if (matches.length !== 1 || (mode === 0 && same.length !== 1)) return;
             const i = matches[0].nControllerIndex;
@@ -64,7 +127,8 @@ async (app, choice, target = null) => {
             /^(PS4 (Controller|手柄|控制器)|DualShock 4|Wireless Controller|Studio 虚拟 PS4)$/i,
             /^((Nintendo )?Switch (2 )?Pro (Controller|手柄|控制器)|Studio 虚拟 NS)$/i,
             /^(DualSense( Wireless)?( Controller| 手柄| 控制器)?|PS5 (Controller|手柄|控制器)|Wireless Controller)$/i,
-            /^(DualSense Edge( Wireless)?( Controller| 手柄| 控制器)?|PS5 Edge (Controller|手柄|控制器)|Wireless Controller)$/i
+            /^(DualSense Edge( Wireless)?( Controller| 手柄| 控制器)?|PS5 Edge (Controller|手柄|控制器)|Wireless Controller)$/i,
+            /^((Nintendo )?Switch Pro (Controller|手柄|控制器)|Pro Controller|Studio 虚拟 NS)$/i
         ];
         if (!p.strName) return {renamed:false};
         if (!defaults[mode].test(p.strName.trim())) return {renamed:false,custom:true};
@@ -74,25 +138,31 @@ async (app, choice, target = null) => {
         return {renamed:check?.nControllerIndex === index && check.strSerialNumber === serial && check.strName === label};
     }
     const locate = () => {
-        const pads = Array.from(store.GetControllers?.() ?? store.m_controllerList ?? []);
+        const pads = controllers();
         if (target !== null) {
             const profile = Number.isInteger(target) && profiles[target];
             if (!profile) return;
-            const matches = pads.filter(c => !c.bRemoteDevice && c.unVendorID === profile[0] &&
+            const matches = pads.filter(c => !c.bRemoteDevice && Number.isInteger(c.nControllerIndex) && c.nControllerIndex >= 0 &&
+                !isSourceBridge(c) && c.unVendorID === profile[0] &&
                 c.unProductID === profile[1] && profile[2].includes(serialOf(c)));
             return matches.length === 1 ? matches[0] : undefined;
         }
-        const physical = pads.filter(c => !c.bRemoteDevice && Number.isInteger(c.nControllerIndex) && c.nControllerIndex >= 0 &&
-            !virtual.includes(serialOf(c)) &&
-            !String(c.strName ?? "").startsWith("Studio Virtual "));
-        return physical.find(c => c.nControllerIndex === window.SteamUIStore?.MostRecentlyActiveControllerIndex) ?? physical[0];
+        const sourcePads = pads.filter(c => !c.bRemoteDevice && Number.isInteger(c.nControllerIndex) && c.nControllerIndex >= 0 && isSourceBridge(c));
+        if (sourcePads.length > 0) {
+            return sourcePads.find(c => c.nControllerIndex === window.SteamUIStore?.MostRecentlyActiveControllerIndex) ?? sourcePads[0];
+        }
+        const physical = pads.filter(c => !c.bRemoteDevice && Number.isInteger(c.nControllerIndex) && c.nControllerIndex >= 0 && !isVirtualPad(c));
+        const knownTypes = [30, 31, 32, 33, 34, 38, 39, 40, 42, 45, 48];
+        return physical.find(c => c.nControllerIndex === window.SteamUIStore?.MostRecentlyActiveControllerIndex)
+            ?? physical.find(c => knownTypes.includes(c.eControllerType))
+            ?? physical[0];
     };
     const pad = locate();
     const editor = window.controllerConfiguratorStore;
     const editing = () => String(editor?.EditingConfigurationAppId) === String(app) &&
         String(editor.EditingConfigurationControllerIndex) === String(i);
-    const unsaved = () => editor.BIsPreviewing ||
-        (Number.isInteger(editor.m_nEditNumber) && Number.isInteger(editor.m_nLastSavedEditNumber) &&
+    const unsaved = () => Boolean(editor?.BIsPreviewing) ||
+        (Number.isInteger(editor?.m_nEditNumber) && Number.isInteger(editor?.m_nLastSavedEditNumber) &&
             editor.m_nEditNumber !== editor.m_nLastSavedEditNumber);
     if (choice?.openEditor) {
         const apps = window.SteamClient.Apps;
@@ -115,9 +185,13 @@ async (app, choice, target = null) => {
     const identity = c => JSON.stringify([c.nControllerIndex,serialOf(c),c.unVendorID,c.unProductID,c.eControllerType]);
     const pinned = identity(pad);
     const present = () => {
-        const current = locate();
-        return !!current && identity(current) === pinned;
+        const pads = controllers();
+        return pads.some(c => identity(c) === pinned);
     };
+    if (typeof input.GetConfigForAppAndController !== "function")
+        return incompatible("GetConfigForAppAndController");
+    if (choice?.stem && typeof input.SetSelectedConfigForApp !== "function")
+        return incompatible("SetSelectedConfigForApp");
     const read = () => input.GetConfigForAppAndController(app,i);
     if (choice?.startupProbe) {
         const config = await read();
@@ -179,7 +253,16 @@ async (app, choice, target = null) => {
     }
     if (!choice) {
         const url = (await read())?.URL ?? "";
-        return present() ? {connected:true, url} : missing();
+        let sourceUrl = "";
+        if (target !== null) {
+            const pads = controllers();
+            const src = pads.find(c => !c.bRemoteDevice && Number.isInteger(c.nControllerIndex) && c.nControllerIndex >= 0 && c.nControllerIndex !== i && isSourceBridge(c));
+            if (src) {
+                try { sourceUrl = (await input.GetConfigForAppAndController(app, src.nControllerIndex))?.URL ?? ""; } catch {}
+            }
+        }
+        const editorBusy = Boolean(editor && (unsaved() || editor.IsUpdatingEditingConfiguration));
+        return present() ? {connected:true, url, sourceUrl, editorBusy} : missing();
     }
 
     // A first selection can have no Steam configset entry yet. Let Steam create it.
@@ -190,10 +273,20 @@ async (app, choice, target = null) => {
     // the underlying controller_* token, even when the UI is in another language.
     const raw = pad.eControllerType == null ? null : store.GetControllerTypeString?.(pad.eControllerType);
     const type = String(raw || store.GetControllerTypeStringByIndex?.(i) || "").trim().toLowerCase();
+    const vdfType = String(choice.controllerType ?? "").trim().toLowerCase();
+    const normType = t => {
+        if (t === "controller_xboxone" || t === "controller_xbox360" || t === "controller_xboxone_elite" || t === "controller_xboxelite" || t === "controller_generic") return "controller_xbox360";
+        if (t === "controller_ps5_edge" || t === "controller_ps5") return "controller_ps5";
+        if (t === "controller_switch_pro" || t === "controller_switch2_pro") return "controller_switch2_pro";
+        return t;
+    };
+    if (vdfType.startsWith("controller_") && type.startsWith("controller_") && normType(vdfType) !== normType(type))
+        return {connected:true, applied:false, controllerTypeMismatch:true, vdfType, targetType:type};
     const stem = choice.stem.toLowerCase();
-    const byType = type.startsWith("controller_") && stem === type;
-    const selection = target !== null || stem === serial ? 1 : byType ? 0 : cfg?.eSelectionType === 1 ? 1 : 0;
-    const url = stem === serial || byType ? choice.local : choice.cloud;
+    const byType = type.startsWith("controller_") && normType(stem) === normType(type);
+    const isMirror = choice.physicalMirror === true;
+    const selection = isMirror ? 0 : target !== null || stem === serial ? 1 : byType ? 0 : cfg?.eSelectionType === 1 ? 1 : 0;
+    const url = !isMirror && (stem === serial || byType) ? choice.local : choice.cloud;
     const normalize = value => String(value ?? "").replaceAll("\\","/").toLowerCase();
     const matches = value => {
         const expected = normalize(url);
@@ -208,14 +301,28 @@ async (app, choice, target = null) => {
         return {connected:true, applied:false, editorBusy:true};
     if (choice.requireGameInput && (preference() !== 2 || cfg?.bConfigurationEnabled !== true))
         return disabled;
+    invalidate();
+    if (!editing() && String(editor?.EditingConfigurationControllerIndex) !== String(i)) {
+        try { await input.StopEditingControllerConfiguration?.(i); } catch {}
+    }
+    if (isMirror) {
+        try { await input.ClearSelectedConfigForApp?.(app, i, 1); } catch {}
+        try { await input.ClearSelectedConfigForApp?.(app, i, 0); } catch {}
+    } else {
+        try { await input.ClearSelectedConfigForApp?.(app, i, selection); } catch {}
+    }
+    if (!present()) return missing();
     const result = await input.SetSelectedConfigForApp(app,i,url,true,selection);
     if (result === false) return {connected:true, applied:false, rejected:true};
+    // The Rust bridge submits any explicit physical mirror separately.
     // SetSelectedConfigForApp may acknowledge before the active controller actually changes.
-    for (const ms of [100, 200, 300, 450, 550]) {
+    let last;
+    for (const ms of [80, 150, 220, 300, 400]) {
         await wait(ms);
         if (!present()) return missing();
         let current;
         try { current = await read(); } catch { continue; }
+        last = current;
         if (!present()) return missing();
         if (!matches(current?.URL)) continue;
         if (current.bSelected !== true) continue;
@@ -253,13 +360,16 @@ async (app, choice, target = null) => {
         if (unsaved()) return {connected:true, applied:false, editorBusy:true};
         if (editor.IsUpdatingEditingConfiguration || editor.BEditingConfigurationLoadFailed) return failed;
         const loaded = editor.EditingConfiguration;
-        if (target !== null && ((loaded?.url && !matches(loaded.url)) ||
-            (loaded?.selection_type != null && loaded.selection_type !== 1))) return failed;
+        if (loaded?.url && !matches(loaded.url)) return failed;
+        if (target !== null && loaded?.selection_type != null && loaded.selection_type !== 1) return failed;
         const sets = loaded?.sets;
         if (!Array.isArray(sets)) return selected;
+        const allSets = sets.concat(sets.flatMap(s => Array.isArray(s?.layers) ? s.layers : []));
+        const pnames = choice.presetNames ?? {};
         let checked = 0;
         for (const [id,source,mode,shifted] of choice.modes ?? []) {
-            const set = sets.find(s => String(s.key || "0") === String(id));
+            const pname = pnames[String(id)];
+            const set = allSets.find(s => (pname && s?.key === pname) || String(s?.key || "0") === String(id));
             if (!Array.isArray(set?.source_bindings)) continue;
             const group = set.source_bindings.find(s => s.key === source)?.active_group;
             const actual = shifted ? group?.mode_shift_source_group : group;
@@ -269,6 +379,13 @@ async (app, choice, target = null) => {
         }
         return {...selected, checked};
     }
-    return {connected:true, applied:false, verified:false};
+    return {
+        connected:true, applied:false, verified:false,
+        expectedURL: url,
+        actualURL: last?.URL ?? null,
+        actualSelected: last?.bSelected ?? null,
+        actualEnabled: last?.bConfigurationEnabled ?? null,
+        actualType: last?.eSelectionType ?? null,
+    };
     } finally { subscription?.unregister(); }
 }

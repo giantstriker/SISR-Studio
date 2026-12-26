@@ -81,7 +81,7 @@ impl Dialog {
             y + 229,
             480,
             22,
-            "自动创建 __PS、__NS、__Xbox 三份同步布局，无需手动添加后缀。",
+            "仅创建一个 VDF 文件。切换手柄时，Studio 会在同一文件中适配手柄类型。",
             12,
             CYAN,
         );
@@ -101,7 +101,7 @@ impl Desk {
         let game = u.get_game_mode();
         let folder = catalog::target(game);
         let destination = match folder.as_deref().and_then(Path::file_name) {
-            Some(id) if game => format!("游戏模式  ·  {}", catalog::title(&id.to_string_lossy())),
+            Some(id) if game => format!("Steam 游戏模式  ·  {}", catalog::title(&id.to_string_lossy())),
             Some(_) => format!("全局模式  ·  {}", crate::PRODUCT_NAME),
             None if game => "请先启动需要映射的 Steam 游戏".into(),
             None => "请先登录 Steam".into(),
@@ -219,11 +219,10 @@ mod tests {
         let hint = frame
             .v
             .iter()
-            .find(|t| t.label.contains("三份同步布局"))
+            .find(|t| t.label.contains("仅创建一个 VDF 文件"))
             .unwrap();
-        for suffix in ["__PS、", "__NS、", "__Xbox "] {
-            assert!(hint.label.contains(suffix));
-        }
+        assert!(hint.label.contains("同一文件"));
+        assert!(frame.v.iter().all(|t| !t.label.contains("__")));
         let field = frame.v.iter().find(|t| t.kind == 3).unwrap();
         let error = frame
             .v

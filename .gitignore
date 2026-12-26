@@ -27,3 +27,22 @@
 .env.*
 *.pfx
 *.key
+
+/GIH/build/
+/GIH/tools/*
+!/GIH/tools/bootstrap.ps1
+
+/Switcher/out/
+/Switcher/bin/
+/Switcher/obj/
+
+# Local packaging outputs
+/dist/
+/Release/
+/outputs/
+/tools/cli/*.exe
+/tools/mapped-output/*.exe
+/tools/mapped-output/*.log
+/tools/qa/*.exe
+**/bin/
+**/obj/

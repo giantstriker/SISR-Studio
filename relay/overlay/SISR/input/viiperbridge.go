@@ -139,6 +139,13 @@ func (v *viiperBridge) CreateDevice(ctx context.Context, gamepadID sdl.GamepadID
 		vd := viiperdevice.New(s, r, closeFunc)
 		v.mtx.Lock()
 		defer v.mtx.Unlock()
+		if err := ctx.Err(); err != nil {
+			_ = vd.Close()
+			for _, ch := range v.scheduled[gamepadID].errorChans {
+				ch <- err
+			}
+			return
+		}
 		for _, ch := range v.scheduled[gamepadID].createdChans {
 			ch <- vd
 		}

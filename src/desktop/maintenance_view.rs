@@ -1,0 +1,499 @@
+use super::*;
+
+impl Desk {
+    // Match the target directory, not the display name. Two game IDs can
+    // share a title. Keep original indices for the context menu and copying.
+    pub(super) fn current_directory(&self, u: &Studio) -> Option<PathBuf> {
+        let i = self.folder as usize;
+        let folder = u.get_folders().row_data(i)?;
+        let destinations = self.destinations.borrow();
+        let (name, path) = destinations.get(i)?;
+        (display_title(name) == display_title(&folder)).then(|| path.clone())
+    }
+
+    pub(super) fn current_indices(&self, u: &Studio) -> Vec<usize> {
+        let Some(dir) = self.current_directory(u) else { return Vec::new() };
+        self.files.borrow().iter().enumerate().filter_map(|(i, (_, path))| {
+            (path.parent() == Some(dir.as_path())).then_some(i)
+        }).collect()
+    }
+
+    pub(super) fn draw_backup_panes(&self, f: &mut Frame, u: &Studio) {
+        use backup_lists::{FILE_PITCH, FILE_TOP};
+        let h = f.h;
+        let [(x, nav), left, _manual, right] = backup_lists::columns(f.w);
+        let mid = backup_lists::middle(h);
+        let folders = u.get_folders();
+        let folder = folders.row_data(self.folder as usize);
+        let folder_rows = ((mid - 169) / 33).max(1) as usize;
+        let start = (self.folder_scroll.max(0) as usize)
+            .min(folders.row_count().saturating_sub(folder_rows));
+        f.boxy(x, 117, nav, mid - 117, SURF);
+        f.boxy(x, 117, nav, 50, ROW);
+        f.text(x + 13, 117, nav - 126, 50, "游戏配置清单", 13, INK).bold = true;
+        f.btn(x + nav - 109, 128, 97, 28, "返回按键映射", "nav:0", KEY).font = 12;
+        for (n, (i, name)) in folders.iter().enumerate().skip(start).take(folder_rows).enumerate() {
+            let selected = self.folder == i as i32;
+            let y = 170 + n as i32 * 33;
+            let tile = f.btn(x + 4, y, nav - 8, 32, format!("   {}", display_title(&name)),
+                format!("folder:{i}"), if selected { 0x224a6b } else { SURF });
+            tile.align = 0;
+            tile.bold = selected;
+        }
+        if folders.row_count() == 0 {
+            f.text(x + 12, 179, nav - 24, 32, "未检测到游戏配置目录", 12, DIM).align = 1;
+        }
+        self.draw_snapshots(f);
+        let snapshot = self.snapshots.get(self.snap as usize);
+        let live_indices = self.current_indices(u);
+        let saved_indices = if snapshot.is_some() { self.snapshot_indices() } else { Vec::new() };
+        let visible = backup_lists::capacity(h);
+        let live = self.files.borrow();
+        let can_copy_live = self.selected_current.as_ref().is_some_and(|path| {
+            live_indices
+                .iter()
+                .any(|&index| live.get(index).map(|(_, p)| p) == Some(path))
+        });
+        let can_copy_snap = snapshot.is_some()
+            && self.selected_backup.as_ref().is_some_and(|path| {
+                saved_indices
+                    .iter()
+                    .any(|&index| self.snapshot_files.get(index) == Some(path))
+            });
+        let can_paste_live = self.can_paste_live(u);
+        let can_paste_snap = self.can_paste_snapshot();
+        for (saved, (x, width), indices, scroll, selected) in [
+            (false, left, &live_indices, self.current_scroll, self.selected_current.as_ref()),
+            (true, right, &saved_indices, self.file_scroll, self.selected_backup.as_ref()),
+        ] {
+            let count = indices.len();
+            let first = (scroll.max(0) as usize).min(count.saturating_sub(visible));
+            let end = (first + visible).min(count);
+            let title = if saved { "快照配置" } else { "当前配置" };
+            let accent = if saved { 0xabe98e } else { CYAN };
+            f.boxy(x, 117, width, h - 162, SURF).action =
+                if saved { "snappane" } else { "livepane" }.into();
+            f.boxy(x, 117, width, 94, ROW);
+            f.dot(x + 12, 134, accent);
+            let title_w = if saved { (width - 148).max(60) } else { width - 35 };
+            f.text(x + 25, 120, title_w, 32, title, 14, WHITE).bold = true;
+            if saved {
+                for (dx, ww, label, action) in [
+                    (120, 64, "还原全部", "restore"),
+                    (50, 42, "归档", "delsnap"),
+                ] {
+                    let enabled = snapshot.is_some();
+                    let b = f.btn(x + width - dx, 124, ww, 25, label,
+                        if enabled { action } else { "" }, if enabled { KEY } else { SURF });
+                    b.font = 12;
+                    if !enabled { b.ink = col(MUTED); }
+                }
+                f.text(x + 12, 151, width - 24, 22,
+                    snapshot.map_or("请先选择一份备份快照", |s| s.label.as_str()), 11, DIM);
+                let enabled = snapshot.is_some() && !self.snapshot_groups.is_empty();
+                let b = f.btn(x + 10, 178, width - 45, 28,
+                    if enabled { format!("  {}", self.snapshot_game_title()) }
+                    else { "  选择快照中的游戏".into() },
+                    if enabled { "snapgame" } else { "" }, if enabled { KEY } else { SURF });
+                b.align = 0;
+                b.font = 12;
+                if !enabled { b.ink = col(MUTED); }
+                let arrow = f.btn(x + width - 35, 178, 25, 28, "▼",
+                    if enabled { "snapgame" } else { "" }, if enabled { KEY } else { SURF });
+                arrow.font = 10;
+                arrow.ink = col(if enabled { INK } else { MUTED });
+            } else {
+                f.text(x + 12, 151, width - 24, 22, "双击目标布局可应用，其他仅预览", 11, DIM);
+                f.boxy(x + 10, 178, width - 20, 28, BASE);
+                f.text(x + 19, 178, width - 37, 28,
+                    folder.as_ref().map_or("请选择目标游戏", |name| display_title(name)), 12, CYAN).bold = true;
+            }
+            if count == 0 {
+                let hint = if saved && snapshot.is_none() { "尚未选择快照" }
+                    else if saved { "没有可预览的快照布局" }
+                    else if folder.is_none() { "尚未选择游戏" }
+                    else { "此目录还没有手柄布局" };
+                f.text(x + 10, FILE_TOP + 27, width - 20, 29, hint, 13, INK).align = 1;
+                if !saved && folder.is_some() {
+                    f.text(x + 10, FILE_TOP + 58, width - 20, 21,
+                        "复制布局后可粘贴到这里", 11, DIM).align = 1;
+                }
+            }
+            for (row, &i) in indices[first..end].iter().enumerate() {
+                let path = if saved { self.snapshot_files.get(i) }
+                    else { live.get(i).map(|(_, path)| path) };
+                let Some(path) = path else { continue };
+                let y = FILE_TOP + row as i32 * FILE_PITCH;
+                let active = selected == Some(path);
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let t = f.btn(x + 7, y, width - 16, FILE_PITCH - 3, format!("    {name}"),
+                    format!("{}:{i}", if saved { "snapfile" } else { "layout" }),
+                    if !active { ROW } else if saved { 0x295044 } else { 0x224a6b });
+                t.align = 0;
+                t.font = 12;
+                t.bold = active;
+                if active {
+                    t.ink = col(WHITE);
+                    f.tile(x + 7, y + 4, 3, FILE_PITCH - 11, accent).radius = 1;
+                }
+            }
+            if count > visible {
+                let track = h - 96 - FILE_TOP;
+                let thumb = (track * visible as i32 / count as i32).max(18);
+                let offset = (track - thumb) * first as i32 / (count - visible) as i32;
+                f.tile(x + width - 6, FILE_TOP + offset, 3, thumb, MUTED).radius = 1;
+            }
+            f.tile(x + 9, h - 96, width - 18, 1, EDGE);
+            let range = if count > visible { format!("{}–{end} / {count}", first + 1) }
+                else { format!("{count} 份") };
+            let footer_left = if width < 255 || (count > visible && width < 285) {
+                range
+            } else {
+                let hint = if saved { "双击预览" } else { "单击选中" };
+                format!("{range} · {hint}")
+            };
+            f.text(x + 11, h - 91, (width - 139).max(52), 42, footer_left, 11, DIM);
+            let (can_copy, copy_action, can_paste, paste_action) = if saved {
+                (can_copy_snap, "copysnap", can_paste_snap, "pastesnap")
+            } else {
+                (can_copy_live, "copylive", can_paste_live, "pastelive")
+            };
+            let copy_btn = f.btn(
+                x + width - 122,
+                h - 84,
+                54,
+                28,
+                "复制",
+                if can_copy { copy_action } else { "" },
+                if can_copy { KEY } else { ROW },
+            );
+            copy_btn.font = 12;
+            if !can_copy {
+                copy_btn.ink = col(MUTED);
+            }
+            let paste_btn = f.btn(
+                x + width - 62,
+                h - 84,
+                54,
+                28,
+                "粘贴",
+                if can_paste { paste_action } else { "" },
+                if can_paste { BLUE } else { ROW },
+            );
+            paste_btn.font = 12;
+            if !can_paste {
+                paste_btn.ink = col(MUTED);
+            }
+        }
+    }
+
+    pub(super) fn maintenance(&self, f: &mut Frame, u: &Studio) {
+        let (w, h) = (f.w, f.h);
+        let folder = self.settings.backup();
+        match u.get_page() {
+            rumble::PAGE => self.rumble_panel(f, u),
+            1 => self.access.draw_mode(
+                f,
+                access::output_busy(u) || self.pending_mode.get().is_some(),
+                u.get_game_mode(),
+            ),
+            2 => {
+                f.text(209, 58, 350, 31, "配置备份", 20, WHITE).bold = true;
+                let tools_x = w - 330;
+                f.text(209, 88, tools_x - 220, 19, folder.display(), 11, DIM);
+                f.btn(w - 330, 68, 132, 28, "立即备份全部配置", "backup", BLUE);
+                f.btn(w - 188, 68, 103, 28, "打开备份目录", "manage:3", KEY);
+                f.btn(w - 75, 68, 53, 28, "刷新", "refresh", KEY);
+                self.draw_backup_panes(f, u);
+            }
+            3 => {
+                let x = (w + 189 - 960) / 2;
+                let x = x.max(209);
+                let width = (w - x - 20).min(960);
+                f.text(x, 58, 370, 30, "应用设置", 20, WHITE).bold = true;
+                f.text(
+                    x,
+                    87,
+                    width - 132,
+                    22,
+                    "设置 Steam 安装位置、备份目录和保存选项。",
+                    12,
+                    DIM,
+                );
+                f.btn(x + width - 90, 68, 90, 30, "保存设置", "saveprefs", BLUE);
+                f.tile(189, 119, w - 189, 1, EDGE);
+                for (y, title) in [
+                    (126, "Steam 安装位置"),
+                    (222, "备份与快照"),
+                    (366, "保存与键鼠接管选项"),
+                    (560, "MS 陀螺仪进阶曲线"),
+                ] {
+                    f.text(x, y, width, 22, title, 11, if y == 560 { CYAN } else { DIM })
+                        .bold = true;
+                }
+                for (y, a, b, path, id) in [
+                    (
+                        150,
+                        "Steam 安装目录",
+                        format!("已识别 {} 个布局文件", u.get_catalog().row_count()),
+                        self.settings.steam.clone(),
+                        "steamdir",
+                    ),
+                    (
+                        246,
+                        "备份目录",
+                        "存放布局快照和备份清单的文件夹".into(),
+                        folder.display().to_string(),
+                        "backupdir",
+                    ),
+                ] {
+                    let hh = if y == 150 { 62 } else { 54 };
+                    f.boxy(x, y, width, hh, SURF);
+                    f.text(x + 17, y + 7, 254, 21, a, 14, WHITE);
+                    f.text(x + 17, y + 29, 254, 18, b, 11, DIM);
+                    let len = width - 367 - if y == 150 { 86 } else { 0 };
+                    f.boxy(x + 277, y + hh / 2 - 18, len, 36, INPUT).action = id.into();
+                    f.text(x + 293, y + hh / 2 - 18, len - 22, 36, path, 13, WHITE);
+                    if y == 150 {
+                        f.btn(x + width - 167, y + 17, 78, 28, "自动检测", "detect", KEY);
+                    }
+                    f.btn(
+                        x + width - 81,
+                        y + hh / 2 - 14,
+                        63,
+                        28,
+                        "浏览…",
+                        format!("browse:{id}"),
+                        KEY,
+                    );
+                }
+                f.boxy(x, 304, width, 52, SURF);
+                f.text(x + 17, 310, 250, 21, format!("手动备份和删除备份各保留 {} 份", self.settings.keep), 13, WHITE);
+                f.text(
+                    x + 17,
+                    331,
+                    250,
+                    18,
+                    "保存设置后，各类超出限额的旧备份移入 Archive",
+                    11,
+                    DIM,
+                );
+                f.tile(x + 277, 329, 260, 4, KEY);
+                let n = self.settings.keep as i32;
+                f.tile(x + 277, 329, n * 260 / 100, 4, BLUE);
+                f.boxy(x + 270 + n * 260 / 100, 324, 14, 14, WHITE).radius = 7;
+
+                for j in 0..=50 {
+                    f.tile(x + 277 + 5 * j, 320, 5, 24, 0).action =
+                        format!("keep:{}", (j * 2).max(1)).into();
+                }
+                f.btn(x + 550, 320, 62, 22, format!("{n}  份"), "retention", ROW)
+                    .font = 12;
+
+                f.boxy(x, 390, width, 50, SURF);
+                f.text(x + 17, 396, 264, 20, "保存布局前确认", 13, WHITE);
+                f.text(
+                    x + 17,
+                    416,
+                    width - 88,
+                    18,
+                    "手动保存至 Steam 原布局文件前，询问是否继续",
+                    11,
+                    DIM,
+                );
+                f.toggle(x + width - 57, 405, self.settings.confirm, "confirm");
+
+                f.boxy(x, 446, width, 50, SURF);
+                f.text(x + 17, 452, 264, 20, "VIIPER 虚拟 USB 键鼠接管", 13, WHITE);
+                f.text(
+                    x + 17,
+                    472,
+                    width - 88,
+                    18,
+                    "每次启动需手动开启，不自启（通过 VIIPER + USB/IP 接管 Steam 键鼠映射）",
+                    11,
+                    DIM,
+                );
+                f.toggle(x + width - 57, 461, kbm_enabled(), "kbm_toggle");
+
+                let rem = crate::hid::kbm_guard::remaining_secs();
+                f.boxy(x, 502, width, 50, SURF);
+                f.text(
+                    x + 17,
+                    508,
+                    420,
+                    20,
+                    if rem > 0 {
+                        format!("开启后 120 秒内屏蔽真实键鼠信号（倒计时 {rem} 秒）")
+                    } else {
+                        "开启后 120 秒内屏蔽真实键鼠信号".into()
+                    },
+                    13,
+                    if rem > 0 { 0xf1a742 } else { WHITE },
+                );
+                f.text(
+                    x + 17,
+                    528,
+                    width - 88,
+                    18,
+                    "开启上方接管后屏蔽实体键鼠 2 分钟，倒计时结束后自动恢复（关闭接管也会立即恢复）",
+                    11,
+                    DIM,
+                );
+                f.toggle(x + width - 57, 517, kbm_block_real_enabled(), "kbm_block_toggle");
+
+                // Dedicated MS Gyro Engine section (independent of 保存选项)
+                let ms_on = crate::motion_ms::enabled();
+                let ms_card = f.boxy(x, 584, width, 60, SURF);
+                ms_card.edge = col(if ms_on { BLUE } else { EDGE });
+                f.text(
+                    x + 17,
+                    591,
+                    460,
+                    22,
+                    "开启 MS 进阶曲线（中转手柄前置陀螺仪引擎）",
+                    13,
+                    if ms_on { CYAN } else { WHITE },
+                )
+                .bold = ms_on;
+                f.text(
+                    x + 17,
+                    615,
+                    width - 88,
+                    20,
+                    "自动记忆开关状态；强制所有 VDF 陀螺仪转为 Steam 无损线性底座，空间与 8 种响应曲线按布局与操作集独立存档",
+                    11,
+                    DIM,
+                );
+                f.toggle(x + width - 57, 604, ms_on, "ms_gyro_toggle");
+            }
+            _ => {
+                f.text(209, 58, 430, 32, "组件管理", 20, WHITE).bold = true;
+                f.text(
+                    209,
+                    89,
+                    550,
+                    18,
+                    "手柄输出使用 USB/IP。请在「手柄访问」页检查 GIH 过滤状态。",
+                    12,
+                    DIM,
+                );
+                f.btn(w - 110, 69, 89, 28, "重新检测", "refresh", KEY);
+                let bundled = self.flags[1..3].iter().all(|&b| b);
+                let busy = self.installer.is_some();
+                let ready = self.flags[0] && bundled && !busy;
+                let note = if busy {
+                    "正在安装 USB/IP 驱动，请按 Windows 提示确认权限。"
+                } else if !self.flags[1] {
+                    "组件文件缺失或校验失败，请重新解压完整的便携包。"
+                } else if !bundled {
+                    "点击「安装 USB/IP」即可安装虚拟手柄输出所需的驱动。"
+                } else if !self.flags[0] {
+                    "手柄组件已就绪，请在应用设置中指定 Steam 客户端目录。"
+                } else {
+                    "手柄组件和 Steam 客户端均已就绪。"
+                };
+                f.boxy(209, 119, w - 230, 40, SURF);
+                f.tile(210, 120, 4, 38, if ready { GREEN } else { 0xd4894a });
+                f.text(230, 119, w - 275, 40, note, 12, WHITE);
+                let rh = ((h - 416) / 4).min(78);
+                let usbip_ok = usbip_installed();
+                let hidhide_ok = hidhide_installed();
+                f.boxy(209, 173, w - 230, 34 + 4 * rh, SURF);
+                f.boxy(209, 173, w - 230, 34, ROW);
+                f.text(226, 173, 235, 34, "组件及用途", 11, DIM);
+                f.text(w - 219, 173, 90, 34, "状态", 11, DIM);
+                f.text(w - 100, 173, 60, 34, "操作", 11, DIM);
+                for (i, (a, b, c, btn, id)) in [
+                    (
+                        "USB/IP 虚拟总线驱动",
+                        "提供虚拟手柄输出通道（Xbox / PS / NS）",
+                        "集成项目  ·  SISR、VIIPER、SDL3、USB/IP (usbip-win2)",
+                        if busy {
+                            "安装中…"
+                        } else if usbip_ok {
+                            "重装 USB/IP"
+                        } else {
+                            "安装 USB/IP"
+                        },
+                        if busy || !self.flags[1] {
+                            ""
+                        } else if usbip_ok {
+                            "repairusbip"
+                        } else {
+                            "installusbip"
+                        },
+                    ),
+                    (
+                        "HidHide 屏蔽过滤驱动",
+                        "隐藏真实手柄与中转手柄，防止游戏直读泄露",
+                        "离线内置  ·  HidHide 1.5.230 (x64)",
+                        if busy {
+                            "安装中…"
+                        } else if hidhide_ok {
+                            "重装 HidHide"
+                        } else {
+                            "安装 HidHide"
+                        },
+                        if busy || !self.flags[1] {
+                            ""
+                        } else if hidhide_ok {
+                            "repairhidhide"
+                        } else {
+                            "installhidhide"
+                        },
+                    ),
+                    (
+                        "Steam 客户端",
+                        "由 Steam Input 提供手柄映射，需单独安装 Steam",
+                        self.settings.steam.as_str(),
+                        "打开 Steam 目录",
+                        "steamfolder",
+                    ),
+                    (
+                        "Steam 布局同步（可选）",
+                        "通过 Steam 远程调试功能同步手柄布局",
+                        "启用后需重启 Steam",
+                        if self.flags[3] { "已启用" } else { "启用" },
+                        "cef",
+                    ),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let y = 207 + i as i32 * rh;
+                    let ready = [usbip_ok, hidhide_ok, self.flags[0], self.flags[3]][i];
+                    f.tile(210, y + rh - 1, w - 232, 1, EDGE);
+                    f.dot(226, y + rh / 2, if ready { GREEN } else { 0xf19645 });
+                    f.text(246, y + 6, w - 560, 21, *a, 13, INK).bold = true;
+                    f.text(246, y + 26, w - 550, 17, b, 12, DIM);
+                    if rh > 61 {
+                        f.text(246, y + 44, w - 550, 17, c, 11, MUTED);
+                    }
+                    f.btn(
+                        w - 234,
+                        y + rh / 2 - 10,
+                        52,
+                        20,
+                        if ready {
+                            "已就绪"
+                        } else if i == 3 {
+                            "未启用"
+                        } else {
+                            "待安装"
+                        },
+                        "",
+                        if ready { 0x64a722 } else { 0xc06739 },
+                    )
+                    .font = 11;
+                    f.btn(w - 146, y + rh / 2 - 14, 107, 28, btn, id, KEY).font = 12;
+                }
+                f.boxy(209, h - 197, w - 230, 152, INPUT);
+                f.boxy(209, h - 197, w - 230, 46, ROW);
+                f.text(224, h - 197, 120, 46, "安装日志", 11, DIM);
+                f.btn(w - 75, h - 188, 38, 28, "清空", "clearlog", KEY).font = 12;
+                f.text(222, h - 150, w - 260, 30, &self.settings.log, 11, WHITE);
+            }
+        }
+    }
+}

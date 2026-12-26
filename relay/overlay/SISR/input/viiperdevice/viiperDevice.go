@@ -23,6 +23,7 @@ const (
 	DeviceTypeDualShock4    Type = "dualshock4"
 	DeviceTypeDualSense     Type = "dualsense"
 	DeviceTypeDualSenseEdge Type = "dualsenseedge"
+	DeviceTypeNS1Pro        Type = "ns1pro"
 	DeviceTypeNS2Pro        Type = "ns2pro"
 	DeviceTypeKeyboard      Type = "keyboard"
 	DeviceTypeMouse         Type = "mouse"
@@ -66,7 +67,7 @@ func New(
 		decodeFeedback = readXbox360Feedback
 	case DeviceTypeDualSense, DeviceTypeDualSenseEdge:
 		decodeFeedback = readDualSenseFeedback
-	case DeviceTypeNS2Pro:
+	case DeviceTypeNS1Pro, DeviceTypeNS2Pro:
 		decodeFeedback = readNS2ProFeedback
 	}
 
@@ -205,12 +206,9 @@ func (d *Device) Close() error {
 		}
 
 		if d.closeFunc != nil {
-			go func(closeFunc func() error) {
-				err := closeFunc()
-				if err != nil {
-					slog.Error("Failed to remove VIIPER device", "error", err)
-				}
-			}(d.closeFunc)
+			if rmErr := d.closeFunc(); rmErr != nil {
+				slog.Error("Failed to remove VIIPER device", "error", rmErr)
+			}
 		}
 	})
 

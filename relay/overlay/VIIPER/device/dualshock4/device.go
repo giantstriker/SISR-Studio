@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,6 +31,7 @@ type DualShock4 struct {
 
 	usbPacketCounter uint32
 	timestampBase    time.Time
+	lastReport       time.Time
 
 	mtx sync.Mutex
 }
@@ -80,7 +83,12 @@ func New(o *device.CreateOptions) (*DualShock4, error) {
 			d.descriptor.Device.IDProduct = *o.IDProduct
 		}
 		if len(d.metaState.SerialNumber) > 0 && len(d.metaState.SerialNumber) <= 16 {
-			d.metaState.SerialNumber = fmt.Sprintf("%016s", d.metaState.SerialNumber)
+			d.metaState.SerialNumber = strings.ToUpper(fmt.Sprintf("%016s", d.metaState.SerialNumber))
+		}
+		if d.metaState.SerialNumber != "" && !strings.EqualFold(d.metaState.SerialNumber, DefaultSerialString) {
+			d.descriptor.Strings = maps.Clone(defaultDescriptor.Strings)
+			d.descriptor.Strings[3] = d.metaState.SerialNumber
+			d.descriptor.Device.ISerialNumber = 3
 		}
 	}
 
@@ -109,8 +117,13 @@ func (d *DualShock4) SetOutputCallback(f func(OutputState)) {
 
 func (d *DualShock4) UpdateInputState(state *InputState) {
 	d.mtx.Lock()
+	hasGyro := state != nil && (state.GyroX != 0 || state.GyroY != 0 || state.GyroZ != 0)
+	unchanged := !hasGyro && d.inputState != nil && state != nil && *state == *d.inputState && !d.lastReport.IsZero() && time.Since(d.lastReport) < 8*time.Millisecond
 	d.inputState = state
 	d.mtx.Unlock()
+	if unchanged {
+		return
+	}
 	select {
 	case <-d.inputCh:
 	default:
@@ -153,7 +166,24 @@ func (d *DualShock4) HandleTransfer(ctx context.Context, ep uint32, dir uint32, 
 				}
 				return nil
 			case is := <-d.inputCh:
+				const minInterval = 1 * time.Millisecond // Follow real controller rate (125/250/500/1000 Hz), capped at 1000 Hz USB FS frame ceiling
+				if !d.lastReport.IsZero() {
+					if wait := minInterval - time.Since(d.lastReport); wait > 0 {
+						t := time.NewTimer(wait)
+						select {
+						case <-ctx.Done():
+							t.Stop()
+							return nil
+						case <-t.C:
+						}
+					}
+				}
+				d.lastReport = time.Now()
 				d.mtx.Lock()
+				latest := d.inputState
+				if latest != nil {
+					is = latest
+				}
 				ms := *d.metaState
 				d.mtx.Unlock()
 				return d.buildUSBInputReport(is, &ms)

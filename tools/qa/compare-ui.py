@@ -5,8 +5,7 @@ qa=Path(__file__).resolve().parents[2]/'verification'
 data=[]
 for ref in sorted((qa/'reference').glob('*.png')):
  if ref.stem.startswith("editor-"): continue  # Steam now owns the advanced pages.
- # Always compare the current access capture, even if a stale render remains.
- p=(qa/'rendered')/('gamepad-access.png' if ref.stem=='hidhide' else ref.name)
+ p=(qa/'rendered')/ref.name
  if not p.exists():
   raise FileNotFoundError(p)
  a,b=[Image.open(f).convert('RGB') for f in (ref,p)]

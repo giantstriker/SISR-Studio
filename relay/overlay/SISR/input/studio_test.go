@@ -22,9 +22,14 @@ func TestSourceRequiresPhysicalInterfaceAndSteam(t *testing.T) {
 	if !b.ready(now, true, model, 27) {
 		t.Fatal("valid physical + Steam pair was denied")
 	}
-	for _, bad := range []modelID{{}, {0x54c, 0}, {0, 0x5c4}, {0x45e, 0x28e}} {
+	for _, bad := range []modelID{{}, {0x54c, 0}, {0, 0x5c4}, {0x1234, 0x5678}} {
 		if b.ready(now, true, bad, 27) {
 			t.Fatal("model mismatch authorized")
+		}
+	}
+	for _, sv := range []modelID{{0x045e, 0x028e}, {0x28de, 0x11ff}} {
+		if !b.ready(now, true, sv, 27) {
+			t.Fatal("steam virtual model was denied")
 		}
 	}
 	if b.ready(now, false, model, 27) || b.ready(now, true, model, 0) || b.ready(now, true, model, 28) {
@@ -70,17 +75,48 @@ func TestSourceRevocationRejectsPendingAttach(t *testing.T) {
 }
 
 func TestNoStudioLoopback(t *testing.T) {
-	for _, serial := range []string{"020bf619a500", "1111020BF619A500", "VIIPERNS2PRO", "VIIPER-NS2PRO-00", "viiper-ns2pro-01", "296013F",
-		"A5:FA:9C:CF:92:00", "00-92-cf-9c-fa-a5", "a5fe9ccf9200", "0092CF9CFEA5",
-		"DSa5fa9ccf9200", "DSEa5fe9ccf9200",
-		"E55700GTD1190A500", "E55701GTD1190A500", "E55E00GTD1190A500", "E55E01GTD1190A500"} {
+	for _, serial := range []string{"020bf619a500", "020bf619a501", "02-0b-f6-19-a5-0f",
+		"1111020BF619A500", "1111020BF619A501", "1111020BF619A50F",
+		"VIIPERNS2PRO", "VIIPER-NS2PRO-00", "viiper-ns2pro-01", "viiper-ns1pro-02", "296013F",
+		"A5:FA:9C:CF:92:00", "A5:FA:9C:CF:92:01", "00-92-cf-9c-fa-a5", "0f-92-cf-9c-fa-a5",
+		"a5fe9ccf9200", "a5fe9ccf9202", "0092CF9CFEA5", "0192CF9CFEA5",
+		"DSa5fa9ccf9200", "DSa5fa9ccf920f", "DSEa5fe9ccf9200", "DSEa5fe9ccf9203",
+		"E55700GTD1190A500", "E55701GTD1190A500", "E55701GTD1190A502",
+		"E55E00GTD1190A500", "E55E01GTD1190A500", "E55E01GTD1190A50F"} {
 		if !studioOutput("Controller", serial) {
-			t.Fatal("Studio serial not recognized")
+			t.Fatalf("Studio serial %q not recognized", serial)
 		}
 	}
+	if studioOutput("PS4 Controller", "1111020BF619A510") ||
+		studioOutput("DualSense", "A5:FA:9C:CF:92:10") ||
+		studioOutput("DualSense", "10-92-cf-9c-fa-a5") {
+		t.Fatal("out-of-range suffix falsely matched")
+	}
 	if !studioOutput("Studio Virtual Xbox", "") || !studioOutput("VIIPER Controller", "") ||
-		studioOutput("PS4 Controller", "real") {
+		studioOutput("PS4 Controller", "real") ||
+		studioOutput("VIIPER DualShock 4", "gihsrcds4001") ||
+		studioOutput("PS4 Controller", "0000gihsrcds4001") ||
+		studioOutput("PS4 Controller", "1111C1EA054CD4A1") ||
+		studioOutput("PS4 Controller", "c1:ea:05:4c:d4:a1") ||
+		studioOutput("PS4 Controller", "a1-d4-4c-05-ea-c1") {
 		t.Fatal("controller name check failed")
+	}
+}
+
+func TestGihSourceRecognizedAsPhysical(t *testing.T) {
+	now := time.Now()
+	ctx := WithSourceCheck(context.Background(), func(string) bool { return false })
+	for _, serial := range []string{"0000gihsrcds4001", "1111C1EA054CD4A1", "c1:ea:05:4c:d4:a1", "a1d44c05eac1"} {
+		b := sourceBinding{
+			path:      `\\?\hid#vid_054c&pid_09cc#usbip`,
+			model:     modelID{0x054c, 0x09cc},
+			handle:    42,
+			check:     SourceCheck(ctx),
+			gihSource: isGihSourceSerial(serial),
+		}
+		if !b.ready(now, true, modelID{0x045e, 0x028e}, 42) {
+			t.Fatalf("source %q was not authorized with Steam virtual model", serial)
+		}
 	}
 }
 

@@ -28,6 +28,7 @@ type DualSense struct {
 	descriptor usb.Descriptor
 
 	subcommand [2]byte
+	idleRate   uint8 // HID idle duration in units of 4 ms
 
 	seqCounter    uint8
 	timestampBase time.Time
@@ -236,11 +237,27 @@ func (d *DualSense) HandleControl(bmRequestType, bRequest uint8, wValue, wIndex,
 				}
 			}
 		case hidGetIdle:
-			return []byte{0x00}, true
+			if wIndex != 0 || wLength != 1 || (reportID != 0 && reportID != ReportIDInput) || reportType != 0 {
+				return nil, false
+			}
+			d.mtx.Lock()
+			rate := d.idleRate
+			d.mtx.Unlock()
+			return []byte{rate}, true
 		case hidGetProtocol:
 			return []byte{0x01}, true
 		}
 	case hidClassOUT:
+		const hidSetIdle = 0x0a
+		if bRequest == hidSetIdle {
+			if wIndex != 0 || wLength != 0 || len(data) != 0 || (reportID != 0 && reportID != ReportIDInput) {
+				return nil, false
+			}
+			d.mtx.Lock()
+			d.idleRate = uint8(wValue >> 8)
+			d.mtx.Unlock()
+			return nil, true
+		}
 		if bRequest == hidSetReport {
 			switch {
 			case reportType == reportTypeFeature && reportID == featureIDCommand && len(data) >= 3:

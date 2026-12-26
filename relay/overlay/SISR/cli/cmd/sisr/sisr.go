@@ -66,17 +66,22 @@ func onRelayThread(run func(*relaySDL) error) error {
 	return <-result
 }
 
-// SDL 3 clears its Steam slot table on joystick shutdown but retains the
-// SteamVirtualGamepadInfo file timestamp. An unchanged file won't be reloaded
-// next time, so keep just one joystick reference for the DLL lifetime.
-// Gamepad handles, Steam source validation and USB/IP exports remain session-local.
-func (state *relaySDL) ensureJoystick(init func() error) error {
-	if !state.joystick {
-		if err := init(); err != nil {
-			return err
-		}
-		state.joystick = true
+// SDL 3 clears its Steam slot table on joystick shutdown without resetting its
+// static SteamVirtualGamepadInfo file timestamp. When restarting a session after
+// relayThread was parked (e.g. live GIH <-> HidHide <-> None switches where
+// Virtual Controller A detaches and re-attaches at the same HID path without
+// WM_DEVICECHANGE pumping), cycle InitFlagJoystick and bump SteamVirtualGamepadInfo
+// so SDL3 performs a fresh Windows HID + Steam slot enumeration every session.
+func (state *relaySDL) ensureJoystick(quit func(), bump func(time.Time), init func() error) error {
+	if state.joystick {
+		quit()
+		state.joystick = false
+		bump(time.Now())
 	}
+	if err := init(); err != nil {
+		return err
+	}
+	state.joystick = true
 	return nil
 }
 
@@ -84,7 +89,7 @@ func (s *SISR) Run(_ config.Global) error {
 	defer feedbackOwner.Store(nil)
 	defer outputActive.Store(false)
 	defer outputStage.Store(0)
-	if s.NoSteam || s.KeyboardMouseEmulation || input.SourceCheck(BaseContext) == nil {
+	if s.NoSteam || input.SourceCheck(BaseContext) == nil {
 		return fmt.Errorf("Studio requires Steam and verified gamepad input")
 	}
 	return onRelayThread(s.runSession)
@@ -147,7 +152,11 @@ func (s *SISR) runSession(state *relaySDL) error {
 			}
 		}
 	}
-	if err := state.ensureJoystick(sdl.InitJoystickSubSystem); err != nil {
+	if err := state.ensureJoystick(
+		func() { sdl.QuitSubSystem(sdl.InitFlagJoystick) },
+		input.BumpSteamVirtualGamepadInfo,
+		sdl.InitJoystickSubSystem,
+	); err != nil {
 		return fmt.Errorf("initialize SDL joystick discovery: %w", err)
 	}
 	err = sdl.InitSubSystem(sdl.InitFlagGamepad)
@@ -255,22 +264,6 @@ func (s *SISR) runSession(state *relaySDL) error {
 
 	wv.Navigate(frontendAddr)
 
-	if !s.AllowSteamDesktopLayout {
-		go func() {
-			// HACK: attempt to workaround possible bug in Steam where inputs might get stuck
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(2 * time.Second):
-			}
-
-			err := bindingEnforcer.ForceOwnAppID()
-			if err != nil {
-				slog.Error("Failed to force SteamInput layout", "error", err)
-			}
-		}()
-	}
-
 	tray.Run(ctx, cmdCtx, trayNotifyCh)
 
 	if s.UpdateNotify != "none" {
@@ -323,6 +316,7 @@ func (s *SISR) run(
 	dispatcher cmd.WindowDispatcher[any],
 ) error {
 	var output outputSession
+	defer output.close()
 	defer studioState.Store(nil)
 	for {
 		// Don't schedule a replacement controller during session teardown.
@@ -332,7 +326,7 @@ func (s *SISR) run(
 		if session.SingleOutput {
 			output.poll(ctx, session)
 		}
-		refreshStudioState(session)
+		refreshStudioState(session, &output)
 		select {
 		case <-ctx.Done():
 			return nil

@@ -115,7 +115,11 @@ func SisrRunWithSourceCheck(args *C.char, check C.studio_source_check) C.int {
 
 	kctx.Bind(c.Config)
 	if err := kctx.Run(); err != nil {
-		slog.Error("Controller relay exited", "error", err, "cancelled", ctx.Err() != nil)
+		if ctx.Err() != nil {
+			slog.Info("Controller relay stopped", "reason", err)
+			return 0
+		}
+		slog.Error("Controller relay exited", "error", err, "cancelled", false)
 		fmt.Fprintln(os.Stderr, "sisrcore:", err)
 		return 1
 	}

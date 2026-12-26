@@ -189,3 +189,17 @@ func TestStudioRumbleReleaseAndRebind(t *testing.T) {
 		t.Fatal("missing stop event")
 	}
 }
+
+func TestPro1Feedback(t *testing.T) {
+	x := &ns2pro.OutputState{Flags: ns2pro.OutputFlagRumble}
+	x.LeftRumble = [16]byte{0, 1, 0xc0, 0x59}
+	x.RightRumble = [16]byte{0, 81, 0x40, 0x40}
+	if l, r, ok := pro1Motors(x); !ok || l != 130 || r != 102 {
+		t.Fatal(l, r, ok)
+	}
+	x.LeftRumble = [16]byte{0, 1, 64, 64}
+	x.RightRumble = x.LeftRumble
+	if l, r, ok := pro1Motors(x); !ok || l != 0 || r != 0 {
+		t.Fatal(l, r, ok)
+	}
+}

@@ -1,21 +1,26 @@
 #![windows_subsystem = "windows"]
 mod advanced;
 mod catalog;
+mod cli;
 mod desktop;
 mod diagnostic;
 mod edit;
 mod engine;
 mod hid;
+mod isolation;
+mod live_rows;
+mod mode_switch;
+mod motion_ms;
 mod pads;
-mod ps;
-mod rumble;
 mod picker;
 mod profile;
+mod ps;
+mod rumble;
+mod runtime_log;
 mod sets;
 mod shortcut;
 mod signal_row;
-mod live_rows;
-mod mode_switch;
+mod smoke;
 mod startup_cycle;
 mod steam;
 mod stick;
@@ -108,6 +113,18 @@ fn notify_for(u: &ui::Studio, kind: i32, text: impl Into<SharedString>, seconds:
     );
 }
 
+fn global_mode(prefs: &serde_json::Value) -> Option<i32> {
+    prefs["GlobalOutputMode"].as_u64().filter(|m| *m <= 2).map(|m| m as i32)
+}
+
+#[test]
+fn output_preference_is_validated() {
+    for (value, expected) in [(0, Some(0)), (1, Some(1)), (2, Some(2)), (-1, None), (3, None)] {
+        assert_eq!(global_mode(&serde_json::json!({"GlobalOutputMode": value})), expected);
+    }
+    assert_eq!(global_mode(&serde_json::json!({})), None);
+}
+
 fn load_mode(
     u: &ui::Studio,
     ed: &mut Editor,
@@ -115,13 +132,25 @@ fn load_mode(
     game: bool,
 ) -> Result<(), String> {
     let id = if game { catalog::selected_game().unwrap_or(0) } else { 0 };
+    let mode = if game {
+        pads::detected_physical_mode(u).unwrap_or_else(|| u.get_mode())
+    } else {
+        global_mode(&desktop::prefs()).unwrap_or(u.get_mode())
+    };
     let pasted = catalog::take_paste(game);
+    let mut auto_created = false;
     let next = if let Some(path) = pasted.clone().or_else(|| catalog::preferred(game)) {
         let doc = Editor::load(&path)?;
-        catalog::for_output(&doc, u.get_mode(), game)?.0
+        catalog::for_output(&doc, mode, game)?.0
+    } else if game && id != 0 && catalog::target(true).is_some() {
+        let (doc, created) = catalog::ensure_default_game_vdf(mode)?;
+        auto_created = created;
+        doc
     } else {
-        catalog::template_for(u.get_mode(),game)?
+        catalog::template_for(mode, game)?
     };
+    let returning = game && !u.get_game_mode();
+    u.set_mode(mode);
     u.set_game_mode(game);
     u.set_layout_game_id(id as i32);
     u.set_game(if id == 0 { "".into() } else { catalog::title(&id.to_string()).into() });
@@ -129,6 +158,13 @@ fn load_mode(
     u.set_sync_result(0);
     ed.draw(u, 0);
     u.invoke_refresh();
+    if returning && isolation::leave_global() {
+        // A mode change must not immediately overwrite the restored preference.
+        sync.cancel();
+        sync.follow();
+        u.set_status("正在恢复各游戏原有的 Steam Input 设置".into());
+        return Ok(());
+    }
     if ed.path.is_none() {
         sync.cancel();
         notify(
@@ -149,7 +185,7 @@ fn load_mode(
         sync.cancel();
         notify_layout(u, 0, format!("已加载 {}，请手动应用", ed.file));
     } else if pasted.is_some() || (game && id != 0) {
-        sync.select(u, ed, false);
+        sync.select(u, ed, auto_created);
     } else {
         sync.follow();
         notify_layout(u, 0, format!("已打开 {}，正在读取 Steam 当前布局", ed.file));
@@ -164,7 +200,6 @@ fn version() -> u64 {
     COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 struct Editor {
-    legacy: Option<(PathBuf, String)>,
     version: u64,
     redo: Vec<String>,
     profile: Profile,
@@ -178,10 +213,21 @@ struct Editor {
 }
 impl Editor {
     fn load(p: &Path) -> Result<Self, String> {
-        let text = fs::read_to_string(p).map_err(|e| e.to_string())?;
+        let raw_text = fs::read_to_string(p).map_err(|e| e.to_string())?;
+        let text = if !catalog::is_internal_layout(p) && motion_ms::enabled() {
+            if let Ok((converted, true)) = motion_ms::enforce_vdf_lossless_base(&raw_text) {
+                if !p.starts_with(desktop::backup_dir()) {
+                    let _ = fs::write(p, &converted);
+                }
+                converted
+            } else {
+                raw_text
+            }
+        } else {
+            raw_text
+        };
         let profile = Profile::parse(text.clone())?;
         Ok(Self {
-            legacy: None,
             profile,
             file: p.file_name().unwrap_or_default().to_string_lossy().into(),
             history: vec![],
@@ -199,10 +245,17 @@ impl Editor {
             w.set_sync_result(0);
         }
         let set = set.min(self.profile.sets.len() - 1);
-        let mut targets = vec![SharedString::from("无")];
+        let mut targets = vec![
+            SharedString::from("无"),
+            SharedString::from("上一操作集"),
+        ];
+        let base_sets = self
+            .profile
+            .sets
+            .len()
+            .saturating_sub(usize::from(self.profile.layer.is_some()));
         targets.extend(
-            self.profile
-                .sets
+            self.profile.sets[..base_sets]
                 .iter()
                 .map(|s| SharedString::from(&s.title)),
         );
@@ -251,6 +304,7 @@ impl Editor {
         ));
 
         w.set_dirty(self.profile.text != self.saved);
+        motion_ms::sync_active_vdf(self.path.as_deref(), &self.file, &self.profile, set);
         w.set_input_name("".into());
         w.set_trigger_index(0);
         w.set_selected(-1);
@@ -258,7 +312,15 @@ impl Editor {
     }
     fn apply(&mut self, w: &Studio, set: usize, next: Result<Profile, String>, msg: &str) {
         match next {
-            Ok(new) => {
+            Ok(mut new) => {
+                if motion_ms::enabled()
+                    && let Ok((converted, true)) = motion_ms::enforce_vdf_lossless_base(&new.text)
+                    && let Ok(healed) =
+                        Profile::parse_selected(converted.clone(), new.layer.as_deref())
+                            .or_else(|_| Profile::parse(converted))
+                {
+                    new = healed;
+                }
                 let new = if let Some(layer) = self.profile.layer.as_deref() {
                     match Profile::parse_selected(new.text, Some(layer)) {
                         Ok(p) => p,
@@ -303,6 +365,7 @@ impl Editor {
                         return Err("导出校验失败".into());
                     }
                     self.saved = self.profile.text.clone();
+                    let _ = motion_ms::save_current_sidecar_for(&dest);
                     return Ok(dest);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -333,8 +396,18 @@ fn forward_legacy_launch(args: &[std::ffi::OsString]) -> bool {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|s| s == "--cli") { std::process::exit(cli::run(&args[1..])); }
+    if (args.is_empty() || args.iter().all(|a| a=="--engine" || a=="--studio-relay")) && engine::steam_session() && hid::steam_map::join() {
+        return Ok(());
+    }
+    if args.first().is_some_and(|s| s == "--gih-broker") { return hid::gih::broker(&args).map_err(Into::into); }
     if args.len() == 1 && args[0] == "--fill-library-art" {
         shortcut::art::install()?;
+        return Ok(());
+    }
+    if args.len() == 1 && args[0] == "--register-steam" {
+        let gid = shortcut::register_offline()?;
+        println!("RUNGAMEID={gid}");
         return Ok(());
     }
     if forward_legacy_launch(&args) {
@@ -378,6 +451,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::write(root().join("rumble-check.txt"),format!("{result:?}"))?;
         return Ok(());
     }
+    if args.len()==2 && args[0]=="--ds4-mapped-trial" && args[1]=="--confirm" { return hid::mapped::trial().map_err(Into::into); }
+    if args.len()==1 && args[0]=="--mapped-loopback" { return hid::mapped::loopback().map_err(Into::into); }
+    if args.first().is_some_and(|a| a == "--switch-check") {
+        use std::os::windows::process::CommandExt;
+        let helper=engine::verified("GIH.Switch.exe")?;
+        let output=std::process::Command::new(helper).arg("--check").creation_flags(0x08000000).output()?;
+        let mut report=output.stdout;
+        report.extend_from_slice(&output.stderr);
+        fs::write(root().join("switch-check.txt"),report)?;
+        if !output.status.success(){return Err("USB 设备或候选驱动检查失败".into())}
+        return Ok(());
+    }
     if args.first().is_some_and(|a| a == "--probe") {
         let window = Studio::new()?;
         let result = engine::probe().and_then(|_| pads::Pads::new().map(|mut p| p.sample(&window)));
@@ -401,6 +486,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let regular = args.is_empty() || args.iter().any(|a| a == "--studio-relay" || a == "--engine");
     if regular { ps::observe(&hid::pads()); ps::commit(ps::wanted(1)); }
     let preferences = desktop::prefs();
+    if regular {
+        let _ = motion_ms::enabled();
+    }
     let game = regular && preferences["GameMode"].as_bool().unwrap_or(false);
     w.set_game_mode(game);
     w.set_syncing(regular && preferences["LiveSync"].as_bool().unwrap_or(false));
@@ -409,15 +497,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|a| !a.to_string_lossy().starts_with("--") || *a == "--smoke")
         .map(PathBuf::from)
         .or_else(|| catalog::preferred(game));
-    let mut migration = if regular { catalog::startup::run() } else { Default::default() };
-    if regular {
+    let retention_error = if regular {
         let keep = preferences["Retention"].as_i64().unwrap_or(30).clamp(1, 100) as i32;
-        if let Err(e) = catalog::snapshot::enforce_retention(&desktop::backup_dir(), keep) {
-            migration.errors.push(format!("备份归档未完成 · {e}"));
-        }
-    }
-    let migration_notice = migration.message().map(|msg| (if migration.errors.is_empty(){1}else{-1},msg));
-    let initial = initial.map(|p| migration.preferred(p));
+        catalog::snapshot::enforce_retention(&desktop::backup_dir(), keep).err()
+    } else { None };
     let first = initial.as_deref().map(Editor::load);
     let mut editor = match first {
         Some(Ok(e)) => {
@@ -432,7 +515,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let text = include_str!("../examples/demo.vdf").to_string();
             w.set_status("当前为示例布局。请从左上角选择布局，或导入本地 VDF。".into());
             Editor {
-                legacy: None,
                 profile: Profile::parse(text.clone())?,
                 file: "示例 · PS4".into(),
                 history: vec![],
@@ -452,6 +534,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             w.set_status("暂无自定义布局，可根据 Steam 模板创建布局".into())
         }
     }
+    if regular && !game && let Some(mode) = global_mode(&preferences) {
+        let selected = match editor.path.as_deref() {
+            Some(path) if catalog::is_current_layout(path, false) => catalog::for_output(&editor, mode, false).map(|pair| pair.0),
+            None => catalog::template_for(mode, false),
+            _ => Err("当前文件不属于全局布局目录".into()),
+        };
+        match selected {
+            Ok(doc) => editor = doc,
+            Err(err) => w.set_status(format!("未能恢复上次的输出型号 · {err}").into()),
+        }
+    }
     editor.draw(&w, 0);
     w.set_mode(match w.get_pad().as_str() {
         "ps" => 1,
@@ -463,6 +556,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let timer = slint::Timer::default();
     let mut vibration = rumble::Mixer::default();
     let mut signals = signal_row::Monitor::default();
+    let mut suspended=false;
     let mut pads = match pads::Pads::new() {
         Ok(p) => Some(p),
         Err(e) => {
@@ -478,6 +572,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         move || {
             if let Some(w) = weak.upgrade() {
                 eng.borrow_mut().tick(&w);
+                if hid::switcher::suspend_hid(){
+                    drop(pads.take());suspended=true;hid::switcher::released();
+                }else if suspended{
+                    pads=pads::Pads::new().ok();suspended=pads.is_none();
+                }
                 if let Some(p) = &mut pads {
                     p.poll(&w);
                     if w.get_startup_check().is_empty() && (regular || w.get_page()==5) { vibration.tick(&w,p); }
@@ -487,15 +586,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
     );
-    let weak = w.as_weak();
-    let eng = engine.clone();
-    w.on_toggle(move || {
-        if let Some(w) = weak.upgrade() {
-            if let Err(e) = eng.borrow_mut().toggle(&w) {
-                w.set_status(e.into())
-            }
-        }
-    });
     let weak = w.as_weak();
     w.on_hot(move |name| {
         use slint::Model;
@@ -531,7 +621,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let live = Rc::new(RefCell::new(steam::Sync::default()));
-    live.borrow_mut().migration = migration;
     let pending_mode = Rc::new(std::cell::Cell::new(None::<(i32,u64)>));
     let _mode_timer = mode_switch::wire(&w, regular, state.clone(), engine.clone(), live.clone(), pending_mode.clone());
     let menu_pending = pending_mode.clone();
@@ -545,12 +634,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let session = state.clone();
     file_timer.start(
         slint::TimerMode::Repeated,
-        std::time::Duration::from_millis(700),
+        std::time::Duration::from_millis(250),
         move || {
             let Some(w) = weak.upgrade() else { return };
             if !w.get_startup_check().is_empty() { return; }
             if regular { virtual_name.poll(&w); }
-            if pending_mode.get().is_some() || w.get_timeline() || w.get_modal() {
+            if pending_mode.get().is_some()
+                || w.get_timeline()
+                || w.get_block_sync()
+                || w.get_pointer_owner() != 0
+            {
                 return;
             }
             let Ok(mut ed) = session.try_borrow_mut() else {
@@ -584,16 +677,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(sync::Change::No) => {}
                 Ok(sync::Change::Read) => {
                     w.set_sync_result(0);
+                    let keep = w.get_modal().then(|| {
+                        (w.get_selected(), w.get_input_name(), w.get_trigger_index())
+                    });
                     ed.draw(&w, w.get_set_index() as usize);
-                    w.set_status("已加载其他应用对布局的更改".into())
+                    if let Some((sel, input, trig)) = keep {
+                        w.set_selected(sel);
+                        w.set_input_name(input);
+                        w.set_trigger_index(trig);
+                    }
+                    w.set_status("已加载其他应用对布局的更改".into());
+                    if (w.get_syncing() || motion_ms::enabled())
+                        && let Some(p) = &ed.path
+                    {
+                        sync_handle.borrow_mut().auto_send(&w, p, ed.version);
+                    }
                 }
                 Ok(sync::Change::Written) => {
                     if w.get_file().as_str() != ed.file {
+                        let keep = w.get_modal().then(|| {
+                            (w.get_selected(), w.get_input_name(), w.get_trigger_index())
+                        });
                         ed.draw(&w, w.get_set_index() as usize);
+                        if let Some((sel, input, trig)) = keep {
+                            w.set_selected(sel);
+                            w.set_input_name(input);
+                            w.set_trigger_index(trig);
+                        }
                         w.invoke_refresh();
                     }
                     w.set_dirty(false);
-                    w.set_status("三种手柄布局已保存，正在等待 Steam 确认".into());
+                    w.set_status("当前布局已保存，正在等待 Steam 确认".into());
                     if let Some(p) = &ed.path {
                         sync_handle.borrow_mut().auto_send(&w, p, ed.version);
                     }
@@ -654,7 +768,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 let id = catalog::selected_game().unwrap_or(0) as i32;
-                if w.get_layout_game_id() != id && let Ok(mut e) = game_editor.try_borrow_mut()
+                let phys_changed = pads::detected_physical_mode(&w).is_some_and(|m| m != w.get_mode());
+                if (w.get_layout_game_id() != id || phys_changed)
+                    && let Ok(mut e) = game_editor.try_borrow_mut()
                     && let Ok(mut sync) = mode_live.try_borrow_mut()
                     && let Err(err) = load_mode(&w, &mut e, &mut sync, true)
                 {
@@ -668,12 +784,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let other = files.clone();
     let folders = Rc::new(RefCell::new(Vec::new()));
     let update_folders = folders.clone();
-    let docs = files.clone();
     let weak = w.as_weak();
     w.on_refresh(move || {
         let Some(ui) = weak.upgrade() else { return };
         let (dest, mut list) = catalog::inventory();
-        ui.set_copy_index(-1);
         ui.set_folders(ModelRc::from(
             dest.iter()
                 .map(|(n, _)| SharedString::from(n))
@@ -701,46 +815,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_status(format!("{} 份配置 · 点击打开", list.len()).into());
         *other.borrow_mut() = list;
     });
-    let paste_live = live.clone();
-    bind!(on_duplicate, |ui, ed, i, j| {
-        let pair = docs.borrow().get(i as usize).cloned().zip(folders.borrow().get(j as usize).cloned());
-        let Some(((_, src), (_, dst))) = pair else {
-            notify(&ui, -1, "请先复制布局，再选择目标游戏");
-            return;
-        };
-        let doc = match catalog::paste_layout(&src, &dst, ui.get_mode()) {
-            Ok(doc) => doc,
-            Err(e) => {
-                notify(&ui, -1, e);
-                return;
-            }
-        };
-        ui.invoke_refresh();
-        let game = ui.get_game_mode();
-        let active = catalog::target(game)
-            .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(dst.as_os_str()))
-            && (!game || catalog::selected_game() == Some(ui.get_layout_game_id() as u32));
-        if !active {
-            if let Some(path) = &doc.path {
-                catalog::remember_paste(path);
-            }
-            notify(&ui, 0, format!("已生成三种手柄布局，切换到目标后加载 {}", doc.file));
-            return;
-        }
-        if ui.get_dirty() || ed.sync_blocked || ed.base != ed.profile.text || ui.get_timeline() {
-            notify(&ui, 0, "已生成三种手柄布局。当前编辑已保留，请保存后从列表选择新布局");
-            return;
-        }
-        paste_live.borrow_mut().cancel();
-        *ed = doc;
-        ed.draw(&ui, 0);
-        ui.set_sync_result(0);
-        if ui.get_syncing() {
-            paste_live.borrow_mut().select(&ui, ed, true);
-        } else {
-            notify_layout(&ui, 0, format!("已加载 {}，请手动应用", ed.file));
-        }
-    });
+    let destinations = folders.clone();
     bind!(on_manage, |ui, _ed, i| {
         let result = (|| -> Result<String, String> {
             let mut cmd = match i {
@@ -964,7 +1039,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     bind!(on_undo, |ui, ed| {
-        if let Some(text) = ed.history.pop() {
+        if let Some(mut text) = ed.history.pop() {
+            if motion_ms::enabled()
+                && let Ok((converted, true)) = motion_ms::enforce_vdf_lossless_base(&text)
+            {
+                text = converted;
+            }
             ed.redo.push(ed.profile.text.clone());
             ed.version = version();
             ed.profile = Profile::parse_selected(text.clone(), ed.profile.layer.as_deref())
@@ -986,8 +1066,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let startup_status = w.get_status();
     w.invoke_refresh();
     w.set_status(startup_status);
-    if let Some((kind,msg))=migration_notice { notify(&w,kind,msg); }
-    let (desk, _draw) = desktop::wire(&w, state.clone(), timeline_ref, live, files.clone(), menu_pending);
+    if let Some(e) = retention_error { notify(&w, -1, format!("备份归档未完成 · {e}")); }
+    let (desk, _draw) = desktop::wire(&w, state.clone(), timeline_ref, live, files.clone(), destinations.clone(), menu_pending);
+    let weak = w.as_weak();
+    let access = Rc::downgrade(&desk);
+    let eng = engine.clone();
+    w.on_toggle(move || {
+        if let Some(w) = weak.upgrade() {
+            let starting = !w.get_running() && !w.get_game_mode()
+                && w.get_startup_check().is_empty() && engine::steam_session();
+            // Menu actions already hold Desk and prepare access themselves.
+            if starting && let Some(desk) = access.upgrade()
+                && let Ok(mut d) = desk.try_borrow_mut() {
+                d.prepare_access(&w);
+            }
+            if let Err(e) = eng.borrow_mut().toggle(&w) {
+                if starting { w.set_paused(true); }
+                w.set_status(e.into())
+            }
+        }
+    });
     let weak = w.as_weak();
     let closing = Rc::downgrade(&desk);
     w.window().on_close_requested(move || {
@@ -1023,775 +1121,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             if let Err(error) = desk.release_access() {
                 drop(desk);
-                if !desktop::ask(&format!("无法确认已恢复 HidHide 原设置。{error}\n\n退出后限制可能仍然有效。是否保留恢复记录并退出？")) {
+                if !desktop::ask(&format!("GIH 释放失败。{error}\n\n退出后授权将在续期停止后超时。是否退出？")) {
                     if let Some(w) = weak.upgrade() { w.invoke_operate("nav:1".into(),0); }
                     return slint::CloseRequestResponse::KeepWindowShown;
                 }
             }
         }
+        crate::hid::kbm_guard::stop();
+        crate::hid::switcher::signal_local_stop();
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("taskkill.exe")
+                .args(["/F", "/IM", "GIH.Mapped.exe"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
         slint::CloseRequestResponse::HideWindow
     });
     if args.first().is_some_and(|a| a == "--smoke") {
-        w.show()?;
-        w.window().set_size(slint::LogicalSize::new(1400., 880.));
-        w.invoke_refresh();
-        w.set_page(2);
-        w.set_page(0);
-        w.invoke_hot("下方键".into());
-        assert_eq!(w.get_selected(), 0);
-        w.invoke_follow("上方键".into(), true);
-        assert_eq!(w.get_set_index(), 1);
-        w.invoke_follow("上方键".into(), false);
-        assert_eq!(w.get_set_index(), 0);
-        w.set_syncing(true);
-        w.invoke_change_mode(2);
-        w.invoke_change_mode(0);
-        w.invoke_change_mode(1);
-        w.invoke_change_set(1);
-        assert!(w.get_syncing());
-        w.set_syncing(false);
-        assert_eq!(w.get_set_index(), 1);
-        w.invoke_change_set(0);
-        w.invoke_select_row(0);
-        let shot = |file: &str| -> Result<(), Box<dyn std::error::Error>> {
-            desk.borrow_mut().paint_now(&w, &state.borrow().profile);
-            let image = w.window().take_snapshot()?;
-            let mut encoder = png::Encoder::new(
-                fs::File::create(root().join(file))?,
-                image.width(),
-                image.height(),
-            );
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.write_header()?.write_image_data(image.as_bytes())?;
-            Ok(())
-        };
-        let backup_editor = if let Some(file) = args.get(1) {
-            let sample = Editor::load(Path::new(file))?;
-            let old = state.replace(sample);
-            state.borrow().draw(&w, 0);
-            w.invoke_hot("下方键".into());
-            w.set_game_mode(true);
-            Some(old)
-        } else {
-            None
-        };
-        let mut stick_log = String::new();
-        let redraw = || desk.borrow_mut().paint_now(&w, &state.borrow().profile);
-        shot("layout-test.png")?;
-        if backup_editor.is_some() {
-            use slint::platform::{PointerEventButton, WindowEvent};
-            let click = |x: f32, y: f32| {
-                let position = slint::LogicalPosition::new(x, y);
-                w.window()
-                    .dispatch_event(WindowEvent::PointerMoved { position });
-                w.window().dispatch_event(WindowEvent::PointerPressed {
-                    position,
-                    button: PointerEventButton::Left,
-                });
-                w.window().dispatch_event(WindowEvent::PointerReleased {
-                    position,
-                    button: PointerEventButton::Left,
-                });
-            };
-            click(1170., 278.);
-            assert_eq!(w.get_category(), 1, "mouse tab");
-            click(1310., 278.);
-            assert_eq!(w.get_category(), 2, "gamepad tab");
-            click(1040., 277.);
-            assert_eq!(w.get_category(), 0);
-            let act = |id: &str| w.invoke_operate(id.into(), 0);
-            for live in [true,false] {
-                use slint::Model;
-                w.set_syncing(live);
-                for loaded in [false,true] {
-                    w.set_layout_loaded(loaded);
-                    act("dismiss");
-                    let has = |id: &str| w.get_tiles().iter().any(|t| t.action == id);
-                    assert!(!has("gyro"));
-                    assert_eq!(has("sets"),loaded);
-                    assert_eq!(has("cursor"),loaded);
-                    assert!(has("apply") && has("savechanges"));
-                    if !loaded {
-                        for mouse in [0,1] {
-                            w.invoke_operate("sets".into(),mouse);
-                            assert!(!has("set:0") && !has("newset"));
-                        }
-                    }
-                }
-            }
-            w.set_layout_loaded(state.borrow().path.is_some());
-            act("dismiss");
-            let folder = root().join("visual-tests");
-            fs::create_dir_all(&folder)?;
-            let show = |name: &str| shot(&format!("visual-tests/{name}.png"));
-            for (idx, skin) in ["xbox", "ps", "switch"].iter().enumerate() {
-                act("closequick");
-                w.invoke_change_mode(idx as i32);
-                show(skin)?;
-                w.invoke_hot("下方键".into());
-                show(&format!("{skin}-quick"))?;
-                // The WPF reference enumerates gamepad, keyboard, mouse.
-                for (j, tab) in [2, 0, 1].into_iter().enumerate() {
-                    act(&format!("keys:{tab}"));
-                    show(&format!("{skin}-palette-{j}"))?;
-                }
-                act("keys:0");
-            }
-            w.invoke_change_mode(1);
-            for (j, name) in edit::TRIGGERS.iter().enumerate() {
-                act(&format!("trig:{j}"));
-                show(&format!("trigger-{name}"))?
-            }
-            act("trig:0");
-            for (cmd, s) in [
-                ("sets", "set-list"),
-                ("setmenu", "set-menu"),
-                ("rename", "set-name"),
-                ("pair", "set-switch"),
-                ("cursor", "cursor-rules"),
-            ] {
-                act(cmd);
-                show(s)?;
-                act("dismiss");
-            }
-            act("macro");
-            assert!(w.get_timeline());
-            w.invoke_drag(0, 1, 1);
-            act(&format!(
-                "key:{}",
-                desktop::choices(0).len() + desktop::choices(1).len() + 1
-            ));
-            w.invoke_drag(0, 1, 1);
-            act("delayadd");
-            w.invoke_drag(0, 0, 0);
-            show("macro")?;
-            w.invoke_drag(0, 2, 2);
-            w.invoke_operate("block:0:2".into(), 2);
-            show("macro-delay")?;
-            act("cancelentry");
-            act("dismiss");
-            redraw();
-            {
-                use slint::Model;
-                let tiles = w.get_tiles();
-                assert!(tiles.iter().any(|t| t.label == "进阶布局" && t.action == "native"));
-                assert!(!tiles.iter().any(|t| t.action.starts_with("section:") || t.action == "view:1"));
-                stick_log.push_str("Steam native layout entry PASS\n");
-            }
-            act("props:0");
-            show("binding-settings")?;
-            let snapshot = state.borrow().profile.text.clone();
-            w.set_entry("测试按键".into());
-            act("savelabel");
-            assert_eq!(state.borrow().profile.command_label(0, 0).1, "测试按键");
-            act("dismiss");
-            act("undo");
-            assert_eq!(state.borrow().profile.text, snapshot);
-            act("props:0");
-            act("vibration");
-            act("vibrate:3");
-            assert_eq!(
-                state
-                    .borrow()
-                    .profile
-                    .read_setting(0, 0, "", "haptic_intensity")
-                    .as_deref(),
-                Some("3")
-            );
-            act("dismiss");
-            act("undo");
-            assert_eq!(state.borrow().profile.text, snapshot);
-            act("groupmode:左摇杆按下");
-            act("groupvalue:7");
-            assert_eq!(
-                state
-                    .borrow()
-                    .profile
-                    .describe_group(0, "左摇杆按下")
-                    .unwrap()
-                    .1,
-                "joystick_mouse"
-            );
-            act("undo");
-            assert_eq!(state.borrow().profile.text, snapshot);
-            for (src, name) in [
-                ("方向上", "dpad"),
-                ("下方键", "four_buttons"),
-                ("左摇杆按下", "joystick_move"),
-                ("触控板", "single_button"),
-                ("菜单", "switches"),
-                ("左扳机", "trigger"),
-            ] {
-                act(&format!("group:{src}"));
-                show(&format!("group-{name}"))?;
-                act("dismiss");
-            }
-            act("picker");
-            for (idx, name) in [
-                "pad",
-                "keyboard",
-                "numpad",
-                "mouse",
-                "actionset",
-                "system",
-                "camera",
-            ]
-            .iter()
-            .enumerate()
-            {
-                act(&format!("picktab:{idx}"));
-                show(&format!("picker-{name}"))?
-            }
-            act("dismiss");
-            for (j, name) in ["gamepad-access", "backup", "settings", "setup"]
-                .iter()
-                .enumerate()
-            {
-                act(&format!("nav:{}", j + 1));
-                show(name)?
-            }
-            if args.iter().any(|arg| arg == "--check-backup-ui") {
-                use slint::Model;
-                let has = |id: &str| w.get_tiles().iter().any(|t| t.action == id);
-                let press = |id: &str, button: PointerEventButton| {
-                    let tile = w
-                        .get_tiles()
-                        .iter()
-                        .filter(|t| t.action == id)
-                        .last()
-                        .unwrap_or_else(|| panic!("missing tile {id}"));
-                    let position = slint::LogicalPosition::new(
-                        (tile.x + tile.w / 2) as f32,
-                        (tile.y + tile.h / 2) as f32,
-                    );
-                    w.window()
-                        .dispatch_event(WindowEvent::PointerMoved { position });
-                    w.window()
-                        .dispatch_event(WindowEvent::PointerPressed { position, button });
-                    w.window()
-                        .dispatch_event(WindowEvent::PointerReleased { position, button });
-                };
-                let right_click = |id: &str| press(id, PointerEventButton::Right);
-                let left = |id: &str| press(id, PointerEventButton::Left);
-                // Refresh the v2 inventory without changing any rules. Stop at the confirmation
-                // dialog, even when the physical hardware test is available.
-                act("nav:1");
-                assert!(!has("manage:1") && has("accessrefresh"));
-                for _ in 0..3 {
-                    left("accessrefresh");
-                }
-                if has("accessrules") {
-                    left("accessrules");
-                    assert!(w.get_modal());
-                    show("access-list")?;
-                    act("dismiss");
-                }
-                if has("accesspad:0") {
-                    assert!(!has("shield"));
-                    left("accesspad:0");
-                    if has("shield") {
-                        left("shield");
-                        assert!(has("accesscommit"));
-                        show("access-confirm")?;
-                        act("dismiss");
-                        assert!(!has("accesscommit"));
-                    }
-                    left("accesspad:0");
-                    assert!(!has("shield"));
-                }
-                // Only inspect menu actions. Do not confirm deletion or call Steam.
-                let menu_fixture=std::env::temp_dir().join(format!("sisr-menu-{}-{}",std::process::id(),version()));
-                fs::create_dir(&menu_fixture)?;
-                let layout_suffixes = ["PS", "NS", "Xbox"];
-                for label in layout_suffixes {
-                    fs::write(menu_fixture.join(format!("sample__{label}.vdf")),include_str!("../templates/gamepad.vdf"))?;
-                }
-                act("nav:2");
-                assert!(has("normalize"));
-                let before_normalize = w.get_dirty();
-                w.set_dirty(true);
-                left("normalize");
-                assert!(w.get_notice().contains("保存"));
-                w.set_dirty(before_normalize);
-                w.set_notice("".into());
-                w.set_folders(ModelRc::from(
-                    [SharedString::from("SISR Studio")].as_slice(),
-                ));
-                w.set_catalog(ModelRc::from(
-                    [SharedString::from("SISR Studio   /   sample__PS.vdf")].as_slice(),
-                ));
-                *files.borrow_mut() = vec![(
-                    "SISR Studio   /   sample__PS.vdf".into(),
-                    menu_fixture.join("sample__PS.vdf"),
-                )];
-                act("folder:0");
-                assert!(has("layout:0"));
-                left("layout:0");
-                assert_eq!(w.get_page(), 2);
-                right_click("layout:0");
-                assert!(has("trash") && has("copyfile") && has("applyfile"));
-                show("backup-live-menu")?;
-                left("trash");
-                assert!(has("confirmdelete"));
-                for label in layout_suffixes {
-                    assert!(w.get_tiles().iter().any(|t| t.label == format!("sample__{label}.vdf")));
-                }
-                show("backup-delete-confirm")?;
-                act("dismiss");
-                let snapshot_tile = |suffix: &str| w.get_tiles().iter()
-                    .find(|t| t.action.starts_with("snap:") && t.label.ends_with(suffix))
-                    .unwrap_or_else(||panic!("missing snapshot {suffix}"));
-                let manual=snapshot_tile(".046");
-                let deleted=snapshot_tile(".051");
-                assert!(manual.y < snapshot_tile(".045").y);
-                assert!(deleted.y < snapshot_tile(".050").y);
-                assert!(snapshot_tile(".045").y + manual.h <= deleted.y);
-                show("backup-sections")?;
-                left("snaplegacy");
-                assert!(has("snapmanual") && has(deleted.action.as_str()) && !has(manual.action.as_str()));
-                let latest=snapshot_tile(".067");
-                assert!(latest.y < snapshot_tile(".066").y);
-                left("snapdown:2");
-                assert!(has(deleted.action.as_str()) && !has(latest.action.as_str()));
-                left("snapmanual");
-                assert!(has(manual.action.as_str()) && has(deleted.action.as_str()));
-                let opens_file = |suffix:&str| w.get_tiles().iter()
-                    .any(|t| t.action=="layout:0" && t.label.ends_with(suffix));
-                left(deleted.action.as_str());
-                assert!(opens_file("Deleted-1.vdf"));
-                left(manual.action.as_str());
-                assert!(opens_file("sample__PS.vdf"));
-                assert!(has("layout:0"));
-                left("layout:0");
-                assert_eq!(w.get_page(), 2);
-                right_click("layout:0");
-                assert!(has("restoreone") && has("revealbackup") && has("trash") && !has("applyfile"));
-                show("backup-snapshot-menu")?;
-                left("trash");
-                assert!(has("confirmdelete"));
-                act("dismiss");
-                act("nav:0");
-                let mode = w.get_game_mode();
-                w.set_game_mode(false);
-                act("mode");
-                desk.borrow_mut().preview_games(vec![(518030, "Aim Hero".into()), (824270, "KovaaK’s".into())]);
-                redraw();
-                assert!(has("selectgame:518030") && has("selectgame:824270"));
-                assert!(has("game") && has("global"));
-                show("running-games")?;
-                act("dismiss");
-                act("files");
-                assert!(has("import") && has("create"));
-                show("layout-files")?;
-                let was_dirty = w.get_dirty();
-                w.set_dirty(false);
-                left("create");
-                assert!(has("template:0") && has("template:1"));
-                left("template:0");
-                left("ok"); // Empty names must never publish a file.
-                assert!(has("template:1"));
-                left("template:1");
-                w.set_entry("手柄布局示例".into());
-                show("new-layout")?;
-                act("dismiss");
-                assert!(!has("template:0"));
-                w.set_dirty(was_dirty);
-                act("files");
-                assert!(!w.get_tiles().iter().any(|t| t.label.contains("旧目录")));
-                let old_files = files.replace(vec![(
-                    "SISR Studio   /   sample__PS.vdf".into(),
-                    menu_fixture.join("sample__PS.vdf"),
-                )]);
-                w.set_catalog(ModelRc::from(
-                    [SharedString::from("SISR Studio   /   sample__PS.vdf")].as_slice(),
-                ));
-                redraw();
-                let initial = w.get_file();
-                right_click("pick:0");
-                assert!(has("trash") && has("openlayoutdir") && has("applyfile") && w.get_file() == initial);
-                show("layout-delete-menu")?;
-                left("trash");
-                assert!(has("confirmdelete"));
-                act("dismiss");
-                files.replace(old_files);
-                for label in layout_suffixes {
-                    fs::remove_file(menu_fixture.join(format!("sample__{label}.vdf")))?;
-                }
-                fs::remove_dir(menu_fixture)?;
-                w.invoke_refresh();
-                act("pick:999999");
-                w.set_game_mode(mode);
-                assert!(w.get_notice_kind() < 0 && w.get_notice().contains("失败"));
-                show("switch-error")?;
-                w.set_notice("".into());
-                act("view:0");
-                let fixture = Editor::load(Path::new(&args[1]))?;
-                let original = state.replace(fixture);
-                state.borrow().draw(&w, 0);
-                {
-                    let mut e = state.borrow_mut();
-                    let p = e
-                        .profile
-                        .manage_set(0, 1, "临时操作集")
-                        .unwrap()
-                        .manage_set(0, 1, "保留操作集")
-                        .unwrap();
-                    e.apply(&w, 0, Ok(p), "临时布局");
-                }
-                redraw();
-                left("sets");
-                right_click("set:0");
-                assert!(!has("delset:0"));
-                act("dismiss");
-                left("sets");
-                left("pickdelete");
-                assert!(has("delset:1") && has("delset:2") && !has("delset:0"));
-                left("delset:2");
-                assert!(has("confirmdelete"));
-                act("dismiss");
-                assert_eq!(w.get_sets().row_count(), 3);
-                left("sets");
-                right_click("set:1");
-                assert!(has("delset:1"));
-                assert_eq!(w.get_set_index(), 0);
-                show("set-row-menu")?;
-                left("delset:1");
-                assert!(has("confirmdelete"));
-                left("confirmdelete");
-                assert_eq!(w.get_sets().row_count(), 2);
-                assert_eq!(w.get_sets().row_data(1).unwrap(), "保留操作集");
-                act("undo");
-                assert_eq!(w.get_sets().row_count(), 3);
-                act("undo");
-                w.set_notice("".into());
-                act("skin:1");
-                act("closequick");
-                for (key, name) in [("pad:7", "左摇杆按下"), ("pad:8", "右摇杆按下")] {
-                    left(key);
-                    assert_eq!(w.get_input_name(), name);
-                    assert!(has("trig:0") && has("keys:0") && !has("qbehavior") && !has("qdevice"));
-                    if key == "pad:7" {
-                        show("quick-stick-click")?;
-                    }
-                }
-                diagnostic::click_stick(&w, 18, 0.78, 0.);
-                redraw();
-                assert!(has("qbehavior") && !has("trig:0") && !has("qinput:左摇杆按下"));
-                left("qbehavior");
-                assert!(has("qvalue:6") && has("qnew:2") && has("qshift"));
-                show("quick-stick-behaviors")?;
-                left("qvalue:1");
-                assert!(has("qsens:1") && !has("qbind:左摇杆上") && !has("keys:0"));
-                show("quick-mouse-panel")?;
-                assert!(has("qsettings") && has("qadvanced"));
-                left("qadvanced");
-                show("stick-mouse-advanced")?;
-                left("dismiss");
-                left("qsens:2");
-                left("qsens:1");
-                assert_eq!(
-                    state
-                        .borrow()
-                        .profile
-                        .read_setting(0, 0, "左摇杆", "sensitivity")
-                        .as_deref(),
-                    Some("105")
-                );
-                assert_eq!(w.get_input_name(), "左摇杆上");
-                assert_eq!(
-                    state
-                        .borrow()
-                        .profile
-                        .quick_mode(0, "左摇杆按下")
-                        .as_deref(),
-                    Some("joystick_mouse")
-                );
-                left("qbehavior");
-                left("qshift");
-                assert!(has("qmod:15"));
-                left("qmod:0");
-                left("qaltvalue:5");
-                assert_eq!(w.get_input_name(), "左摇杆上");
-                assert_eq!(
-                    state
-                        .borrow()
-                        .profile
-                        .mode_shift(0, "左摇杆按下")
-                        .unwrap()
-                        .1,
-                    "dpad"
-                );
-                act("closequick");
-                left("qcenter");
-                assert_eq!(w.get_input_name(), "中触控板");
-                let mut touch = hid::Touch::default();
-                touch.add(0.22, 0.23);
-                pads::display_touch(&w, touch);
-                show("touch-contact")?;
-                touch.click = true;
-                pads::display_touch(&w, touch);
-                show("touch-click")?;
-                touch.click = false;
-                touch.add(0.79, 0.68);
-                pads::display_touch(&w, touch);
-                show("touch-dual")?;
-                pads::display_touch(&w, hid::Touch::default());
-                left("qbehavior");
-                left("qvalue:7");
-                assert!(has("qbind:中触控板触摸") && has("qbind:中触控板上"));
-                assert!(has("qsettings") && has("qadvanced"));
-                left("qadvanced");
-                show("touch-advanced")?;
-                left("dismiss");
-                left("qinput:左触控板");
-                assert_eq!(w.get_input_name(), "左触控板");
-                left("qinput:中触控板");
-                assert!(has("qbind:中触控板上"));
-                left("qpad");
-                assert_eq!(w.get_input_name(), "左触控板");
-                left("qdevice");
-                left("qinput:右摇杆上");
-                assert_eq!(w.get_input_name(), "右摇杆上");
-                left("pad:17");
-                assert_eq!(w.get_input_name(), "触控板");
-                left("qbehavior");
-                assert!(has("qvalue:10") && has("qnew:2"));
-                show("quick-touch-behaviors")?;
-                left("qvalue:7");
-                assert!(has("qbind:右触控板上"));
-                show("quick-touch-panel")?;
-                left("qbind:右触控板上");
-                left("picktab:1");
-                left("special:28");
-                assert!(
-                    state.borrow().profile.sets[0]
-                        .rows
-                        .iter()
-                        .any(|r| r.source == "右触控板上")
-                );
-                left("qbehavior");
-                left("qnew:0");
-                w.set_entry("测试菜单".into());
-                act("ok");
-                assert!(has("qslot:0"));
-                left("qadd");
-                assert!(has("qslot:4"));
-                show("quick-touch-radial")?;
-                state.replace(original);
-                state.borrow().draw(&w, 0);
-                redraw();
-            }
-            act("nav:0");
-            act("view:0");
-            diagnostic::verify_sticks(&w, redraw, &mut stick_log)?;
-            assert_eq!(state.borrow().profile.text, snapshot);
-            for i in stick::FIRST..stick::COUNT {
-                diagnostic::click_stick(&w, i, 0.78, 0.);
-                act("keys:0");
-                act("key:28");
-                let source = pads::NAMES[i];
-                {
-                    let e = state.borrow();
-                    assert_eq!(e.profile.describe_group(0, source).unwrap().1, "dpad");
-                    assert!(
-                        e.profile.sets[0]
-                            .rows
-                            .iter()
-                            .enumerate()
-                            .any(|(idx, r)| r.source == source
-                                && e.profile
-                                    .command_label(0, idx)
-                                    .0
-                                    .eq_ignore_ascii_case("key_press W")),
-                        "{source} not mapped: {}",
-                        w.get_status()
-                    );
-                }
-                act("undo");
-                assert_eq!(state.borrow().profile.text, snapshot);
-            }
-            stick_log.push_str("VDF 8 directional bindings + byte-exact undo PASS\n");
-            for i in stick::FIRST..stick::COUNT {
-                diagnostic::click_stick(&w, i, 0.78, 0.);
-                act("key:28");
-                assert!(w.get_dirty());
-            }
-            let assigned = state.borrow().profile.text.clone();
-            diagnostic::verify_sticks(&w, redraw, &mut stick_log)?;
-            assert_eq!(state.borrow().profile.text, assigned);
-            for _ in stick::FIRST..stick::COUNT {
-                act("undo");
-            }
-            assert_eq!(state.borrow().profile.text, snapshot);
-            stick_log.push_str("All 8 bindings active and undo PASS\n");
-            act("quickgyro");
-            assert_eq!(w.get_input_name().as_str(), "陀螺仪");
-            for (m, name, key) in [(1,"gyro-mouse","gyro_speed_deadzone"),(4,"gyro-region","position_x")] {
-                act(&format!("gmode:{m}"));
-                act("group:gyro");
-                act("dismiss");
-                act("advanced:gyro");
-                show(name)?;
-                act(&format!("mslide:{key}:50000"));
-                assert_eq!(state.borrow().profile.read_setting(0,0,"gyro",key).as_deref(),Some("50"));
-                act("dismiss");
-                act("undo");
-                act("undo");
-                assert_eq!(state.borrow().profile.text,snapshot);
-                act("quickgyro");
-            }
-            for (m, name) in [(2,"gyro-view"),(5,"gyro-deflection")] {
-                act(&format!("gmode:{m}"));
-                act("advanced:gyro");
-                show(name)?;
-                act("dismiss");
-                act("undo");
-                assert_eq!(state.borrow().profile.text,snapshot);
-                act("quickgyro");
-            }
-            act("gmode:3");
-            assert_eq!(w.get_gyro(), 3);
-            assert_eq!(w.get_input_name().as_str(), "陀螺仪");
-            shot("quick-gyro-test.png")?;
-            act("gyrokey:2");
-            act("gyrokey:3");
-            assert_eq!(w.get_input_name().as_str(), "陀螺仪");
-            show("gyro-picker")?;
-            act("group:gyro");
-            show("gyro-picker-settings")?;
-            act("dismiss");
-            act("undo");
-            act("undo");
-            act("undo");
-            assert_eq!(state.borrow().profile.text, snapshot);
-            w.invoke_hot("下方键".into());
-            act("trig:0");
-            assert!(!w.get_dirty());
-            assert!(!w.get_timeline());
-        }
-        w.invoke_change_mode(2);
-        shot("switch-test.png")?;
-        w.invoke_change_mode(0);
-        shot("xbox-test.png")?;
-        w.invoke_change_mode(1);
-        w.invoke_operate("cursor".into(), 0);
-        shot("sets-test.png")?;
-        w.invoke_operate("dismiss".into(), 0);
-        for (id, name) in [
-            ("nav:1", "shield"),
-            ("nav:2", "backup"),
-            ("nav:3", "settings"),
-            ("nav:5", "rumble"),
-            ("nav:4", "install"),
-            ("nav:0", "main"),
-            ("view:0", "quick"),
-            ("picker", "picker"),
-        ] {
-            w.invoke_operate(id.into(), 0);
-            shot(&format!("{name}-test.png"))?;
-            if id=="nav:0" {
-                use slint::Model;
-                w.invoke_operate("psmodels".into(),0);
-                shot("psmodels-test.png")?;
-                for action in ["psmodel:0","psmodel:1","psmodel:2","psmodel:3"]{
-                    assert!(w.get_tiles().iter().any(|t|t.action==action),"missing {action}");
-                }
-                w.invoke_operate("dismiss".into(),0);
-            }
-            if id=="nav:5" {
-                use slint::Model;
-                assert_eq!(w.get_page(),5);
-                for action in ["rumb:test","rumb:game","rumb:sets","rumb:buttons","rumb:left","rumb:right"]{
-                    assert!(w.get_tiles().iter().any(|t|t.action==action),"missing {action}");
-                }
-            }
-        }
-        w.invoke_operate("dismiss".into(), 0);
-        w.set_page(0);
-        w.invoke_macro_action(0, 0);
-        assert!(w.get_timeline());
-        w.invoke_assign(55);
-        shot("macro-test.png")?;
-        if let Some(old) = backup_editor {
-            w.invoke_macro_action(1, 0);
-            state.replace(old);
-            state.borrow().draw(&w, 0);
-            w.invoke_follow("上方键".into(), true);
-            assert_eq!(w.get_set_index(), 1);
-            w.invoke_follow("上方键".into(), false);
-            assert_eq!(w.get_set_index(), 0);
-            w.invoke_select_row(0);
-            w.invoke_macro_action(0, 0);
-            w.invoke_assign(55);
-        }
-        w.invoke_macro_action(2, 0);
-        assert!(w.get_dirty());
-        w.invoke_undo();
-        assert!(!w.get_dirty());
-        w.invoke_operate("redo".into(), 0);
-        assert!(w.get_dirty());
-        w.invoke_undo();
-        w.invoke_select_row(0);
-        w.invoke_assign(57);
-        assert!(w.get_dirty());
-        w.invoke_undo();
-        assert!(!w.get_dirty());
-        w.invoke_select_row(0);
-        w.invoke_assign(57);
-        w.invoke_save();
-        assert!(!w.get_dirty());
-        use slint::platform::WindowEvent;
-        w.window().set_size(slint::PhysicalSize::new(1400, 900));
-        w.window()
-            .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.25 });
-        w.window().dispatch_event(WindowEvent::Resized {
-            size: slint::LogicalSize::new(1120., 720.),
-        });
-        assert_eq!(w.get_frame_w(), 1120);
-        assert_eq!(w.get_frame_h(), 720);
-        w.invoke_hot("下方键".into());
-        shot("minimum-dpi-test.png")?;
-        w.invoke_operate("nav:1".into(), 0);
-        shot("access-minimum.png")?;
-        w.invoke_operate("nav:0".into(), 0);
-        diagnostic::verify_sticks(&w, redraw, &mut stick_log)?;
-        fs::write(root().join("stick-check.txt"), stick_log)?;
-        w.invoke_operate("view:0".into(), 0);
-        redraw();
-        diagnostic::verify_pointer_cancel(&w);
-        signal_row::Monitor::demo(&w);
-        assert!(slint::Model::row_count(&w.get_signals()) > 0);
-        assert!(slint::Model::row_count(&w.get_physical_signals()) > 0);
-        shot("signal-row.png")?;
-        // A lost virtual handle must clear even a full row, regardless of raw input.
-        let old = w.get_pressed();
-        let old_rows = w.get_rows();
-        let old_mode = w.get_game_mode();
-        w.set_game_mode(true);
-        w.set_rows(ModelRc::from([ui::Mapping {
-            source: pads::NAMES[0].into(),
-            trigger: "普通按压".into(),
-            output: "键盘 · SPACE".into(),
-        }].as_slice()));
-        w.set_pressed(ModelRc::from([true; stick::COUNT].as_slice()));
-        let mut monitor = signal_row::Monitor::default();
-        monitor.tick(&w, None);
-        assert_eq!(slint::Model::row_count(&w.get_signals()), 0);
-        assert!(slint::Model::row_count(&w.get_physical_signals()) > 0);
-        w.set_rows(old_rows);
-        w.set_game_mode(old_mode);
-        w.set_pressed(old);
-        w.invoke_operate("cursor".into(), 0);
-        shot("minimum-dialog-test.png")?;
-        w.hide()?;
-        return Ok(());
+        return smoke::run(w, &args, desk, state, files, destinations);
     }
     let boot = regular && args.iter().all(|a| a == "--studio-relay" || a == "--engine");
+    if boot && motion_ms::enabled() {
+        let _ = motion_ms::enforce_all_catalog_vdfs();
+    }
     if boot {
         let _ = std::thread::Builder::new().name("library-art".into()).spawn(|| {
             if let Err(e)=shortcut::art::install(){ eprintln!("Steam 图片补全失败：{e}"); }
         });
     }
+    let _isolation = boot.then(|| isolation::Session::start(&w));
     let _startup = boot.then(|| startup_cycle::start(&w, game));
     if !boot && !w.get_game_mode()
         && (args.iter().any(|a| a == "--studio-relay")

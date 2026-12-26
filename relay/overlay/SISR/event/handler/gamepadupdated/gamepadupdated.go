@@ -57,7 +57,7 @@ func gpUpdate(c *cmd.SISRContext) func(ctx context.Context, ev *sdl.GamepadDevic
 		if dev.ViiperDevice.IsClosed() {
 			slog.Info("VIIPER device is closed, cleaning up...", "id", gpID)
 			// clear, exit, is recreated on next event
-			dev.ViiperDevice = nil
+			dev.DetachOutput()
 			return nil
 		}
 		dType := dev.ViiperDevice.Type()
@@ -78,7 +78,7 @@ func gpUpdate(c *cmd.SISRContext) func(ctx context.Context, ev *sdl.GamepadDevic
 			if touch {
 				dualSenseTouchpadClickPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
 			}
-		case viiperdevice.DeviceTypeNS2Pro:
+		case viiperdevice.DeviceTypeNS1Pro, viiperdevice.DeviceTypeNS2Pro:
 			toNS2ProState(dev.SteamVirtualGamepad, dev.ViiperDevice.State())
 			if back {
 				ns2ProBackButtonPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
@@ -98,7 +98,7 @@ func passthrough(kind viiperdevice.Type, back, touch bool) (bool, bool) {
 		return back, touch
 	case viiperdevice.DeviceTypeDualSense, viiperdevice.DeviceTypeDualShock4:
 		return false, touch
-	case viiperdevice.DeviceTypeNS2Pro:
+	case viiperdevice.DeviceTypeNS1Pro, viiperdevice.DeviceTypeNS2Pro:
 		return back, false
 	default:
 		return false, false

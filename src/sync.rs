@@ -32,6 +32,17 @@ impl Editor {
             *self = Editor::load(path)?;
             return Ok(Change::Read);
         }
+        if crate::motion_ms::enabled()
+            && let Ok((converted, true)) =
+                crate::motion_ms::enforce_vdf_lossless_base(&self.profile.text)
+            && let Ok(healed) = crate::profile::Profile::parse_selected(
+                converted.clone(),
+                self.profile.layer.as_deref(),
+            )
+            .or_else(|_| crate::profile::Profile::parse(converted))
+        {
+            self.profile = healed;
+        }
         if !allow || self.profile.text == self.base {
             return Ok(Change::No);
         }

@@ -188,6 +188,13 @@ impl Profile {
         let links = self.links(&root, i)?;
         let source = src(source);
         let active = selected(links, source, false)?;
+        if mode == "disabled" {
+            let mut edits = vec![];
+            if let Some(link) = active {
+                edits.push((link.span.clone(), quote(&format!("{source} inactive"))));
+            }
+            return change(self, edits);
+        }
         let previous = active.map(|link| group_for(&root, link)).transpose()?;
         if previous.is_some_and(|g| behavior(source, g) == mode) {
             let current = change(self, vec![])?;

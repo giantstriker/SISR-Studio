@@ -1,8 +1,8 @@
-//! Three editor families, five distinct Steam devices. Only a verified physical
-//! Sony pad may change automatic selection. Never infer the source from the relay.
+//! Manual global output selection. Native game mode still observes physical pads.
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 static DETECTED: AtomicI32 = AtomicI32::new(1);
 static ACTIVE: AtomicI32 = AtomicI32::new(1);
+static NS_ACTIVE: AtomicI32 = AtomicI32::new(5);
 pub fn observe(inventory: &[(String, String)]) {
     if let [(id, _)] = inventory {
         let model = match crate::hid::product(id) {
@@ -19,7 +19,19 @@ pub fn physical() -> i32 {
 pub fn model() -> i32 {
     match crate::desktop::ps_choice() {
         n @ 1..=3 => n,
-        _ => physical(),
+        _ => 1,
+    }
+}
+pub fn ns_model() -> i32 {
+    match crate::desktop::ns_choice() {
+        2 => 2,
+        _ => 1,
+    }
+}
+pub fn ns_resolve(model: i32) -> i32 {
+    match model {
+        2 => 2,
+        _ => 5,
     }
 }
 pub fn resolve(family: i32, model: i32) -> i32 {
@@ -30,22 +42,30 @@ pub fn resolve(family: i32, model: i32) -> i32 {
     }
 }
 pub fn wanted(family: i32) -> i32 {
-    resolve(family, model())
+    if family == 2 {
+        ns_resolve(ns_model())
+    } else {
+        resolve(family, model())
+    }
 }
 pub fn active(family: i32) -> i32 {
-    if family == 1 {
-        ACTIVE.load(Relaxed)
-    } else {
-        family
+    match family {
+        1 => ACTIVE.load(Relaxed),
+        2 => NS_ACTIVE.load(Relaxed),
+        _ => family,
     }
 }
 pub fn commit(id: i32) {
     if matches!(id, 1 | 3 | 4) {
         ACTIVE.store(id, Relaxed)
+    } else if matches!(id, 2 | 5) {
+        NS_ACTIVE.store(id, Relaxed)
     }
 }
 pub fn target(family: i32, game: bool) -> i32 {
-    if game {
+    if family == 2 {
+        ns_resolve(ns_model())
+    } else if game {
         resolve(family, physical())
     } else {
         wanted(family)
@@ -54,21 +74,47 @@ pub fn target(family: i32, game: bool) -> i32 {
 pub fn changed(game: bool) -> bool {
     target(1, game) != active(1)
 }
+pub fn ns_changed(game: bool) -> bool {
+    target(2, game) != active(2)
+}
+pub fn family_changed(family: i32, game: bool) -> bool {
+    match family {
+        1 => changed(game),
+        2 => ns_changed(game),
+        _ => false,
+    }
+}
+fn has_0x_suffix(s: &str, prefix: &str) -> bool {
+    s.strip_prefix(prefix)
+        .is_some_and(|t| t.len() == 2 && t.as_bytes()[0] == b'0' && t.as_bytes()[1].is_ascii_hexdigit())
+}
+fn has_0x_prefix(s: &str, suffix: &str) -> bool {
+    s.strip_suffix(suffix)
+        .is_some_and(|h| h.len() == 2 && h.as_bytes()[0] == b'0' && h.as_bytes()[1].is_ascii_hexdigit())
+}
+pub fn model_from_serial(s: &str) -> Option<i32> {
+    let clean = s.trim().to_ascii_lowercase().replace([':', '-'], "");
+    if has_0x_suffix(&clean, "dsa5fa9ccf92")
+        || has_0x_suffix(&clean, "a5fa9ccf92")
+        || has_0x_prefix(&clean, "92cf9cfaa5")
+        || has_0x_suffix(&clean, "e55701gtd1190a5")
+        || has_0x_suffix(&clean, "e55700gtd1190a5")
+    {
+        return Some(4);
+    }
+    if has_0x_suffix(&clean, "dsea5fe9ccf92")
+        || has_0x_suffix(&clean, "a5fe9ccf92")
+        || has_0x_prefix(&clean, "92cf9cfea5")
+        || has_0x_suffix(&clean, "e55e01gtd1190a5")
+        || has_0x_suffix(&clean, "e55e00gtd1190a5")
+    {
+        return Some(5);
+    }
+    None
+}
+#[cfg(test)]
 pub fn serial(s: &str) -> bool {
-    let s = s.trim().to_ascii_lowercase();
-    matches!(
-        s.replace([':', '-'], "").as_str(),
-        "dsa5fa9ccf9200"
-            | "a5fa9ccf9200"
-            | "dsea5fe9ccf9200"
-            | "a5fe9ccf9200"
-            | "0092cf9cfaa5"
-            | "0092cf9cfea5"
-            | "e55701gtd1190a500"
-            | "e55e01gtd1190a500"
-            | "e55700gtd1190a500"
-            | "e55e00gtd1190a500"
-    )
+    model_from_serial(s).is_some()
 }
 #[test]
 fn five_outputs() {
@@ -83,7 +129,11 @@ fn five_outputs() {
         [0, 1, 2, 3, 4]
     );
     assert!(serial("A5:FE:9C:CF:92:00"));
-    assert!(!serial("A5:FE:9C:CF:92:01"));
+    assert!(serial("A5:FE:9C:CF:92:01"));
+    assert!(serial("A5:FE:9C:CF:92:0F"));
+    assert!(serial("0F-92-CF-9C-FE-A5"));
+    assert!(!serial("A5:FE:9C:CF:92:10"));
+    assert!(!serial("10-92-CF-9C-FE-A5"));
 }
 
 pub fn trigger_body(frame: &[u8; 32]) -> Option<[u8; 47]> {

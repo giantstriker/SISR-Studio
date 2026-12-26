@@ -298,6 +298,11 @@ export component Studio inherits Window {
     in property<float> right-x;
     in property<float> right-y;
     in property <string> device;
+    // Independent observations. The mode buttons only describe the target.
+    in property <string> physical-model;
+    in property <int> physical-count;
+    in property <int> virtual-model;
+    in property <bool> virtual-readback;
     in property <int> mode:1;
     in property <int> target-mode: -1;
     in property <bool> running;
@@ -316,11 +321,14 @@ export component Studio inherits Window {
     in-out property <int> page;
     callback refresh;
     in property <[string]> folders;
-    in-out property <int> copy-index:-1;
-    callback duplicate(int,int);
     callback manage(int);
     in property <bool> timeline;
     in property <bool> modal; in property <bool> busy;
+    in property <bool> block-sync: false;
+    in property <int> vscroll-max: 0;
+    in-out property <int> vscroll-pos: 0;
+    in property <int> vscroll-view: 600;
+    callback vscroll-changed(int);
     in property <[string]> blocks;
     in property <int> block;
     in property <int> lane;
@@ -357,13 +365,24 @@ export component Studio inherits Window {
     controller:=FocusScope {
         key-pressed(event)=>{if root.startup-check != "" { return accept; } if root.capture(event.text){return accept;}
             if event.text==Key.Escape {root.operate("escape",0);return accept;}
+            if event.text==Key.PageUp {root.operate("pageup",0);return accept;}
+            if event.text==Key.PageDown {root.operate("pagedown",0);return accept;}
             if event.modifiers.control && event.text=="z" {root.operate("undo",0);return accept;}
             if event.modifiers.control && event.text=="y" {root.operate("redo",0);return accept;}
             if event.modifiers.control && event.text=="s" {root.operate("apply",0);return accept;}
             return reject;
         }
         TouchArea {
-            scroll-event(ev)=>{root.scrolled(round(self.mouse-x/1px),round(self.mouse-y/1px),ev.delta-y>0px?-1:1);return accept;}
+            scroll-event(ev)=>{
+                if ev.delta-y != 0px {
+                    root.scrolled(
+                        round(self.mouse-x/1px),
+                        round(self.mouse-y/1px),
+                        ev.delta-y > 0px ? -max(1, round(ev.delta-y / 60px)) : max(1, round(-ev.delta-y / 60px))
+                    );
+                }
+                return accept;
+            }
         }
         for t[n] in root.tiles: Rectangle {
             private property<bool> first-contact: t.kind==13 && root.touch-down && (root.touch-x<0.5 ? 0 : 2)==t.seq;
@@ -383,12 +402,13 @@ export component Studio inherits Window {
             private property<string> target-action: t.kind!=9 || part==0 ? t.action : "pad:" + ((t.pad==7 ? 17 : 21) + part);
             private property<bool> same:t.kind==6 && t.lane==root.row-drag;
             private property<bool> moving:same && t.seq==root.dragging;
+            private property<bool> hoverable:t.action!="" && t.action!="block" && t.action!="title" && t.action!="closequick" && t.action!="mlist:" && t.action!="livepane" && t.action!="snappane" && (t.action!="dismiss" || (t.w<190 && t.h<=60)) && t.kind!=2 && t.kind!=14 && t.kind!=15;
             private property<length> shift:!same ? 0px : moving ? root.offset : t.seq>root.dragging && t.seq<=root.destination ? -root.gap : t.seq<root.dragging && t.seq>=root.destination ? root.gap : 0px;
             x:t.x*1px + shift; y:t.y*1px;
             z:moving?1000:0;
             width:t.w*1px; height:t.h*1px;
             border-radius:t.radius*1px;
-            background:t.kind==9 ? transparent : self.gyro-lit ? (hit.pressed ? #1277aa : hit.has-hover ? #229ddb : #007fbf) : self.held ? #12a7fb : self.touched ? #225775 : hit.pressed && t.action!="" && t.action!="block" && t.action!="dismiss" && t.action!="closequick" && t.action!="title" ? #165782 : hit.has-hover && t.action!="" && t.action!="block" && t.action!="title" && t.action!="closequick" && (t.action!="dismiss" || t.w<190) && t.kind!=2 ? #315172 : t.kind==5 ? @linear-gradient(180deg,#24a7ff,#1984d4) : t.bg;
+            background:t.kind==9 ? transparent : self.gyro-lit ? (hit.pressed ? #1277aa : hit.has-hover ? #229ddb : #007fbf) : self.held ? #12a7fb : self.touched ? #225775 : hit.pressed && self.hoverable ? #165782 : hit.has-hover && self.hoverable ? #315172 : t.kind==5 ? @linear-gradient(180deg,#24a7ff,#1984d4) : t.bg;
             border-color:self.gyro-lit ? #82dfff : self.held ? #8cedff : self.touched ? #55b6dd : t.edge;
             border-width:t.edge.alpha>0 || self.held ? 1px:0px;
             if self.first-contact: Rectangle {
@@ -407,28 +427,41 @@ export component Studio inherits Window {
                 Rectangle {x:(parent.width - 18px)*parent.ratio;y:5px;width:18px;height:18px;border-radius:9px;background:white;}
             }
             if t.kind==1: Image {width:100%;height:100%;source:t.photo;image-fit:contain;}
+            if t.kind==15: Image {width:100%;height:100%;source:t.photo;image-fit:fill;}
             if t.kind==2: Rectangle {background:@radial-gradient(circle,#10354f77,#0e141b00);}
             if t.kind==10: Rectangle {
                 width:100%; height:100%; clip:true;
                 private property<bool> physical: t.seq==0;
-                Text { x:15px; width:105px; height:100%; text:parent.physical ? "实体手柄 · 预览" : "虚拟手柄 · 输出";
+                Text { x:15px; width:105px; height:100%; text:parent.physical ? "实体手柄 · 预览" : "虚拟输出手柄";
                     color:parent.physical ? #76ceff : #abe98e; font-size:12px;vertical-alignment:center; }
                 if (t.seq==0 ? root.physical-signals : root.signals).length==0: Text {
                     x:124px; width:parent.width - 132px; height:100%; overflow:elide;
-                    text:parent.physical ? "按下已映射的手柄按键或移动摇杆" :
-                        root.game-mode ? "游戏模式不启用虚拟手柄" :
-                        !root.running || root.stopping ? "虚拟输出已停止" :
-                        !root.output-active || !root.output-seen ? "等待虚拟手柄连接" : "等待虚拟手柄信号";
+                    text:parent.physical ? (root.physical-count==0 ? "等待实体手柄连接" : "按下手柄按键或移动摇杆") :
+                        root.game-mode ? "Steam 游戏模式不启用虚拟输出手柄" :
+                        root.stopping ? "正在停止虚拟输出" :
+                        !root.running ? "虚拟输出已停止" :
+                        root.paused ? "虚拟输出已暂停" :
+                        !root.output-active ? "等待虚拟输出启动" :
+                        root.virtual-model==0 ? "等待虚拟手柄连接" :
+                        !root.output-seen ? "引擎已识别虚拟手柄，等待 Steam 输出信号" : "等待 Steam 键鼠或虚拟手柄输出信号";
                     color:#859aaf; font-size:12px;vertical-alignment:center;
                 }
                 for chip in (t.seq==0 ? root.physical-signals : root.signals): Rectangle {
                     x:chip.offset*1px; y:5px; width:chip.size*1px; height:26px; border-radius:5px;
-                    private property <color> accent: chip.preview ? #66cdff : #a5e68b;
-                    background:chip.held ? #244364 : #202d3b; border-color:chip.held ? self.accent : #344456; border-width:1px;
+                    private property <color> accent: chip.preview ? #66cdff : chip.keyboard ? #67f0d8 : chip.mouse ? #c4a7ff : #ffca64;
+                    background: chip.preview ? (chip.held ? #214463 : #1b2a38) :
+                        chip.keyboard ? (chip.held ? #1c4543 : #182c2d) :
+                        chip.mouse ? (chip.held ? #362c57 : #231f36) :
+                        (chip.held ? #4a391a : #2b2418);
+                    border-color: chip.held ? self.accent :
+                        chip.preview ? #2f465c :
+                        chip.keyboard ? #2c4f4f :
+                        chip.mouse ? #433a66 : #524227;
+                    border-width:1px;
                     Text {x:7px; width:20px; height:100%; font-family:"Segoe MDL2 Assets";font-size:14px;
-                        text:chip.keyboard ? "\u{e765}" : chip.mouse ? "\u{e962}" : "\u{e7fc}";
+                        text:chip.keyboard ? "\u{e765}" : chip.mouse ? "\u{e962}" : chip.preview ? "\u{e7fc}" : "\u{e8ab}";
                         color:parent.accent;vertical-alignment:center;}
-                    Text {x:28px; width:parent.width - 30px; height:100%; font-size:12px; color:chip.held ? #ffffff : parent.accent;
+                    Text {x:28px; width:parent.width - 30px; height:100%; font-size:12px; overflow:elide; color:chip.held ? #ffffff : parent.accent;
                         text:chip.label;vertical-alignment:center;}
                 }
             }
@@ -485,8 +518,17 @@ export component Studio inherits Window {
             }
             hit:=TouchArea {width:100%;height:100%;
                 enabled:t.action!="";
-                mouse-cursor:t.action=="block" || t.action=="title" || (t.kind==9 && parent.part<0) ? default : pointer;
-                scroll-event(ev)=>{root.scrolled(t.x + round(self.mouse-x/1px),t.y + round(self.mouse-y/1px),ev.delta-y>0px?-1:1);return accept;}
+                mouse-cursor:t.action=="block" || t.action=="title" || t.action=="mlist:" || t.action=="livepane" || t.action=="snappane" || (t.action=="dismiss" && (t.w>=190 || t.h>60)) || (t.kind==9 && parent.part<0) ? default : pointer;
+                scroll-event(ev)=>{
+                    if ev.delta-y != 0px {
+                        root.scrolled(
+                            t.x + round(self.mouse-x/1px),
+                            t.y + round(self.mouse-y/1px),
+                            ev.delta-y > 0px ? -max(1, round(ev.delta-y / 60px)) : max(1, round(-ev.delta-y / 60px))
+                        );
+                    }
+                    return accept;
+                }
                 pointer-event(e)=>{
                     if e.kind==PointerEventKind.down {
                         root.pointer-owner=e.button==PointerEventButton.left ? 1 : e.button==PointerEventButton.right ? 2 : 0;
@@ -499,15 +541,22 @@ export component Studio inherits Window {
                     if e.kind==PointerEventKind.up && e.button==PointerEventButton.right && parent.valid-hit
                        && self.mouse-x>=0px && self.mouse-x<self.width
                        && self.mouse-y>=0px && self.mouse-y<self.height {
-                        root.context-x=t.x + round(self.mouse-x/1px);
-                        root.context-y=t.y + round(self.mouse-y/1px);
-                        root.operate(parent.target-action,1);
-                        root.context-x=-1;
-                        root.context-y=-1;
+                        if t.kind==15 {
+                            root.operate(t.action + ":rclick:" + round(10000 * clamp(self.mouse-x/self.width,0,1)) + ":" + round(10000 * clamp(self.mouse-y/self.height,0,1)), 1);
+                        } else {
+                            root.context-x=t.x + round(self.mouse-x/1px);
+                            root.context-y=t.y + round(self.mouse-y/1px);
+                            root.operate(parent.target-action,1);
+                            root.context-x=-1;
+                            root.context-y=-1;
+                        }
                     }
                     if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {
                         controller.focus();
                         if t.action=="title" {root.title-drag();}
+                        if t.kind==15 {
+                            root.operate(t.action + ":down:" + round(10000 * clamp(self.mouse-x/self.width,0,1)) + ":" + round(10000 * clamp(self.mouse-y/self.height,0,1)), 0);
+                        }
                         if t.kind==6 {root.gap=(t.w+6)*1px;root.row-drag=t.lane;root.dragging=t.seq;root.origin=self.mouse-x;root.destination=t.seq;}
                     }
                     if e.kind==PointerEventKind.up && e.button==PointerEventButton.left && root.dragging>=0 {
@@ -516,13 +565,22 @@ export component Studio inherits Window {
                     if e.kind==PointerEventKind.cancel {parent.started=-1;root.cancel-interaction();}
                 }
                 moved=>{
+                    if self.pressed && t.kind==15 && root.pointer-owner==1 {
+                        root.operate(t.action + ":drag:" + round(10000 * clamp(self.mouse-x/self.width,0,1)) + ":" + round(10000 * clamp(self.mouse-y/self.height,0,1)), 0);
+                    }
                     if self.pressed && parent.moving {
                         root.offset+=self.mouse-x - root.origin;
                         root.destination=root.drop-index(t.lane,t.seq,t.x + t.w/2 + round(root.offset / 1px));
                     }
                 }
-                clicked=>{if parent.valid-hit && t.kind!=14 && t.kind!=6 && t.action!="block" && t.action!="title" {root.operate(parent.target-action,0);}}
-                double-clicked=>{root.operate(t.action,2);}
+                clicked=>{if parent.valid-hit && t.kind!=14 && t.kind!=15 && t.kind!=6 && t.action!="block" && t.action!="title" {root.operate(parent.target-action,0);}}
+                double-clicked=>{
+                    if t.kind==15 {
+                        root.operate(t.action + ":add_at:" + round(10000 * clamp(self.mouse-x/self.width,0,1)) + ":" + round(10000 * clamp(self.mouse-y/self.height,0,1)), 2);
+                    } else {
+                        root.operate(t.action,2);
+                    }
+                }
             }
             if t.kind==3: TextInput {
                 x:8px;width:parent.width - 16px;height:parent.height;
@@ -530,6 +588,49 @@ export component Studio inherits Window {
                 horizontal-alignment:t.align==1?center:left;single-line:true;text <=> root.entry;
                 accepted=>{root.operate("ok",0);}
                 edited=>{root.typed(self.text);}
+            }
+        }
+        if root.vscroll-max > 0 && root.startup-check == "": Rectangle {
+            x: root.width - 15px; y: 48px; width: 12px; height: max(40px, root.height - 84px);
+            border-radius: 6px;
+            background: sb-hit.has-hover || sb-hit.pressed ? #1a222d : #11161d;
+            private property<length> thumb-h: clamp(self.height * root.vscroll-view / max(1, root.vscroll-view + root.vscroll-max), 34px, self.height);
+            private property<length> travel: max(1px, self.height - self.thumb-h);
+            Rectangle {
+                x: 2px;
+                y: parent.travel * clamp(root.vscroll-pos / max(1, root.vscroll-max), 0, 1);
+                width: parent.width - 4px;
+                height: parent.thumb-h;
+                border-radius: 4px;
+                background: sb-hit.pressed ? #42a5f5 : sb-hit.has-hover ? #7292b8 : #4b5d73;
+            }
+            sb-hit:=TouchArea {
+                width: 100%; height: 100%;
+                mouse-cursor: pointer;
+                scroll-event(ev)=>{
+                    if ev.delta-y != 0px {
+                        root.scrolled(
+                            round((parent.x + self.mouse-x)/1px),
+                            round((parent.y + self.mouse-y)/1px),
+                            ev.delta-y > 0px ? -max(1, round(ev.delta-y / 60px)) : max(1, round(-ev.delta-y / 60px))
+                        );
+                    }
+                    return accept;
+                }
+                pointer-event(e)=>{
+                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                        controller.focus();
+                        root.pointer-owner = 1;
+                        root.vscroll-changed(round(root.vscroll-max * clamp((self.mouse-y - parent.thumb-h / 2) / parent.travel, 0, 1)));
+                    }
+                    if e.kind == PointerEventKind.up { root.pointer-owner = 0; }
+                    if e.kind == PointerEventKind.cancel { root.cancel-interaction(); }
+                }
+                moved=>{
+                    if self.pressed && root.pointer-owner == 1 {
+                        root.vscroll-changed(round(root.vscroll-max * clamp((self.mouse-y - parent.thumb-h / 2) / parent.travel, 0, 1)));
+                    }
+                }
             }
         }
     }

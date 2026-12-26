@@ -2,12 +2,10 @@
 
 [简体中文](BUILD.zh-CN.md) · [Home](../README.md)
 
-Start with Git for Windows, PowerShell and the Windows `tar.exe` command. Use a Git clone so the build can verify both upstream trees and access the pinned SDL submodule.
+Start with Git for Windows, PowerShell and the Windows `tar.exe` command. Use this local GIH development tree with its Git metadata and SDL headers.
 
 ```powershell
-git clone https://github.com/giantstriker/SISR-Studio.git
-Set-Location SISR-Studio
-git submodule update --init --depth 1 upstream/SISR/deps/SDL
+Set-Location "sisr studio gih"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify-upstream.ps1
 ```
 
@@ -32,7 +30,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build-rust.ps1 -Online
 
 This downloads the locked Rust dependencies, runs tests and builds `target/release/sisr-studio.exe`. The editor can build before the controller engine is available.
 
-Cargo compiles the `gamepad_hidhide_v2` Rust library from [vendor/gamepad-hidhide](../vendor/gamepad-hidhide/) into the executable. Keep that directory in source checkouts. No extra client DLL, command-line tool, WDK or kernel driver is needed to build Studio.
+Studio includes its GIH client in `src/hid/gih.rs`. The app builds without the WDK. To compile the filter separately and run its policy tests, use `./GIH/Verify.ps1 -Tools <tools-directory>`. The resulting .sys is unsigned. The script does not install the driver.
 
 ## Build a complete local package
 
@@ -48,7 +46,7 @@ The second command tests and builds `sisrcore.dll`. The executable checks a pinn
 
 The third command publishes the editor as `releases/rust/SISR Studio.exe`. To start it from PowerShell at the repository root, run `& ".\releases\rust\SISR Studio.exe"`. The controller view reads artwork from the local Steam installation. Local PNG fallbacks, private reference screenshots, personal data and runtime binaries are excluded from Git.
 
-The package includes [the Gamepad HidHide license and notices](../Licenses/Gamepad-HidHide.txt). Access restrictions require a compatible driver already installed on Windows. Studio tries Gamepad HidHide v2 first. Only an absent v2 endpoint permits fallback to the original HidHide driver. The build fetches and distributes neither access driver, and no external configuration client is required.
+Install a compatible signed GIH driver separately for physical input restrictions. The Studio installer and portable package both omit the filter driver.
 
 With the dependency caches populated, omit `-Online` and use `build.cmd` for incremental Rust tests and publishing. Rebuild the engine separately when changing the overlay.
 
@@ -61,7 +59,7 @@ python tools/qa/verify-portable.py
 
 The first command checks native imports and file hashes and creates `releases/packages/SISRStudio-Win64.zip`. The second verifies the USB/IP installer is the only driver payload, extracts that ZIP to a temporary directory, runs the probe and UI tests with only Windows system folders on PATH, and records results under `verification/rust/`. Visual comparisons also run against 46 active references from the optional 54-image set. The eight former editor pages now open in Steam.
 
-Release checks look for both native control paths and reject the old installer and external configuration tools. The portable probe accepts `Gamepad HidHide v2` or `HidHide 兼容模式` as the reported backend. It checks that discovery leaves old preferences untouched and creates no compatibility recovery record. Seeing a backend name does not prove an access rule was applied.
+Release checks verify the GIH broker entry point. The portable probe expects a line beginning with GIH. Seeing the backend name does not prove that a rule is active.
 
 The automated checks use synthetic controller input. Live Steam output, driver behavior, game compatibility and physical controller timing require a separate device test.
 

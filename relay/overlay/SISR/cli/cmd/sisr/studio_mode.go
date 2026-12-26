@@ -3,7 +3,6 @@ package sisr
 import (
 	"context"
 	"github.com/Alia5/SISR/cmd"
-	"github.com/Alia5/SISR/event/handler"
 	"github.com/Alia5/SISR/input"
 	"github.com/Alia5/SISR/input/viiperdevice"
 	"log/slog"
@@ -43,7 +42,7 @@ func OutputActive() bool { return outputActive.Load() }
 
 func SwitchOutput(mode string) int {
 	switch mode {
-	case "ns2pro", "dualshock4", "xbox360", "dualsense", "dualsenseedge":
+	case "ns1pro", "ns2pro", "dualshock4", "xbox360", "dualsense", "dualsenseedge":
 	default:
 		return -1
 	}
@@ -68,6 +67,14 @@ type outputSession struct {
 	owner       *input.Device
 	pending     *modeRequest
 	next, retry time.Time
+	armed       bool
+	output      *input.StudioOutput
+	idleAt      time.Time
+	attached    chan *viiperdevice.Device
+	failed      chan error
+	cancel      context.CancelFunc
+	focus       layoutRecovery
+	replug      slotRecovery
 }
 
 func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
@@ -75,7 +82,6 @@ func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 	if now.Before(o.next) {
 		return
 	}
-	o.next = now.Add(40 * time.Millisecond)
 	if o.pending == nil {
 		select {
 		case req := <-requests:
@@ -87,12 +93,19 @@ func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 		default:
 		}
 	}
+	if o.pending != nil {
+		o.next = now.Add(10 * time.Millisecond)
+	} else {
+		o.next = now.Add(40 * time.Millisecond)
+	}
 	mode := c.Config.DefaultControllerType
+	o.pair.Poll(c.DeviceStore, o.owner, now)
 	if o.owner != nil && o.owner.RealGamepad == nil {
 		o.owner = nil
 	}
+	devices := c.DeviceStore.Devices()
 	if o.owner == nil {
-		for _, d := range c.DeviceStore.Devices() {
+		for _, d := range devices {
 			d.Lock()
 			valid := d.CheckOutputSource()
 			d.Unlock()
@@ -104,35 +117,55 @@ func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 			}
 		}
 	}
-	o.pair.Poll(c.DeviceStore, o.owner, now)
-	ready, hasSource := false, false
-	var feedback *viiperdevice.Device
+	hasSource := false
 	if d := o.owner; d != nil {
 		d.Lock()
 		hasSource = d.CheckOutputSource()
-		if gp := d.SteamVirtualGamepad; hasSource {
-			if v := d.ViiperDevice; v != nil {
-				if !v.IsClosed() && v.Info().Type == mode {
-					ready = true
-					feedback = v
-				} else {
-					_ = v.Close()
-					d.ViiperDevice = nil
-					o.retry = now.Add(350 * time.Millisecond)
-				}
-			}
-			if !ready && now.After(o.retry) && c.ViiperBridge.Ready() && !c.ViiperBridge.IsCreateDeviceScheduled(gp.ID()) {
-				handler.CreateViiperDevice(ctx, c, gp.ID(), d)
-				o.retry = now.Add(500 * time.Millisecond)
-			}
-		}
 		d.Unlock()
 	}
+	// Arm the virtual USB controller as soon as any physical/bridge controller is present
+	// so pure keyboard/mouse layouts (where Steam creates no XInput slot) still expose Virtual B.
+	o.armed = o.armed || hasSource || (len(devices) > 0 && c.ViiperBridge != nil)
+	var physical *input.Device
+	if o.armed && !hasSource {
+		for _, d := range devices {
+			if (physical == nil || d == o.replug.returned) && d.PhysicalOnline(now) {
+				physical = d
+				if d == o.replug.returned {
+					break
+				}
+			}
+		}
+	}
+	if !o.recoverSlot(mode, now, hasSource, len(devices) == 0, physical) {
+		o.maintain(ctx, c.ViiperBridge, mode, now)
+	}
+	var feedback *viiperdevice.Device
+	if o.output != nil {
+		if hasSource {
+			d := o.owner
+			d.Lock()
+			if o.output.Bind(d) {
+				feedback = o.output.Pad
+			}
+			d.Unlock()
+		} else {
+			if !o.output.Pad.IsClosed() && o.output.Pad.Info().Type == mode && len(devices) > 0 {
+				feedback = o.output.Pad
+			}
+			if !now.Before(o.idleAt) {
+				o.output.Pad.Neutralize()
+				o.idleAt = now.Add(200 * time.Millisecond)
+			}
+		}
+	}
+	ready := feedback != nil && o.usbModel() == mode
+	o.focus.poll(ctx, c, physical != nil, now)
 	// Only report a matched mapping when the live source verification passed.
 	var stage int32 = 1
 	if hasSource {
 		stage = 3
-	} else if len(c.DeviceStore.Devices()) > 0 {
+	} else if len(devices) > 0 {
 		stage = 2
 	}
 	if ready {
@@ -144,14 +177,18 @@ func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 	feedbackOwner.Store(feedback)
 	outputActive.Store(ready)
 	if req := o.pending; req != nil {
-		if ready {
+		if ready && hasSource && req.mode == mode {
 			req.result <- 1
-		} else if stage == 1 && o.owner == nil {
+		} else if !hasSource && o.usbModel() == req.mode {
+			// A neutral device was created for this mode, but it is not
+			// evidence of an active Steam mapping.
+			req.result <- 0
+		} else if stage == 1 && o.owner == nil && !o.armed {
 			// The selection is stored for the first connection. With no
 			// registered pad or retained owner, there is no output to replace.
 			req.result <- 0
 		} else if now.After(req.deadline) {
-			if !hasSource {
+			if !hasSource && !o.armed {
 				req.result <- 0
 			} else {
 				req.result <- -4

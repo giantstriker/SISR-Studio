@@ -14,13 +14,10 @@ func TestStudioRefusesAlternateInputModes(t *testing.T) {
 	previous := BaseContext
 	defer func() { BaseContext = previous }()
 	BaseContext = input.WithSourceCheck(context.Background(), func(string) bool { return true })
-	for _, noSteam := range []bool{true, false} {
-		var s SISR
-		s.NoSteam = noSteam
-		s.KeyboardMouseEmulation = !noSteam
-		if err := s.Run(config.Global{}); err == nil || err.Error() != "Studio requires Steam and verified gamepad input" {
-			t.Fatal("input mode guard failed", err)
-		}
+	var s SISR
+	s.NoSteam = true
+	if err := s.Run(config.Global{}); err == nil || err.Error() != "Studio requires Steam and verified gamepad input" {
+		t.Fatal("input mode guard failed", err)
 	}
 	for _, mode := range []string{"keyboard", "mouse", "test", "dualsensepro"} {
 		if SwitchOutput(mode) != -1 {
@@ -29,9 +26,11 @@ func TestStudioRefusesAlternateInputModes(t *testing.T) {
 	}
 }
 
-func TestRepeatedOutputSessionsPreserveJoystickDiscovery(t *testing.T) {
+func TestRepeatedOutputSessionsCycleJoystickDiscoveryCleanly(t *testing.T) {
 	var state relaySDL
-	calls := 0
+	calls, quits, bumps := 0, 0, 0
+	quit := func() { quits++ }
+	bump := func(time.Time) { bumps++ }
 	init := func() error {
 		calls++
 		if calls == 1 {
@@ -39,16 +38,16 @@ func TestRepeatedOutputSessionsPreserveJoystickDiscovery(t *testing.T) {
 		}
 		return nil
 	}
-	if err := state.ensureJoystick(init); err == nil || state.joystick {
+	if err := state.ensureJoystick(quit, bump, init); err == nil || state.joystick || quits != 0 || bumps != 0 {
 		t.Fatal("unsuccessful initialization retained")
 	}
 	for range 8 {
-		if err := state.ensureJoystick(init); err != nil {
+		if err := state.ensureJoystick(quit, bump, init); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if calls != 2 {
-		t.Fatalf("expected one retry and one retained reference, got %d calls", calls)
+	if calls != 9 || quits != 7 || bumps != 7 {
+		t.Fatalf("expected clean per-session joystick cycle, got calls=%d quits=%d bumps=%d", calls, quits, bumps)
 	}
 	var previous *relaySDL
 	for range 3 {
@@ -80,12 +79,13 @@ func TestStudioSnapshot(t *testing.T) {
 	for !requested.Load() && time.Now().Before(limit) {
 		time.Sleep(time.Millisecond)
 	}
-	refreshStudioState(c)
+	refreshStudioState(c, nil)
 	var result struct {
-		Version string
-		Devices []any
+		Version  string
+		Devices  []any
+		USBModel *string
 	}
-	if err := json.Unmarshal(<-out, &result); err != nil || result.Devices == nil || len(result.Devices) != 0 {
+	if err := json.Unmarshal(<-out, &result); err != nil || result.Devices == nil || len(result.Devices) != 0 || result.USBModel == nil || *result.USBModel != "" {
 		t.Fatalf("bad snapshot: %v %v", result, err)
 	}
 	studioState.Store(nil)

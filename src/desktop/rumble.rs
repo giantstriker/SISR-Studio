@@ -122,18 +122,33 @@ impl Desk {
             DIM,
         );
         let relay = if u.get_game_mode() {
-            "游戏模式 · 由 Steam 和游戏直接控制原生振动"
+            "Steam 游戏模式 · 由 Steam 和游戏直接控制原生振动"
         } else if !cfg.game {
             "全局模式 · 游戏振动回传已关闭"
         } else if !u.get_running() || u.get_paused() || u.get_stopping() {
             "全局模式 · 输出已暂停，仍可测试实体手柄振动"
-        } else if u.get_output_stage() != 4 {
+        } else if u.get_output_stage() != 4 || u.get_virtual_model() == 0 {
             "全局模式 · 等待虚拟手柄连接，仍可测试实体手柄振动"
+        } else if u.get_virtual_model() != super::selected_output(u) {
+            "全局模式 · 当前虚拟手柄与所选目标不同，请核对左下角的型号"
+        } else if !u.get_virtual_readback() {
+            "全局模式 · 引擎已识别虚拟手柄，暂未读到设备报告"
         } else {
             "全局模式 · 虚拟手柄已连接，游戏需支持振动"
         };
         f.text(left, 590, width, 28, relay, 13, CYAN);
-        f.text(left,620,width,24,"DualSense 系列可回传自适应扳机指令。高清触觉音频尚未接入。",12,DIM);
+        f.text(left, 620, width, 24, "从当前虚拟手柄发起测试。写入成功后，请手动确认实体手柄是否振动。", 12, DIM);
+        let bw = (width - 24) / 3;
+        for (i, (label, act)) in [
+            ("左马达测试", "rumb:brand_xbox"),
+            ("右马达测试", "rumb:brand_ps"),
+            ("双马达测试", "rumb:brand_ns"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            f.btn(left + i as i32 * (bw + 12), 652, bw, 32, *label, *act, KEY);
+        }
         f.text(
             left,
             551,
@@ -162,6 +177,18 @@ impl Desk {
             }
             ("test", "") => {
                 crate::rumble::test();
+                return Ok(());
+            }
+            ("brand_xbox", "") => {
+                crate::rumble::test_brand(1);
+                return Ok(());
+            }
+            ("brand_ps", "") => {
+                crate::rumble::test_brand(2);
+                return Ok(());
+            }
+            ("brand_ns", "") => {
+                crate::rumble::test_brand(3);
                 return Ok(());
             }
             _ => return Ok(()),

@@ -1,14 +1,22 @@
-//! Physical HID interfaces for raw input, plus optional GamepadHidHide v2 leases.
-mod compat;
+//! Physical HID interfaces and GIH / HidHide access control.
+pub(crate) mod compat;
+pub(crate) mod gih;
+pub(crate) mod hidhide;
+pub(crate) mod session;
 mod devices;
+mod usb_transport;
+pub(crate) mod motors;
+mod native_hid;
+pub(crate) mod mapped;
+pub(crate) mod steam_map;
+pub(crate) mod kbm_guard;
+pub(crate) mod layout;
+pub(crate) mod winusb;
+pub(crate) mod switcher;
 pub(crate) fn product(id:&str)->Option<(u16,u16)>{devices::product_id(id)}
 mod output;
-mod preferences;
-mod session;
 mod touch;
 pub(crate) use output::OutputPreview;
-pub use preferences::Remembered;
-pub use session::{Access, Status};
 pub(crate) use touch::Touch;
 
 use std::{
@@ -158,7 +166,8 @@ fn ancestry(id: &str) -> Option<(Vec<String>, bool)> {
         Some((parents, usbip))
     }
 }
-fn interfaces(id: *const u16) -> Vec<String> {
+fn interfaces(id: *const u16) -> Vec<String> { checked_interfaces(id).unwrap_or_default() }
+fn checked_interfaces(id:*const u16)->Option<Vec<String>>{
     unsafe {
         let mut g = Guid {
             a: 0,
@@ -167,18 +176,24 @@ fn interfaces(id: *const u16) -> Vec<String> {
             d: [0; 8],
         };
         HidD_GetHidGuid(&mut g);
+        checked_paths(g,id)
+    }
+}
+fn device_paths(g:Guid,id:*const u16)->Vec<String>{checked_paths(g,id).unwrap_or_default()}
+fn checked_paths(g:Guid,id:*const u16)->Option<Vec<String>>{
+    unsafe {
         let mut n = 0;
         if CM_Get_Device_Interface_List_SizeW(&mut n, &g, id, 0) != 0 || n > 4000000 {
-            return vec![];
+            return None;
         }
         let mut buf = vec![0u16; n as usize];
         if CM_Get_Device_Interface_ListW(&g, id, buf.as_mut_ptr(), n, 0) != 0 {
-            return vec![];
+            return None;
         }
-        buf.split(|v| *v == 0)
+        Some(buf.split(|v| *v == 0)
             .filter(|s| !s.is_empty())
             .map(String::from_utf16_lossy)
-            .collect()
+            .collect())
     }
 }
 fn interface_id(path: &str) -> Option<String> {
@@ -186,15 +201,352 @@ fn interface_id(path: &str) -> Option<String> {
     let id = id.replace('#', "\\").to_ascii_uppercase();
     id.starts_with("HID\\").then_some(id)
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownDevice {
+    pub vid: String,
+    pub pid: String,
+    pub name: String,
+}
+
+static CACHED_PADS: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);
+static CACHED_KNOWN: Mutex<Vec<KnownDevice>> = Mutex::new(Vec::new());
+static FIRST_SCAN_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MONITOR_SIGNAL: std::sync::OnceLock<(Mutex<u64>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+
+fn machine_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase()
+}
+
+pub(crate) fn known_devices_path() -> std::path::PathBuf {
+    crate::root().join("Data").join("gih_known_devices.json")
+}
+
+fn is_virtual_known_id(id: &str) -> bool {
+    let up = id.to_ascii_uppercase();
+    [
+        "GIHSRCDS4",
+        "C1EA054CD4A1",
+        "A1D44C05EAC1",
+        "020BF619A50",
+        "A5FA9CCF920",
+        "A5FE9CCF920",
+        "E5570",
+        "E55E0",
+        "2&540A18D",
+        "USBIP",
+        "VIIPER",
+    ]
+    .iter()
+    .any(|bad| up.contains(bad))
+}
+
+fn read_known_devices_disk() -> Vec<KnownDevice> {
+    let Ok(raw) = fs::read_to_string(known_devices_path()) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let host = machine_name();
+    let Some(arr) = val.get("devices").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|d| {
+            let m = d.get("machine").and_then(|v| v.as_str()).unwrap_or("");
+            if !host.is_empty() && !m.eq_ignore_ascii_case(&host) {
+                return None;
+            }
+            let vid = d.get("vid").and_then(|v| v.as_str())?.to_ascii_uppercase();
+            let pid = d.get("pid").and_then(|v| v.as_str())?.to_ascii_uppercase();
+            let name = d
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("实体手柄")
+                .to_string();
+            Some(KnownDevice { vid, pid, name })
+        })
+        .collect()
+}
+
+fn upsert_known_devices_from_pads(pads: &[(String, String)]) {
+    let host = machine_name();
+    if host.is_empty() {
+        return;
+    }
+    let physical: Vec<(&str, &str, u16, u16)> = pads
+        .iter()
+        .filter_map(|(id, path)| {
+            let up = id.to_ascii_uppercase();
+            if !up.starts_with("HID\\") || is_virtual_known_id(id) {
+                return None;
+            }
+            let (vid, pid) = devices::product_id(id)?;
+            Some((id.as_str(), path.as_str(), vid, pid))
+        })
+        .collect();
+    if physical.is_empty() {
+        return;
+    }
+    let path = known_devices_path();
+    let mut root = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({ "version": 1, "devices": [] }));
+    let Some(devices) = root.get_mut("devices").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    let mut changed = false;
+    for (hid_id, dev_path, vid, pid) in physical {
+        let vid_s = format!("{vid:04X}");
+        let pid_s = format!("{pid:04X}");
+        let hid_up = hid_id.to_ascii_uppercase();
+        if let Some(entry) = devices.iter_mut().find(|d| {
+            d.get("machine").and_then(|v| v.as_str()).is_some_and(|m| m.eq_ignore_ascii_case(&host))
+                && d.get("vid").and_then(|v| v.as_str()).is_some_and(|v| v.eq_ignore_ascii_case(&vid_s))
+                && d.get("pid").and_then(|v| v.as_str()).is_some_and(|p| p.eq_ignore_ascii_case(&pid_s))
+        }) {
+            if let Some(arr) = entry.get_mut("hid_instances").and_then(|v| v.as_array_mut()) {
+                if !arr.iter().any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&hid_up))) {
+                    arr.push(serde_json::Value::String(hid_up));
+                    changed = true;
+                }
+            }
+        } else {
+            let name = physical_name(hid_id, dev_path);
+            devices.push(serde_json::json!({
+                "machine": host,
+                "vid": vid_s,
+                "pid": pid_s,
+                "name": name,
+                "serial": "",
+                "usb_targets": [],
+                "hid_instances": [hid_up],
+            }));
+            changed = true;
+        }
+    }
+    if changed {
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
+            let _ = fs::write(&path, bytes);
+        }
+    }
+}
+
+pub fn known_devices() -> Vec<KnownDevice> {
+    #[cfg(test)]
+    {
+        return read_known_devices_disk();
+    }
+    #[cfg(not(test))]
+    {
+        ensure_monitor();
+        CACHED_KNOWN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+pub fn has_known_devices() -> bool {
+    !known_devices().is_empty()
+}
+
+pub fn clear_known_devices() -> Result<(), String> {
+    let path = known_devices_path();
+    if path.exists() {
+        fs::remove_file(&path).map_err(|e| format!("清空记忆存档失败 · {e}"))?;
+    }
+    CACHED_KNOWN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    nudge_scan();
+    Ok(())
+}
+
+pub fn init_monitor() {
+    ensure_monitor();
+}
+
+pub fn first_scan_done() -> bool {
+    #[cfg(test)]
+    {
+        return true;
+    }
+    #[cfg(not(test))]
+    {
+        FIRST_SCAN_DONE.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+pub fn has_physical_usb_pad() -> bool {
+    has_physical_usb_pad_in(&pads())
+}
+
+fn has_physical_usb_pad_in(list: &[(String, String)]) -> bool {
+    let source_a = mapped::source_hid_id();
+    list.iter().any(|(id, _)| {
+        let up = id.to_ascii_uppercase();
+        if !up.starts_with("HID\\VID_") {
+            return false;
+        }
+        if source_a
+            .as_deref()
+            .is_some_and(|src| src.eq_ignore_ascii_case(id))
+            || up.contains("GIHSRCDS4")
+            || up.contains("C1EA054CD4A1")
+            || up.contains("A1D44C05EAC1")
+            || up.contains("USBIP")
+        {
+            return false;
+        }
+        true
+    })
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> *mut std::ffi::c_void;
+    fn SetEvent(event: *mut std::ffi::c_void) -> i32;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
+fn signal_switcher_rescan() {
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    let name = wide(&format!(r"Local\SISR.GIH.Rescan.{}", std::process::id()));
+    unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if !h.is_null() {
+            let _ = SetEvent(h);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+pub(crate) fn nudge_scan() {
+    ensure_monitor();
+    if let Some((lock, cv)) = MONITOR_SIGNAL.get() {
+        let mut generation = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *generation = generation.wrapping_add(1);
+        cv.notify_all();
+    }
+}
+
+pub(super) fn ensure_monitor() {
+    MONITOR_SIGNAL.get_or_init(|| {
+        let signal = (Mutex::new(0u64), std::sync::Condvar::new());
+        let _ = std::thread::Builder::new()
+            .name("hw-monitor".into())
+            .spawn(move || {
+                let mut tick = 0u64;
+                let mut last_physical_ids: Vec<String> = Vec::new();
+                loop {
+                    let pads = checked_pads();
+                    if let Some(ref list) = pads {
+                        upsert_known_devices_from_pads(list);
+                        let source_a = mapped::source_hid_id();
+                        let mut cur_physical_ids: Vec<String> = list
+                            .iter()
+                            .filter_map(|(id, _)| {
+                                if is_virtual_known_id(id)
+                                    || source_a
+                                        .as_deref()
+                                        .is_some_and(|src| src.eq_ignore_ascii_case(id))
+                                {
+                                    None
+                                } else {
+                                    Some(id.to_ascii_uppercase())
+                                }
+                            })
+                            .collect();
+                        cur_physical_ids.sort();
+                        cur_physical_ids.dedup();
+                        if switcher::taking() && !switcher::restoring() {
+                            let new_arrival = cur_physical_ids
+                                .iter()
+                                .any(|id| !last_physical_ids.contains(id));
+                            if new_arrival {
+                                signal_switcher_rescan();
+                            }
+                            last_physical_ids = cur_physical_ids;
+                        } else {
+                            last_physical_ids.clear();
+                        }
+                    }
+                    *CACHED_PADS.lock().unwrap_or_else(|e| e.into_inner()) = pads;
+                    if tick % 4 == 0 {
+                        *CACHED_KNOWN.lock().unwrap_or_else(|e| e.into_inner()) =
+                            read_known_devices_disk();
+                    }
+                    winusb::refresh_output_ready();
+                    output::refresh_unique_path();
+                    if tick % 4 == 0 {
+                        session::refresh_cached_status();
+                    }
+                    if tick == 0 {
+                        FIRST_SCAN_DONE.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    tick = tick.wrapping_add(1);
+                    if let Some((lock, cv)) = MONITOR_SIGNAL.get() {
+                        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = cv.wait_timeout(g, std::time::Duration::from_millis(250));
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                }
+            });
+        signal
+    });
+}
+
+fn cached_pads_opt() -> Option<Vec<(String, String)>> {
+    ensure_monitor();
+    CACHED_PADS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub fn pads() -> Vec<(String, String)> {
-    interfaces(std::ptr::null())
+    #[cfg(test)]
+    {
+        return checked_pads().unwrap_or_default();
+    }
+    #[cfg(not(test))]
+    {
+        cached_pads_opt().unwrap_or_default()
+    }
+}
+fn checked_pads()->Option<Vec<(String,String)>>{
+    Some(checked_interfaces(std::ptr::null())?
         .into_iter()
         .filter_map(|path| {
             let id = interface_id(&path)?;
             inspect(&id)?;
             Some((id, path))
         })
-        .collect()
+        .collect())
+}
+
+// Only used with the physical collections returned by pads(). Generic USB
+// product names can be identical across DualShock 4, DualSense and Edge.
+pub(crate) fn physical_name(id: &str, path: &str) -> String {
+    match devices::model(devices::product_id(id)) {
+        "Nintendo Switch Pro" => "Switch Pro".into(),
+        "Nintendo Switch 2 Pro" => "Switch 2 Pro".into(),
+        "实体手柄" => devices::label(id, path),
+        known => known.into(),
+    }
+}
+
+#[test]
+fn physical_label_uses_hardware_not_output_preferences() {
+    for (pid, label) in [
+        ("09CC", "DualShock 4 (PS4)"),
+        ("0CE6", "DualSense (PS5)"),
+        ("0DF2", "DualSense Edge"),
+    ] {
+        assert_eq!(physical_name(&format!(r"HID\VID_054C&PID_{pid}\PAD"), ""), label);
+    }
 }
 
 // Match the exact interface (including the collection on composite USB devices).
@@ -204,14 +556,42 @@ pub(crate) fn wired_ds4(path:&str)->bool{
  Sony::model(&id)==Some(Sony::Ps4) && inspect(&id).is_some_and(|ancestors| ancestors.iter().any(|a|a.starts_with(r"USB\VID_054C&PID_09CC")||a.starts_with(r"USB\VID_054C&PID_05C4")))
 }
 pub fn verified_source(path: &str) -> bool {
-    let Some(id) = interface_id(path) else {
-        return false;
-    };
-    let filter = wide(&id);
-    interfaces(filter.as_ptr())
+    let up = path.to_ascii_uppercase();
+    if mapped::source_bridge() {
+        return interface_id(path).is_some_and(|id| {
+            mapped::source_hid_id()
+                .as_deref()
+                .is_some_and(|src| id.eq_ignore_ascii_case(src))
+        }) || up.contains("C1EA054CD4A1")
+            || up.contains("A1D44C05EAC1")
+            || up.contains("GIHSRCDS4");
+    }
+    if ["USBIP", "VIIPER", "VIRTUAL", "VIGEM", "VHCI", "VJOY", "ROOT#", "ROOT\\"]
         .iter()
-        .any(|p| p.eq_ignore_ascii_case(path))
-        && inspect(&id).is_some()
+        .any(|bad| up.contains(bad))
+    {
+        return false;
+    }
+    if let Some(id) = interface_id(path) {
+        return inspect(&id).is_some();
+    }
+    // Non-HID physical controller paths (e.g. XInput / XUSB / XBOXGIP / GameInput):
+    // 1. Windows device-interface paths (\\?\USB#VID_, \\?\XBOXGIP#, \\?\XUSB with #{)
+    if up.starts_with(r"\\?\")
+        && up.contains("#{")
+        && (up.starts_with(r"\\?\USB#VID_")
+            || up.starts_with(r"\\?\XBOXGIP#")
+            || up.starts_with(r"\\?\XUSB"))
+    {
+        return true;
+    }
+    // 2. SDL3 XInput#N or 64-char ASCII hex GameInput APP_LOCAL_DEVICE_ID,
+    //    only when at least one verified physical non-USBIP gamepad is connected.
+    let is_xinput_slot = up
+        .strip_prefix("XINPUT#")
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+    let is_gameinput_id = path.len() == 64 && path.bytes().all(|b| b.is_ascii_hexdigit());
+    (is_xinput_slot || is_gameinput_id) && !pads().is_empty()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,7 +611,7 @@ fn origin(id: &str, parents: &[String], usbip: bool) -> Origin {
     match devices::product_id(id) {
         Some((0x045e, 0x028e)) => Origin::UsbIp(0),
         Some((0x054c, 0x09cc | 0x0ce6 | 0x0df2)) => Origin::UsbIp(1),
-        Some((0x057e, 0x2069)) => Origin::UsbIp(2),
+        Some((0x057e, 0x2009 | 0x2069)) => Origin::UsbIp(2),
         _ => Origin::Unknown,
     }
 }
@@ -240,6 +620,16 @@ pub(crate) fn preview_origin(path: &str) -> Origin {
     let Some(id) = interface_id(path) else {
         return Origin::Unknown;
     };
+    if mapped::source_hid_id()
+        .as_deref()
+        .is_some_and(|src| src.eq_ignore_ascii_case(&id))
+        || (mapped::source_bridge()
+            && (id.contains("C1EA054CD4A1")
+                || id.contains("A1D44C05EAC1")
+                || id.contains("GIHSRCDS4")))
+    {
+        return Origin::Physical;
+    }
     if !interfaces(wide(&id).as_ptr())
         .iter()
         .any(|p| p.eq_ignore_ascii_case(path))
@@ -249,6 +639,92 @@ pub(crate) fn preview_origin(path: &str) -> Origin {
     ancestry(&id).map_or(Origin::Unknown, |(parents, usbip)| {
         origin(&id, &parents, usbip)
     })
+}
+
+/// True when `path` is any HID collection (including virtual keyboard/mouse)
+/// attached to the local `ROOT\USBIP_WIN2\UDE` virtual USB/IP bus.
+pub(crate) fn is_usbip_hid_path(path: &str) -> bool {
+    let Some(id) = interface_id(path) else {
+        return false;
+    };
+    is_usbip_node(&id)
+}
+
+const OUTPUT_PRODUCTS: [(u16,u16);6] = [
+    (0x045e,0x028e), (0x054c,0x09cc), (0x057e,0x2069),
+    (0x054c,0x0ce6), (0x054c,0x0df2), (0x057e,0x2009),
+];
+
+fn output_device(id: &str) -> Option<i32> {
+    if !id.starts_with("USB\\") || ["C1EA054CD4A1","A1D44C05EAC1","GIHSRCDS4"].iter().any(|tag| id.contains(tag)) {
+        return None;
+    }
+    let pair = product(id)?;
+    OUTPUT_PRODUCTS.iter().position(|p| *p == pair).map(|i|i as i32)
+}
+
+// Query present USB device interfaces, not Steam's virtual XInput slot.
+// Source A has the same VID/PID as a DS4 output and must be excluded.
+pub(crate) fn windows_outputs() -> Option<Vec<i32>> {
+    let usb = Guid { a: 0xa5dcbf10, b: 0x6530, c: 0x11d2, d: [0x90,0x1f,0,0xc0,0x4f,0xb9,0x51,0xed] };
+    let mut models = Vec::new();
+    for path in checked_paths(usb, std::ptr::null())? {
+        let Some((node,_)) = path.strip_prefix(r"\\?\").and_then(|s|s.split_once("#{")) else { continue };
+        let id = node.replace('#',"\\").to_ascii_uppercase();
+        if let Some(model) = output_device(&id) && is_usbip_node(&id) {
+            models.push(model);
+        }
+    }
+    Some(models)
+}
+
+#[test]
+fn distinguish_the_source_from_the_six_game_outputs() {
+    assert_eq!(output_device(r"USB\VID_054C&PID_09CC\GIHSRCDS4"),None);
+    assert_eq!(output_device(r"USB\VID_054C&PID_09CC\C1EA054CD4A1"),None);
+    for (i,(vid,pid)) in OUTPUT_PRODUCTS.iter().enumerate() {
+        assert_eq!(output_device(&format!(r"USB\VID_{vid:04X}&PID_{pid:04X}\B")), Some(i as i32));
+    }
+}
+
+fn is_usbip_node(id: &str) -> bool {
+    unsafe {
+        let mut node = 0;
+        let mut b = [0u16; 4096];
+        if CM_Locate_DevNodeW(&mut node, wide(&id).as_ptr(), 0) != 0 {
+            return false;
+        }
+        for _ in 0..24 {
+            let mut next = 0;
+            if CM_Get_Parent(&mut next, node, 0) != 0 {
+                break;
+            }
+            node = next;
+            if CM_Get_Device_IDW(node, b.as_mut_ptr(), b.len() as u32, 0) != 0 {
+                return false;
+            }
+            let parent = unwide(&b).to_ascii_uppercase();
+            if parent.starts_with("ROOT\\USB\\") {
+                let mut len = (b.len() * 2) as u32;
+                if CM_Get_DevNode_Registry_PropertyW(
+                    node,
+                    2,
+                    std::ptr::null_mut(),
+                    b.as_mut_ptr(),
+                    &mut len,
+                    0,
+                ) == 0
+                    && let Some(slice) = b.get(..len as usize / 2)
+                    && String::from_utf16_lossy(slice)
+                        .split('\0')
+                        .any(|s| s.eq_ignore_ascii_case(r"ROOT\USBIP_WIN2\UDE"))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 #[test]
@@ -318,20 +794,7 @@ fn reject_keyboard_mouse_and_unknown_sources() {
 }
 
 pub fn report() -> String {
-    let status = Status::capture(&mut Access::default());
-    let driver = match status.current {
-        Ok(()) => "控制口可用".to_string(),
-        Err(e) => format!("只读 · {e}"),
-    };
-    format!(
-        "{} · {driver} · 已连接实体手柄 {} 个",
-        if status.compat {
-            "HidHide 兼容模式"
-        } else {
-            "Gamepad HidHide v2"
-        },
-        status.devices.len()
-    )
+    format!("GIH · {}", winusb::status().unwrap_or_else(gih::status))
 }
 
 type PadSample = (crate::stick::State, crate::stick::Axes);
@@ -503,12 +966,20 @@ impl RawSample {
 type Sample = Arc<Mutex<Option<(Instant, RawSample)>>>;
 #[derive(Default)]
 pub struct Preview {
+    direct: winusb::Direct,
     readers: Vec<(String, Sample, std::thread::JoinHandle<()>)>,
 }
 impl Preview {
     pub fn scan(&mut self) {
         self.readers.retain(|(_, _, t)| !t.is_finished());
-        for (id, path) in pads() {
+        let inventory = cached_pads_opt();
+        self.direct.scan(inventory.as_ref().map(|v| !v.is_empty()));
+        if mapped::source_bridge() || switcher::taking() || switcher::restoring() {
+            self.readers.clear();
+            return;
+        }
+        let Some(inventory)=inventory else {return};
+        for (id, path) in inventory {
             let Some(model) = Sony::model(&id) else {
                 continue;
             };
@@ -554,6 +1025,7 @@ impl Preview {
         }
     }
     pub fn state(&self) -> Option<RawSample> {
+        if let Some(s) = self.direct.state() { return Some(s); }
         let mut result: Option<RawSample> = None;
         for (_, s, reader) in &self.readers {
             // A disconnected reader must not leave the previous position on screen

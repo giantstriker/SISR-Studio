@@ -3,6 +3,7 @@ from pathlib import Path
 from hashlib import sha256
 import json
 import struct
+import subprocess
 import zipfile
 
 root = Path(__file__).resolve().parents[2]
@@ -37,7 +38,7 @@ def pe_check(data):
             yield data[pos2:data.index(b'\0',pos2)].decode('ascii').lower()
             pos+=width
     imports=sorted(set(names(1,20,12))|set(names(13,32,4)))
-    assert not any('hidhide' in x for x in imports), 'Controller access must be statically linked'
+    assert 'gih.dll' not in imports, 'GIH access must use the native driver interface'
     cli=struct.unpack_from("<II",data,dirs+14*8)
     assert cli==(0,0), "managed PE"
     assert not any(x.startswith(('coreclr','clr.','clrjit','hostfxr','hostpolicy','mscoree','wpfgfx','presentationcore','presentationframework','windowsbase','mscorlib')) for x in imports),imports
@@ -46,26 +47,21 @@ def pe_check(data):
 def digest(data):
     return sha256(data).hexdigest()
 
-def check_access_client(data):
-    # Both control paths are native Win32 calls. Neither installer nor a
-    # legacy configuration program is part of this application.
-    studio=data.lower()
-    def contains(text):
-        return any(text.encode(encoding) in studio for encoding in ('ascii','utf-16le'))
-    for endpoint in (r'\\.\gamepadhidhide', r'\\.\hidhide'):
-        assert contains(endpoint), f'Missing controller-access endpoint: {endpoint}'
-    for old in ('hidhide-session.json', 'controller-access.json', 'hidhide_1.5.230_x64.exe',
-                'hidhidecli.exe', 'hidhideclient.exe'):
-        assert not contains(old), f'Unsupported legacy component in Studio: {old}'
+def check_access_client(exe):
+    # Optimized comparisons need not contain the complete flag as a string.
+    # A non-numeric PID is rejected before opening any process or driver.
+    p = subprocess.run([str(exe), '--gih-broker', 'invalid-pid'],
+                       capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+    assert p.returncode == 1 and '无效进程'.encode() in p.stderr, 'GIH broker did not reject invalid PID'
 
 def package():
-    files=['SISR Studio.exe','Engine/vcruntime140.dll','Engine/vcruntime140_1.dll','Engine/sisrcore.dll','Engine/SDL3.dll','Engine/StudioPads.dll',
+    files=['docs/CLI.zh-CN.md', 'docs/WinUSB.zh-CN.md', 'templates/gamepad.vdf']+['SISR Studio.exe','sisr.exe','GIH.Switch.exe','GIH.Mapped.exe','Engine/vcruntime140.dll','Engine/vcruntime140_1.dll','Engine/sisrcore.dll','Engine/SDL3.dll','Engine/StudioPads.dll',
            'Drivers/USBip-0.9.8.1-x64.exe']
     for folder,exts in [('assets',{'.ico','.png'}),('Licenses',{'.txt'})]:
-        # Ignore stale notices in older staging directories without changing the user's files.
+        # Only include notices distributed in this source tree.
         files.extend(sorted(f.relative_to(dist).as_posix() for f in (dist/folder).iterdir()
-                            if f.suffix.lower() in exts and f.name.casefold() != 'hidhide.txt'))
-    assert [n for n in files if '/' not in n and n.lower().endswith('.exe')] == ['SISR Studio.exe']
+                            if f.suffix.lower() in exts and (folder != 'Licenses' or f.name == 'USBip.txt' or (root/folder/f.name).is_file())))
+    assert [n for n in files if '/' not in n and n.lower().endswith('.exe')] == ['SISR Studio.exe','sisr.exe','GIH.Switch.exe','GIH.Mapped.exe']
     for role in ('portrait','wide','hero','logo'):
         asset=f'assets/steam-{role}.png'
         assert asset in files and (dist/asset).read_bytes()==(root/asset).read_bytes(), asset
@@ -77,11 +73,12 @@ def package():
         records[name]=dict(sha256=digest(data),size=len(data))
         if item.suffix.lower() in {'.exe','.dll'}:
             records[name]['pe']=pe_check(data)
+    assert records['sisr.exe']['sha256']==digest((root/'tools/cli/sisr.exe').read_bytes())
+    assert records['GIH.Mapped.exe']['sha256']==digest((root/'tools/mapped-output/GIH.Mapped.exe').read_bytes())
+    assert records['GIH.Switch.exe']['sha256']==digest((root/'Switcher/out/GIH.Switch.exe').read_bytes())
     assert records['SISR Studio.exe']['sha256']==digest((root/'target/release/sisr-studio.exe').read_bytes())
     assert records['Drivers/USBip-0.9.8.1-x64.exe']['sha256']=='38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a'
     assert records['Licenses/USBip.txt']['sha256']==digest((root/'tools/installer/USBip.txt').read_bytes())
-    notice='Licenses/Gamepad-HidHide.txt'
-    assert records[notice]['sha256']==digest((root/notice).read_bytes())
     # Copied assets can retain an old mtime and leave a stale windres object.
     for ext in ('png','ico'):
         assert records['assets/app.'+ext]['sha256']==digest((root/('assets/app.'+ext)).read_bytes())
@@ -93,7 +90,9 @@ def package():
         size,start=struct.unpack_from('<II',ico,14+16*i)
         assert size and start+size<=len(ico) and ico[start:start+size] in exe, 'Stale SISR icon resource'
     print('Verified embedded SISR icons',count)
-    check_access_client((dist/'SISR Studio.exe').read_bytes())
+    for part in ('Engine/sisrcore.dll', 'GIH.Switch.exe', 'GIH.Mapped.exe'):
+        assert records[part]['sha256'].upper().encode() in exe, f'Unpinned binary: {part}'
+    check_access_client(dist/'SISR Studio.exe')
     tmp=zip_path.with_suffix('.tmp.zip')
     with zipfile.ZipFile(tmp,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as z:
         for name in files:

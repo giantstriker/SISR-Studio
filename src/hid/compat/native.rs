@@ -143,7 +143,7 @@ impl Control for fs::File {
             let [id] = to.pads.as_slice() else {
                 return Err("兼容模式每次只能管理一只实体手柄。".into());
             };
-            if !gamepad_hidhide_v2::scan()
+            if !super::super::hidhide::scan()
                 .map_err(|e| e.to_string())?
                 .iter()
                 .any(|p| p.id.eq_ignore_ascii_case(id))

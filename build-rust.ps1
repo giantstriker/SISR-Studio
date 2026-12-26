@@ -6,11 +6,19 @@ $root = $PSScriptRoot
 $mapped = $false
 # Restore the caller's process environment before unmapping the temporary drive.
 $previousEnv = @{}
-foreach ($key in 'TEMP','TMP','PATH','RUSTC','CARGO_HOME','CARGO_TARGET_DIR','RUSTFLAGS') {
+foreach ($key in 'TEMP','TMP','PATH','RUSTC','CARGO_HOME','CARGO_TARGET_DIR','RUSTFLAGS','GIH_SWITCH_SHA256','GIH_MAPPED_SHA256') {
     $previousEnv[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
 }
 Push-Location $root
 try {
+    $helper = Join-Path $root 'Switcher/out/GIH.Switch.exe'
+    if (!(Test-Path $helper) -or (Get-ChildItem Switcher -File -Include *.cs,*.csproj -Recurse | Where-Object { $_.DirectoryName -eq (Join-Path $root 'Switcher') -and $_.LastWriteTimeUtc -gt (Get-Item $helper).LastWriteTimeUtc })) { & ./Switcher/build.ps1 }
+    $env:GIH_SWITCH_SHA256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $helper).Hash
+    & ./tools/cli/build.ps1
+    $outputHelper = Join-Path $root 'tools/mapped-output/GIH.Mapped.exe'
+    $mappedSources = Get-Item tools/mapped-output/*.go, tools/mapped-output/import.go.inc, tools/mapped-output/build.ps1, relay/overlay/VIIPER/embedded/embedded.go
+    if (!(Test-Path $outputHelper) -or ($mappedSources | Where-Object { $_.LastWriteTimeUtc -gt (Get-Item $outputHelper).LastWriteTimeUtc })) { & ./tools/mapped-output/build.ps1 }
+    $env:GIH_MAPPED_SHA256=(Get-FileHash -Algorithm SHA256 -LiteralPath $outputHelper).Hash
     # GNU resource and linker tools need a short path without spaces.
     $drive = @('R:', 'Q:', 'T:', 'U:', 'V:') | Where-Object { -not (Test-Path "$_\") } | Select-Object -First 1
     if (!$drive) { throw 'No free build drive' }
@@ -42,11 +50,24 @@ try {
     else { cargo build --offline --locked --release -j 6 }
     if ($LASTEXITCODE) { throw 'Rust build failed' }
     if ($Publish) {
-        foreach ($required in 'Engine\vcruntime140.dll','Engine\vcruntime140_1.dll','Engine\sisrcore.dll','Engine\SDL3.dll','Engine\StudioPads.dll','Licenses\Gamepad-HidHide.txt','Drivers\USBip-0.9.8.1-x64.exe') {
+        foreach ($required in 'Engine\vcruntime140.dll','Engine\vcruntime140_1.dll','Engine\sisrcore.dll','Engine\SDL3.dll','Engine\StudioPads.dll','Drivers\USBip-0.9.8.1-x64.exe') {
             if (!(Test-Path -LiteralPath $required -PathType Leaf)) { throw "Missing $required. See docs/BUILD.md before publishing." }
         }
+        # Keep the existing local runtime intact while publishing the pinned overlay build.
+        $expectedCore = [regex]::Match([IO.File]::ReadAllText("$root\src\engine.rs"),'const CORE: &str = "([A-Fa-f0-9]{64})"').Groups[1].Value
+        $releaseCore = @("$root\.build\rust-ui\go\sisrcore.dll", "$root\Engine\sisrcore.dll") |
+            Where-Object { (Test-Path -LiteralPath $_ -PathType Leaf) -and (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash -eq $expectedCore } |
+            Select-Object -First 1
+        if (!$releaseCore) { throw 'Pinned engine unavailable. Run relay/build-engine.ps1 -StageOnly and rebuild tools/mapped-output.' }
         $dist = Join-Path $root 'releases\rust'
         [IO.Directory]::CreateDirectory($dist) | Out-Null
+        Copy-Item -LiteralPath "$root/tools/cli/sisr.exe" -Destination "$dist/sisr.exe" -Force
+        foreach ($asset in @('docs/CLI.zh-CN.md','docs/WinUSB.zh-CN.md','templates/gamepad.vdf')) {
+            New-Item -ItemType Directory -Force -Path (Split-Path "$dist/$asset") | Out-Null
+            Copy-Item -LiteralPath "$root/$asset" -Destination "$dist/$asset" -Force
+        }
+        Copy-Item -LiteralPath $outputHelper -Destination "$dist\GIH.Mapped.exe" -Force
+        Copy-Item -LiteralPath $helper -Destination "$dist\GIH.Switch.exe" -Force
         Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR\release\sisr-studio.exe" -Destination "$dist\SISR Studio.exe" -Force
         [IO.Directory]::CreateDirectory("$dist\Drivers") | Out-Null
         Copy-Item -LiteralPath 'Drivers\USBip-0.9.8.1-x64.exe' -Destination "$dist\Drivers" -Force
@@ -55,6 +76,7 @@ try {
             [IO.Directory]::CreateDirectory($dest) | Out-Null
             Get-ChildItem -File -LiteralPath (Join-Path $root $folder) | Copy-Item -Destination $dest -Force
         }
+        Copy-Item -LiteralPath $releaseCore -Destination "$dist/Engine/sisrcore.dll" -Force
         Copy-Item -LiteralPath 'tools/installer/USBip.txt' -Destination "$dist/Licenses" -Force
         Write-Host "Published $dist\SISR Studio.exe"
     }

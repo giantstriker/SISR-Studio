@@ -1,10 +1,14 @@
-# SISR Studio
+# SISR Studio GIH
+
+[Development goals and rejected approaches (中文)](docs/DEVELOPMENT.zh-CN.md)
+
+[0.1.1 Alpha release notes](docs/releases/v0.1.1-alpha.md)
 
 **English** · [简体中文](README.zh-CN.md) · [中文使用指南](docs/user-guide.md)
 
 SISR Studio is a Windows x64 editor for Steam Input layouts and an unofficial enhanced fork of [Alia5/SISR](https://github.com/Alia5/SISR). Use it to edit a Steam game’s layout or send mapped controller input to an application launched outside Steam.
 
-[Windows x64 release · v0.1.0-alpha](https://github.com/giantstriker/SISR-Studio/releases/tag/v0.1.0-alpha) · [User guide](docs/user-guide.en.md) · [Build from source](docs/BUILD.md) · [Upstream changes](docs/upstream.md) · [GPL-3.0](LICENSE)
+[User guide](docs/user-guide.en.md) · [Build from source](docs/BUILD.md) · [Upstream changes](docs/upstream.md) · [GPL-3.0](LICENSE)
 
 ## Choose a mode
 
@@ -40,38 +44,29 @@ For adaptive triggers, select DualSense or DualSense Edge output in Global mode,
 
 Global output requires a verified physical gamepad interface and a matching Steam Input connection. Keyboard capture in the editor selects a keyboard output for a controller button. It cannot drive a virtual controller. The relay stops forwarding when it loses the physical device or its Steam pairing. Anonymous XInput devices and ambiguous pairings may be rejected. This policy only governs this application and cannot attest to a device's firmware or control other software.
 
-Global mode supports Xbox 360, DualShock 4, DualSense, DualSense Edge and Switch 2 Pro. Use the arrow next to PS to override automatic detection. Game mode uses the physical controller. All three PS models share the `__PS.vdf` file. DualSense and Edge use Steam’s `controller_ps5` type.
+Global mode supports Xbox 360, DualShock 4, DualSense, DualSense Edge and Switch 2 Pro. Use the arrow next to PS to override automatic detection. Game mode uses the physical controller. DualSense and Edge use Steam’s `controller_ps5` type.
 
 The physical and virtual controllers can have different Steam layouts. An app that reads the virtual device directly can see the forwarded state before Steam applies a second mapping. Check the result in the target app, even after Steam accepts a layout.
 
 ## Getting started
 
-Start with the [v0.1.0-alpha release](https://github.com/giantstriker/SISR-Studio/releases/tag/v0.1.0-alpha) or follow the [Windows build guide](docs/BUILD.md). For a portable build, extract the entire package and run `SISR Studio.exe` with its adjacent runtime folders. Local builds place the executable in `releases/rust`. Open [the demo profile](examples/demo.vdf) to try the editor without editing a live Steam layout.
+For the GIH build, follow the [Windows build guide](docs/BUILD.md). For a portable build, extract the entire package and run `SISR Studio.exe` with its adjacent runtime folders. Local builds place the executable in `releases/rust`. Open [the demo profile](examples/demo.vdf) to try the editor without editing a live Steam layout.
 
 The Windows application runs without .NET. Steam Input is needed for live mapping. Virtual controller output uses the USB/IP driver. New installations can add **SISR Studio** to Steam. Existing shortcuts retain their name and AppID to keep the associated Steam layout directory.
 
-**Physical controller access is optional.** Studio checks for Gamepad HidHide v2 first. Only when that control endpoint is absent does Studio look for an existing installation of the original HidHide driver. Permission, busy and protocol errors on v2 stop the operation. The portable ZIP includes neither access driver. The offline Windows installer includes the signed original HidHide installer and skips it when HidHide or GamepadHidHide is already registered. Layout editing and USB/IP output work independently of this feature. See [offline setup](tools/installer/README.md).
+GIH is an experimental HID filter for one wired DualShock 4 (USB 054C:09CC). The portable package and installer exclude the driver. Without a separately installed, compatible driver, physical input remains unrestricted.
 
-Select a verified physical controller and explicitly enable access restrictions. Detection alone leaves driver settings unchanged. A program that already opened the controller may need to be restarted.
+Start Steam, connect the controller and enable GIH in **Controller access**. Approve the management prompt and verify that the panel reports an active session. GIH grants input reads to the selected Studio and Steam processes during the session. Steam Input performs mapping and VIIPER provides virtual output. This filter does not conceal the device identity.
 
-| Driver | Controller access |
-| --- | --- |
-| Gamepad HidHide v2 | Each selected pad has its own application list. You can pause a rule while retaining ownership. Unplugging the pad or closing its final control handle releases that rule. |
-| Original HidHide in compatibility mode | One verified pad at a time. Studio requires empty device and application lists before changing global settings, including inverted mode. Use **Restore original settings** to end the restriction. Pause is unavailable. |
-
-In compatibility mode, an interrupted session can leave a recovery record in `Data/controller-compat-v1.bin`. Review the pending recovery in the controller access panel and explicitly request restoration. Studio refuses to overwrite conflicting changes.
+Stop the session before unplugging or closing Studio. The driver releases the restriction if renewals stop for three seconds. Check the panel after a restart or reconnection. Test the game and a separate reader before relying on isolation.
 
 Changing the active Steam shortcut or saving a live layout affects your Steam account's local configuration. Back up layouts before testing and avoid editing the same VDF in two programs at once. Compatibility depends on each game and its input rules.
 
-## Normalize layouts and manage backups
+## Single-file layouts and backups
 
-After adding layouts in Steam, choose **配置备份 → 规范化** (Backups → Normalize) to run the startup check again. It scans the active Steam account's game folders and current Studio shortcut folder. Desktop layouts, existing backup snapshots and other accounts stay unchanged.
+Each layout uses one VDF. The picker lists all valid layouts for the current target. Selecting a layout or switching controllers updates Steam’s `controller_type` in that file while preserving its name and bindings. Existing files with suffixes such as `__Xbox`, `__PS` and `__NS` remain independent. Saving or deleting affects only the selected file. External imports are adapted in the destination folder, leaving the source intact.
 
-Studio creates missing `__Xbox.vdf`, `__PS.vdf` and `__NS.vdf` variants. If an incoming layout conflicts with an existing group, Studio numbers the new group, for example `Practice (2)__PS.vdf`. It preserves existing files and archives the original VDF under `NonStandard` in the backup directory after verification.
-
-During normalization, Studio migrates legacy `__PS4.vdf` layouts to `__PS.vdf`. Existing snapshots keep their original filenames.
-
-Switching controller models alone leaves no permanent backup. When saving layouts in a batch, Studio reuses a backup in `session` only if both batches contain exactly the same files with identical names and contents.
+New manual and deletion snapshots group layouts by game name and omit empty folders. The manifest links each folder to its Steam destination. Older snapshots remain readable. In **配置备份**, choose a destination game on the left, then select a snapshot, a source game and a VDF on the right. **复制到左侧** copies the selected layout into the current folder as a new VDF. Name conflicts get a number. **还原全部** restores the entire snapshot across games.
 
 The Backups page shows manual backups and deleted layouts in separate panels. The retention count in App settings applies to each panel independently. For example, a limit of 30 keeps up to 30 manual snapshots and 30 deletion snapshots. Older snapshots move to `Archive`. Originals in `NonStandard` count toward neither limit.
 
@@ -80,7 +75,7 @@ The Backups page shows manual backups and deleted layouts in separate panels. Th
 | Location | Purpose |
 | --- | --- |
 | [src](src/) | Rust application, Slint interface, VDF editor and device handling |
-| [vendor/gamepad-hidhide](vendor/gamepad-hidhide/) | Statically linked Rust client for per-controller access rules |
+| [GIH](GIH/) | Experimental Windows HID filter and policy tests. |
 | [upstream/SISR](upstream/SISR/) | Complete, unmodified SISR source snapshot |
 | [upstream/VIIPER](upstream/VIIPER/) | Complete, unmodified VIIPER source snapshot |
 | [relay/overlay](relay/overlay/) | Studio-specific Go replacements, additions and build resources |

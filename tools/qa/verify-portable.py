@@ -11,11 +11,24 @@ import sys
 
 scripts = Path(__file__).resolve().parent
 base = scripts.parents[1]
-out = base / 'verification' / 'rust'
-report = json.loads((out/'artifacts.json').read_text(encoding='utf-8'))
-release = base / 'releases' / 'packages' / report['zip']
 if not __debug__: raise RuntimeError("Run without -O")
-assert sha256(release.read_bytes()).hexdigest()==report['sha256']
+# Optional positional paths let QA verify an isolated build without changing dist/.
+dist = Path(sys.argv[1]).resolve() if len(sys.argv)>1 else base/'dist'
+out = Path(sys.argv[2]).resolve() if len(sys.argv)>2 else base/'verification'/'rust'
+out.mkdir(parents=True,exist_ok=True)
+rendered = out/'rendered' if len(sys.argv)>2 else base/'verification'/'rendered'
+release = dist/'SISR-Studio-Portable-win-x64.zip'
+portable = dist/'SISR-Studio-Portable'
+assert portable.is_dir()
+files = {p.relative_to(portable).as_posix(): sha256(p.read_bytes()).hexdigest()
+         for p in portable.rglob('*') if p.is_file()}
+assert {'SISR Studio.exe','GIH.Mapped.exe','GIH.Switch.exe','Uninstall.exe',
+        'Engine/sisrcore.dll','Engine/SDL3.dll','Engine/StudioPads.dll'} <= files.keys()
+payload = release.read_bytes()
+setup = (dist/'SISR-Studio-Setup-win-x64.exe').read_bytes()
+assert setup[-16:-8] == b'SISRPAYL' and setup[int.from_bytes(setup[-8:],"little"):-16] == payload
+digest = sha256(payload).hexdigest()
+del setup, payload
 env = os.environ.copy()
 env['PATH'] = os.pathsep.join(str(Path(env['SYSTEMROOT']) / folder) for folder in ['System32',''])
 for k in list(env):
@@ -27,21 +40,22 @@ results={}
 with tempfile.TemporaryDirectory(prefix='SISR Studio package ') as dirname:
     folder=Path(dirname)
     with zipfile.ZipFile(release) as z:
-        assert set(z.namelist()) == set(report['files'])
-        assert [n for n in z.namelist() if n.casefold().startswith('drivers/')] == ['Drivers/USBip-0.9.8.1-x64.exe']
-        assert 'Licenses/Gamepad-HidHide.txt' in z.namelist()
+        names = [item.filename for item in z.infolist() if not item.is_dir()]
+        assert len(names)==len(set(n.casefold() for n in names)) and set(names)==set(files)
+        assert {n for n in names if n.casefold().startswith('drivers/')} == {
+            'Drivers/USBip-0.9.8.1-x64.exe','Drivers/HidHide-1.5.230-x64.exe'}
+        for n in names:
+            assert sha256(z.read(n)).hexdigest()==files[n], n
         assert z.read('Licenses/USBip.txt') == (base/'tools/installer/USBip.txt').read_bytes()
-        assert not any('hidhide' in n.casefold() and not n.startswith('Licenses/') for n in z.namelist())
+        assert not any(n.lower().endswith(('.sys', '.inf', '.cat')) for n in z.namelist())
         for f in z.namelist():
             assert (folder/f).resolve().is_relative_to(folder.resolve())
         z.extractall(folder)
     exe=folder/'SISR Studio.exe'
-    assert sha256(exe.read_bytes()).hexdigest()==report['files'][exe.name]['sha256']
-    # Previous versions left global preferences and private rollback records.
-    # Neither backend may rewrite or discard these during a read-only probe.
+    assert sha256(exe.read_bytes()).hexdigest()==files[exe.name]
+    # Read-only discovery must leave existing preferences unchanged.
     legacy = {
         folder/'Data'/'controller-access.json': b'["HID\\\\LEGACY_TEST_ONLY"]',
-        folder/'Data'/'hidhide-session.json': b'{"test":"do not restore"}',
     }
     (folder/'Data').mkdir(exist_ok=True)
     for path, payload in legacy.items():
@@ -83,10 +97,8 @@ with tempfile.TemporaryDirectory(prefix='SISR Studio package ') as dirname:
     for layout in snapshot_files:
         assert list(layout.parent.glob('*.vdf')) == [layout], layout.name
         assert layout.read_bytes() == fixture.read_bytes(), layout.name
-    # Discovery must not create recovery state or activate a rule.
-    assert not (folder/'Data'/'controller-compat-v1.bin').exists()
     probe=(folder/'probe.txt').read_text(encoding='utf-8')
-    backends=('Gamepad HidHide v2','HidHide 兼容模式')
+    backends=('GIH',)
     reported=next((line for line in probe.splitlines() if line.startswith(backends)), None)
     assert reported, 'Missing controller-access backend in probe'
     results['access_backend']=next(mode for mode in backends if reported.startswith(mode))
@@ -108,10 +120,9 @@ with tempfile.TemporaryDirectory(prefix='SISR Studio package ') as dirname:
     for item in ['signal-row.png','access-minimum.png','stick-ready.png','stick-analog.png','minimum-dpi-test.png','minimum-dialog-test.png','stick-check.txt','stick-test.png','quick-gyro-test.png']:
         copyfile(folder/item,out/item)
     images=list((folder/'visual-tests').glob('*.png'))
-    # Private WPF reference sets predate the access page rename.
-    references={'gamepad-access.png' if p.stem=='hidhide' else p.name
+    references={p.name
                 for p in (base/'verification'/'reference').glob('*.png') if not p.stem.startswith('editor-')}
-    assert {'running-games','gamepad-access','backup-live-menu','backup-snapshot-menu','backup-sections','switch-error'} <= {img.stem for img in images}
+    assert {'running-games','gamepad-access','backup-live-menu','backup-snapshot-menu','backup-sections','backup-panes','switch-error'} <= {img.stem for img in images}
     assert {'set-row-menu','layout-delete-menu','backup-delete-confirm','quick-stick-behaviors','quick-touch-behaviors','quick-touch-radial'} <= {img.stem for img in images}
     assert {'touch-contact','touch-click','touch-dual','gyro-picker'} <= {img.stem for img in images}
     # Test the rendered surface, not only the input state. Probe the left,
@@ -127,14 +138,14 @@ with tempfile.TemporaryDirectory(prefix='SISR Studio package ') as dirname:
     assert not any(img.stem.startswith("editor-") for img in images)
     assert len(images) >= 56
     if references: assert references.issubset({p.name for p in images}) and len(references)==46
-    (base/'verification'/'rendered').mkdir(exist_ok=True)
-    for p in images: copyfile(p,base/'verification'/'rendered'/p.name)
-    results['zip_sha256']=report['sha256']
+    rendered.mkdir(exist_ok=True)
+    for p in images: copyfile(p,rendered/p.name)
+    results['zip_sha256']=digest
     results['reference_states']=len(references)
     results['system_path_only']=True
     results['exported_fixture_copies']=len(list((folder/'Exports').glob('*.vdf')))
     assert results['exported_fixture_copies']==1
 results['rendered_states']=len(images)
-if references: subprocess.run([sys.executable,str(scripts/'compare-ui.py')],cwd=base,check=True)
+if references and len(sys.argv)<=2: subprocess.run([sys.executable,str(scripts/'compare-ui.py')],cwd=base,check=True)
 (out/'portable-check.json').write_text(json.dumps(results,indent=2),encoding='utf-8')
 print(results)

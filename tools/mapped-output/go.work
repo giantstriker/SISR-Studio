@@ -1,0 +1,7 @@
+go 1.27.2
+
+use (
+    .
+    ../../.build/rust-ui/go/sources/VIIPER
+    ../../.build/rust-ui/go/sources/SISR
+)

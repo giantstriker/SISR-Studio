@@ -42,8 +42,14 @@ pub fn save(c: Settings) -> Result<(), String> {
     CFG.set(c);
     Ok(())
 }
+thread_local! {
+    static BRAND_TEST: Cell<u8> = const { Cell::new(0) };
+}
 pub fn test() {
     TEST.set(true)
+}
+pub fn test_brand(kind: u8) {
+    BRAND_TEST.set(kind)
 }
 pub fn status() -> String {
     STATUS.with(|s| s.borrow().clone())
@@ -64,6 +70,23 @@ fn mix(c: Settings, game: u64, cue: Pair) -> Pair {
         scale(((game >> 8) as u8 as u16 * 257).max(cue.1), c.right),
     )
 }
+struct Probe {
+    start: Instant,
+    baseline: u64,
+    pattern: (u8, u8),
+    done: std::sync::mpsc::Receiver<Result<(), &'static str>>,
+    stopped: bool,
+    returned: bool,
+    signal: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    written: bool,
+}
+impl Probe {
+    fn matches(&self, packet: u64) -> bool {
+        packet >> 16 > self.baseline
+            && (packet as u8).abs_diff(self.pattern.0) <= 2
+            && ((packet >> 8) as u8).abs_diff(self.pattern.1) <= 2
+    }
+}
 #[derive(Default)]
 pub struct Mixer {
     session: Option<(u32, bool, i32)>,
@@ -71,6 +94,8 @@ pub struct Mixer {
     set: i32,
     down: Buttons,
     cue: Option<(Instant, Pair, u32)>,
+    probe: Option<Probe>,
+    pending: Option<(u64, Instant, bool)>,
     sent: Pair,
     last: Option<Instant>,
     packet: u64,
@@ -93,6 +118,7 @@ impl Mixer {
     }
     pub fn tick(&mut self, w: &Studio, p: &mut Pads) {
         let test = TEST.replace(false);
+        let brand = BRAND_TEST.replace(0);
         let Some(id) = p.rumble_id() else {
             if self.session.is_some() {
                 *self = Self::default();
@@ -101,7 +127,7 @@ impl Mixer {
             return;
         };
         let native = w.get_game_mode();
-        let session = Some((id, native, w.get_mode()));
+        let session = Some((id, native, crate::ps::active(w.get_mode())));
         let now = Instant::now();
         let c = settings();
         let pressed = w.get_pressed();
@@ -146,10 +172,48 @@ impl Mixer {
         self.set = set;
         self.file = w.get_file();
         self.down = down;
-        if test && c.left == 0 && c.right == 0 {
-            report("左右马达强度均为 0%，请先调高强度");
-        } else if test {
-            self.cue = Some((now, (32000, 32000), 190));
+
+        let active = !native
+            && w.get_running()
+            && !w.get_stopping()
+            && !w.get_paused()
+            && w.get_target_mode() < 0
+            && c.game;
+        if !active && self.probe.take().is_some() {
+            report("测试中断，请检查全局输出与游戏振动开关");
+        }
+        if (test || brand != 0) && self.probe.is_none() {
+            let pattern = match brand {
+                1 => (130, 0),
+                2 => (0, 102),
+                _ => (130, 102),
+            };
+            if !active {
+                report("请在全局模式启动虚拟输出并开启游戏振动");
+            } else if (pattern.0 == 0 || c.left == 0) && (pattern.1 == 0 || c.right == 0) {
+                report("测试马达强度为零，请调高强度");
+            } else if !crate::hid::mapped::motor_route() {
+                report("请先启动 GIH 或 HidHide 实体手柄中转");
+            } else {
+                self.pending = None;
+                self.cue = None;
+                let signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.probe = Some(Probe {
+                    start: now,
+                    baseline: engine::rumble() >> 16,
+                    pattern,
+                    done: crate::hid::motors::probe(
+                        crate::ps::active(w.get_mode()),
+                        pattern,
+                        signal.clone(),
+                    ),
+                    stopped: false,
+                    signal,
+                    returned: false,
+                    written: false,
+                });
+                report("正在测试虚拟手柄 → 引擎 → 实体手柄");
+            }
         }
         let packet = if !native
             && w.get_running()
@@ -161,11 +225,64 @@ impl Mixer {
         } else {
             0
         };
-        let relay = c.game && !native && w.get_running() && !w.get_stopping() && !w.get_paused()
-            && w.get_target_mode()<0 && matches!(crate::ps::active(w.get_mode()),3|4);
-        let ok=p.triggers(if relay {engine::effects()} else {[0;32]});
+        let relay = c.game
+            && !native
+            && w.get_running()
+            && !w.get_stopping()
+            && !w.get_paused()
+            && w.get_target_mode() < 0
+            && matches!(crate::ps::active(w.get_mode()), 3 | 4);
+        let ok = p.triggers(if relay { engine::effects() } else { [0; 32] });
+        if let Some((seq, start, matched)) = self.pending {
+            let ack = crate::hid::mapped::written(seq);
+            if ack.is_some() || start.elapsed().as_millis() > 600 {
+                self.pending = None;
+                if matched && let Some(t) = &mut self.probe {
+                    t.written |= ack == Some(true);
+                }
+                if self.probe.is_none() {
+                    report(match ack {
+                        Some(true) => "振动已写入实体手柄",
+                        Some(false) => "已收到振动，实体手柄写入失败",
+                        None => "实体手柄写入未确认",
+                    });
+                }
+            }
+        }
+        if let Some(t) = &mut self.probe {
+            if !t.returned && t.matches(packet) {
+                t.returned = true;
+                t.signal.store(true, std::sync::atomic::Ordering::Release);
+                self.last = None;
+                self.pending = None;
+                report("收到虚拟手柄反馈，等待实体写入确认");
+            }
+            let result = match t.done.try_recv() {
+                Ok(Err(e)) => Some(e),
+                _ if t.start.elapsed().as_millis() > 1600 => Some(if !t.returned {
+                    "未收到匹配的虚拟手柄反馈"
+                } else if !t.written {
+                    "收到反馈，但实体手柄写入失败或未确认"
+                } else {
+                    "已写入实体手柄，停振未确认"
+                }),
+                Ok(Ok(())) => {
+                    t.stopped = true;
+                    None
+                }
+                _ => None,
+            };
+            if let Some(msg) = result.or_else(|| {
+                (t.stopped && t.written).then_some("虚拟反馈已返回，已写入实体手柄，请确认振感")
+            }) {
+                self.probe = None;
+                report(msg);
+            }
+        }
         self.dispatch(p, native, now, c, packet);
-        if !ok {report("自适应扳机反馈发送失败，请检查实体手柄连接");}
+        if !ok {
+            report("自适应扳机反馈发送失败，请检查实体手柄连接");
+        }
     }
     fn dispatch(&mut self, p: &mut Pads, native: bool, now: Instant, c: Settings, packet: u64) {
         let game = self.feedback(now, if native { 0 } else { packet });
@@ -182,6 +299,7 @@ impl Mixer {
                 }
             })
             .unwrap_or_default();
+        let cue = if self.probe.is_some() { (0, 0) } else { cue };
         let out = mix(c, game, cue);
         if out == self.sent
             && !self.cue.is_some_and(|(t, _, _)| t == now)
@@ -201,7 +319,11 @@ impl Mixer {
         }
         let duration = if c.game && game & 65535 != 0 { 250 } else { ms };
         match p.rumble_physical(out.0, out.1, duration) {
-            Ok(()) if out != (0, 0) => report(if native {
+            Ok(Some(seq)) if out != (0, 0) => {
+                let matched = self.probe.as_ref().is_some_and(|t| t.matches(game)) && cue == (0, 0);
+                self.pending = Some((seq, now, matched));
+            }
+            Ok(None) if out != (0, 0) => report(if native {
                 "已发送实体手柄提示振动"
             } else if game & 65535 != 0 {
                 "已回传游戏振动"
@@ -303,4 +425,22 @@ fn physical_feedback_probe() {
     }
     let _ = p.rumble_physical(0, 0, 0);
     assert_eq!(modes.len(), 6);
+}
+
+#[test]
+fn probe_rejects_old_stop_and_unrelated_feedback() {
+    let probe = Probe {
+        start: Instant::now(),
+        baseline: 13,
+        pattern: (130, 102),
+        done: std::sync::mpsc::channel().1,
+        stopped: false,
+        signal: Default::default(),
+        returned: false,
+        written: false,
+    };
+    assert!(!probe.matches(13 << 16 | 102 << 8 | 130));
+    assert!(!probe.matches(14 << 16));
+    assert!(!probe.matches(14 << 16 | 130 << 8 | 102));
+    assert!(probe.matches(14 << 16 | 102 << 8 | 130));
 }

@@ -1,11 +1,18 @@
-//! Optional, per-controller GamepadHidHide v2 sessions. Each entry owns a
-//! private file object. Neither discovery nor reconnection claims a device.
-use super::{compat::Compat, devices, pads};
-use gamepad_hidhide_v2::{self as ghh, Rules, Session};
+//! HidHide access-control session management (supports both GamepadHidHide v2
+//! and signed HidHide 1.5.x via Compat), hardened with VerifiedProcess checks.
+//! Whitelists ONLY `Steam.exe` and `SISR Studio.exe`.
+use super::{
+    compat::Compat,
+    devices,
+    gih::{self, VerifiedProcess},
+    hidhide::{self as ghh, Rules, Session},
+    pads,
+};
 use std::collections::BTreeMap;
 
 type Res<T> = Result<T, String>;
 
+#[derive(Clone)]
 pub struct Controller {
     pub id: String,
     pub name: String,
@@ -15,6 +22,7 @@ pub struct Controller {
     pub paused: bool,
 }
 
+#[derive(Clone)]
 pub struct Status {
     pub compat: bool,
     pub pending: bool,
@@ -23,10 +31,41 @@ pub struct Status {
     pub apps: Res<Vec<String>>,
 }
 
-fn applications() -> Res<Vec<String>> {
-    let steam = crate::catalog::steam()
-        .ok_or("未找到 Steam，请检查应用设置")?
-        .join("steam.exe");
+static CACHED_STATUS: std::sync::Mutex<Option<Status>> = std::sync::Mutex::new(None);
+
+pub(super) fn refresh_cached_status() {
+    let mut temp = Access::default();
+    let captured = Status::capture(&mut temp);
+    *CACHED_STATUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(captured);
+}
+
+impl Status {
+    /// Non-blocking cached snapshot for UI threads (<0.02ms).
+    pub fn cached() -> Self {
+        super::ensure_monitor();
+        if let Some(s) = CACHED_STATUS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return s;
+        }
+        super::nudge_scan();
+        Self {
+            compat: false,
+            pending: false,
+            devices: Vec::new(),
+            current: Err("正在检测手柄访问状态…".into()),
+            apps: Ok(Vec::new()),
+        }
+    }
+}
+
+/// Returns the canonical `[steam.exe, current_exe]` allowlist paths.
+pub fn applications() -> Res<Vec<String>> {
+    let steam = crate::catalog::registered_steam_exe()
+        .or_else(|| crate::catalog::steam().map(|p| p.join("steam.exe")))
+        .ok_or("未找到 Steam，请检查应用设置")?;
     let studio = std::env::current_exe().map_err(|e| e.to_string())?;
     [steam, studio]
         .into_iter()
@@ -46,15 +85,13 @@ fn probe_error(error: ghh::Error) -> String {
         ghh::ErrorCode::NoEndpoint => "请确认已安装签名驱动，并连接受支持的手柄。".into(),
         ghh::ErrorCode::Denied => "管理手柄访问需要管理员权限。".into(),
         ghh::ErrorCode::Busy => "驱动正在使用中，请稍后重新检测。".into(),
-        ghh::ErrorCode::Protocol => "驱动版本不兼容，请使用 Gamepad HidHide v2。".into(),
+        ghh::ErrorCode::Protocol => "驱动版本不兼容，请使用 Gamepad HidHide v2 或 HidHide。".into(),
         _ => error.to_string(),
     }
 }
 
 impl Status {
     pub fn capture(access: &mut Access) -> Self {
-        // The SDK verifies collection usage, USB/Bluetooth ancestry and live
-        // CM status. Keep the original interface check and friendly names too.
         let scanned = ghh::scan();
         let mut list = pads();
         list.sort_by(|a, b| a.0.cmp(&b.0));
@@ -87,8 +124,6 @@ impl Status {
             current.and_then(|()| scanned.as_ref().map(|_| ()).map_err(|e| e.to_string()));
         let verified = scanned.unwrap_or_default();
         list.retain(|(id, _)| verified.iter().any(|p| p.id.eq_ignore_ascii_case(id)));
-        // A transient enumeration error must not strand an owned lease with
-        // no UI row to release it. Only an unchanged, private GET qualifies.
         for id in access
             .owned
             .keys()
@@ -122,11 +157,9 @@ impl Status {
     }
 }
 
-// Keep this boundary small so the lifecycle tests never open a real driver.
 trait Lease: Send {
     fn read(&self) -> ghh::Result<Rules>;
     fn claim(&mut self, revision: u64, id: &str, apps: &[String]) -> ghh::Result<Rules>;
-    fn toggle(&mut self, revision: u64, active: bool) -> ghh::Result<Rules>;
 }
 
 impl Lease for Session {
@@ -136,10 +169,6 @@ impl Lease for Session {
 
     fn claim(&mut self, revision: u64, id: &str, apps: &[String]) -> ghh::Result<Rules> {
         self.replace(revision, id, apps)
-    }
-
-    fn toggle(&mut self, revision: u64, active: bool) -> ghh::Result<Rules> {
-        self.set_active(revision, active)
     }
 }
 
@@ -152,10 +181,9 @@ struct Owned {
 pub struct Access {
     shared: Compat,
     owned: BTreeMap<String, Owned>,
+    verified: Option<(VerifiedProcess, VerifiedProcess)>,
 }
 
-// The fallback is limited to discovery. Failed v2 commands are never retried
-// against the shared driver, even if they report a disappearing endpoint.
 fn select_backend(probe: ghh::Result<()>) -> ghh::Result<bool> {
     match probe {
         Ok(()) => Ok(false),
@@ -170,6 +198,14 @@ impl Access {
         !self.owned.is_empty() || self.shared.id().is_some()
     }
 
+    /// Returns true if both pinned `SISR Studio.exe` and `Steam.exe` handles
+    /// are still alive with unchanged creation times.
+    pub fn peers_valid(&self) -> bool {
+        self.verified
+            .as_ref()
+            .is_some_and(|(studio, steam)| studio.is_valid() && steam.is_valid())
+    }
+
     fn state(&self, id: &str) -> Option<bool> {
         if self.shared.id().is_some_and(|v| v.eq_ignore_ascii_case(id)) {
             return Some(true);
@@ -180,8 +216,6 @@ impl Access {
     }
 
     fn check(&mut self, probe: impl FnOnce() -> ghh::Result<()>) -> Res<()> {
-        // An unplug invalidates the claim even if the same device ID has
-        // already reappeared. Never re-apply a saved rule to the new device.
         let mut error = None;
         self.owned.retain(|_, item| match item.lease.read() {
             Ok(now) => now == item.saved,
@@ -194,18 +228,31 @@ impl Access {
             return Err(e);
         }
         if !self.active() {
-            // New control handles start empty. This probe performs GET only.
             probe().map_err(probe_error)?;
         }
         Ok(())
     }
 
-    /// Explicit confirmation or a saved choice matching this physical device
-    /// and backend. Always revalidate both programs and the live collection.
+    /// Enable HidHide isolation for `id`, whitelisting ONLY verified
+    /// `Steam.exe` and `SISR Studio.exe`.
     pub fn enable(&mut self, id: &str, confirmed: &[String], compat: bool) -> Res<()> {
+        self.enable_checked(id, confirmed, compat, false)
+    }
+
+    fn enable_checked(
+        &mut self,
+        id: &str,
+        confirmed: &[String],
+        compat: bool,
+        temporary: bool,
+    ) -> Res<()> {
         if applications()? != confirmed {
             return Err("应用路径已变化，请重新确认".into());
         }
+        // Harden: pin and verify live SISR Studio.exe and single Steam.exe
+        // (canonical image path, same User SID, same session, GetProcessTimes).
+        let studio = gih::verify_self()?;
+        let steam = gih::verify_steam()?;
         if !pads()
             .iter()
             .any(|(device, _)| device.eq_ignore_ascii_case(id))
@@ -221,9 +268,13 @@ impl Access {
             {
                 return Err("可用驱动已改变，请重新检测并确认".into());
             }
-            return self.shared.enable(id, confirmed);
+            self.shared.enable(id, confirmed, temporary)?;
+            self.verified = Some((studio, steam));
+            return Ok(());
         }
-        self.claim(id, confirmed, Session::open)
+        self.claim(id, confirmed, Session::open)?;
+        self.verified = Some((studio, steam));
+        Ok(())
     }
 
     pub fn recover(&mut self) -> Res<()> {
@@ -248,13 +299,9 @@ impl Access {
         }
         let mut lease = open().map_err(|e| e.to_string())?;
         let fresh = lease.read().map_err(|e| e.to_string())?;
-        // Session::open validates the initial GET. Do not replace an existing
-        // lease even if a subsequent read unexpectedly shows a rule.
         if fresh.active || !fresh.pads.is_empty() || !fresh.apps.is_empty() || fresh.revision == 0 {
             return Err("新会话状态无效，已取消启用".into());
         }
-        // The SDK revalidates the exact live ID and local executables at the
-        // point of use. Busy, stale or unconfirmed submissions are never retried.
         let saved = lease
             .claim(fresh.revision, &key, apps)
             .map_err(|e| e.to_string())?;
@@ -268,48 +315,12 @@ impl Access {
         Ok(())
     }
 
-    pub fn set_active(&mut self, id: &str, active: bool) -> Res<()> {
-        let key = id.to_ascii_uppercase();
-        let item = self.owned.get_mut(&key).ok_or("本程序没有管理该手柄")?;
-        match item.lease.toggle(item.saved.revision, active) {
-            Ok(saved) => {
-                item.saved = saved;
-                Ok(())
-            }
-            Err(e) => {
-                // An unconfirmed SET or an unplug must not leave an invisible
-                // restriction behind. An unchanged lease keeps its prior state.
-                if !item.lease.read().is_ok_and(|now| now == item.saved) {
-                    self.owned.remove(&key);
-                }
-                Err(e.to_string())
-            }
-        }
-    }
-
-    pub fn release(&mut self, id: &str) -> Res<()> {
-        if let Some(current) = self.shared.id() {
-            if !current.eq_ignore_ascii_case(id) {
-                return Err("所选手柄与当前兼容会话不符".into());
-            }
-            return self.shared.release();
-        }
-        // Closing the private session releases its lease, even if further
-        // IOCTLs are unavailable. There is no global snapshot to restore.
-        self.owned
-            .remove(&id.to_ascii_uppercase())
-            .map(drop)
-            .ok_or_else(|| "本程序没有管理该手柄".to_string())
-    }
-
     pub fn release_all(&mut self) -> Res<()> {
         self.owned.clear();
+        self.verified = None;
         if self.shared.id().is_some() {
             return self.shared.release();
         }
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;

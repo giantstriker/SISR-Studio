@@ -27,6 +27,7 @@ pub(super) fn stem(name: &str) -> Result<&str, String> {
         })
     });
     if s.is_empty()
+        || s.eq_ignore_ascii_case(super::INTERNAL_PHYSICAL_STEM)
         || s.ends_with([' ', '.'])
         || reserved
         || s.chars().any(char::is_control)
@@ -80,6 +81,8 @@ pub(super) fn customize(template: &str, name: &str, out: &Path) -> Result<String
     Ok(text)
 }
 
+const DEFAULT_GAMEPAD_VDF: &str = include_str!("../../templates/gamepad.vdf");
+
 pub fn create_named(
     game: bool,
     name: &str,
@@ -92,6 +95,35 @@ pub fn create_named(
     })
 }
 
+/// In Steam Game Mode, automatically creates a named `controller.vdf` in the
+/// active game's layout directory when the game has no named VDF yet, adapting
+/// `controller_type` for all three controller families (Xbox / PS / NS).
+pub fn ensure_default_game_vdf(mode: i32) -> Result<(Editor, bool), String> {
+    let dir = target(true).ok_or("请先启动需要映射的 Steam 游戏")?;
+    ensure_default_game_vdf_in(&dir, mode, || target(true).as_ref() == Some(&dir))
+}
+
+fn ensure_default_game_vdf_in(
+    dir: &Path,
+    mode: i32,
+    still_current: impl Fn() -> bool,
+) -> Result<(Editor, bool), String> {
+    let candidate = dir.join("controller.vdf");
+    if candidate.is_file() && !is_link(&candidate) && still_current() {
+        let doc = Editor::load(&candidate)?;
+        let expected = super::output::types(true)
+            .get(mode as usize)
+            .map(|entry| entry.1)
+            .ok_or_else(|| "未知手柄类型".to_string())?;
+        if doc.profile.controller == expected {
+            return Ok((doc, false));
+        }
+        let (typed, _) = super::output::for_output(&doc, mode, true)?;
+        return Ok((typed, false));
+    }
+    create_in(dir, "controller", DEFAULT_GAMEPAD_VDF, mode, still_current)
+}
+
 fn create_in(
     dir: &Path,
     name: &str,
@@ -99,8 +131,7 @@ fn create_in(
     mode: i32,
     still_current: impl Fn() -> bool,
 ) -> Result<(Editor, bool), String> {
-    let name = super::family_name::base(stem(name)?);
-    stem(name)?;
+    let name = stem(name)?;
     if is_link(dir) || dir.parent().is_none_or(is_link) || !still_current() {
         return Err("目标游戏、账号或目录已改变，请重新确认。".into());
     }
@@ -118,7 +149,7 @@ mod tests {
         assert_eq!(stem(" 自用布局.VDF ").unwrap(), "自用布局");
         for name in [
             "", ".vdf", "..", "foo.", r"..\bad", "bad/name", "CON", "Lpt1.foo", "NUL.vdf", "b:alt",
-            "a\nb",
+            "a\nb", "_studio_physical", "_STUDIO_PHYSICAL.vdf",
         ] {
             assert!(stem(name).is_err(), "{name}");
         }
@@ -152,15 +183,48 @@ mod tests {
         assert!(create_in(&dir, "布局", "not vdf", 1, || true).is_err());
         assert!(!dir.exists());
         let (first, created) = create_in(&dir, "布局", GAMEPAD, 1, || true).unwrap();
-        assert!(created && first.file == "布局__PS.vdf");
+        assert!(created && first.file == "布局.vdf");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let path = first.path.unwrap();
         assert!(create_in(&dir, "布局.vdf", FPS, 1, || true).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), first.profile.text);
         fs::remove_file(path).unwrap();
-        for tag in ["NS", "Xbox"] {
-            fs::remove_file(dir.join(format!("布局__{tag}.vdf"))).unwrap();
-        }
+        let (custom, _) = create_in(&dir, "我的布局__PS.vdf", FPS, 2, || true).unwrap();
+        assert_eq!(custom.file, "我的布局__PS.vdf");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_file(custom.path.unwrap()).unwrap();
         fs::remove_dir(dir).unwrap();
         fs::remove_dir(parent).unwrap();
+    }
+
+    #[test]
+    fn ensure_default_game_vdf_creates_controller_vdf_for_all_three_modes() {
+        let parent = std::env::temp_dir().join(format!(
+            "studio-default-game-{}-{}",
+            std::process::id(),
+            crate::version()
+        ));
+        for (mode, appid) in [(0, "730"), (1, "570"), (2, "440")] {
+            let dir = parent.join(appid);
+            let (doc, created) = ensure_default_game_vdf_in(&dir, mode, || true).unwrap();
+            assert!(created, "mode {mode} should create controller.vdf");
+            assert_eq!(doc.file, "controller.vdf");
+            assert!(dir.join("controller.vdf").is_file());
+            let expected_prefix = match mode {
+                0 => "controller_xbox",
+                1 => "controller_ps",
+                _ => "controller_switch",
+            };
+            assert!(
+                doc.profile.controller.starts_with(expected_prefix),
+                "mode {mode} got unexpected controller_type {}",
+                doc.profile.controller
+            );
+            // Second call reuses existing controller.vdf without failing
+            let (reused, created2) = ensure_default_game_vdf_in(&dir, mode, || true).unwrap();
+            assert!(!created2);
+            assert_eq!(reused.file, "controller.vdf");
+        }
+        let _ = fs::remove_dir_all(parent);
     }
 }
