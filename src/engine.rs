@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 const SDL: &str = "8B2FA39BB73EB72431AFE9DD3599D1E36CCB95973CDB9DBBA8450464CC6DA9D1";
-const CORE: &str = "B94BE3D3BE3BB8C91C8C1CCE98A918B1A3B567A93F94FB96A2CFEAF64D7EF0A7";
+const CORE: &str = "1D93805D725BC5830B543BB55A77F74E5A4975452836E54B92AFC7EACBC77763";
 const MODES: [&str; 6] = ["xbox360", "dualshock4", "ns2pro", "dualsense", "dualsenseedge", "ns1pro"];
 #[link(name = "crypt32")]
 unsafe extern "system" {

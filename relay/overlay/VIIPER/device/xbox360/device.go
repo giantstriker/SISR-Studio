@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/Alia5/VIIPER/device"
+	"github.com/Alia5/VIIPER/internal/studiofeedback"
 	"github.com/Alia5/VIIPER/usb"
 	"github.com/Alia5/VIIPER/usbip"
 )
@@ -15,7 +16,7 @@ import (
 type Xbox360 struct {
 	tick       uint64
 	inputCh    chan InputState
-	rumbleFunc atomic.Pointer[func(XRumbleState)]
+	rumble     studiofeedback.Slot[XRumbleState]
 	descriptor usb.Descriptor
 }
 
@@ -53,11 +54,7 @@ func New(o *device.CreateOptions) (*Xbox360, error) {
 
 // SetRumbleCallback sets a callback that will be invoked when rumble commands arrive.
 func (x *Xbox360) SetRumbleCallback(f func(XRumbleState)) {
-	if f == nil {
-		x.rumbleFunc.Store(nil)
-		return
-	}
-	x.rumbleFunc.Store(&f)
+	x.rumble.Bind(f)
 }
 
 // UpdateInputState updates the device's current input state (thread-safe).
@@ -96,9 +93,7 @@ func (x *Xbox360) HandleTransfer(ctx context.Context, ep uint32, dir uint32, out
 				LeftMotor:  out[3], // big / low-frequency motor
 				RightMotor: out[4], // small / high-frequency motor
 			}
-			if callback := x.rumbleFunc.Load(); callback != nil {
-				(*callback)(rumble)
-			}
+			x.rumble.Emit(rumble)
 		}
 	}
 	return nil

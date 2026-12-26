@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Alia5/VIIPER/device"
+	"github.com/Alia5/VIIPER/internal/studiofeedback"
 	"github.com/Alia5/VIIPER/usb"
 	"github.com/Alia5/VIIPER/usbip"
 )
@@ -24,7 +25,7 @@ type DualSense struct {
 	inputState *InputState
 	metaState  *MetaState
 
-	outputFunc func(OutputState)
+	feedback   studiofeedback.Slot[OutputState]
 	descriptor usb.Descriptor
 
 	subcommand [2]byte
@@ -140,9 +141,7 @@ func (d *DualSense) SetMetaState(meta MetaState) {
 }
 
 func (d *DualSense) SetOutputCallback(f func(OutputState)) {
-	d.mtx.Lock()
-	d.outputFunc = f
-	d.mtx.Unlock()
+	d.feedback.Bind(f)
 }
 
 func (d *DualSense) UpdateInputState(state *InputState) {

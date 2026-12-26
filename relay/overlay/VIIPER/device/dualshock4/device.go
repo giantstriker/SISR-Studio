@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Alia5/VIIPER/device"
+	"github.com/Alia5/VIIPER/internal/studiofeedback"
 	"github.com/Alia5/VIIPER/usb"
 	"github.com/Alia5/VIIPER/usbip"
 )
@@ -23,7 +24,7 @@ type DualShock4 struct {
 	inputState *InputState
 	metaState  *MetaState
 
-	outputFunc func(OutputState)
+	feedback   studiofeedback.Slot[OutputState]
 	descriptor usb.Descriptor
 
 	probeSelector       [3]byte
@@ -112,19 +113,11 @@ func (d *DualShock4) SetMetaState(meta MetaState) {
 }
 
 func (d *DualShock4) SetOutputCallback(f func(OutputState)) {
-	d.mtx.Lock()
-	d.outputFunc = f
-	d.mtx.Unlock()
+	d.feedback.Bind(f)
 }
 
 func (d *DualShock4) deliverOutput(data []byte) {
-	d.mtx.Lock()
-	callback := d.outputFunc
-	d.mtx.Unlock()
-	// The pipe may block or call back into the device.
-	if callback != nil {
-		callback(parseOutputReport(data))
-	}
+	d.feedback.Emit(parseOutputReport(data))
 }
 
 func (d *DualShock4) UpdateInputState(state *InputState) {

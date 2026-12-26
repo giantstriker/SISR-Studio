@@ -94,7 +94,7 @@ try {
     Set-Location "$stage\VIIPER"
     go test @opts -run '^TestStudioFirstInputReport$' -count=1 ./internal/server/api
     if ($LASTEXITCODE) { throw 'Input stream test failed' }
-    go test @opts -count=1 ./device/ns2pro ./device/dualshock4 ./device/xbox360 ./device/dualsense ./embedded
+    go test @opts -count=1 ./internal/studiofeedback ./device/ns2pro ./device/dualshock4 ./device/xbox360 ./device/dualsense ./embedded
     if ($LASTEXITCODE) { throw 'Controller tests failed' }
     Set-Location "$stage\SISR"
     if ($BuildRumbleProbe) {

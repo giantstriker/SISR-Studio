@@ -12,12 +12,22 @@ foreach ($key in 'TEMP','TMP','PATH','RUSTC','CARGO_HOME','CARGO_TARGET_DIR','RU
 Push-Location $root
 try {
     $helper = Join-Path $root 'Switcher/out/GIH.Switch.exe'
-    if (!(Test-Path $helper) -or (Get-ChildItem Switcher -File -Include *.cs,*.csproj -Recurse | Where-Object { $_.DirectoryName -eq (Join-Path $root 'Switcher') -and $_.LastWriteTimeUtc -gt (Get-Item $helper).LastWriteTimeUtc })) { & ./Switcher/build.ps1 }
+    if ($Publish -or !(Test-Path $helper) -or (Get-ChildItem Switcher -File -Include *.cs,*.csproj -Recurse | Where-Object { $_.DirectoryName -eq (Join-Path $root 'Switcher') -and $_.LastWriteTimeUtc -gt (Get-Item $helper).LastWriteTimeUtc })) { & ./Switcher/build.ps1 }
     $env:GIH_SWITCH_SHA256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $helper).Hash
     & ./tools/cli/build.ps1
     $outputHelper = Join-Path $root 'tools/mapped-output/GIH.Mapped.exe'
-    $mappedSources = Get-Item tools/mapped-output/*.go, tools/mapped-output/import.go.inc, tools/mapped-output/build.ps1, relay/build-engine.ps1, relay/overlay/VIIPER/embedded/*.go
-    if (!(Test-Path $outputHelper) -or ($mappedSources | Where-Object { $_.LastWriteTimeUtc -gt (Get-Item $outputHelper).LastWriteTimeUtc })) { & ./tools/mapped-output/build.ps1 }
+    $mappedSources = Get-Item tools/mapped-output/*.go, tools/mapped-output/import.go.inc, tools/mapped-output/build.ps1, relay/build-engine.ps1
+    $mappedSources += Get-ChildItem -LiteralPath relay/overlay/VIIPER -Recurse -File
+    # Stale or missing overlays are invisible to the mapped binary hash check.
+    # Refresh both the map and the output helper on every publishing build.
+    if ($Publish -or !(Test-Path $outputHelper) -or !(Test-Path '.build/rust-ui/go/overlay.json') -or
+        ($mappedSources | Where-Object { $_.LastWriteTimeUtc -gt (Get-Item $outputHelper).LastWriteTimeUtc })) {
+        $stageArgs = @('-NoProfile', '-File', "$root/relay/build-engine.ps1", '-StageOnly')
+        if ($Online) { $stageArgs += '-Online' }
+        & pwsh.exe @stageArgs
+        if ($LASTEXITCODE) { throw 'Engine staging or validation failed' }
+        & ./tools/mapped-output/build.ps1
+    }
     $env:GIH_MAPPED_SHA256=(Get-FileHash -Algorithm SHA256 -LiteralPath $outputHelper).Hash
     # GNU resource and linker tools need a short path without spaces.
     $drive = @('R:', 'Q:', 'T:', 'U:', 'V:') | Where-Object { -not (Test-Path "$_\") } | Select-Object -First 1
@@ -55,10 +65,11 @@ try {
         }
         # Keep the existing local runtime intact while publishing the pinned overlay build.
         $expectedCore = [regex]::Match([IO.File]::ReadAllText("$root\src\engine.rs"),'const CORE: &str = "([A-Fa-f0-9]{64})"').Groups[1].Value
-        $releaseCore = @("$root\.build\rust-ui\go\sisrcore.dll", "$root\Engine\sisrcore.dll") |
-            Where-Object { (Test-Path -LiteralPath $_ -PathType Leaf) -and (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash -eq $expectedCore } |
-            Select-Object -First 1
-        if (!$releaseCore) { throw 'Pinned engine unavailable. Run relay/build-engine.ps1 -StageOnly and rebuild tools/mapped-output.' }
+        $releaseCore = "$root\.build\rust-ui\go\sisrcore.dll"
+        if (!(Test-Path -LiteralPath $releaseCore -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $releaseCore -Algorithm SHA256).Hash -ne $expectedCore) {
+            throw 'Freshly staged engine differs from src/engine.rs CORE. Verify the build before publishing.'
+        }
         $dist = Join-Path $root 'releases\rust'
         [IO.Directory]::CreateDirectory($dist) | Out-Null
         Copy-Item -LiteralPath "$root/tools/cli/sisr.exe" -Destination "$dist/sisr.exe" -Force

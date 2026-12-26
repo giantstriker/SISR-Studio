@@ -7,13 +7,7 @@ func (d *DualSense) deliverOutput(out []byte) bool {
 	if len(out) < 48 || len(out) > OutputReportSize || out[0] != ReportIDOutput {
 		return false
 	}
-	d.mtx.Lock()
-	callback := d.outputFunc
-	d.mtx.Unlock()
-	// Writing the in-process pipe can block. Never hold the input lock here.
-	if callback != nil {
-		callback(parseOutputReport(out))
-	}
+	d.feedback.Emit(parseOutputReport(out))
 	return true
 }
 
