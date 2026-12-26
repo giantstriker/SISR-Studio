@@ -741,3 +741,44 @@ test('a stale editor object cannot authorize a mirror after a new live editor ap
  assert.equal(mock.writes.length,0,JSON.stringify({result,writes:mock.writes}));
 });
 }
+
+{
+    const layout={...choice,physicalMirror:true,protectEditor:true,controllerType:'controller_ps4'};
+    const relay={strSerialNumber:'GIHSRCDS4',nControllerIndex:7,eControllerType:34};
+    const inspect={inspectMirror:true,protectEditor:true};
+    test('a mirror inspection never writes and binds the exact source controller and URL',async()=>{
+        const before='usercloud://42/old';
+        const {writes,bridge}=setup({editor:{EditingConfigurationAppId:0},controllerList:[relay],previous:{URL:before}});
+        const checked=await bridge(42,inspect);
+        assert.equal(writes.length,0);
+        assert.equal(checked.mirrorGuard.url,before);
+        assert.ok(checked.mirrorGuard.identity);
+        assert.equal((await bridge(42,{...layout,mirrorGuard:checked.mirrorGuard})).verified,true);
+        assert.equal(writes.length,1);
+    });
+    for(const change of ['url','identity','read error','editor']) {
+        test('a changed physical selection blocks the mirror write: '+change,async()=>{
+            const editor={EditingConfigurationAppId:0};
+            const pads=[{...relay}];
+            let url='usercloud://42/old';
+            const {writes,bridge}=setup({editor,controllerList:pads,previous(){
+                if(!url) throw Error('disconnected');
+                return {URL:url};
+            }});
+            const {mirrorGuard}=await bridge(42,inspect);
+            assert.ok(mirrorGuard);
+            if(change==='url') url='autosave://D:/Steam/42/new.vdf';
+            if(change==='read error') url='';
+            if(change==='identity') pads[0].strSerialNumber='GIHSRCDS4NEW';
+            if(change==='editor') editor.EditingConfigurationAppId=42;
+            const result=await bridge(42,{...layout,mirrorGuard});
+            assert.equal(writes.length,0);
+            assert.ok(result.editorBusy || result.mirrorChanged);
+        });
+    }
+    test('ambiguous source relays do not identify a safe mirror target',async()=>{
+        const {bridge,writes}=setup({editor:{EditingConfigurationAppId:0},controllerList:[relay,{...relay,nControllerIndex:8}]});
+        assert.equal((await bridge(42,inspect)).mirrorChanged,true);
+        assert.equal(writes.length,0);
+    });
+}

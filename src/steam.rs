@@ -334,6 +334,7 @@ fn submit_layout(
     expected: &str,
     target: Option<i32>,
     permit: &WritePermit,
+    observed: Option<&Value>,
 ) -> Res<Value> {
     let mut layout = Layout {
         path: src,
@@ -372,23 +373,35 @@ fn submit_layout(
             .as_ref()
             .is_ok_and(|v| v["applied"] == true && v["verified"] == true)
             && layout.current()
-            && let Some(Ok(mval)) = mirror::submit(id, layout, false)
+            && let Some(reply) = mirror::submit(id, layout, false, observed)
             && let Ok(ref mut val) = res
         {
-            if mval["mirrorConflict"] == true {
-                val["mirrorConflict"] = json!(true);
-            }
-            if mval["applied"] == true && mval["verified"] == true {
-                val["mirrorSynced"] = json!(true);
-            }
-            // An activation on the physical relay cannot attest to the virtual slot.
-            val["mirrorActivated"] = json!(mval["activated"] == true);
+            merge_mirror_reply(val, reply);
         }
         if !layout.current() {
             return Ok(obsolete());
         }
         res
     }
+}
+
+// Do not let the virtual selection mask a failed or interrupted relay update.
+// Preserve the primary result for diagnostics but suppress the success UI.
+fn merge_mirror_reply(primary: &mut Value, reply: Res<Value>) {
+    match reply {
+        Ok(v) if v["mirrorConflict"] == true => primary["mirrorConflict"] = json!(true),
+        Ok(v) if v["editorBusy"] == true => primary["editorBusy"] = json!(true),
+        Ok(v) if v["preferSteam"] == true || v["mirrorChanged"] == true => {
+            primary["preferSteam"] = json!(true);
+        }
+        Ok(v) if v["applied"] == true && v["verified"] == true => {
+            primary["mirrorSynced"] = json!(true);
+            primary["mirrorActivated"] = json!(v["activated"] == true);
+            return;
+        }
+        _ => primary["mirrorUnconfirmed"] = json!(true),
+    }
+    primary["verified"] = json!(false);
 }
 
 pub fn enable_empty_game(u: &Studio, id: u32) {
@@ -431,7 +444,7 @@ fn live_game_input() {
         path.file_name()
     );
     let text = std::fs::read_to_string(&path).unwrap();
-    let result = submit_layout(id, &path, &text, None, &WritePermit::default());
+    let result = submit_layout(id, &path, &text, None, &WritePermit::default(), None);
     println!("game={} result={result:?}", read(id));
     assert_eq!(controls(), before);
     assert_eq!(read(id)["prior"], 2);
@@ -676,7 +689,7 @@ fn guarded_submit(
             return Ok(json!({"connected":true,"preferSteam":true}));
         }
     }
-    submit_layout(id, path, expected, target, permit)
+    submit_layout(id, path, expected, target, permit, active.get("mirrorGuard"))
 }
 fn resolve_steam_vdf(url: &str, game: bool, id: u32) -> Option<(PathBuf, String, bool)> {
     let norm = url.trim().replace('\\', "/");
@@ -781,7 +794,8 @@ pub struct Sync {
     output_wait: OutputWait,
 }
 impl Sync {
-    fn queue_mirror(&mut self, id: u32, path: PathBuf, expected: Option<String>, repair: bool) {
+    fn queue_mirror(&mut self, id: u32, path: PathBuf, expected: Option<String>, repair: bool, observed: Option<&Value>) {
+        let observed = observed.cloned();
         let permit = self.permit.clone();
         self.peer_sync = Some(thread::spawn(move || {
             let Some(text) = expected.or_else(|| std::fs::read_to_string(&path).ok()) else {
@@ -797,13 +811,7 @@ impl Sync {
             if !layout.current() || crate::shortcut::id() != Some(id) {
                 return;
             }
-            // No write to the derived file while Steam owns the editor.
-            if !request_input(id, None, None, Some(json!({"checkEditor":true})), None)
-                .is_ok_and(|v| v["editorBusy"] == false)
-            {
-                return;
-            }
-            let _ = mirror::submit(id, layout, repair);
+            let _ = mirror::submit(id, layout, repair, observed.as_ref());
         }));
     }
 
@@ -966,7 +974,7 @@ impl Sync {
                 || (u.get_layout_game_id() == app as i32 && catalog::is_current_layout(p, true)))
         {
             if !game && !output_ready(u.get_running(), u.get_stopping(), u.get_output_stage()) {
-                self.queue_mirror(app, p.to_owned(), None, false);
+                self.queue_mirror(app, p.to_owned(), None, false, None);
                 self.output_wait.observe(false, Instant::now());
                 u.set_sync_result(4);
                 u.set_status("已保留本地布局，虚拟手柄就绪后自动应用。".into());
@@ -1263,7 +1271,7 @@ impl Sync {
                         && catalog::is_current_layout(vp, false)
                         && mirror::stale(vp, v["sourceUrl"].as_str().unwrap_or_default())
                     {
-                        self.queue_mirror(id, vp.clone(), Some(ed.base.clone()), true);
+                        self.queue_mirror(id, vp.clone(), Some(ed.base.clone()), true, v.get("mirrorGuard"));
                     }
                     let mut handled_src = false;
                     if let Some((sp, ssig, sauto)) = src_pad {
@@ -1301,7 +1309,7 @@ impl Sync {
                                     .clone()
                                     .filter(|p| catalog::is_current_layout(p, false))
                             {
-                                self.queue_mirror(id, cur, None, false);
+                                self.queue_mirror(id, cur, Some(ed.base.clone()), false, v.get("mirrorGuard"));
                             }
                         } else if ssig != self.previous_source {
                             self.previous_source = ssig;
@@ -1380,7 +1388,7 @@ impl Sync {
                                     ed.draw(u, u.get_set_index() as usize);
                                     u.set_status("已同步 Steam 控制器布局的更改。".into());
                                     if !game && let Some(cur) = ed.path.clone() {
-                                        self.queue_mirror(id, cur, None, false);
+                                        self.queue_mirror(id, cur, Some(ed.base.clone()), false, v.get("mirrorGuard"));
                                     }
                                 } else if u.get_syncing()
                                     && let Some(cur) = ed.path.clone().filter(|p| {
@@ -1397,7 +1405,7 @@ impl Sync {
                                         self.previous = updated_sig;
                                     }
                                     if !game && let Some(cur) = ed.path.clone() {
-                                        self.queue_mirror(id, cur, None, false);
+                                        self.queue_mirror(id, cur, Some(ed.base.clone()), false, v.get("mirrorGuard"));
                                     }
                                 }
                             } else if !game
@@ -1405,7 +1413,7 @@ impl Sync {
                                 && self.peer_sync.is_none()
                             {
                                 let cur = vp.clone();
-                                self.queue_mirror(id, cur, None, false);
+                                self.queue_mirror(id, cur, Some(ed.base.clone()), false, v.get("mirrorGuard"));
                             }
                         } else if vsig != self.previous {
                             self.previous = vsig;
@@ -1422,7 +1430,7 @@ impl Sync {
                                     ed.draw(u, u.get_set_index() as usize);
                                     u.set_status("已同步 Steam 控制器布局的更改。".into());
                                     if !game && let Some(cur) = ed.path.clone() {
-                                        self.queue_mirror(id, cur, None, false);
+                                        self.queue_mirror(id, cur, Some(ed.base.clone()), false, v.get("mirrorGuard"));
                                     }
                                 }
                             } else if load_external_named(ed, u, &vp) {
@@ -1432,7 +1440,7 @@ impl Sync {
                                     self.previous = updated_sig;
                                 }
                                 if !game && let Some(cur) = ed.path.clone() {
-                                    self.queue_mirror(id, cur, None, false);
+                                    self.queue_mirror(id, cur, Some(ed.base.clone()), false, v.get("mirrorGuard"));
                                 }
                             }
                         }
@@ -1757,6 +1765,10 @@ fn selection_result(result: Res<Value>) -> (i32, String) {
 fn selection_result_timed(result: Res<Value>, elapsed_ms: u64) -> (i32, String) {
     log_sync(&result, elapsed_ms);
     match result {
+        Ok(v) if v["mirrorUnconfirmed"] == true => (
+            -1,
+            "虚拟手柄已选中布局，但中转手柄未确认应用，请检查连接后重新同步".into(),
+        ),
         Ok(v) if v["mirrorConflict"] == true => (
             -1,
             "Steam 已选中布局，但中转布局存在冲突或写入失败，已保留原文件".into(),
@@ -1891,6 +1903,26 @@ fn only_confirmed_activation_can_raise_success_and_refresh_failure_wins() {
         assert_eq!(state, -1);
         assert!(message.contains("刷新失败") && !message.contains("已应用"));
     }
+}
+
+#[test]
+fn a_verified_virtual_slot_cannot_hide_a_failed_mirror() {
+    for reply in [
+        Err("timeout".to_owned()), Ok(json!({"applied":false})),
+        Ok(json!({"connected":false})), Ok(json!({"editorBusy":true})),
+        Ok(json!({"mirrorConflict":true})), Ok(json!({"mirrorChanged":true})),
+    ] {
+        let mut primary = json!({"connected":true,"applied":true,"verified":true,"activated":true});
+        merge_mirror_reply(&mut primary, reply);
+        assert_ne!(primary["verified"], true);
+        assert_ne!(primary["mirrorSynced"], true);
+        assert!(selection_result(Ok(primary)).0 < 0);
+    }
+    let mut main = json!({"connected":true,"applied":true,"verified":true});
+    merge_mirror_reply(&mut main, Ok(json!({"applied":true,"verified":true,"activated":true})));
+    assert_eq!(main["mirrorSynced"], true);
+    assert_ne!(main["activated"], true);
+    assert_eq!(selection_result(Ok(main)).0, 1);
 }
 
 #[test]

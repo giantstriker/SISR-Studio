@@ -175,6 +175,7 @@ pub(super) fn request_input(
         });
         if is_mirror {
             obj["physicalMirror"] = json!(true);
+            obj["mirrorGuard"] = gate.as_ref().map_or(Value::Null, |v| v["mirrorGuard"].clone());
         }
         obj
     } else {

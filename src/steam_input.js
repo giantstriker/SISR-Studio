@@ -285,32 +285,52 @@ async (app, choice, target = null) => {
         }
         if (prior !== 2 || (choice.physical && choice.physical !== pinned)) return disabled;
     }
+    const mirrorChanged = () => ({connected:true, applied:false, mirrorChanged:true});
+    const uniqueRelay = () => controllers().filter(c => !c.bRemoteDevice &&
+        Number.isInteger(c.nControllerIndex) && c.nControllerIndex >= 0 && isSourceBridge(c)).length <= 1;
+    if (choice?.inspectMirror) {
+        if (!uniqueRelay()) return mirrorChanged();
+        let current;
+        try { current = await read(); } catch { return mirrorChanged(); }
+        if (blocked() || !canDetectEditor()) return busy();
+        if (!present() || !uniqueRelay()) return mirrorChanged();
+        return {connected:true, mirrorGuard:{identity:pinned,url:current?.URL ?? ""}};
+    }
     if (!choice) {
         const url = (await read())?.URL ?? "";
-        let sourceUrl = "";
+        let sourceUrl = "", mirrorGuard;
         if (target !== null) {
             const pads = controllers();
             const relay = list => list.filter(c => !c.bRemoteDevice && Number.isInteger(c.nControllerIndex)
                 && c.nControllerIndex >= 0 && c.nControllerIndex !== i && isSourceBridge(c));
             const sources = relay(pads);
+            // A failed or ambiguous relay read must not be confused with an empty URL.
+            if (sources.length > 0) mirrorGuard = null;
             if (sources.length === 1) {
                 const src = sources[0], key = identity(src);
                 try {
                     const candidate = await input.GetConfigForAppAndController(app, src.nControllerIndex);
                     const fresh = relay(controllers());
-                    if (fresh.length === 1 && identity(fresh[0]) === key)
+                    if (fresh.length === 1 && identity(fresh[0]) === key) {
                         sourceUrl = candidate?.URL ?? "";
+                        mirrorGuard = {identity:key,url:sourceUrl};
+                    }
                 } catch { /* relay detached mid-read */ }
             }
         }
         const editorBusy = blocked();
-        return present() ? {connected:true, url, sourceUrl, editorBusy} : missing();
+        return present() ? {connected:true, url, sourceUrl, editorBusy, mirrorGuard} : missing();
     }
 
     // A first selection can have no Steam configset entry yet. Let Steam create it.
     let cfg;
-    try { cfg = await read(); } catch { /* a missing current layout is not a failed selection */ }
+    try { cfg = await read(); } catch {
+        if (choice.mirrorGuard) return mirrorChanged();
+        // First-time, unguarded selections can have no current configset entry.
+    }
     if (!present()) return missing();
+    if (choice.mirrorGuard && (!uniqueRelay() || choice.mirrorGuard.identity !== pinned ||
+        choice.mirrorGuard.url !== (cfg?.URL ?? ""))) return mirrorChanged();
     // Steam localizes GetControllerTypeStringByIndex for display. Autosaves use
     // the underlying controller_* token, even when the UI is in another language.
     const raw = pad.eControllerType == null ? null : store.GetControllerTypeString?.(pad.eControllerType);
@@ -351,6 +371,7 @@ async (app, choice, target = null) => {
     if (!present()) return missing();
     if (blocked()) return busy();
     if (choice.protectEditor && !canDetectEditor()) return incompatible("controller editor state");
+    if (choice.mirrorGuard && !uniqueRelay()) return mirrorChanged();
     const result = await input.SetSelectedConfigForApp(app,i,url,true,selection);
     if (result === false) return {connected:true, applied:false, rejected:true};
     // The Rust bridge submits any explicit physical mirror separately.

@@ -53,7 +53,12 @@ pub(super) fn cleanup_stale_internal_files(dir: &Path) {
 }
 
 // The caller holds SUBMIT across the source selection and the mirror write.
-pub(super) fn submit(id: u32, layout: Layout<'_>, repair: bool) -> Option<Res<Value>> {
+pub(super) fn submit(
+    id: u32,
+    layout: Layout<'_>,
+    repair: bool,
+    observed: Option<&Value>,
+) -> Option<Res<Value>> {
     let Layout {
         path: src,
         text,
@@ -64,7 +69,36 @@ pub(super) fn submit(id: u32, layout: Layout<'_>, repair: bool) -> Option<Res<Va
         return None;
     }
     let dir = src.parent()?;
-    let mirrored = catalog::physical_layout(text, physical_controller_type()).ok()?;
+    let mirrored = match catalog::physical_layout(text, physical_controller_type()) {
+        Ok(text) => text,
+        Err(e) => return Some(Err(e)),
+    };
+    // Make a read-only check after acquiring SUBMIT. Recheck the same slot,
+    // device identity and selection again in JS immediately before selection.
+    let check = match request_input(
+        id,
+        None,
+        None,
+        Some(json!({"inspectMirror":true,"protectEditor":true})),
+        None,
+    ) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    if check["editorBusy"] == true || check["mirrorChanged"] == true {
+        return Some(Ok(check));
+    }
+    if check["connected"] == false && observed.is_none() && !crate::hid::mapped::source_bridge() {
+        // A virtual-only session has no physical peer to update.
+        return None;
+    }
+    let guard = &check["mirrorGuard"];
+    if !guard["identity"].is_string() || !guard["url"].is_string() {
+        return Some(Err("未确认 Steam 中转手柄".into()));
+    }
+    if observed.is_some_and(|prior| prior != guard) {
+        return Some(Ok(json!({"mirrorChanged":true})));
+    }
     let mirrored = if crate::motion_ms::enabled() {
         crate::motion_ms::enforce_vdf_lossless_base(&mirrored)
             .map(|(s, _)| s)
@@ -99,7 +133,7 @@ pub(super) fn submit(id: u32, layout: Layout<'_>, repair: bool) -> Option<Res<Va
                 permit,
             }),
             None,
-            Some(json!({"physicalMirror": true})),
+            Some(json!({"physicalMirror":true,"mirrorGuard":guard})),
             None,
         );
         log_sync(&mres, t0.elapsed().as_millis() as u64);
