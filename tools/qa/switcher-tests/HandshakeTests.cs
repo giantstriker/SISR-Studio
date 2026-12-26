@@ -3,6 +3,13 @@ static class HandshakeTests
     public static void Run(Action<bool,string> check, Action<Action> fails)
     {
         int pid = Environment.ProcessId;
+        Program.ValidateShieldRequest(true, [], ["studio"]);
+        Program.ValidateShieldRequest(false, [@"HID\RELAY"], ["studio"]);
+        fails(() => Program.ValidateShieldRequest(true, [], []));
+        fails(() => Program.ValidateShieldRequest(true, [], [" "]));
+        fails(() => Program.ValidateShieldRequest(false, [], ["studio"]));
+        fails(() => Program.ValidateShieldRequest(false, [@"USB\DEVICE"], ["studio"]));
+        fails(() => Program.ValidateShieldRequest(false, [@"HID\"], ["studio"]));
         // These are private to this QA process. No elevated helper is launched.
         fails(() => ShieldHandshake.OpenReady(pid).Dispose());
         fails(() => ShieldHandshake.OpenApplied(pid).Dispose());
@@ -21,8 +28,99 @@ static class HandshakeTests
             check(ready.WaitOne(200) && !reply.WaitOne(0), "Ready does not imply Applied");
             ShieldHandshake.Confirm(null);
             check(!reply.WaitOne(0), "legacy handshakes need no reply");
-            ShieldHandshake.Confirm(applied);
+            Program.ConfirmShield(null, () => false, () => throw new Exception("legacy rescan"));
+            fails(() => Program.ConfirmShield(applied, () => false, () =>
+            {
+                Ds4.CollectPhysicalGamepadHids(() => throw new IOException("incomplete inventory"));
+                return null;
+            }));
+            check(!reply.WaitOne(0), "inventory failure cannot authorize standby");
+            bool stopped = false;
+            try
+            {
+                Program.ConfirmShield(applied, () => stopped, () => { stopped = true; return null; });
+                throw new Exception("ignored stop during rescan");
+            }
+            catch (OperationCanceledException) { check(!reply.WaitOne(0), "stop wins over Ready"); }
+            if (early)
+            {
+                Program.ConfirmShield(applied, () => false, () =>
+                {
+                    check(Ds4.CollectPhysicalGamepadHids(() => new()).Count == 0, "complete empty scan");
+                    return null;
+                });
+            }
+            else
+            {
+                var driver = new Device();
+                using var session = driver.Start();
+                var rules = driver.State;
+                int opens = driver.Opens, writes = driver.Writes;
+                for (int i = 0; i < 100; i++) session.AddCloakedHids([@"hid\pad"]);
+                check(driver.Opens == opens, "idle repeats never reopen the device");
+                foreach (var changed in new[] {
+                    rules with { Active = false }, rules with { Inverse = true },
+                    rules with { Blocked = [@"HID\FOREIGN"] }, rules with { Allowed = ["other"] }
+                })
+                {
+                    driver.State = changed;
+                    fails(() => Program.ConfirmShield(applied, () => false, () => session));
+                    check(!reply.WaitOne(0) && driver.State.Same(changed) && driver.Writes == writes,
+                        "changed lease cannot be acknowledged or overwritten");
+                }
+                driver.State = rules with { Blocked = [@"HID\FOREIGN", @"hid\pad"], Allowed = ["other", "STUDIO"] };
+                Program.ConfirmShield(applied, () => false, () =>
+                {
+                    check(session.AddCloakedHids([@"HID\ARRIVAL"]) == 1, "arrival concurrent with Ready");
+                    return session;
+                });
+                check(driver.State.Blocked.Contains(@"HID\FOREIGN") && driver.State.Allowed.Contains("other"),
+                      "additional settings preserved");
+                session.Restore();
+                fails(session.VerifyApplied);
+            }
             check(reply.WaitOne(200), "receipt after successful setup");
         }
+        CheckInventory(check);
+    }
+
+    static void CheckInventory(Action<bool, string> check)
+    {
+        const string host = @"PCI\CHIPSET";
+        const string usb = @"USB\VID_054C&PID_0DF2\DS";
+        const string bt = @"BTHENUM\PAD";
+        const string virtualBus = @"ROOT\USBIP_WIN2";
+        const string composite = @"USB\VID_1234&PID_2345\KBM";
+        const string game = "HID_DEVICE_UP:0001_U:0005";
+        var nodes = new Dictionary<string, Node>();
+        void Add(string id, string parent, string usage = "") =>
+            nodes[id] = new Node(id, "", "", usage, "", Guid.Empty, parent);
+        Add(host, "");
+        Add(usb, host);
+        Add(bt, host);
+        Add(virtualBus, host);
+        Add(composite, host);
+        Add(@"HID\DS", usb, game);
+        Add(@"HID\DS_ALT", usb);
+        Add(@"HID\BT", bt, game);
+        Add(@"HID\VIIPER", usb, game);
+        Add(@"HID\RELAY", virtualBus, game);
+        Add(@"HID\COMPOSITE", composite, game);
+        Add(@"HID\KEYS", composite, "HID_DEVICE_UP:0001_U:0006");
+        Add(@"HID\DISCONNECTED", "missing", game);
+        var hids = Ds4.CollectPhysicalGamepadHids(() => nodes);
+        check(hids.ToHashSet().SetEquals([@"HID\DS", @"HID\DS_ALT", @"HID\BT"]),
+              "include physical USB and Bluetooth only, protect keyboards and exclude virtual relays");
+
+        var scanned = new HashSet<string>();
+        var errors = new List<string>();
+        var candidates = Ds4.DetectAllOwnedOrStale(nodes, id =>
+        {
+            scanned.Add(id);
+            if (id == usb) throw new IOException("marker unavailable");
+            return false;
+        }, errors.Add);
+        check(scanned.SetEquals([usb, composite]) && candidates.Count == 0 && errors.Count == 1 &&
+              errors[0].Contains(usb), "one unreadable marker must not skip later USB checks");
     }
 }

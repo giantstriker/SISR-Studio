@@ -182,6 +182,26 @@ internal sealed class HidHideSession : IDisposable
         }
     }
 
+    void CheckRules(Cloak current, CloakChange change)
+    {
+        // Additional entries may belong to another client. Check the lease's
+        // requirements without rewriting unrelated settings or claiming ownership.
+        if (!current.Active || current.Inverse ||
+            !_confirmed.IsSubsetOf(current.Blocked) ||
+            change.Owned.Allowed.Except(current.Allowed, Cloak.Names).Any())
+            throw new IOException("HidHide 运行设置已被外部修改，无法确认屏蔽");
+    }
+
+    internal void VerifyApplied()
+    {
+        lock (_sync)
+        {
+            if (_change is not { } change) throw new IOException("HidHide 会话已结束");
+            using var driver = _open();
+            CheckRules(driver.Read(), change);
+        }
+    }
+
     internal int AddCloakedHids(IEnumerable<string> hids)
     {
         lock (_sync)
@@ -191,8 +211,7 @@ internal sealed class HidHideSession : IDisposable
             if (added.Length == 0) return 0;
             using var driver = _open();
             var current = driver.Read();
-            if (!current.Active || current.Inverse)
-                throw new IOException("HidHide 运行设置已被外部修改，无法确认屏蔽");
+            CheckRules(current, change);
             var missing = added.Except(current.Blocked, Cloak.Names).ToArray();
             if (missing.Length > 0)
             {

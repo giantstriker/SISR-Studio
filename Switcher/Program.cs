@@ -281,6 +281,28 @@ internal static class Program
         Console.Error.WriteLine(last?.Message);
         return 3;
     }
+    // Ready is manual-reset and can win WaitAny over a simultaneous arrival
+    // or stop. Reconcile once at the handoff, never on the idle polling path.
+    internal static void ConfirmShield(SafeWaitHandle? applied, Func<bool> stopped,
+                                       Func<HidHideSession?> refresh)
+    {
+        if (stopped()) throw new OperationCanceledException();
+        if (applied == null) return; // legacy one-way Ready
+        refresh()?.VerifyApplied(); // no session when HidHide is waiting for the first pad
+        if (stopped()) throw new OperationCanceledException();
+        ShieldHandshake.Confirm(applied);
+    }
+
+    internal static void ValidateShieldRequest(bool hidHideOnly, List<string> cloakHids, List<string> allowExes)
+    {
+        // Even empty standby must be able to shield the next arriving pad.
+        if (allowExes.Count == 0 || allowExes.Any(string.IsNullOrWhiteSpace))
+            throw new IOException("HidHide 白名单为空，无法确认屏蔽");
+        if (!hidHideOnly && !cloakHids.Any(h => h.Trim().StartsWith(@"HID\", StringComparison.OrdinalIgnoreCase)
+                                               && h.Trim().Length > 4))
+            throw new IOException("缺少中转手柄实例，无法确认屏蔽");
+    }
+
     static int Take(int pid, List<string> cloakHids, List<string> allowExes, bool allowUnplugged, string? knownDevicesPath, bool confirmShield)
     {
         using var studio=Process.GetProcessById(pid);
@@ -401,7 +423,7 @@ internal static class Program
             }
         }
 
-        bool TryAutoShieldHotplug()
+        bool TryAutoShieldHotplug(bool confirming = false)
         {
             if (activeTarget != null)
             {
@@ -411,8 +433,10 @@ internal static class Program
                 activeTarget = null;
             }
 
-            if (!Ds4.TryDetect(out var detected, out int count, out var childHids, out _, recovery: true))
+            if (!Ds4.TryDetect(out var detected, out int count, out var childHids, out var error, recovery: true))
             {
+                if (confirming && (count != 0 || !allowUnplugged))
+                    throw error ?? new IOException("无法确认实体手柄状态");
                 if (count == 1 && childHids.Count > 0)
                     CloakLiveHids(childHids, "hot-plug enumerating");
                 return count == 1;
@@ -424,6 +448,8 @@ internal static class Program
 
             if (foundWin)
             {
+                if (confirming && !Ds4.IsWinUsbStarted(found.Id))
+                    throw new IOException("尚未确认 WinUSB 已启动");
                 Ds4.UpgradePhantomOwner(found, Log);
                 activeTarget = found;
                 UpsertTakenTarget(found);
@@ -509,10 +535,14 @@ internal static class Program
                     if (hit != WaitHandle.WaitTimeout)
                     {
                         var triggered = startupHandles[hit];
-if (ReferenceEquals(triggered, ready))
+                        if (ReferenceEquals(triggered, ready))
                         {
-                            if (StopRequested()) throw new OperationCanceledException();
-                            ShieldHandshake.Confirm(applied);
+                            ConfirmShield(applied, StopRequested, () =>
+                            {
+                                if (TryAutoShieldHotplug(confirming: true))
+                                    throw new IOException("热插拔接管尚未完成");
+                                return hidHide ?? throw new IOException("未确认中转手柄已屏蔽");
+                            });
                             break;
                         }
                         if (ReferenceEquals(triggered, stop) || ReferenceEquals(triggered, localStop) || ReferenceEquals(triggered, studioWait) || studio.HasExited)
@@ -675,10 +705,13 @@ if (ReferenceEquals(triggered, ready))
                 if (hit != WaitHandle.WaitTimeout)
                 {
                     var triggered = startupHandles[hit];
-if (ReferenceEquals(triggered, ready))
+                    if (ReferenceEquals(triggered, ready))
                     {
-                        if (StopRequested()) throw new OperationCanceledException();
-                        ShieldHandshake.Confirm(applied);
+                        ConfirmShield(applied, StopRequested, () =>
+                        {
+                            SyncPhysicalCloak("confirm");
+                            return hidHide;
+                        });
                         break;
                     }
                     if (ReferenceEquals(triggered, stop) || ReferenceEquals(triggered, localStop) || ReferenceEquals(triggered, studioWait) || studio.HasExited)
@@ -784,6 +817,7 @@ if (ReferenceEquals(triggered, ready))
                     else if(args[i]=="--confirm-shield") confirmShield=true;
                     else return 1;
                 }
+                if (confirmShield) ValidateShieldRequest(hidHideOnly, cloakHids, allowExes);
                 if(hidHideOnly)
                     return TakeHidHideOnly(pid,allowExes,knownDevicesPath,confirmShield);
                 return Take(pid,cloakHids,allowExes,allowUnplugged,knownDevicesPath,confirmShield);

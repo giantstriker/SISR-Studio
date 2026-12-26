@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
+    <StartupObject>Tests</StartupObject>
     <TargetFramework>net8.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -8,8 +9,6 @@
     <NuGetAudit>false</NuGetAudit>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../../Switcher/HidHide*.cs" />
-    <Compile Include="../../../Switcher/DeviceRecovery.cs" />
-    <Compile Include="../../../Switcher/ShieldHandshake.cs" />
+    <Compile Include="../../../Switcher/*.cs" />
   </ItemGroup>
 </Project>

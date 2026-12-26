@@ -91,18 +91,14 @@ static class Ds4
     {
         var result = new List<string>();
         if (string.IsNullOrWhiteSpace(usbId)) return result;
-        try
+        var all = inventory ?? Devices.Inventory();
+        foreach (var node in all.Values)
         {
-            var all = inventory ?? Devices.Inventory();
-            foreach (var node in all.Values)
-            {
-                if (!node.Parent.Equals(usbId, StringComparison.OrdinalIgnoreCase)) continue;
-                if (node.Kind is "Keyboard" or "Mouse") continue;
-                if (Physical.IsAnyPhysicalHidChild(node.Id))
-                    result.Add(node.Id.ToUpperInvariant());
-            }
+            if (!node.Parent.Equals(usbId, StringComparison.OrdinalIgnoreCase)) continue;
+            if (node.Kind is "Keyboard" or "Mouse") continue;
+            if (Physical.IsAnyPhysicalHidChild(node.Id))
+                result.Add(node.Id.ToUpperInvariant());
         }
-        catch { }
         return result;
     }
     static bool IsVirtualGamepadMarker(string? s)
@@ -150,38 +146,35 @@ static class Ds4
     }
     /// Enumerates all physical (USB + Bluetooth) gamepad HID collection instance IDs,
     /// strictly excluding Virtual Controller A, Virtual Controller B, and any KBM composite interfaces.
-    internal static List<string> CollectPhysicalGamepadHids()
+    internal static List<string> CollectPhysicalGamepadHids(Func<Dictionary<string, Node>>? inventory = null)
     {
+        // Only a completed, empty scan can authorize unplugged standby.
+        var all = (inventory ?? Devices.Inventory)();
         var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        try
+        var gamepadParents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var node in all.Values)
         {
-            var all = Devices.Inventory();
-            var gamepadParents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var node in all.Values)
+            if (!node.Id.StartsWith(@"HID\", StringComparison.OrdinalIgnoreCase)) continue;
+            if (node.Kind != "Game") continue;
+            if (!HasPhysicalUsbOrBluetoothAncestry(node, all)) continue;
+            if (!string.IsNullOrEmpty(node.Parent))
             {
-                if (!node.Id.StartsWith(@"HID\", StringComparison.OrdinalIgnoreCase)) continue;
-                if (node.Kind != "Game") continue;
-                if (!HasPhysicalUsbOrBluetoothAncestry(node, all)) continue;
-                if (!string.IsNullOrEmpty(node.Parent))
-                {
-                    bool hasKbmSibling = all.Values.Any(s =>
-                        s.Parent.Equals(node.Parent, StringComparison.OrdinalIgnoreCase)
-                        && s.Kind is "Keyboard" or "Mouse");
-                    if (hasKbmSibling) continue;
-                    gamepadParents.Add(node.Parent);
-                }
-                result.Add(node.Id.ToUpperInvariant());
+                bool hasKbmSibling = all.Values.Any(s =>
+                    s.Parent.Equals(node.Parent, StringComparison.OrdinalIgnoreCase)
+                    && s.Kind is "Keyboard" or "Mouse");
+                if (hasKbmSibling) continue;
+                gamepadParents.Add(node.Parent);
             }
-            foreach (var node in all.Values)
-            {
-                if (!node.Id.StartsWith(@"HID\", StringComparison.OrdinalIgnoreCase)) continue;
-                if (node.Kind is "Keyboard" or "Mouse") continue;
-                if (IsVirtualGamepadMarker(node.Id)) continue;
-                if (!string.IsNullOrEmpty(node.Parent) && gamepadParents.Contains(node.Parent))
-                    result.Add(node.Id.ToUpperInvariant());
-            }
+            result.Add(node.Id.ToUpperInvariant());
         }
-        catch { }
+        foreach (var node in all.Values)
+        {
+            if (!node.Id.StartsWith(@"HID\", StringComparison.OrdinalIgnoreCase)) continue;
+            if (node.Kind is "Keyboard" or "Mouse") continue;
+            if (IsVirtualGamepadMarker(node.Id)) continue;
+            if (!string.IsNullOrEmpty(node.Parent) && gamepadParents.Contains(node.Parent))
+                result.Add(node.Id.ToUpperInvariant());
+        }
         return result.ToList();
     }
     internal static void BounceConnectedUsbGamepadsForHidHide(Action<string>? log = null)
@@ -231,15 +224,19 @@ static class Ds4
         }
     }
 
-    internal static List<(Target Target, bool Win)> DetectAllOwnedOrStale(Action<string> onError)
+    internal static List<(Target Target, bool Win)> DetectAllOwnedOrStale(Action<string> onError) =>
+        DetectAllOwnedOrStale(Devices.Inventory(), HasStaleParameters, onError);
+
+    internal static List<(Target Target, bool Win)> DetectAllOwnedOrStale(
+        Dictionary<string, Node> all, Func<string, bool> hasStaleParameters, Action<string> onError)
     {
         var list = new List<(Target, bool)>();
-        var all = Devices.Inventory();
         foreach (var c in all.Values)
         {
-            if (!Physical.IsAnyUsbVidPid(c.Id) || !HasStaleParameters(c.Id)) continue;
+            if (!Physical.IsAnyUsbVidPid(c.Id)) continue;
             try
             {
+                if (!hasStaleParameters(c.Id)) continue;
                 if (!IsCandidateNode(c, all) || !PhysicalPath(c, all))
                     throw new IOException("不能确认原手柄身份");
                 list.Add(DetectFromCandidates(all, [c], null, null, recovery: true));
