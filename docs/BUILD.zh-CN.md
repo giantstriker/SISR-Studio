@@ -1,83 +1,46 @@
-# 在 Windows x64 上构建 SISR Studio
+# SISR Studio · 开发与打包指南
 
-[English](BUILD.md) · [中文使用指南](user-guide.md)
+[使用指南](../README.zh-CN.md) · [English](BUILD.md)
 
-准备好 Git for Windows、PowerShell 和 Windows 自带的 `tar.exe`。请使用本地 GIH 开发目录并保留其中的 Git 元数据和 SDL 头文件，构建脚本需要读取 Git 对象来校验 SISR 和 VIIPER 的源码版本。以下命令在 PowerShell 中运行。
+## 源码导航
 
-```powershell
-Set-Location "sisr studio gih"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify-upstream.ps1
-```
+| 功能 | 入口 |
+| --- | --- |
+| 启动、事件循环、界面自测 | `src/main.rs`、`src/smoke.rs` |
+| 页面、命令、布局编辑 | `src/desktop/`、`src/profile.rs`、`src/catalog/` |
+| Steam 通信与布局同步 | `src/steam.rs`、`src/steam/`、`src/steam_input.js` |
+| 手柄访问与体感 | `src/hid/`、`src/motion_ms/`、`Switcher/`、`GIH/` |
+| 虚拟输出和振动回传 | `src/engine.rs`、`src/rumble.rs`、`src/pads.rs`、`src/hid/motors.rs` |
+| Go 引擎改动与中转程序 | `relay/overlay/`、`tools/mapped-output/` |
+| 安装、卸载与验证 | `installer/`、`uninstaller/`、`tools/qa/` |
 
-Studio 只需要 SDL 子模块中的头文件。如需检出仓库锁定的全部子模块，可运行 `git submodule update --init --depth 1`。
+## Windows x64 构建
 
-## 工具链
+在包含 `Cargo.toml` 的目录执行命令。Git 仓库使用根目录，独立工程使用 `Source`。保留 Git 元数据和固定版本的上游源码，Go 改动放在 `relay/overlay/`。
 
-| 工具 | 已测试版本 | 安装位置或用途 |
-| --- | --- | --- |
-| [Rust GNU x64](https://rustup.rs/) | 1.100.1 | `.build/tools/rust/bin/rustc.exe` 或 rustup 的稳定版 GNU 工具链 |
-| [Go](https://go.dev/dl/) | 1.27.5 | `.build/tools/go/bin/go.exe` 或系统 `PATH` 中的 `go.exe` |
-| [w64devkit](https://github.com/skeeto/w64devkit/releases) | 2.12.1 | 解压后应能找到 `.build/tools/w64devkit/bin/gcc.exe` |
-| Python 和 Pillow | 3.12、13.0 | 打包检查需要 Python，便携包界面测试还需要 Pillow |
+准备 PowerShell 7、Git、.NET 8 SDK。将 GNU x64 Rust、Go 和 w64devkit 分别放到 `.build/tools/{rust,go,w64devkit}/bin`。发布检查使用 Python 和 Pillow。公开仓库不含本机缓存和完整运行包，新克隆还需准备 SDL 头文件、运行库和驱动安装程序。第一条子模块命令只在新克隆时执行。
 
-使用 rustup 时，运行 `rustup toolchain install stable-x86_64-pc-windows-gnu`。各构建脚本会设置工具链和缓存路径，请按下文示例分别启动 PowerShell 进程。为兼容包含空格的目录，Rust 脚本会从 `R:`、`Q:`、`T:`、`U:`、`V:` 中选一个空闲盘符临时映射项目目录，完成后解除映射。
+~~~powershell
+git submodule update --init --depth 1 upstream/SISR/deps/SDL
+pwsh -File ./tools/verify-upstream.ps1
+pwsh -File ./tools/fetch-runtime.ps1 -Drivers
+pwsh -File ./relay/build-engine.ps1 -Online -StageOnly
+pwsh -File ./tools/mapped-output/build.ps1
+pwsh -File ./build-rust.ps1 -Online -Tests
+~~~
 
-## 只构建编辑器
+引擎输出到 `.build/rust-ui/go/sisrcore.dll`。发布前核对 SHA-256 与 `src/engine.rs` 中的 `CORE`，不一致时先查明原因。缓存完整时可去掉 `-Online` 离线构建。若构建包含命令行工具，可运行 `.\sisr.exe status` 查看状态，或用 `.\sisr.exe layout .\templates\gamepad.vdf` 检查布局。
 
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build-rust.ps1 -Online -Tests
-```
+## 打包与验证
 
-首次运行时，`-Online` 允许 Cargo 按锁文件下载依赖。脚本随后离线运行工作区测试并生成 `target/release/sisr-studio.exe`。这一步可在手柄引擎编译前完成。只做编译检查时可加 `-Check`，该选项不能与 `-Publish` 同用。`-Format` 会运行 `cargo fmt` 并修改源文件。
+1. 准备已校验的引擎、两个辅助程序及驱动包，文件名见 `verify-release.ps1`。运行 `pwsh -File ./build-rust.ps1 -Tests -Publish`，生成目录为 `releases/rust`。
+2. 将匹配版本的干净便携包解压到 `dist/SISR-Studio-Portable/`。脚本会打包整个目录，请勿混入个人布局、备份或日志。
+3. 打开仓库根目录或独立工程中与 `Source` 并列的 `Packaging`。**Build.cmd** 编译和测试 Rust 程序，按现有清单更新文件并打包。**Repack.cmd** 复用已准备好的程序。两者都会覆盖 `Release` 下的同名文件。
+4. 在项目根目录运行 `python tools/qa/verify-portable.py`。另行实测实体输入、模式切换与振动。运行 `python tools/source_snapshot.py outputs/SISR-source.zip` 可导出项目维护的源码，文件名须未被占用。
 
-GIH 用户态代码位于 `src/hid/gih.rs`。构建 Studio 不需要 WDK。单独编译过滤驱动并运行策略测试可执行 `./GIH/Verify.ps1 -Tools <工具目录>`。本地生成的 .sys 未签名，构建脚本不会安装驱动。
+<a id="notices"></a>
+## 许可与第三方组件
 
-## 构建完整的本地发布目录
+Studio 采用 [GPL-3.0-only](../LICENSE)。[SISR](../upstream/SISR/) 和 [VIIPER](../upstream/VIIPER/) 的原作者为 Peter Repukat，采用 GPL-3.0-or-later。项目分别基于 SISR `1bf4c6f` 和 VIIPER `v0.9.0`，构建时通过覆盖文件加入 Studio 改动。
 
-在仓库根目录依次运行以下命令。每一步成功后再执行下一步。
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\fetch-runtime.ps1 -Drivers
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\relay\build-engine.ps1 -Online
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build-rust.ps1 -Online -Tests -Publish
-```
-
-1. **准备运行库。** 下载脚本会校验预设的 SHA-256，从 SISR 的 Windows 发布包提取 SDL3，并在 `Engine` 下保存 `SDL3.dll` 和 `StudioPads.dll`，供引擎和编辑器分别管理 SDL。`-Drivers` 额外下载 USB/IP 安装器供打包，脚本不会运行安装器。
-2. **编译引擎。** 构建脚本在临时目录中展开已校验的上游源码，通过 Go 的 `-overlay` 应用 [Studio 的改动](../relay/overlay/)，再运行测试并编译 `sisrcore.dll`。只有哈希与 [src/engine.rs](../src/engine.rs) 中的 `CORE` 一致时，脚本才会将 DLL 复制到 `Engine`。
-3. **发布编辑器和配套文件。** `-Publish` 将主程序、运行库、资源、许可文件和 USB/IP 安装器复制到 `releases/rust/`。在仓库根目录运行 `& ".\releases\rust\SISR Studio.exe"` 即可启动。
-
-SDL 需要 x64 Microsoft VC 14.52.37025 运行库。下载脚本默认从本机安装缓存提取 `vcruntime140.dll` 和 `vcruntime140_1.dll`。若缓存不可用，请为第一条命令添加 `-CrtDirectory`，并指定包含这两个文件的对应版本 x64 运行库目录。两个文件都会经过哈希校验并随包放在 `Engine` 中，用户运行时无需构建缓存。
-
-工具链变化或引擎源码修改可能导致哈希变化。可用 `-StageOnly` 让引擎脚本在测试和编译后停在暂存阶段，查看 `.build/rust-ui/go/sisrcore.dll`、导出头文件 `sisrcore.h` 和脚本输出的 SHA-256。先核对源码、导出函数、依赖版本及测试结果，确认变更来源后再更新 `CORE`，并重新执行正式引擎构建和发布步骤。不要为通过校验而接受来源不明的二进制文件。
-
-手柄视图从本机 Steam 读取图片。GIH 访问控制需要单独安装兼容的已签名驱动，便携版和安装程序均不附带过滤驱动。
-
-依赖已缓存且 `Engine` 和 `Drivers` 文件齐全后，可运行 `.\build.cmd` 离线执行 Rust 测试并更新发布目录。修改 Go 覆盖文件后，请先单独运行 `.\relay\build-engine.ps1` 重建引擎。已有 Go 依赖缓存时可省略 `-Online`。
-
-## 打包并检查便携版
-
-按顺序运行两个脚本，请保留 Python 断言，不要使用 `-O`。
-
-```powershell
-python tools/qa/verify-release.py
-python tools/qa/verify-portable.py
-```
-
-第一个脚本检查原生导入项、文件哈希、程序图标、GIH 管理入口及 Steam 库图片，按文件清单创建 `releases/packages/SISRStudio-Win64.zip`，并写入 `verification/rust/artifacts.json`。
-
-第二个脚本确认驱动目录只含 USB/IP 安装器，将 ZIP 解压到临时目录，再用只包含 Windows 系统目录的 `PATH` 启动程序，运行环境探测和界面测试。结果保存在 `verification/rust/`，渲染截图保存在 `verification/rendered/`。如在 `verification/reference/` 提供完整的 54 张参考图，脚本会对比其中 46 个仍由 Studio 显示的界面。其余 8 个编辑页面现由 Steam 打开。
-
-探测结果应以 `GIH` 开头。后端名称只能说明程序已集成 GIH，无法证明访问规则已经生效。
-
-常规自动化测试使用模拟手柄输入。Steam 实际输出、驱动行为、游戏兼容性和实体手柄时序仍需另行实测。
-
-## 可选的振动回传实测
-
-已安装 USB/IP 驱动时，可在关闭 Studio 输出并断开其他同型虚拟设备后，单独测试 NS、PS 和 Xbox 的振动回传。下列构建命令使用已缓存的 Go 依赖。
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\relay\build-engine.ps1 -StageOnly -BuildRumbleProbe
-python relay/test-rumble.py --probe
-```
-
-第一步额外生成 `.build/rust-ui/go/studio-rumble-probe.exe`，不会启动探针或将它放入发布包。第二步会临时接入 Switch 2 Pro、DualShock 4、DualSense、DualSense Edge 和 Xbox 360 五种虚拟手柄，每次只接入一种，按顺序检查强弱马达事件、停转及设备释放，并检查两种 DualSense 型号的左右扳机指令。该测试验证 Windows 到 VIIPER 的反馈链路，不能单独确认实体马达是否振动。
+Rust 依赖版本见 [Cargo.lock](../Cargo.lock)。SDL3、HIDAPI、MotionStudio、USB/IP、HidHide 与 Microsoft 运行库各自保留原许可。Steam 和 Steam Input 由 Valve 提供。分发前请查阅[许可文件](../Licenses/)与[第三方声明](BUILD.md#notices)。

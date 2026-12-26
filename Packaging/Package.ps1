@@ -14,7 +14,7 @@ Push-Location $project
 try {
     Invoke-CheckedScript './tools/verify-upstream.ps1'
     if (!(Test-Path -LiteralPath "$port/SISR Studio.exe")) {
-        throw 'Prepare dist/SISR-Studio-Portable from the matching clean R4 portable package first. See Packaging/README.md.'
+        throw 'Prepare dist/SISR-Studio-Portable from the matching clean portable package first. See docs/BUILD.md.'
     }
     New-Item -ItemType Directory -Force -Path $release | Out-Null
     if(!$RepackOnly){

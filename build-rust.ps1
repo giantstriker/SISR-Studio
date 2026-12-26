@@ -62,7 +62,7 @@ try {
         $dist = Join-Path $root 'releases\rust'
         [IO.Directory]::CreateDirectory($dist) | Out-Null
         Copy-Item -LiteralPath "$root/tools/cli/sisr.exe" -Destination "$dist/sisr.exe" -Force
-        foreach ($asset in @('docs/CLI.zh-CN.md','docs/WinUSB.zh-CN.md','templates/gamepad.vdf')) {
+        foreach ($asset in @('README.md', 'README.zh-CN.md', 'docs/BUILD.md', 'docs/BUILD.zh-CN.md','templates/gamepad.vdf')) {
             New-Item -ItemType Directory -Force -Path (Split-Path "$dist/$asset") | Out-Null
             Copy-Item -LiteralPath "$root/$asset" -Destination "$dist/$asset" -Force
         }

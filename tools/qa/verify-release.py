@@ -55,7 +55,7 @@ def check_access_client(exe):
     assert p.returncode == 1 and '无效进程'.encode() in p.stderr, 'GIH broker did not reject invalid PID'
 
 def package():
-    files=['docs/CLI.zh-CN.md', 'docs/WinUSB.zh-CN.md', 'templates/gamepad.vdf']+['SISR Studio.exe','sisr.exe','GIH.Switch.exe','GIH.Mapped.exe','Engine/vcruntime140.dll','Engine/vcruntime140_1.dll','Engine/sisrcore.dll','Engine/SDL3.dll','Engine/StudioPads.dll',
+    files=['README.md', 'README.zh-CN.md', 'docs/BUILD.md', 'docs/BUILD.zh-CN.md', 'templates/gamepad.vdf']+['SISR Studio.exe','sisr.exe','GIH.Switch.exe','GIH.Mapped.exe','Engine/vcruntime140.dll','Engine/vcruntime140_1.dll','Engine/sisrcore.dll','Engine/SDL3.dll','Engine/StudioPads.dll',
            'Drivers/USBip-0.9.8.1-x64.exe']
     for folder,exts in [('assets',{'.ico','.png'}),('Licenses',{'.txt'})]:
         # Only include notices distributed in this source tree.
