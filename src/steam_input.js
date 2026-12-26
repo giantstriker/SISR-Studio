@@ -137,8 +137,7 @@ async (app, choice, target = null) => {
         const check = candidate();
         return {renamed:check?.nControllerIndex === index && check.strSerialNumber === serial && check.strName === label};
     }
-    const locate = () => {
-        const pads = controllers();
+    const locate = (pads = controllers()) => {
         if (target !== null) {
             const profile = Number.isInteger(target) && profiles[target];
             if (!profile) return;
@@ -200,11 +199,15 @@ async (app, choice, target = null) => {
         return target !== null && choice?.stem ? {...missing(),notEnumerated:true} : missing();
     const i = pad.nControllerIndex;
     const serial = serialOf(pad);
-    const identity = c => JSON.stringify([c.nControllerIndex,serialOf(c),c.unVendorID,c.unProductID,c.eControllerType]);
+    // Profile aliases identify a model, not an individual hot-plug generation.
+    const identity = c => JSON.stringify([c.nControllerIndex,
+        String(c.strSerialNumber ?? "").trim().toLowerCase(),c.unVendorID,c.unProductID,c.eControllerType]);
     const pinned = identity(pad);
     const present = () => {
         const pads = controllers();
-        return pads.some(c => identity(c) === pinned);
+        const slot = pads.filter(c => c.nControllerIndex === i);
+        return slot.length === 1 && !slot[0].bRemoteDevice && identity(slot[0]) === pinned &&
+            (target === null || locate(pads)?.nControllerIndex === i);
     };
     if (typeof input.GetConfigForAppAndController !== "function")
         return incompatible("GetConfigForAppAndController");
@@ -304,7 +307,10 @@ async (app, choice, target = null) => {
     const stem = choice.stem.toLowerCase();
     const byType = type.startsWith("controller_") && normType(stem) === normType(type);
     const isMirror = choice.physicalMirror === true;
-    const selection = isMirror ? 0 : target !== null || stem === serial ? 1 : byType ? 0 : cfg?.eSelectionType === 1 ? 1 : 0;
+    // A device override wins over a type assignment. Replace it in place for
+    // the mirror instead of deleting both scopes before attempting the write.
+    const selection = !isMirror && (target !== null || stem === serial) ? 1 :
+        !isMirror && byType ? 0 : cfg?.eSelectionType === 1 ? 1 : 0;
     const url = !isMirror && (stem === serial || byType) ? choice.local : choice.cloud;
     const normalize = value => String(value ?? "").replaceAll("\\","/").toLowerCase();
     const matches = value => {
@@ -319,14 +325,9 @@ async (app, choice, target = null) => {
     if (blocked()) return busy();
     if (choice.requireGameInput && (preference() !== 2 || cfg?.bConfigurationEnabled !== true))
         return disabled;
+    // Never clear a native selection. An editor, disconnect or rejected write
+    // could otherwise leave the controller with no layout to fall back to.
     invalidate();
-    if (isMirror) {
-        try { await input.ClearSelectedConfigForApp?.(app, i, 1); } catch {}
-        if (blocked()) return busy();
-        try { await input.ClearSelectedConfigForApp?.(app, i, 0); } catch {}
-    } else {
-        try { await input.ClearSelectedConfigForApp?.(app, i, selection); } catch {}
-    }
     if (!present()) return missing();
     if (blocked()) return busy();
     const result = await input.SetSelectedConfigForApp(app,i,url,true,selection);
@@ -336,6 +337,7 @@ async (app, choice, target = null) => {
     let last;
     for (const ms of [80, 150, 220, 300, 400]) {
         await wait(ms);
+        if (blocked()) return busy();
         if (!present()) return missing();
         let current;
         try { current = await read(); } catch { continue; }

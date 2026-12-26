@@ -230,12 +230,40 @@ test('an open Steam layout is read-only even between saves and across controller
         assert.equal((await bridge(42,behaviors)).verified,true);
     }
 });
-test('opening editor during clear cancels the remaining write',async()=>{
-    const editor=editing({EditingConfigurationAppId:0});
-    const {bridge,writes,window}=setup({editor});
-    window.SteamClient.Input.ClearSelectedConfigForApp=()=>{editor.EditingConfigurationAppId=42;};
-    assert.equal((await bridge(42,choice)).editorBusy,true);
-    assert.equal(writes.length,0);
+test('editor opening at cache invalidation never strands the prior selection',async()=>{
+    for (const physicalMirror of [true,false]) {
+        const editor=editing({EditingConfigurationAppId:0});
+        const {bridge,writes,window}=setup({editor});
+        let selected='old';
+        editor.m_mapCurrentSelectedConfigs=new Map([[3,{delete(){editor.EditingConfigurationAppId=42;}}]]);
+        window.SteamClient.Input.ClearSelectedConfigForApp=()=>{selected=null;};
+        assert.equal((await bridge(42,{...choice,physicalMirror})).editorBusy,true);
+        assert.equal(writes.length,0);
+        assert.equal(selected,'old');
+    }
+});
+test('replace the active selection without clearing either scope on rejection',async()=>{
+    for (const eSelectionType of [0,1]) for (const physicalMirror of [false,true]) {
+        let selected='old';
+        const {bridge,writes,window}=setup({response:false,previous:{eSelectionType}});
+        window.SteamClient.Input.ClearSelectedConfigForApp=()=>{selected=null;};
+        assert.equal((await bridge(42,{...choice,physicalMirror})).rejected,true);
+        assert.deepEqual(writes,[[42,3,choice.cloud,true,eSelectionType]]);
+        assert.equal(selected,'old');
+    }
+});
+test('stop on a slot that becomes remote, ambiguous or changes device generation',async()=>{
+    const pad=virtualPads[1];
+    for (const mutate of [
+        pads=>{pads[0]={...pad,bRemoteDevice:true};},
+        pads=>{pads[0]={...pad,strSerialNumber:"020bf619a501"};},
+        pads=>{pads.push({...pad,nControllerIndex:pad.nControllerIndex+1});},
+    ]) {
+        const pads=[pad];
+        const {bridge,writes}=setup({enabled:true,controllerList:pads,previous(){mutate(pads);}});
+        assert.equal((await bridge(42,choice,1)).virtualMissing,true);
+        assert.equal(writes.length,0);
+    }
 });
 test('busy editors, previews and unsaved changes are preserved',async()=>{
     for(const props of [{BIsPreviewing:true},{IsUpdatingEditingConfiguration:true},
