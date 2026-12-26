@@ -511,13 +511,25 @@ export component Studio inherits Window {
                 LineTo{x:t.align==0?t.w - min(16,t.font/3):min(16,t.font/3);y:t.radius==0?t.h:0;}
                 LineTo{x:t.align==0?t.w:0;y:t.radius==0?t.h:0;}
             }
-            // Continuous outline behind the gamepad keycaps in both palettes.
             if t.kind==16: Path {
-                width:100%; height:100%; viewbox-width:300; viewbox-height:200;
-                fill:#17222f; stroke:#425669; stroke-width:1.2px;
-                commands:t.seq == 1 ?
-                    "M46 43 L254 43 C293 43 299 73 299 134 C299 194 281 211 246 191 L207 178 C189 173 111 173 93 178 L54 191 C19 211 1 194 1 134 C1 73 7 43 46 43 Z" :
-                    "M46 43 L254 43 C293 43 299 73 299 134 C299 194 281 211 246 191 L207 174 Q168 159 132 185 C118 197 101 196 82 192 L54 191 C19 211 1 194 1 134 C1 73 7 43 46 43 Z";
+                width:100%; height:100%; viewbox-width:100; viewbox-height:180;
+                fill:#202d3b; stroke:#778fa4; stroke-width:1.4px;
+                commands:"M10 34 Q10 3 55 3 Q99 3 99 34 L99 132 C99 160 76 177 55 177 C34 177 10 160 10 132 Z";
+            }
+            if t.kind==16: Path {
+                width:100%; height:100%; viewbox-width:100; viewbox-height:180;
+                fill:#35485b; stroke:#778fa4; stroke-width:1.4px;
+                commands:"M10 34 Q10 3 55 3 Q99 3 99 34 L99 79 H10 Z M55 3 V79 M10 86 H6 Q2 86 2 95 Q2 104 6 104 H10 Z M10 112 H6 Q2 112 2 121 Q2 130 6 130 H10 Z";
+            }
+            if t.kind==16: Path {
+                width:100%; height:100%; viewbox-width:100; viewbox-height:180;
+                fill:#152332; stroke:#88a6bf; stroke-width:1.4px;
+                commands:"M49 24 C49 16 61 16 61 24 V50 C61 58 49 58 49 50 Z";
+            }
+            if t.kind==16: Path {
+                width:100%; height:100%; viewbox-width:100; viewbox-height:180;
+                fill:#66caff; stroke:transparent; stroke-width:1.4px;
+                commands:"M47 12 L55 2 L63 12 Z M47 62 H63 L55 72 Z";
             }
             if t.clock: Rectangle {
                 x:9px; y:(parent.height - self.height)/2;

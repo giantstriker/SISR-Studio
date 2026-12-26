@@ -110,7 +110,7 @@ fn toolbar(f: &mut Frame, u: &Studio, d: &timeline::Timeline, x: i32, y: i32, w:
     );
 }
 
-fn palettes(f: &mut Frame, mode: i32, x: i32, y: i32, w: i32, h: i32) {
+fn palettes(desk: &Desk, f: &mut Frame, mode: i32, x: i32, y: i32, w: i32, h: i32) {
     let gap = 16;
     let available = w - 36 - gap * 3;
     let pad = available * 24 / 100;
@@ -127,7 +127,7 @@ fn palettes(f: &mut Frame, mode: i32, x: i32, y: i32, w: i32, h: i32) {
         (1, "鼠标", mouse),
     ] {
         f.text(left, top - 27, width, 23, title, 12, CYAN).bold = true;
-        palette::draw(f, mode, tab, (left, top, width, height), "");
+        palette::draw(f, mode, tab, (left, top, width, height), "",desk.art[mode as usize].clone());
         left += width + gap;
     }
 }
@@ -324,7 +324,7 @@ impl Desk {
                 0xffbc55,
             );
         }
-        palettes(f, display_mode(u), x, y, w, h);
+        palettes(self, f, display_mode(u), x, y, w, h);
         f.text(
             x + 18, y + h - 70, w - 36, 23,
             "未设 = Steam 未写入此项    ·    旧值 = 旧版字段未生效，请选关或开    ·    混合 = 本行设置不同    ·    修改仅影响本序列。",
@@ -486,13 +486,7 @@ impl Desk {
                     } else if self.sub == 2 {
                         f.boxy(x + 221, y + 215, 498, 302, SURF).edge = col(KEY);
                     } else if self.sub == 3 {
-                        f.boxy(x + 345, y + 207, 142, 305, SURF).radius = 71;
-                        f.tile(x + 346, y + 319, 139, 1, KEY);
-                        f.tile(x + 416, y + 210, 1, 110, KEY);
-                        f.boxy(x + 403, y + 255, 27, 51, SURF).radius = 14;
-                        for py in [351, 404] {
-                            f.boxy(x + 341, y + py, 18, 36, SURF).radius = 6;
-                        }
+                        palette::mouse_art(f, x + 331, y + 207, 170);
                     }
                     for (j, &(label, _, dx, dy, ww, hh)) in
                         picker::TABS[self.sub].iter().enumerate()

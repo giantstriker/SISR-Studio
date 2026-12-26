@@ -263,7 +263,7 @@ impl Desk {
         // Leave room for action-set, record, macro and native layout controls
         // even with a chord modifier and the touchpad header at minimum size.
         let height = (f.h - 65 - top - 132).clamp(140, 208);
-        palette::draw(f, target_mode, u.get_category(), (x + 2, top, 406, height), &current);
+        palette::draw(f, target_mode, u.get_category(), (x + 2, top, 406, height), &current,self.art[target_mode as usize].clone());
         let y = top + height + 2;
         let tight = y + 172 > f.h - 65;
         let pair = profile

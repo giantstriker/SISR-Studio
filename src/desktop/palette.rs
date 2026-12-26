@@ -8,28 +8,19 @@ pub(super) const QUICK_TABS: [(i32, &str); 4] =
 
 type Rect = (i32, i32, i32, i32);
 
-pub(super) fn draw(f: &mut Frame, mode: i32, tab: i32, area: Rect, selected: &str) {
+pub(super) fn draw(f: &mut Frame, mode: i32, tab: i32, area: Rect, selected: &str, art: Image) {
     let (x, y, w, h) = area;
     let mut deck = (w, h);
     match tab {
         1 => {
-            deck.0 = w.min(h * 9 / 10).min(186);
-            let (mw, mh) = deck;
-            let left = x + (w - mw) / 2;
-            let shell = f.boxy(left + mw / 12, y, mw - mw / 12, mh, 0x17222e);
-            shell.radius = mw.min(mh) / 3;
-            shell.edge = col(0x425669);
-            f.tile(left + mw * 54 / 100, y + mh * 63 / 100, 1, mh / 4, 0x354655);
+            let mw = (w / 3).min(h * 100 / 180);
+            mouse_art(f, x + (w - mw) / 2, y + (h - mw * 180 / 100) / 2, mw);
         }
         2 => {
-            // Slint preserves the 300 × 200 controller outline's aspect ratio.
-            // Size the hit grid from that exact rectangle, too.
-            deck.0 = w.min(h * 3 / 2);
-            deck.1 = deck.0 * 2 / 3;
-            let (pw, ph) = deck;
-            let shell = f.tile(x + (w - pw) / 2, y + (h - ph) / 2, pw, ph, 0);
-            shell.kind = 16;
-            shell.seq = mode;
+            let (ax, ay, aw, ah) = pad_rect((w, h), mode);
+            let t = f.tile(x + ax, y + ay, aw, ah, 0);
+            t.kind = 1;
+            t.photo = art;
         }
         3 => {
             deck.0 = w.min(h * 11 / 10).min(240);
@@ -58,7 +49,7 @@ pub(super) fn draw(f: &mut Frame, mode: i32, tab: i32, area: Rect, selected: &st
             for (slot, key) in names.split_whitespace().enumerate() {
                 let (dx, dy, kw, kh) = match tab {
                     1 => mouse(deck, key),
-                    2 => gamepad(deck, key, mode),
+                    2 => gamepad(deck, index, mode),
                     3 => numpad(deck, key),
                     _ => keyboard(deck, key, row as i32, slot as i32),
                 };
@@ -74,7 +65,15 @@ pub(super) fn draw(f: &mut Frame, mode: i32, tab: i32, area: Rect, selected: &st
                     kh,
                     label,
                     format!("key:{}", start + index),
-                    if on { BLUE } else { KEY },
+                    if on {
+                        BLUE
+                    } else {
+                        match tab {
+                            1 => 0x252b35,
+                            2 => ROW,
+                            _ => KEY,
+                        }
+                    },
                 );
                 cap.font = match tab {
                     1 if kw < 49 => 10,
@@ -87,20 +86,16 @@ pub(super) fn draw(f: &mut Frame, mode: i32, tab: i32, area: Rect, selected: &st
                     _ => 12,
                 };
                 match tab {
-                    2 => {
-                        cap.radius = if index < 4 || (8..10).contains(&index) {
+                    2 | 1 => {
+                        cap.radius = if tab == 2 && (index < 4 || (8..12).contains(&index)) {
                             kh / 2
                         } else {
-                            5
+                            3
                         };
                         cap.bold = true;
-                        cap.edge = col(if on { 0x97dfff } else { 0x586979 });
-                    }
-                    1 => {
-                        cap.radius = if key == "LEFT" || key == "RIGHT" {
-                            kw / 3
-                        } else {
-                            6
+                        cap.edge = col(if on { 0x97dfff } else { 0x465361 });
+                        if tab == 2 {
+                            cap.font = if (10..12).contains(&index) { 10 } else { 12 };
                         }
                     }
                     _ => (),
@@ -203,67 +198,108 @@ fn numpad((w, h): (i32, i32), key: &str) -> Rect {
     (x, y, width, height)
 }
 
-fn gamepad((w, h): (i32, i32), key: &str, mode: i32) -> Rect {
-    let side = (h * 15 / 100).min(w / 10);
-    let step = side + 3;
-    let left = w * 18 / 100;
-    let right = w - left;
-    let upper = h * 56 / 100;
-    let lower = h * if mode == 1 { 74 } else { 68 } / 100;
-    // Keep rectangular hit areas clear of the adjacent diamond, including
-    // the narrowest dialog and fractional scale factors.
-    let inner = w * 42 / 100;
-    let (cross, l3) = if mode == 1 {
-        ((left, upper), (inner, lower))
-    } else {
-        ((w * 34 / 100, lower), (left, h * 47 / 100))
+fn pad_rect((w, h): (i32, i32), mode: i32) -> Rect {
+    let width = w.min((h - 40) * 1000 / pad_art_height(mode));
+    let height = width * pad_art_height(mode) / 1000;
+    ((w - width) / 2, 40 + (h - 40 - height) / 2, width, height)
+}
+
+fn gamepad(size: (i32, i32), i: usize, mode: i32) -> Rect {
+    let (x, y, w, _) = pad_rect(size, mode);
+    let ((ax, ay, aw, _), buttons) = picker_pad_layout(mode);
+    let (bx, by, bw, bh) = buttons[i];
+    let mut cx = x + (bx + bw / 2 - ax) * w / aw;
+    let mut cy = y + (by + bh / 2 - ay) * w / aw;
+    // Preserve the artwork anchors, spreading close neighbours for small hit targets.
+    let points = pad_points(mode);
+    let (ww, hh) = match i {
+        4..=7 => {
+            cx = x + w / 2 + if i % 2 == 0 { -1 } else { 1 } * (w * 27 / 100).max(60);
+            cy = y - 10 - if i >= 6 { 20 } else { 0 };
+            ((w / 5).max(38), 18)
+        }
+        10..=11 => {
+            cx = x + w / 2 + if i == 10 { -19 } else { 19 };
+            cy = y - 10;
+            (34, 18)
+        }
+        8..=9 => {
+            if i == 9 && mode != 1 {
+                cx = cx.max(
+                    x + w * points[9].0 / 1000
+                        + 39
+                        + (20 - w * (points[9].0 - points[7].0) / 1000).max(0),
+                );
+                cy = cy.max(y + 50);
+            }
+            (20, 20)
+        }
+        _ => {
+            let (px, py) = if i >= 12 {
+                points[9]
+            } else {
+                (points[0].0, points[1].1)
+            };
+            let off = 19.max(w * 52 / 1000);
+            cx = x
+                + w * px / 1000
+                + match i {
+                    2 | 12 => -off,
+                    1 | 15 => off,
+                    _ => 0,
+                };
+            cy = y
+                + w * py / 1000
+                + match i {
+                    3 | 13 => -off,
+                    0 | 14 => off,
+                    _ => 0,
+                };
+            if mode != 1 {
+                if i >= 12 {
+                    cx += (20 - w * (px - points[7].0) / 1000).max(0);
+                    cy += (20 - w * (py - points[7].1) / 1000).max(0);
+                } else {
+                    cx = cx.max(
+                        x + w * points[9].0 / 1000
+                            + 67
+                            + if i == 1 {
+                                19
+                            } else if i == 2 {
+                                -19
+                            } else {
+                                0
+                            },
+                    );
+                    cy += (30 - w * py / 1000).max(0);
+                }
+            }
+            (18, 18)
+        }
     };
-    let square = |x, y, size| (x - size / 2, y - size / 2, size, size);
-    let shoulder = |x, y| (x - w / 8, y, w / 4, h * 13 / 100);
-    let center = |x| (x - w / 12, h * 22 / 100, w / 6, h * 15 / 100);
-    match key {
-        "TRIGGER_LEFT" => shoulder(left, 0),
-        "TRIGGER_RIGHT" => shoulder(right, 0),
-        "shoulder_left" => shoulder(left, h * 13 / 100 + 4),
-        "shoulder_right" => shoulder(right, h * 13 / 100 + 4),
-        "SELECT" => center(w * 41 / 100),
-        "START" => center(w * 59 / 100),
-        "JOYSTICK_LEFT" => square(l3.0, l3.1, side + 7),
-        "JOYSTICK_RIGHT" => square(w - inner, lower, side + 7),
-        "DPAD_LEFT" => square(cross.0 - step, cross.1, side),
-        "DPAD_RIGHT" => square(cross.0 + step, cross.1, side),
-        "DPAD_UP" => square(cross.0, cross.1 - step, side),
-        "DPAD_DOWN" => square(cross.0, cross.1 + step, side),
-        "A" => square(right, upper + step, side),
-        "B" => square(right + step, upper, side),
-        "X" => square(right - step, upper, side),
-        "Y" => square(right, upper - step, side),
-        _ => unreachable!("unknown gamepad key {key}"),
-    }
+    (cx - ww / 2, cy - hh / 2, ww, hh)
+}
+
+pub(super) fn mouse_art(f: &mut Frame, x: i32, y: i32, w: i32) {
+    f.tile(x, y, w, w * 180 / 100, 0).kind = 16;
 }
 
 fn mouse((w, h): (i32, i32), key: &str) -> Rect {
-    let cx = w * 54 / 100;
-    let wheel = w * 28 / 100;
-    let button = w * 26 / 100;
-    let top = h / 14;
-    let length = h / 2;
-    let side = h * 15 / 100;
-    match key {
-        "LEFT" => (cx - wheel / 2 - 4 - button, top, button, length),
-        "RIGHT" => (cx + wheel / 2 + 4, top, button, length),
-        "BACK" => (0, top + length + 12 + side, w / 3, side),
-        "FORWARD" => (0, top + length + 8, w / 3, side),
-        _ => {
-            let r = match key {
-                "SCROLL_UP" => 0,
-                "MIDDLE" => 1,
-                "SCROLL_DOWN" => 2,
-                _ => unreachable!("unknown mouse key {key}"),
-            };
-            let (y, height) = cell(length, 3, r, 1, 3);
-            (cx - wheel / 2, top + y, wheel, height)
-        }
+    let idx = picker::TABS[3]
+        .iter()
+        .position(|item| item.1.split_whitespace().last() == Some(key))
+        .unwrap();
+    let width = (w - (w / 3).min(h * 100 / 180)) / 2 - 5;
+    let height = (h / 5 - 4).min(36);
+    if idx < 5 {
+        (0, idx as i32 * (h - height) / 4, width, height)
+    } else {
+        (
+            w - width,
+            (h - height) / 4 + (idx as i32 - 5) * (height + 4),
+            width,
+            height,
+        )
     }
 }
 
@@ -275,7 +311,14 @@ mod tests {
     fn caps(mode: i32, tab: i32, w: i32, h: i32, selected: &str) -> BTreeMap<String, Tile> {
         let mut f = Frame::default();
         let commands = all_choices(mode);
-        draw(&mut f, mode, tab, (17, 39, w, h), selected);
+        draw(
+            &mut f,
+            mode,
+            tab,
+            (17, 39, w, h),
+            selected,
+            Image::default(),
+        );
         let mut buttons = BTreeMap::<String, Tile>::new();
         for t in f.v {
             let Some(id) = t.action.strip_prefix("key:") else {
@@ -353,8 +396,8 @@ mod tests {
             for w in 210..=312 {
                 let h = w * 2 / 3;
                 let mut hits = Vec::new();
-                for key in &keys {
-                    let (x, y, a, b) = gamepad((w, h), key, mode);
+                for (index, key) in keys.iter().enumerate() {
+                    let (x, y, a, b) = gamepad((w, h), index, mode);
                     assert!(x >= 0 && y >= 0 && x + a <= w && y + b <= h);
                     for &(xx, yy, aa, bb) in &hits {
                         assert!(
@@ -384,12 +427,10 @@ mod tests {
         let mouse = caps(0, 1, 156, 162, "mouse_wheel SCROLL_DOWN");
         let middle = &mouse["mouse_button MIDDLE"];
         assert!(
-            mouse["mouse_button LEFT"].x < middle.x && middle.x < mouse["mouse_button RIGHT"].x
+            mouse["mouse_button LEFT"].y < middle.y && middle.y < mouse["mouse_button RIGHT"].y
         );
-        assert!(
-            mouse["mouse_wheel SCROLL_UP"].y < middle.y
-                && middle.y < mouse["mouse_wheel SCROLL_DOWN"].y
-        );
+        assert!(mouse["mouse_wheel SCROLL_UP"].x > middle.x);
+        assert!(mouse["mouse_wheel SCROLL_UP"].y < mouse["mouse_wheel SCROLL_DOWN"].y);
         assert!(mouse["mouse_button FORWARD"].y < mouse["mouse_button BACK"].y);
         for mode in 0..=2 {
             let pad = caps(mode, 2, 252, 162, "xinput_button a");
