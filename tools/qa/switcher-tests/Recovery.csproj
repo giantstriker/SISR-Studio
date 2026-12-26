@@ -10,5 +10,6 @@
   <ItemGroup>
     <Compile Include="../../../Switcher/HidHide*.cs" />
     <Compile Include="../../../Switcher/DeviceRecovery.cs" />
+    <Compile Include="../../../Switcher/ShieldHandshake.cs" />
   </ItemGroup>
 </Project>

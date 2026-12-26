@@ -19,7 +19,8 @@ static class Ds4
     [DllImport("cfgmgr32")] static extern int CM_Get_DevNode_Status(out uint status,out uint problem,int dev,int flags);
     [DllImport("cfgmgr32",CharSet=CharSet.Unicode)] static extern int CM_Get_DevNode_Registry_PropertyW(int dev,uint prop,out uint regType,byte[] buf,ref uint len,int flags);
     [DllImport("cfgmgr32",CharSet=CharSet.Unicode)] static extern int CM_Set_DevNode_Registry_PropertyW(int dev,uint prop,byte[] buf,uint len,int flags);
-    internal static bool IsPresent(string id) => CM_Locate_DevNodeW(out _, id, 0) == 0;
+    const int Phantom = 1;
+    internal static bool IsPresent(string id) => DeviceRecovery.IsPresent(CM_Locate_DevNodeW(out _, id, 0));
     [StructLayout(LayoutKind.Sequential)] struct Key {public Guid Category;public uint Id;}
     [DllImport("cfgmgr32")] static extern int CM_Get_DevNode_PropertyW(int node,ref Key key,out uint type,byte[] data,ref int len,int flags);
     static string Property(int dev,Guid group,uint id)
@@ -52,7 +53,7 @@ static class Ds4
     static bool HasOwnerMarker(string id)
     {
         using var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\" + id + @"\Device Parameters");
-        return k?.GetValue(Owner) is string s && (s.StartsWith("SISR-GIH/2|") || s.StartsWith("SISR-GIH/1|"));
+        return DeviceRecovery.HasOwnerMarker(k?.GetValue(Owner));
     }
     static bool IsCandidateNode(Node x, Dictionary<string, Node> all)
     {
@@ -257,7 +258,40 @@ static class Ds4
     {
         using var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\" + id + @"\Device Parameters");
         if (k == null) return false;
-        return HasOwnerMarker(id) || DeviceRecovery.OurInterface(k.GetValue(Interfaces));
+        return DeviceRecovery.HasMarkers(k.GetValue(Owner), k.GetValue(Interfaces));
+    }
+
+    // Scan all USB instances, including ones that changed presence since either
+    // recovery pass. A failed scan cannot certify a clean machine.
+    static IEnumerable<string> MarkedUsbInstances()
+    {
+        using var usb = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB")
+            ?? throw new IOException("无法读取 USB 设备清单");
+        foreach (string device in usb.GetSubKeyNames())
+        {
+            if (!device.StartsWith("VID_", StringComparison.OrdinalIgnoreCase)) continue;
+            using var model = usb.OpenSubKey(device) ?? throw new IOException($"无法读取 USB 设备 {device}");
+            foreach (string instance in model.GetSubKeyNames())
+            {
+                string id = $@"USB\{device}\{instance}".ToUpperInvariant();
+                using var node = model.OpenSubKey(instance) ?? throw new IOException($"无法读取 USB 实例 {id}");
+                const string parameters = "Device Parameters";
+                if (!node.GetSubKeyNames().Contains(parameters, StringComparer.OrdinalIgnoreCase)) continue;
+                using var k = node.OpenSubKey(parameters) ?? throw new IOException($"无法读取 USB 设备参数 {id}");
+                var names = k.GetValueNames();
+                object? Read(string name) => !names.Contains(name, StringComparer.OrdinalIgnoreCase) ? null
+                    : k.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames)
+                        ?? throw new IOException($"无法回读 USB 设备标记 {id} {name}");
+                if (DeviceRecovery.HasMarkers(Read(Owner), Read(Interfaces))) yield return id;
+            }
+        }
+    }
+
+    internal static bool HasPendingRecovery()
+    {
+        bool pending = false;
+        foreach (var id in MarkedUsbInstances()) pending = true;
+        return pending;
     }
     internal static (Target Target,bool Win) Detect(Target? expected=null,int? expectedDev=null,bool recovery=false)
     {
@@ -276,7 +310,8 @@ static class Ds4
         bool recovery = false)
     {
         result = default;
-        candidateCount = 0;
+        // Zero means a completed and empty inventory, never a failed scan.
+        candidateCount = -1;
         childHids = [];
         error = null;
         try
@@ -465,6 +500,7 @@ static class Ds4
     }
     internal static bool MarkPhantom(Target t, Action<string>? log = null)
     {
+        bool writing = false;
         try
         {
             using var k = Registry.LocalMachine.OpenSubKey(t.Key, true);
@@ -474,6 +510,9 @@ static class Ds4
             else if (!DeviceRecovery.CanRemove(t.Id, existingOwner, k.GetValue(Interfaces))) return false;
             if (existingOwner != null && !Equals(existingOwner, t.Token) && !Equals(existingOwner, t.LegacyToken))
                 return false;
+            if (t.Container != Guid.Empty || t.Location != "PHANTOM" || k.GetValue("DeviceInterfaceGUID") != null
+                || k.GetValue("GIH.Recovery.Owner") != null || IsPresent(t.Id)) return false;
+            writing = true;
             k.SetValue(Owner, t.Token, RegistryValueKind.String);
             k.SetValue(Interfaces, new[] { Interface.ToString("B") }, RegistryValueKind.MultiString);
             k.Flush();
@@ -481,10 +520,27 @@ static class Ds4
         }
         catch (Exception e)
         {
+            // A partial write needs the caller's recovery pass, not a silent skip.
+            if (writing) throw new IOException($"离线设备标记写入失败 {t.Id}", e);
             log?.Invoke($"phantom mark skipped ({t.Id}): {e.Message}");
             return false;
         }
     }
+    internal static void VerifyPhantomInstall(Target t, int expectedDev)
+    {
+        if (t.Container != Guid.Empty || t.Location != "PHANTOM")
+            throw new IOException("仅允许预装离线设备");
+        using var k = Parameters(t);
+        var owner = k.GetValue(Owner, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+        var interfaces = k.GetValue(Interfaces);
+        bool conflict = k.GetValue("DeviceInterfaceGUID") != null || k.GetValue("GIH.Recovery.Owner") != null;
+        int cr = CM_Locate_DevNodeW(out int dev, t.Id, Phantom);
+        if (cr != 0) throw new IOException($"无法重新确认离线设备 CR={cr}");
+        // PHANTOM lookup also succeeds for live devices. Check NORMAL last.
+        DeviceRecovery.CheckPhantomInstall(t.Token, owner, interfaces, conflict, expectedDev, dev,
+            CM_Locate_DevNodeW(out _, t.Id, 0));
+    }
+
     internal static bool MayInstall(Target t,int dev,bool win)
     {
         if(Detect(t,dev,recovery:!win).Win==win) return false;
@@ -520,11 +576,10 @@ static class Ds4
             if (k == null) return true;
             var owner = k.GetValue(Owner);
             var interfaces = k.GetValue(Interfaces);
-            if (owner == null && !DeviceRecovery.OurInterface(interfaces)) return true;
+            if (owner == null && !DeviceRecovery.HasMarkers(owner, interfaces)) return true;
             if (!DeviceRecovery.CanRemove(t.Id, owner, interfaces))
                 throw new IOException("离线设备标记或接口不匹配");
             if (IsPresent(t.Id)) throw new IOException("设备已重新连接，需要在线恢复");
-            const int Phantom = 1;
             const uint ConfigFlags = 0x0B;
             int cr = CM_Locate_DevNodeW(out int dev, t.Id, Phantom);
             if (cr != 0) throw new IOException($"无法打开离线设备 CR={cr}");
@@ -533,6 +588,7 @@ static class Ds4
             cr = CM_Get_DevNode_Registry_PropertyW(dev, ConfigFlags, out uint kind, buf, ref len, 0);
             uint desired = DeviceRecovery.ReinstallFlags(cr, kind, len, BitConverter.ToUInt32(buf));
             BitConverter.TryWriteBytes(buf, desired);
+            if (IsPresent(t.Id)) throw new IOException("设备已重新连接，停止写入离线重装标志");
             cr = CM_Set_DevNode_Registry_PropertyW(dev, ConfigFlags, buf, 4, 0);
             if (cr != 0) throw new IOException($"无法设置离线重装标志 CR={cr}");
             len = 4;
@@ -554,38 +610,29 @@ static class Ds4
     {
         int cleaned = 0, failed = 0;
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void RecoverOne(string id, string hid)
+        {
+            try
+            {
+                if (visited.Contains(id) || !HasStaleParameters(id) || IsPresent(id)) return;
+                visited.Add(id);
+                var phantom = new Target(id, Guid.Empty, "PHANTOM", string.IsNullOrWhiteSpace(hid) ? id : hid);
+                if (RestoreOffline(phantom, log)) cleaned++; else failed++;
+            }
+            catch (Exception e)
+            {
+                failed++;
+                log?.Invoke($"offline device check failed ({id}): {e.Message}");
+            }
+        }
         if (!string.IsNullOrWhiteSpace(archivePath))
         {
             var (archivedUsbs, _) = Archive.LoadForThisMachine(archivePath);
-            foreach (var u in archivedUsbs)
-            {
-                if (!visited.Add(u.UsbId) || IsPresent(u.UsbId) || !HasStaleParameters(u.UsbId)) continue;
-                var phantom = new Target(u.UsbId, Guid.Empty, "PHANTOM", string.IsNullOrWhiteSpace(u.HidId) ? u.UsbId : u.HidId);
-                if (RestoreOffline(phantom, log)) cleaned++; else failed++;
-            }
+            foreach (var u in archivedUsbs) RecoverOne(u.UsbId, u.HidId);
         }
         try
         {
-            using var usbRoot = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB");
-            if (usbRoot == null) throw new IOException("无法读取 USB 设备清单");
-            {
-                foreach (var devKeyName in usbRoot.GetSubKeyNames())
-                {
-                    if (!devKeyName.StartsWith("VID_", StringComparison.OrdinalIgnoreCase)) continue;
-                    using var devKey = usbRoot.OpenSubKey(devKeyName);
-                    if (devKey == null) continue;
-                    foreach (var inst in devKey.GetSubKeyNames())
-                    {
-                        string fullId = $@"USB\{devKeyName}\{inst}".ToUpperInvariant();
-                        if (!visited.Add(fullId) || IsPresent(fullId)) continue;
-                        if (HasStaleParameters(fullId))
-                        {
-                            var phantom = new Target(fullId, Guid.Empty, "PHANTOM", fullId);
-                            if (RestoreOffline(phantom, log)) cleaned++; else failed++;
-                        }
-                    }
-                }
-            }
+            foreach (string id in MarkedUsbInstances()) RecoverOne(id, id);
         }
         catch (Exception e)
         {

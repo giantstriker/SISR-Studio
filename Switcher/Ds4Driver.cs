@@ -113,6 +113,7 @@ internal static class Ds4Driver {
    if(!SetupDiSetDeviceInstallParamsW(h,0,ref o)||!SetupDiBuildDriverInfoList(h,0,1))throw new Win32Exception();
    var n=new Node{size=Marshal.SizeOf(typeof(Node))};
    if(!SetupDiOpenDeviceInfoW(h,id,0,2,ref n)) throw new Win32Exception();
+   int initial=n.dev;
    for(int i=0;;i++){
     var d=new Driver{size=Marshal.SizeOf(typeof(Driver))};
     if(!SetupDiEnumDriverInfoW(h,ref n,1,i,ref d))throw new Win32Exception();
@@ -129,6 +130,8 @@ internal static class Ds4Driver {
      if(!String.Equals(info.inf,file,StringComparison.OrdinalIgnoreCase)||!info.section.Equals("WINUSB",StringComparison.OrdinalIgnoreCase))continue;
      bool reboot;
      const int DIIRFLAG_FORCE_INF = 0x00000002;
+     if(n.dev!=initial) throw new IOException("Device changed");
+     Ds4.VerifyPhantomInstall(target,initial);
      if(!DiInstallDevice(IntPtr.Zero,h,ref n,ref d,DIIRFLAG_FORCE_INF,out reboot))throw new Win32Exception();
      return reboot?"Reboot required":"Installed";
     }finally{Marshal.FreeHGlobal(ptr);}

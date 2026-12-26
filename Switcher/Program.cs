@@ -94,7 +94,6 @@ internal static class Program
     [StructLayout(LayoutKind.Sequential)]
     struct SecurityAttributes { public int nLength; public nint lpSecurityDescriptor; public int bInheritHandle; }
     [DllImport("user32",CharSet=CharSet.Unicode)] static extern int MessageBoxW(nint window,string message,string title,uint flags);
-    [DllImport("kernel32",SetLastError=true,CharSet=CharSet.Unicode)] static extern SafeWaitHandle OpenEventW(uint access,bool inherit,string name);
     [DllImport("kernel32",SetLastError=true,CharSet=CharSet.Unicode)] static extern SafeWaitHandle CreateEventW(ref SecurityAttributes sa,bool manualReset,bool initialState,string name);
     [DllImport("kernel32")] static extern nint LocalFree(nint hMem);
     [DllImport("kernel32")] static extern uint WaitForSingleObject(SafeWaitHandle h,uint timeout);
@@ -221,15 +220,30 @@ internal static class Program
     static int ScrubCleanSlate(string archivePath, string reason)
     {
         int rc = RecoverHidHide(reason);
-        var (cleaned, failed) = Ds4.RestoreAllOfflineMarked(archivePath, Log);
-        if (failed > 0) rc = 3;
-        var ownedOrStale = Ds4.DetectAllOwnedOrStale(error => { Log(error); rc = 3; });
-        foreach (var (ownedTarget, _) in ownedOrStale)
+        int cleaned = 0, failed = 0, targets = 0;
+        try
         {
-            if (Restore(ownedTarget, archivePath) != 0)
-                rc = 3;
+            (cleaned, failed) = Ds4.RestoreAllOfflineMarked(archivePath, Log);
+            if (failed > 0) rc = 3;
         }
-        Log($"[{reason}] clean-slate scrub finished (targets={ownedOrStale.Count}, offlineCleaned={cleaned}, pending={failed}, rc={rc}).");
+        catch (Exception e) { Log($"[{reason}] offline recovery: {e}"); rc = 3; }
+        try
+        {
+            var ownedOrStale = Ds4.DetectAllOwnedOrStale(error => { Log(error); rc = 3; });
+            targets = ownedOrStale.Count;
+            foreach (var (ownedTarget, _) in ownedOrStale)
+            {
+                if (Restore(ownedTarget, archivePath) != 0) rc = 3;
+            }
+        }
+        catch (Exception e) { Log($"[{reason}] device recovery: {e}"); rc = 3; }
+        try
+        {
+            // A device may have crossed from online to offline between the two passes.
+            if (Ds4.HasPendingRecovery()) { Log($"[{reason}] recovery markers remain"); rc = 3; }
+        }
+        catch (Exception e) { Log($"[{reason}] recovery verification: {e}"); rc = 3; }
+        Log($"[{reason}] clean-slate scrub finished (targets={targets}, offlineCleaned={cleaned}, pending={failed}, rc={rc}).");
         return rc;
     }
     static int Restore(Target? expected=null, string? knownDevicesPath=null)
@@ -267,16 +281,12 @@ internal static class Program
         Console.Error.WriteLine(last?.Message);
         return 3;
     }
-    static int Take(int pid, List<string> cloakHids, List<string> allowExes, bool allowUnplugged, string? knownDevicesPath)
+    static int Take(int pid, List<string> cloakHids, List<string> allowExes, bool allowUnplugged, string? knownDevicesPath, bool confirmShield)
     {
         using var studio=Process.GetProcessById(pid);
         var studioUserSid=ConfirmStudio(studio);
-        var readyHandle=OpenEventW(0x00100000,false,@"Local\SISR.GIH.Ready."+pid);
-        if(readyHandle.IsInvalid)
-            throw new IOException("需要 Studio 创建未触发的采集确认事件");
-        using var ready=new ManualResetEvent(false){SafeWaitHandle=readyHandle};
-        if(ready.WaitOne(0))
-            ready.Reset();
+        using var ready = ShieldHandshake.OpenReady(pid);
+        using var applied = confirmShield ? ShieldHandshake.OpenApplied(pid) : null;
         using var stop=new EventWaitHandle(false,EventResetMode.ManualReset,Stop,out _);
         stop.Reset();
         using var localStop=OpenOrCreateLocalStopEvent(pid, studioUserSid);
@@ -352,16 +362,18 @@ internal static class Program
                 var phantom = new Target(u.UsbId, Guid.Empty, "PHANTOM", string.IsNullOrWhiteSpace(u.HidId) ? u.UsbId : u.HidId, nativeInf, u.Kind);
                 if(Ds4.MarkPhantom(phantom, Log))
                 {
+                    // The mark itself needs recovery even if the install fails during a replug.
+                    UpsertTakenTarget(phantom);
                     try
                     {
                         string pr = Ds4Driver.InstallWinUsbPhantom(phantom);
                         Log($"pre-armed phantom WINUSB ({phantom.Id}): {pr}");
-                        UpsertTakenTarget(phantom);
                     }
                     catch(Exception pe)
                     {
                         Log($"pre-arm phantom skipped ({phantom.Id}): {pe.Message}");
-                        Ds4.RestoreOffline(phantom, Log);
+                        if (!Ds4.IsPresent(phantom.Id) && !Ds4.RestoreOffline(phantom, Log))
+                            throw new IOException("无法撤销离线设备预接管", pe);
                     }
                 }
             }
@@ -449,7 +461,7 @@ internal static class Program
 
         try
         {
-            if(StopRequested()) return 6;
+            if(StopRequested()) throw new OperationCanceledException();
             var allCloakHids = cloakHids.Concat(archivedHids).Concat(initialChildHids)
                 .Where(s => !string.IsNullOrWhiteSpace(s) && s.Trim().StartsWith(@"HID\", StringComparison.OrdinalIgnoreCase))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -462,7 +474,7 @@ internal static class Program
             if(target!=null)
             {
                 Ds4.Mark(target);
-                if(StopRequested()) return 6;
+                if(StopRequested()) throw new OperationCanceledException();
                 string result=Ds4Driver.Find(target,true,true);
                 Log("winusb.inf WINUSB: "+result);
                 if(result!="Installed" && result!="Reboot required") throw new IOException(result);
@@ -497,7 +509,12 @@ internal static class Program
                     if (hit != WaitHandle.WaitTimeout)
                     {
                         var triggered = startupHandles[hit];
-                        if (ReferenceEquals(triggered, ready)) break;
+if (ReferenceEquals(triggered, ready))
+                        {
+                            if (StopRequested()) throw new OperationCanceledException();
+                            ShieldHandshake.Confirm(applied);
+                            break;
+                        }
                         if (ReferenceEquals(triggered, stop) || ReferenceEquals(triggered, localStop) || ReferenceEquals(triggered, studioWait) || studio.HasExited)
                         {
                             outcome = 6;
@@ -550,20 +567,15 @@ internal static class Program
                 }
             }
         }
+        catch (OperationCanceledException) { outcome = 6; }
         catch(Exception e){outcome=1;Log("take failed, rolling back: "+e);Console.Error.WriteLine(e.Message);}
         finally
         {
             RecoverHidHide("gih-release", hidHide); // ScrubCleanSlate retries below.
             foreach(var t in takenTargets)
             {
-                if(Ds4.IsPresent(t.Id))
-                {
-                    if(Restore(t, archivePath)!=0) outcome=3;
-                }
-                else
-                {
-                    if(!Ds4.RestoreOffline(t,Log)) outcome=3;
-                }
+                // Restore handles both online and offline devices, and retries a replug race.
+                if (Restore(t, archivePath) != 0) outcome = 3;
             }
             if (ScrubCleanSlate(archivePath, "gih-teardown") != 0)
                 outcome = 3;
@@ -586,16 +598,12 @@ internal static class Program
             || up.Contains("VIIPER", StringComparison.Ordinal)
             || Physical.IsVirtualText(up);
     }
-    static int TakeHidHideOnly(int pid, List<string> allowExes, string? knownDevicesPath)
+    static int TakeHidHideOnly(int pid, List<string> allowExes, string? knownDevicesPath, bool confirmShield)
     {
         using var studio = Process.GetProcessById(pid);
         var studioUserSid = ConfirmStudio(studio);
-        var readyHandle = OpenEventW(0x00100000, false, @"Local\SISR.GIH.Ready." + pid);
-        if (readyHandle.IsInvalid)
-            throw new IOException("需要 Studio 创建未触发的采集确认事件");
-        using var ready = new ManualResetEvent(false) { SafeWaitHandle = readyHandle };
-        if (ready.WaitOne(0))
-            ready.Reset();
+        using var ready = ShieldHandshake.OpenReady(pid);
+        using var applied = confirmShield ? ShieldHandshake.OpenApplied(pid) : null;
         using var stop = new EventWaitHandle(false, EventResetMode.ManualReset, Stop, out _);
         stop.Reset();
         using var localStop = OpenOrCreateLocalStopEvent(pid, studioUserSid);
@@ -644,7 +652,7 @@ internal static class Program
         try
         {
             ConfirmStudio(studio);
-            if (StopRequested()) return 6;
+            if (StopRequested()) throw new OperationCanceledException();
             SyncPhysicalCloak("initial");
             if (hidHide != null)
             {
@@ -667,7 +675,12 @@ internal static class Program
                 if (hit != WaitHandle.WaitTimeout)
                 {
                     var triggered = startupHandles[hit];
-                    if (ReferenceEquals(triggered, ready)) break;
+if (ReferenceEquals(triggered, ready))
+                    {
+                        if (StopRequested()) throw new OperationCanceledException();
+                        ShieldHandshake.Confirm(applied);
+                        break;
+                    }
                     if (ReferenceEquals(triggered, stop) || ReferenceEquals(triggered, localStop) || ReferenceEquals(triggered, studioWait) || studio.HasExited)
                     {
                         outcome = 6;
@@ -703,6 +716,7 @@ internal static class Program
                 catch (Exception e) { Log("HidHide-only hotplug error: " + e.Message); }
             }
         }
+        catch (OperationCanceledException) { outcome = 6; }
         catch (Exception e)
         {
             Log("HidHide-only take failed: " + e);
@@ -758,7 +772,7 @@ internal static class Program
                 var cloakHids=new List<string>();
                 var allowExes=new List<string>();
                 bool allowUnplugged=false;
-                bool hidHideOnly=false;
+                bool hidHideOnly=false, confirmShield=false;
                 string? knownDevicesPath=null;
                 for(int i=2;i<args.Length;i++)
                 {
@@ -767,11 +781,12 @@ internal static class Program
                     else if(args[i]=="--known-devices" && i+1<args.Length) knownDevicesPath=args[++i];
                     else if(args[i]=="--allow-unplugged") allowUnplugged=true;
                     else if(args[i]=="--hidhide-only") hidHideOnly=true;
+                    else if(args[i]=="--confirm-shield") confirmShield=true;
                     else return 1;
                 }
                 if(hidHideOnly)
-                    return TakeHidHideOnly(pid,allowExes,knownDevicesPath);
-                return Take(pid,cloakHids,allowExes,allowUnplugged,knownDevicesPath);
+                    return TakeHidHideOnly(pid,allowExes,knownDevicesPath,confirmShield);
+                return Take(pid,cloakHids,allowExes,allowUnplugged,knownDevicesPath,confirmShield);
             }
             return 1;
         } finally {gate.ReleaseMutex();}

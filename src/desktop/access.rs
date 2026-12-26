@@ -307,9 +307,9 @@ impl Panel {
                         notify(
                             u,
                             -1,
-                            format!("启动后台模式切换失败 · {e}（已恢复无屏蔽映射）"),
+                            format!("启动后台模式切换失败 · {e}"),
                         );
-                        return (true, PollAction::RestartOutputAndSync);
+                        return (true, PollAction::ScrubSyncOnly);
                     }
                 }
             }
@@ -319,7 +319,21 @@ impl Panel {
         if let Some(outcome) = switcher::take_transition_result() {
             self.target_in_flight = None;
             self.refresh();
+            if switcher::recovery_pending() {
+                self.source_cloaked = false;
+                self.manual_native_override = true;
+                self.resync_at.clear();
+                if u.get_running() && !u.get_stopping() {
+                    u.invoke_toggle();
+                }
+                let err = outcome.err().unwrap_or_else(|| "屏蔽状态已变化".into());
+                notify(u, -1, format!("{err} · 恢复尚未确认，已暂停输出，请重试取消屏蔽"));
+                return (true, PollAction::ScrubSyncOnly);
+            }
             if game_mode {
+                if let Err(e) = &outcome {
+                    notify(u, -1, format!("切换屏蔽模式失败 · {e}"));
+                }
                 self.source_cloaked = false;
                 self.resync_at.clear();
                 return (true, action);
@@ -359,7 +373,7 @@ impl Panel {
                     notify(
                         u,
                         -1,
-                        format!("切换屏蔽模式失败 · {err}（已自动恢复无屏蔽映射）"),
+                        format!("切换屏蔽模式失败 · {err} · 正在尝试无屏蔽映射"),
                     );
                     return (true, PollAction::RestartOutputAndSync);
                 }
@@ -508,7 +522,7 @@ impl Panel {
             );
         }
         if key == "accessforget" {
-            if self.direct || mapped::source_bridge() || self.is_transitioning() {
+            if self.direct || mapped::source_bridge() || self.is_transitioning() || switcher::recovery_pending() {
                 return Err("请先点击「取消屏蔽」后再清空记忆存档".into());
             }
             crate::hid::clear_known_devices()?;

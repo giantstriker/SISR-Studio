@@ -61,6 +61,7 @@ static class Tests
 
     static void Main()
     {
+        HandshakeTests.Run(Check, Fails);
         var d = new Device();
         d.Recover();
         Check(d.Opens == 0 && d.State.Same(Device.Original), "never clear without ownership");
@@ -132,6 +133,15 @@ static class Tests
             Check(total == 1, "exclusive port failure retry, concurrent duplicate");
         }
         Check(d.State.Same(Device.Original), "no leaked hotplug devices");
+        foreach (var crash in new[]{ false, true })
+        {
+            d = new Device();
+            var lease = d.Start();
+            d.FailAt = d.Writes + 1;
+            Fails(() => lease.AddCloakedHids([@"HID\A"]));
+            if (crash) d.Recover(); else lease.Restore();
+            Check(d.State.Same(Device.Original), "previously blocked ID survives a failed hotplug");
+        }
         string id = @"USB\VID_1234&PID_4321\PAD";
         string token = $"SISR-GIH/2|{id}|container|port|hid|input.inf|HIDUSB";
         string[] marker = [DeviceRecovery.Interface.ToString("B")];
@@ -145,6 +155,28 @@ static class Tests
         Check(DeviceRecovery.ReinstallFlags(0x25, 0, 0, 0) == 0x20, "missing flags");
         Fails(() => DeviceRecovery.ReinstallFlags(1, 4, 4, 0));
         Fails(() => DeviceRecovery.ReinstallFlags(0, 4, 2, 0));
+        Check(DeviceRecovery.IsPresent(0), "located online");
+        Check(!DeviceRecovery.IsPresent(0x0D) && !DeviceRecovery.IsPresent(0x24), "confirmed absent");
+        Fails(() => DeviceRecovery.IsPresent(0x33)); // access denied
+        Fails(() => DeviceRecovery.IsPresent(0x13)); // configuration manager failed
+        Check(!DeviceRecovery.HasMarkers("other", new[] { "foreign" }), "foreign only");
+        Check(DeviceRecovery.HasMarkers(token, null), "orphan owner");
+        Check(DeviceRecovery.HasMarkers("SISR-GIH/1|", null), "partial legacy owner still pending");
+        Check(DeviceRecovery.HasMarkers(null, marker), "orphan interface");
+        Check(DeviceRecovery.HasMarkers(null, marker[0]), "wrong interface type still pending");
+        var mixed = new[] { "foreign", marker[0] };
+        Check(DeviceRecovery.HasMarkers(null, mixed) && !DeviceRecovery.CanRemove(id, null, mixed),
+              "pending mixed interfaces preserved");
+        var phantom = $"SISR-GIH/2|{id}|{Guid.Empty:D}|PHANTOM|hid|input.inf|HIDUSB";
+        DeviceRecovery.CheckPhantomInstall(phantom, phantom, marker, false, 10, 10, 0x0D);
+        Fails(() => DeviceRecovery.CheckPhantomInstall(phantom, phantom, marker, false, 10, 10, 0)); // reattached
+        Fails(() => DeviceRecovery.CheckPhantomInstall(phantom, phantom, marker, false, 10, 10, 0x33));
+        Fails(() => DeviceRecovery.CheckPhantomInstall(phantom, phantom, marker, false, 10, 11, 0x0D));
+        Fails(() => DeviceRecovery.CheckPhantomInstall(phantom, token, marker, false, 10, 10, 0x0D));
+        Fails(() => DeviceRecovery.CheckPhantomInstall(phantom, null, marker, false, 10, 10, 0x0D));
+        Fails(() => DeviceRecovery.CheckPhantomInstall(phantom, phantom, null, false, 10, 10, 0x0D));
+        Fails(() => DeviceRecovery.CheckPhantomInstall(phantom, phantom, mixed, false, 10, 10, 0x0D));
+        Fails(() => DeviceRecovery.CheckPhantomInstall(phantom, phantom, marker, true, 10, 10, 0x0D));
         Console.WriteLine($"Switcher recovery passed {count} checks");
     }
 }

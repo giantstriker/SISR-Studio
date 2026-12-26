@@ -29,6 +29,9 @@ static TAKING: AtomicBool = AtomicBool::new(false);
 static STARTING: AtomicBool = AtomicBool::new(false);
 static RESTORING: AtomicBool = AtomicBool::new(false);
 static TRANSITIONING: AtomicBool = AtomicBool::new(false);
+// Separate from TRANSITIONING so a failed rollback can be retried, but output
+// cannot restart while the state of the driver or the cloak is unknown.
+static RECOVERY_PENDING: AtomicBool = AtomicBool::new(false);
 static TRANSITION_ID: AtomicU64 = AtomicU64::new(0);
 static TAKE_LAUNCH_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static OP_LOCK: Mutex<()> = Mutex::new(());
@@ -217,8 +220,12 @@ pub(super) fn reader_lock() -> Res<MutexGuard<'static, ()>> {
     Ok(lock)
 }
 
+pub fn recovery_pending() -> bool {
+    RECOVERY_PENDING.load(SeqCst)
+}
+
 pub fn blocks_output() -> bool {
-    if TRANSITIONING.load(SeqCst) || restoring() {
+    if TRANSITIONING.load(SeqCst) || restoring() || recovery_pending() {
         return true;
     }
     if super::mapped::source_bridge() && super::winusb::output_ready() {
@@ -229,7 +236,6 @@ pub fn blocks_output() -> bool {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
     fn CreateEventW(
         sa: *mut std::ffi::c_void,
         manual: i32,
@@ -270,6 +276,9 @@ fn launch(take: bool, cloak_hid: Option<&str>, hidhide_only: bool) -> Res<OwnedH
     let image: Vec<_> = verified.as_os_str().encode_wide().chain([0]).collect();
     let args = if take {
         let mut cmd = format!("--take {}", std::process::id());
+        if hidhide_only || cloak_hid.is_some() {
+            cmd.push_str(" --confirm-shield");
+        }
         let known_path = super::known_devices_path();
         if let Some(ks) = known_path.to_str() {
             cmd.push_str(&format!(" --known-devices \"{ks}\""));
@@ -316,11 +325,9 @@ fn launch(take: bool, cloak_hid: Option<&str>, hidhide_only: bool) -> Res<OwnedH
         cmd.raw_arg(&args)
             .creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW);
         if let Ok(child) = cmd.spawn() {
-            let pid = child.id();
-            let h = unsafe { OpenProcess(0x0010_1000, 0, pid) }; // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
-            if !h.is_null() {
-                return Ok(unsafe { OwnedHandle::from_raw_handle(h) });
-            }
+            // Keep the original process handle. Re-opening by PID can race exit
+            // and previously caused a second elevated launch on OpenProcess failure.
+            return Ok(OwnedHandle::from(child));
         }
     }
     let args = super::wide(&args);
@@ -341,7 +348,11 @@ fn launch(take: bool, cloak_hid: Option<&str>, hidhide_only: bool) -> Res<OwnedH
 }
 
 fn confirmation() -> Res<OwnedHandle> {
-    let key = super::wide(&format!(r"Local\SISR.GIH.Ready.{}", std::process::id()));
+    named_confirmation("Ready")
+}
+
+fn named_confirmation(stage: &str) -> Res<OwnedHandle> {
+    let key = super::wide(&format!(r"Local\SISR.GIH.{stage}.{}", std::process::id()));
     let raw = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, key.as_ptr()) };
     let error = std::io::Error::last_os_error();
     if raw.is_null() {
@@ -458,9 +469,7 @@ fn scrub_clean_slate(require_explicit_restore_when_no_lease: bool) -> Res<()> {
     // Terminate any stray `GIH.Mapped.exe` and wait for all USB/IP virtual slots to detach.
     super::mapped::kill_stray_mapped();
 
-    if super::gih::active() {
-        let _ = super::gih::stop();
-    }
+    let gih_result = if super::gih::active() { super::gih::stop() } else { Ok(()) };
 
     // Signal active `GIH.Switch.exe` lease to run its clean-slate `finally` teardown & join watcher.
     signal_local_stop();
@@ -468,6 +477,7 @@ fn scrub_clean_slate(require_explicit_restore_when_no_lease: bool) -> Res<()> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
+    let had_lease = prev_lease.is_some();
     let lease_exit = if let Some(handle) = prev_lease {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !handle.is_finished() {
@@ -484,7 +494,8 @@ fn scrub_clean_slate(require_explicit_restore_when_no_lease: bool) -> Res<()> {
 
     // Run explicit elevated `GIH.Switch.exe --restore` if no live lease cleanly tore down
     // (when targeting `取消屏蔽`) or if any WinUSB device remains attached.
-    let need_explicit_restore = (require_explicit_restore_when_no_lease && lease_exit != Some(0))
+    let need_explicit_restore = ((require_explicit_restore_when_no_lease || had_lease)
+        && lease_exit != Some(0))
         || super::winusb::attached();
     if need_explicit_restore {
         note("正在后台恢复原生驱动和原有 HidHide 规则…");
@@ -500,12 +511,14 @@ fn scrub_clean_slate(require_explicit_restore_when_no_lease: bool) -> Res<()> {
     TAKING.store(false, SeqCst);
     *TAKE_LAUNCH_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     drop(reader_guard);
-    Ok(())
+    gih_result.map_err(|e| format!("GIH 限制未确认解除 · {e}"))
 }
 
 fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<ShieldMode> {
+    let retry = RECOVERY_PENDING.swap(true, SeqCst);
     let _op_guard = transition_guard(&OP_LOCK, Duration::from_secs(60), signal_local_stop)?;
-    scrub_clean_slate(target == ShieldMode::None)?;
+    scrub_clean_slate(retry || target == ShieldMode::None)?;
+    RECOVERY_PENDING.store(false, SeqCst);
     STEAM_READY.store(false, SeqCst);
     if clear_archive {
         super::clear_known_devices()?;
@@ -540,79 +553,122 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
     };
 
     let event = confirmation_with_retry()?;
+    let applied = named_confirmation("Applied")?;
     note(if hidhide_only {
         "正在应用新模式：HIDHIDE 免换驱动屏蔽 + 中转手柄…"
     } else {
         "正在应用新模式：GIH WinUSB 截流 + 中转手柄 + HidHide…"
     });
     let child = launch(true, cloak_hid.as_deref(), hidhide_only)?;
+    RECOVERY_PENDING.store(true, SeqCst);
     *TAKE_LAUNCH_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     STARTING.store(false, SeqCst);
     super::nudge_scan();
 
-    loop {
-        match unsafe { WaitForSingleObject(child.as_raw_handle(), 25) } {
-            WAIT_TIMEOUT => {
-                if STEAM_READY.load(SeqCst) || super::winusb::output_ready_live() {
-                    if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
-                        note("无法确认采集，等待回退");
-                        continue;
-                    }
-                    super::winusb::refresh_output_ready();
-                    note(if hidhide_only {
-                        "HIDHIDE 屏蔽与虚拟源 DS4 已就绪 · 免换驱动运行中"
-                    } else {
-                        "WinUSB 虚拟源 DS4 已就绪 · 正在由 HidHide 屏蔽"
-                    });
-                    let lease_thread = thread::spawn(move || -> Option<u32> {
-                        let keep_event = event;
-                        unsafe {
-                            WaitForSingleObject(child.as_raw_handle(), u32::MAX);
-                        }
-                        let mut code = 0u32;
-                        let ok =
-                            unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut code) } != 0;
-                        drop(child);
-                        drop(keep_event);
-                        if TRANSITION_ID.load(SeqCst) == seq {
-                            super::mapped::set_expected_cloak_id(None);
-                            super::mapped::scrub_runtime(false);
-                            super::winusb::clear_state();
-                            ACTIVE_MODE.store(0, SeqCst);
-                            STARTING.store(false, SeqCst);
-                            TAKING.store(false, SeqCst);
-                            if ok && code != 0 && code != 6 {
-                                note(result_message(code));
-                            }
-                        }
-                        ok.then_some(code)
-                    });
-                    *ACTIVE_LEASE.lock().unwrap_or_else(|e| e.into_inner()) = Some(lease_thread);
-                    // Allow Virtual Controller A's HID VID/PID descriptor & StudioPads SDL scan
-                    // to settle before `sisrcore.dll` runs `SDL_InitSubSystem`.
-                    thread::sleep(Duration::from_millis(450));
-                    let live = ACTIVE_LEASE.lock().unwrap_or_else(|e| e.into_inner())
-                        .as_ref().is_some_and(|task| !task.is_finished());
-                    if !live || !taking() || active_shield_mode() != target {
-                        return Err("驱动助手在准备阶段退出，未确认屏蔽生效".into());
-                    }
-                    return Ok(target);
-                }
+    let result = wait_for_shield(&child, &event, &applied, Duration::from_secs(90), || {
+        STEAM_READY.load(SeqCst) || super::winusb::output_ready_live()
+    });
+    let armed = result.is_ok();
+    if !armed {
+        if unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
+            // These exits either did not touch the driver or explicitly rolled back.
+            if matches!(exit_code(&child), Some(0 | 2 | 5 | 6 | 7)) {
+                RECOVERY_PENDING.store(false, SeqCst);
             }
+            return result.map(|_| target);
+        }
+        signal_local_stop();
+    } else {
+        RECOVERY_PENDING.store(false, SeqCst);
+    }
+    // A timed-out assistant must remain owned until it has finished rollback.
+    let lease_thread = thread::spawn(move || -> Option<u32> {
+        let _events = (event, applied);
+        let code = loop {
+            let timeout = if armed { u32::MAX } else { 250 };
+            match unsafe { WaitForSingleObject(child.as_raw_handle(), timeout) } {
+                WAIT_OBJECT_0 => break exit_code(&child),
+                WAIT_TIMEOUT => signal_local_stop(),
+                _ => break None,
+            }
+        };
+        // Admission excludes a new sequence between the check and cleanup.
+        let _admission = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        if armed && TRANSITION_ID.load(SeqCst) == seq {
+            RECOVERY_PENDING.store(true, SeqCst);
+            super::mapped::set_expected_cloak_id(None);
+            super::mapped::scrub_runtime(false);
+            super::winusb::clear_state();
+            ACTIVE_MODE.store(0, SeqCst);
+            STARTING.store(false, SeqCst);
+            TAKING.store(false, SeqCst);
+            let err = match code {
+                Some(c) if c != 0 && c != 6 => result_message(c),
+                _ => "屏蔽助手已退出，请重新确认设备恢复".into(),
+            };
+            note(err.clone());
+            *TRANSITION_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(err));
+        }
+        code
+    });
+    *ACTIVE_LEASE.lock().unwrap_or_else(|e| e.into_inner()) = Some(lease_thread);
+    result?;
+    // Give the newly enumerated source pad time to reach SDL.
+    thread::sleep(Duration::from_millis(450));
+    let live = ACTIVE_LEASE.lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().is_some_and(|task| !task.is_finished());
+    if !live || recovery_pending() || !taking() || active_shield_mode() != target {
+        return Err("驱动助手在准备阶段退出，未确认屏蔽生效".into());
+    }
+    super::winusb::refresh_output_ready();
+    note(if hidhide_only {
+        "HIDHIDE 屏蔽与虚拟源 DS4 已就绪 · 免换驱动运行中"
+    } else {
+        "WinUSB 虚拟源 DS4 已就绪 · 正在由 HidHide 屏蔽"
+    });
+    Ok(target)
+}
+
+fn exit_code(child: &OwnedHandle) -> Option<u32> {
+    let mut code = 0;
+    (unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut code) } != 0).then_some(code)
+}
+
+fn wait_for_shield(
+    child: &OwnedHandle,
+    ready: &OwnedHandle,
+    applied: &OwnedHandle,
+    timeout: Duration,
+    mut source_ready: impl FnMut() -> bool,
+) -> Res<()> {
+    let start = Instant::now();
+    let mut sent = false;
+    while start.elapsed() < timeout {
+        match unsafe { WaitForSingleObject(child.as_raw_handle(), 25) } {
+            WAIT_TIMEOUT => {}
             WAIT_OBJECT_0 => {
-                let mut code = 0u32;
-                let msg = if unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut code) } != 0
-                    && code != 0
-                {
-                    result_message(code)
-                } else {
-                    "驱动管理程序提前退出，请重新检测".into()
-                };
-                return Err(msg);
+                return Err(match exit_code(child) {
+                    Some(code) if code != 0 => result_message(code),
+                    _ => "驱动管理程序提前退出，请重新检测".into(),
+                });
             }
             _ => return Err("无法确认驱动切换结果，请重新检测".into()),
         }
+        if !sent && source_ready() {
+            if unsafe { SetEvent(ready.as_raw_handle()) } == 0 {
+                return Err("无法确认采集，等待回退".into());
+            }
+            sent = true;
+        }
+        if sent {
+            match unsafe { WaitForSingleObject(applied.as_raw_handle(), 0) } {
+                WAIT_OBJECT_0 => return Ok(()),
+                WAIT_TIMEOUT => {}
+                _ => return Err("无法读取屏蔽助手确认信号".into()),
+            }
+        }
     }
+    Err("等待屏蔽助手确认超时，正在回退".into())
 }
 
 fn start_transition_internal(
@@ -727,13 +783,13 @@ pub fn take_layout(text: &str, model: i32) -> Res<()> {
 
 pub(crate) fn begin(layout: super::layout::Layout) -> Res<()> {
     super::mapped::require_idle()?;
-    if taking() || restoring() || TRANSITIONING.load(SeqCst) {
+    if taking() || restoring() || TRANSITIONING.load(SeqCst) || recovery_pending() {
         return Err("请等待驱动切换结束".into());
     }
     crate::engine::verified("GIH.Mapped.exe")?;
     crate::engine::verified("GIH.Switch.exe")?;
     let _admission = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
-    if TRANSITIONING.load(SeqCst) || restoring() || TAKING.swap(true, SeqCst) {
+    if TRANSITIONING.load(SeqCst) || restoring() || recovery_pending() || TAKING.swap(true, SeqCst) {
         return Err("此操作正在进行中".into());
     }
     ACTIVE_MODE.store(1, SeqCst);
@@ -762,7 +818,7 @@ pub fn restore() -> Res<()> {
     if STARTING.load(SeqCst) && !TRANSITIONING.load(SeqCst) {
         return Err("请先取消或完成当前管理员确认，再恢复 HID".into());
     }
-    if super::gih::active() && !taking() && !super::winusb::attached() {
+    if !recovery_pending() && super::gih::active() && !taking() && !super::winusb::attached() {
         super::mapped::disable_source_bridge();
         ACTIVE_MODE.store(0, SeqCst);
         let result = super::gih::stop();
@@ -866,6 +922,22 @@ mod tests {
         assert_ne!(result_message(3), result_message(5));
         assert!(result_message(7).contains("已恢复原生 HID"));
         assert!(!result_message(3).contains("已恢复原生 HID"));
+    }
+
+    #[test]
+    fn shield_requires_a_separate_receipt_and_a_live_assistant() {
+        let child = named_confirmation("TestChild").unwrap();
+        let ready = named_confirmation("TestReady").unwrap();
+        let applied = named_confirmation("TestApplied").unwrap();
+        let timeout = Duration::from_millis(50);
+        let result = wait_for_shield(&child, &ready, &applied, timeout, || true);
+        assert!(result.unwrap_err().contains("超时"));
+        assert_eq!(unsafe { WaitForSingleObject(ready.as_raw_handle(), 0) }, WAIT_OBJECT_0);
+        assert_ne!(unsafe { SetEvent(applied.as_raw_handle()) }, 0);
+        assert!(wait_for_shield(&child, &ready, &applied, timeout, || false).is_err());
+        assert!(wait_for_shield(&child, &ready, &applied, Duration::from_secs(2), || true).is_ok());
+        assert_ne!(unsafe { SetEvent(child.as_raw_handle()) }, 0);
+        assert!(wait_for_shield(&child, &ready, &applied, timeout, || true).is_err());
     }
 
     #[test]

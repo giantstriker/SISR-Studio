@@ -200,7 +200,10 @@ internal sealed class HidHideSession : IDisposable
                 // readback failed, retain its rollback intent across unrelated batches.
                 var target = current with { Blocked = [.. current.Blocked, .. missing] };
                 var next = change with { Owned = change.Owned with {
-                    Blocked = change.Owned.Blocked.Union(missing, Cloak.Names).ToArray()
+                    // IDs suspended at initial takeover must remain in the undo
+                    // set, even if their re-add fails before reaching the driver.
+                    Blocked = change.Owned.Blocked
+                        .Union(missing.Except(change.Before.Blocked, Cloak.Names), Cloak.Names).ToArray()
                 }};
                 _journal.Save(next);
                 _change = next;
