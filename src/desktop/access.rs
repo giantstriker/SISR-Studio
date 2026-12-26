@@ -887,20 +887,20 @@ impl Panel {
             f.text(x + 20, 189, w - 40, 38, display_msg, 13, INK);
             f.boxy(x, 265, w, 198, SURF);
             f.boxy(x, 265, w, 40, ROW);
-            f.text(x + 20, 265, w - 40, 40, "三种独立运行模式对比（互斥无冲突）", 14, WHITE)
+            f.text(x + 20, 265, w - 40, 40, "三种手柄访问模式", 14, WHITE)
                 .bold = true;
             for (i, (name, detail)) in [
                 (
                     "原生 HID",
-                    "取消所有屏蔽，真实手柄直接暴露给 Steam 与游戏（适合纯键鼠游戏或无需 MS 曲线的无冲突场景）。",
+                    "撤销 Studio 的屏蔽设置，Steam 和游戏能否访问实体手柄还取决于其他应用的规则。",
                 ),
                 (
                     "HIDHIDE",
-                    "免换 WinUSB 驱动隐藏真实手柄（有线+蓝牙通吃）+ 中转手柄 + MS 进阶曲线，Steam 仅见中转手柄。",
+                    "无需更换驱动，通过 HidHide 隐藏实体手柄，使用中转手柄和 MS 曲线。",
                 ),
                 (
                     "WinUSB",
-                    "GIH 深度屏蔽：WinUSB 物理截流 + 中转手柄 + HidHide 全隔离，连有线 Xbox 与直读 HID 游戏也零双重输入。",
+                    "GIH 使用 WinUSB 读取有线手柄，通过中转手柄和 HidHide 减少重复输入。",
                 ),
             ]
             .into_iter()
@@ -931,7 +931,7 @@ impl Panel {
                 531,
                 w,
                 25,
-                "点击「取消屏蔽」将同时清除 HidHide 黑白名单并恢复所有 GIH WinUSB 驱动，让真实手柄直接暴露。",
+                "「取消屏蔽」仅撤销 Studio 接管的规则和驱动更改，保留其他应用的规则。恢复未确认时请重试。",
                 13,
                 DIM,
             );

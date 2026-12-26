@@ -990,6 +990,11 @@ pub(super) fn run(
     w.invoke_assign(57);
     w.invoke_save();
     assert!(!w.get_dirty());
+    // The export itself is checked on disk by verify-portable. Keep the
+    // random sandbox path out of the additional high-DPI screenshots.
+    if w.get_status().starts_with("副本已校验") {
+        w.set_status("副本已校验  ·  Exports".into());
+    }
     use slint::platform::WindowEvent;
     w.window().set_size(slint::PhysicalSize::new(1400, 900));
     w.window()
