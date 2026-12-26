@@ -28,6 +28,7 @@ static ACTIVE_MODE: AtomicU8 = AtomicU8::new(0);
 static TAKING: AtomicBool = AtomicBool::new(false);
 static STARTING: AtomicBool = AtomicBool::new(false);
 static RESTORING: AtomicBool = AtomicBool::new(false);
+static CLOSING: AtomicBool = AtomicBool::new(false);
 static TRANSITIONING: AtomicBool = AtomicBool::new(false);
 // Separate from TRANSITIONING so a failed rollback can be retried, but output
 // cannot restart while the state of the driver or the cloak is unknown.
@@ -118,13 +119,14 @@ pub fn taking() -> bool {
 }
 
 pub fn restoring() -> bool {
-    RESTORING.load(SeqCst)
+    RESTORING.load(SeqCst) || CLOSING.load(SeqCst)
 }
 
 pub fn transitioning() -> bool {
     TRANSITIONING.load(SeqCst)
         || restoring()
-        || (taking() && !(super::mapped::source_bridge() && super::winusb::output_ready()))
+        || (taking() && !recovery_pending()
+            && !(super::mapped::source_bridge() && super::winusb::output_ready()))
 }
 
 pub fn take_transition_result() -> Option<Res<ShieldMode>> {
@@ -221,7 +223,7 @@ pub(super) fn reader_lock() -> Res<MutexGuard<'static, ()>> {
 }
 
 pub fn recovery_pending() -> bool {
-    RECOVERY_PENDING.load(SeqCst)
+    RECOVERY_PENDING.load(SeqCst) || super::mapped::release_pending()
 }
 
 pub fn blocks_output() -> bool {
@@ -247,12 +249,27 @@ unsafe extern "system" {
     fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
 }
 
-pub fn signal_local_stop() {
+// Closing Studio is not a user request to take over other installations.
+// The local stop event and the helper's parent-process wait both identify us.
+pub fn finish_shutdown() {
+    CLOSING.store(true, SeqCst);
+    signal_stop(false);
+    super::mapped::finish_shutdown();
+}
+
+fn signal_local_stop() {
+    signal_stop(true);
+}
+
+fn signal_stop(include_global: bool) {
     const EVENT_MODIFY_STATE: u32 = 0x0002;
     for name in [
         format!(r"Local\SISR.GIH.Stop.{}", std::process::id()),
         r"Global\SISR.GIH.Switch.Stop.v1".to_string(),
     ] {
+        if !include_global && name.starts_with("Global") {
+            continue;
+        }
         let wide_name = super::wide(&name);
         unsafe {
             let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide_name.as_ptr());
@@ -440,7 +457,7 @@ fn wait_for_restore_child(child: OwnedHandle) -> Res<()> {
 }
 
 /// Deterministic clean-slate teardown & cache scrub executed before every mode transition.
-fn scrub_clean_slate(require_explicit_restore_when_no_lease: bool) -> Res<()> {
+fn scrub_clean_slate(require_explicit_restore_when_no_lease: bool, retry: bool) -> Res<()> {
     RESTORING.store(true, SeqCst);
     note("正在后台清理旧屏蔽与缓存…");
     super::mapped::disable_source_bridge();
@@ -454,20 +471,27 @@ fn scrub_clean_slate(require_explicit_restore_when_no_lease: bool) -> Res<()> {
 
     // Acquire READER lock to guarantee `consume` / `consume_hidhide` and `Stream` have exited.
     let reader_guard = {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let start = Instant::now();
+        let mut interrupted = false;
         loop {
             if let Ok(g) = READER.try_lock() {
                 break g;
             }
-            if Instant::now() >= deadline {
+            if !interrupted && start.elapsed() >= Duration::from_secs(6) {
+                super::mapped::interrupt_owned_output();
+                interrupted = true;
+            }
+            if start.elapsed() >= Duration::from_secs(12) {
+                signal_local_stop();
                 return Err("读取线程尚未停止，请稍后重试".into());
             }
             thread::sleep(Duration::from_millis(25));
         }
     };
 
-    // Terminate any stray `GIH.Mapped.exe` and wait for all USB/IP virtual slots to detach.
-    super::mapped::kill_stray_mapped();
+    // Keep restoring physical devices even if the virtual output failed
+    // to detach. Only a subsequent confirmed retry may start another lease.
+    let output_result = super::mapped::confirm_release(retry);
 
     let gih_result = if super::gih::active() { super::gih::stop() } else { Ok(()) };
 
@@ -511,13 +535,17 @@ fn scrub_clean_slate(require_explicit_restore_when_no_lease: bool) -> Res<()> {
     TAKING.store(false, SeqCst);
     *TAKE_LAUNCH_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     drop(reader_guard);
-    gih_result.map_err(|e| format!("GIH 限制未确认解除 · {e}"))
+    gih_result.map_err(|e| format!("GIH 限制未确认解除 · {e}"))?;
+    output_result
 }
 
 fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<ShieldMode> {
-    let retry = RECOVERY_PENDING.swap(true, SeqCst);
+    let retry = RECOVERY_PENDING.swap(true, SeqCst) || super::mapped::release_pending();
     let _op_guard = transition_guard(&OP_LOCK, Duration::from_secs(60), signal_local_stop)?;
-    scrub_clean_slate(retry || target == ShieldMode::None)?;
+    scrub_clean_slate(retry || target == ShieldMode::None, retry)?;
+    if CLOSING.load(SeqCst) {
+        return Err("应用正在退出，已取消启动手柄输出".into());
+    }
     RECOVERY_PENDING.store(false, SeqCst);
     STEAM_READY.store(false, SeqCst);
     if clear_archive {

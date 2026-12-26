@@ -1147,15 +1147,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         crate::hid::kbm_guard::stop();
-        crate::hid::switcher::signal_local_stop();
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = std::process::Command::new("taskkill.exe")
-                .args(["/F", "/IM", "GIH.Mapped.exe"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-        }
         slint::CloseRequestResponse::HideWindow
     });
     if args.first().is_some_and(|a| a == "--smoke") {
@@ -1195,6 +1186,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = slint::quit_event_loop();
         });
     }
-    w.run()?;
+    let result = w.run();
+    // Disconnect the owned output after hiding the window. No process-name
+    // termination and no synchronous wait inside the UI close callback.
+    hid::switcher::finish_shutdown();
+    result?;
     Ok(())
 }

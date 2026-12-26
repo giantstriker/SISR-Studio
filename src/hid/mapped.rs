@@ -6,14 +6,31 @@ use std::{
     os::windows::process::CommandExt,
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
     },
     thread,
     time::{Duration, Instant},
 };
 type Res<T> = Result<T, String>;
-static RELEASE_ERROR: Mutex<Option<String>> = Mutex::new(None);
+// Only a Child returned by our own spawn can be stopped. Keep its process
+// handle available to a shutdown watchdog even when the reader is blocked on
+// a full pipe. No PID lookup, executable-name match or cross-session kill.
+type Process = Arc<Mutex<Child>>;
+struct OutputOwner {
+    process: Option<Process>,
+    pending: Option<Detach>,
+    error: Option<String>,
+}
+static OUTPUT: Mutex<OutputOwner> = Mutex::new(OutputOwner {
+    process: None,
+    pending: None,
+    error: None,
+});
+fn owner() -> std::sync::MutexGuard<'static, OutputOwner> {
+    OUTPUT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(super) const RUMBLE_MAX_AGE: Duration = Duration::from_millis(300);
 // A probe can refresh its output every 120 ms for up to 1.6 s. Keep
 // completions across refreshes and between two consecutive UI ticks.
@@ -128,15 +145,13 @@ fn exit_error(code: Option<i32>, detached: bool) -> Option<String> {
     }
 }
 pub(super) fn release_result() -> Res<()> {
-    match RELEASE_ERROR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-    {
-        Some(s) => Err(s),
-        None => Ok(()),
-    }
+    owner().error.clone().map_or(Ok(()), Err)
 }
+
+pub(super) fn release_pending() -> bool {
+    owner().error.is_some()
+}
+
 #[test]
 fn output_exit_and_device_removal_are_independent() {
     assert_eq!(exit_error(Some(0), true), None);
@@ -210,23 +225,176 @@ pub(crate) fn scrub_runtime(clear_disk_cache: bool) {
     *SOURCE_HID_ID.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *EXPECTED_CLOAK_ID.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *RELEASE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if clear_disk_cache {
         clear_source_hid_cache();
     }
 }
 
-pub(crate) fn kill_stray_mapped() {
-    let _ = Command::new("taskkill.exe")
-        .args(["/F", "/IM", "GIH.Mapped.exe"])
-        .creation_flags(0x0800_0000)
-        .status();
-    let deadline = Instant::now() + Duration::from_millis(2500);
-    while Instant::now() < deadline {
-        if virtual_counts().unwrap_or([0; 3]) == [0; 3] {
-            break;
+fn spawn_owned(
+    command: &mut Command,
+) -> Res<(
+    Process,
+    ChildStdin,
+    std::process::ChildStdout,
+    Option<std::process::ChildStderr>,
+)> {
+    {
+        let slot = owner();
+        if slot.process.is_some() || slot.error.is_some() || switcher::restoring() {
+            return Err("上一轮虚拟手柄输出尚未确认释放，请先恢复".into());
         }
-        thread::sleep(Duration::from_millis(30));
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let stdout = child.stdout.take().ok_or("映射进程没有状态通道")?;
+    let stdin = child.stdin.take().ok_or("映射进程没有输入通道")?;
+    let stderr = child.stderr.take();
+    // Recheck after spawn without blocking the UI on CreateProcess. No frame
+    // has been sent, so a cancelled helper will see EOF before attaching.
+    let mut slot = owner();
+    if slot.process.is_some() || slot.error.is_some() || switcher::restoring() {
+        return Err("虚拟手柄启动已取消".into());
+    }
+    let process = Arc::new(Mutex::new(child));
+    slot.process = Some(process.clone());
+    Ok((process, stdin, stdout, stderr))
+}
+
+fn wait_ready<T>(rx: &std::sync::mpsc::Receiver<T>, budget: Duration) -> Option<T> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let start = Instant::now();
+    while !switcher::restoring() && start.elapsed() < budget {
+        match rx.recv_timeout(Duration::from_millis(40)) {
+            Ok(value) if !switcher::restoring() => return Some(value),
+            Err(RecvTimeoutError::Timeout) => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn wait_exit(process: &Process, budget: Duration) -> Option<std::process::ExitStatus> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_wait()
+            .ok()?
+        {
+            return Some(status);
+        }
+        let left = budget.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return None;
+        }
+        thread::sleep(left.min(Duration::from_millis(20)));
+    }
+}
+
+fn terminate_if_running(process: &Process) {
+    let mut child = process.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = child.kill();
+    }
+}
+
+// Reader ownership normally lasts through EOF, USB/IP detach and process exit.
+// This fallback only wakes a blocked writer after the cooperative grace period.
+pub(super) fn interrupt_owned_output() {
+    let process = owner().process.clone();
+    if let Some(process) = process {
+        terminate_if_running(&process);
+    }
+}
+
+// Called after the reader has left and before any new output is admitted.
+// Never forget a failed release just because the runtime caches were cleared.
+pub(super) fn confirm_release(retry: bool) -> Res<()> {
+    confirm_release_in(&OUTPUT, retry, |target| {
+        target.wait(Duration::from_millis(2500))
+    })
+}
+
+fn confirm_release_in(
+    registry: &Mutex<OutputOwner>,
+    retry: bool,
+    detached: impl FnOnce(&Detach) -> bool,
+) -> Res<()> {
+    let lock = || registry.lock().unwrap_or_else(|e| e.into_inner());
+    let (process, pending, error) = {
+        let slot = lock();
+        (
+            slot.process.clone(),
+            slot.pending.clone(),
+            slot.error.clone(),
+        )
+    };
+    if let Some(process) = process {
+        // A process can already be gone while Drop still owns its PnP check.
+        // Never clear that in-flight record from a concurrent recovery.
+        if error.is_none() {
+            return Err("映射输出仍在回收，请重试恢复".into());
+        }
+        if retry {
+            // A previous watchdog may have timed out before process exit.
+            terminate_if_running(&process);
+        }
+        if wait_exit(&process, Duration::from_millis(500)).is_none() {
+            return Err("映射输出进程尚未退出，请重试恢复".into());
+        }
+        lock().process = None;
+    }
+    if let Some(err) = error {
+        if !retry || pending.as_ref().is_some_and(|target| !detached(target)) {
+            return Err(err);
+        }
+        let mut slot = lock();
+        slot.pending = None;
+        slot.error = None;
+    }
+    Ok(())
+}
+
+pub(super) fn finish_shutdown() {
+    if let Err(e) = wait_for_shutdown() {
+        crate::runtime_log::append(
+            &crate::root().join("Data/output-switch.log"),
+            &format!("退出时映射输出未正常释放 · {e}"),
+        );
+    }
+}
+
+fn wait_for_shutdown() -> Res<()> {
+    let start = Instant::now();
+    let process = owner().process.clone();
+    let Some(process) = process else {
+        return release_result();
+    };
+    if wait_exit(&process, Duration::from_secs(6)).is_none() {
+        terminate_if_running(&process);
+        wait_exit(&process, Duration::from_millis(500)).ok_or("映射输出进程未退出")?;
+    }
+    // Process exit can precede PnP removal. Wait for Drop to record the
+    // actual removal result without extending shutdown indefinitely.
+    loop {
+        {
+            let slot = owner();
+            if let Some(error) = &slot.error {
+                return Err(error.clone());
+            }
+            if slot.process.is_none() {
+                return Ok(());
+            }
+        }
+        if start.elapsed() >= Duration::from_secs(7) {
+            return Err("未及时确认虚拟手柄已移除".into());
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -437,8 +605,8 @@ fn neutral_ds4() -> [u8; 64] {
     f
 }
 pub(super) struct Stream {
-    before: Vec<(u32, u16)>,
-    child: Child,
+    detach: Detach,
+    child: Process,
     pipe: Option<ChildStdin>,
     layout: Option<Layout>,
     raw_source: bool,
@@ -449,26 +617,21 @@ pub(super) struct Stream {
 impl Stream {
     fn new(layout: Layout) -> Res<Self> {
         require_idle()?;
-        *RELEASE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let exe = crate::engine::verified("GIH.Mapped.exe")?;
-        let mut child = Command::new(exe)
-            .args(match layout.model {
-                1 => Some("--ps"),
-                2 => Some("--ns"),
-                _ => None,
-            })
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(0x08000000)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let pipe = child.stdin.take();
-        let mut rx = child.stdout.take().ok_or("映射进程没有状态通道")?;
+        let detach = Detach::Standalone(states());
+        let (child, pipe, mut rx, _) = spawn_owned(
+            Command::new(exe)
+                .args(match layout.model {
+                    1 => Some("--ps"),
+                    2 => Some("--ns"),
+                    _ => None,
+                })
+                .stderr(Stdio::null()),
+        )?;
         let mut s = Self {
-            before: states(),
+            detach,
             child,
-            pipe,
+            pipe: Some(pipe),
             layout: Some(layout),
             raw_source: false,
             last: [0; 12],
@@ -481,27 +644,18 @@ impl Stream {
             let mut ack = [0; 6];
             let _ = tx.send(rx.read_exact(&mut ack).is_ok() && ack == *b"READY\n");
         });
-        if out.recv_timeout(Duration::from_secs(9)) != Ok(true) {
+        if wait_ready(&out, Duration::from_secs(9)) != Some(true) {
             return Err("虚拟手柄启动失败，检查 USB/IP 及输出占用".into());
         }
         ACTIVE.store(true, SeqCst);
         Ok(s)
     }
     fn new_source() -> Res<Self> {
-        *RELEASE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *SOURCE_HID_ID.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let exe = crate::engine::verified("GIH.Mapped.exe")?;
-        let mut child = Command::new(exe)
-            .arg("--source-ds4")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(0x08000000)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let pipe = child.stdin.take();
-        let rx = child.stdout.take().ok_or("虚拟源进程没有状态通道")?;
-        let err_rx = child.stderr.take();
+        let detach = Detach::StartingSource(ds4_interfaces(false));
+        let (child, pipe, rx, err_rx) =
+            spawn_owned(Command::new(exe).arg("--source-ds4").stderr(Stdio::piped()))?;
         let (err_tx, err_out) = std::sync::mpsc::channel();
         if let Some(err_pipe) = err_rx {
             thread::spawn(move || {
@@ -517,9 +671,9 @@ impl Stream {
         }
         let init = neutral_ds4();
         let mut s = Self {
-            before: states(),
+            detach,
             child,
-            pipe,
+            pipe: Some(pipe),
             layout: None,
             raw_source: true,
             last: [0; 12],
@@ -562,7 +716,7 @@ impl Stream {
                 }
             }
         });
-        let hid_id = match out.recv_timeout(Duration::from_secs(12)).ok().flatten() {
+        let hid_id = match wait_ready(&out, Duration::from_secs(12)).flatten() {
             Some(id) => id,
             None => {
                 let detail = err_out
@@ -575,6 +729,7 @@ impl Stream {
                 });
             }
         };
+        s.detach = Detach::Source(hid_id.clone());
         save_source_hid_id(&hid_id);
         if let Some(expected) = EXPECTED_CLOAK_ID
             .lock()
@@ -632,42 +787,81 @@ impl Drop for Stream {
         ACTIVE.store(false, SeqCst);
         if self.raw_source {
             *SOURCE_HID_ID.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            let _ = self.write_raw(&neutral_ds4());
-        } else {
-            let _ = self.write([0; 12]);
         }
+        // Both Go pumps send a final neutral frame on EOF. Writing it here
+        // first can hang forever when the helper stopped reading the pipe.
         drop(self.pipe.take());
-        for _ in 0..250 {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                let error = exit_error(status.code(), wait_detach(&self.before));
-                *RELEASE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = error;
-                return;
+        let status = wait_exit(&self.child, Duration::from_secs(5));
+        let stopped = status.is_some() || {
+            terminate_if_running(&self.child);
+            wait_exit(&self.child, Duration::from_millis(500)).is_some()
+        };
+        let detached = stopped && self.detach.wait(Duration::from_secs(5));
+        let mut slot = owner();
+        if stopped {
+            slot.process = None;
+        }
+        slot.pending = (!detached).then(|| self.detach.clone());
+        slot.error = exit_error(status.and_then(|s| s.code()), detached);
+    }
+}
+
+#[derive(Clone)]
+enum Detach {
+    Standalone(Vec<(u32, u16)>),
+    StartingSource(Option<Vec<String>>),
+    Source(String),
+}
+
+fn ds4_interfaces(skip_physical: bool) -> Option<Vec<String>> {
+    Some(
+        super::checked_interfaces(std::ptr::null())?
+            .iter()
+            .filter_map(|path| super::interface_id(path))
+            .filter(|id| id.starts_with(r"HID\VID_054C&PID_09CC"))
+            // During a cancelled startup a physical DS4 may have just returned
+            // from WinUSB. Ignore only positively identified physical pads.
+            .filter(|id| !skip_physical || super::inspect(id).is_none())
+            .collect(),
+    )
+}
+
+impl Detach {
+    // READY identifies the exact newly-created HID collection. Controller B,
+    // unrelated USB/IP pads and a returning physical XInput slot are not A.
+    fn source_gone(&self, now: Option<Vec<String>>) -> bool {
+        let Some(ids) = now else { return false };
+        match self {
+            Self::Source(source) => !ids.iter().any(|id| id.eq_ignore_ascii_case(source)),
+            Self::StartingSource(before) => ids
+                .iter()
+                .all(|id| before.as_ref().is_some_and(|old| old.contains(id))),
+            Self::Standalone(_) => false,
+        }
+    }
+    fn wait(&self, budget: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            let detached = match self {
+                Self::Standalone(before) => {
+                    virtual_counts() == Some([0; 3])
+                        && !states()
+                            .iter()
+                            .any(|x| !before.iter().any(|old| old.0 == x.0))
+                }
+                _ => self.source_gone(ds4_interfaces(matches!(self, Self::StartingSource(_)))),
+            };
+            if detached || start.elapsed() >= budget {
+                return detached;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let error = exit_error(None, wait_detach(&self.before));
-        *RELEASE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = error;
     }
 }
 // The USB/IP child can exit while Windows is still retiring the pad.
 // Keep the USB reader guard through that interval. Always bound recovery.
 pub(super) fn wait_detach(before: &[(u32, u16)]) -> bool {
-    let until = Instant::now() + Duration::from_secs(5);
-    loop {
-        if virtual_counts() == Some([0; 3])
-            && !states()
-                .iter()
-                .any(|x| !before.iter().any(|prev| prev.0 == x.0))
-        {
-            return true;
-        }
-        if Instant::now() >= until {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+    Detach::Standalone(before.to_vec()).wait(Duration::from_secs(5))
 }
 #[link(name = "xinput1_4", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -681,6 +875,80 @@ pub(crate) fn states() -> Vec<(u32, u16)> {
         })
         .collect()
 }
+#[test]
+fn source_detach_ignores_external_pads_but_never_an_unknown_inventory() {
+    let ours = r"HID\VID_054C&PID_09CC\THIS-SESSION".to_owned();
+    let other = r"HID\VID_054C&PID_09CC\OTHER-SESSION".to_owned();
+    let target = Detach::Source(ours.clone());
+    assert!(!target.source_gone(None));
+    assert!(!target.source_gone(Some(vec![other.clone(), ours.to_ascii_lowercase()])));
+    assert!(target.source_gone(Some(vec![other.clone()])));
+    let pending = Detach::StartingSource(Some(vec![other.clone()]));
+    assert!(!pending.source_gone(None));
+    assert!(!pending.source_gone(Some(vec![other.clone(), ours])));
+    assert!(pending.source_gone(Some(vec![other.clone()])));
+    assert!(!Detach::StartingSource(None).source_gone(Some(vec![other])));
+}
+
+#[test]
+fn release_failure_is_reported_then_rechecked_before_retry() {
+    let state = Mutex::new(OutputOwner {
+        process: None,
+        pending: Some(Detach::Source("old".into())),
+        error: exit_error(Some(4), false),
+    });
+    assert!(confirm_release_in(&state, false, |_| true).is_err());
+    assert!(confirm_release_in(&state, true, |target| target.source_gone(None)).is_err());
+    assert!(state.lock().unwrap().pending.is_some());
+    assert!(confirm_release_in(&state, true, |target| target.source_gone(Some(vec![]))).is_ok());
+    let state = state.lock().unwrap();
+    assert!(state.pending.is_none() && state.error.is_none());
+}
+
+#[test]
+fn scoped_child_stop_and_pipe_eof_leave_identical_sibling_alive() {
+    const CHILD: &str = "SISR_TEST_PRIVATE_STDIN";
+    if std::env::var_os(CHILD).is_some() {
+        // The test child owns no devices, or other resources beyond this pipe.
+        let mut input = Vec::new();
+        std::io::stdin().read_to_end(&mut input).unwrap();
+        assert_eq!(input, b"private");
+        return;
+    }
+    let spawn = || {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hid::mapped::scoped_child_stop_and_pipe_eof_leave_identical_sibling_alive",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(b"private").unwrap();
+        (Arc::new(Mutex::new(child)), pipe)
+    };
+    let (owned, _blocked_pipe) = spawn();
+    let (other, other_pipe) = spawn();
+    assert!(wait_exit(&owned, Duration::from_millis(20)).is_none());
+    terminate_if_running(&owned);
+    assert!(!wait_exit(&owned, Duration::from_secs(3)).unwrap().success());
+    assert!(wait_exit(&other, Duration::from_millis(20)).is_none());
+    drop(other_pipe);
+    assert!(wait_exit(&other, Duration::from_secs(3)).unwrap().success());
+    let in_flight = Mutex::new(OutputOwner {
+        process: Some(other),
+        pending: None,
+        error: None,
+    });
+    assert!(confirm_release_in(&in_flight, true, |_| true).is_err());
+    assert!(in_flight.lock().unwrap().process.is_some());
+}
+
 #[test]
 fn scrub_runtime_clears_all_in_memory_and_disk_source_state() {
     save_source_hid_id(r"HID\VID_054C&PID_09CC\3&15A27548&0&0000");

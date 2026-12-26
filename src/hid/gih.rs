@@ -11,7 +11,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
+    Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{Diagnostics::ToolHelp::*, IO::DeviceIoControl, Threading::*},
 };
 type Res<T> = Result<T, String>;
@@ -341,12 +341,11 @@ pub(crate) fn broker(args: &[OsString]) -> Res<()> {
     let handles = [studio.as_raw_handle(), steam.as_raw_handle()];
     loop {
         let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 750) };
-        if wait != WAIT_TIMEOUT {
-            let _ = send(&f, STOP, None);
-            return Ok(());
-        }
-        if !studio.is_valid() || !steam.is_valid() || endpoint().as_ref() != Ok(&path) {
-            let _ = send(&f, STOP, None);
+        // Only Studio can issue STOP. The broker can only renew. On owner
+        // loss, end renewal and let the driver's existing 3-second lease expire.
+        if !broker_should_renew(wait)? || !studio.is_valid() || !steam.is_valid()
+            || endpoint().as_ref() != Ok(&path)
+        {
             return Ok(());
         }
         if send(&f, RENEW, None).is_err() {
@@ -354,6 +353,14 @@ pub(crate) fn broker(args: &[OsString]) -> Res<()> {
         }
     }
 }
+fn broker_should_renew(wait: u32) -> Res<bool> {
+    match wait {
+        WAIT_TIMEOUT => Ok(true),
+        v if v == WAIT_OBJECT_0 || v == WAIT_OBJECT_0 + 1 => Ok(false),
+        _ => Err("无法确认 GIH 授权进程，已停止续期，请等待驱动租期到期".into()),
+    }
+}
+
 pub fn active() -> bool {
     endpoint()
         .and_then(|path| send(&open(&path)?, QUERY, None))
@@ -389,6 +396,15 @@ pub fn stop() -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_live_broker_pair_can_renew() {
+        assert!(broker_should_renew(WAIT_TIMEOUT).unwrap());
+        for ended in [WAIT_OBJECT_0, WAIT_OBJECT_0 + 1] {
+            assert!(!broker_should_renew(ended).unwrap());
+        }
+        assert!(broker_should_renew(u32::MAX).is_err());
+        assert!(broker_should_renew(2).is_err());
+    }
     #[test]
     fn ioctl_abi() {
         assert_eq!(
