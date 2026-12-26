@@ -1,0 +1,125 @@
+"""Offline regression tests for the package and UI checks. No EXEs are run."""
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+qa = runpy.run_path(str(Path(__file__).with_name('verify-portable.py')))
+ui = qa['ui']
+shipping = qa['release_checks']
+
+
+def fixture_log():
+    rows = ['Steam native layout entry PASS', 'VDF 8 directional bindings + byte-exact undo PASS',
+            'All 8 bindings active and undo PASS']
+    for size, draft in [('1400x880 scale=1', 'false'), ('1400x880 scale=1', 'true'),
+                        ('1120x720 scale=1.25', 'false')]:
+        for skin in range(3):
+            for game in ('true', 'false'):
+                rows.append(f'{size} skin={skin} game={game} draft={draft} '
+                            'clicks=60 rejected=28 highlight_samples=30 PASS')
+                rows.append('analog_samples=10 angles + travel + L3/R3 + recenter PASS')
+        rows.append('gyro unavailable -> available -> disconnected: 3 skins PASS')
+    return '\n'.join(rows)
+
+
+class PortableChecks(unittest.TestCase):
+    def test_driver_and_relay_binaries_are_required(self):
+        names = sorted(shipping['PORTABLE'])
+        check = shipping['check_members']
+        check(names + ['Data/'])
+        for removed in ('Uninstall.exe', 'GIH.Switch.exe', 'GIH.Mapped.exe',
+                        'Drivers/HidHide-1.5.230-x64.exe', 'Engine/StudioPads.dll',
+                        'templates/keyboard-mouse-fps.vdf'):
+            with self.subTest(removed=removed), self.assertRaises(ValueError):
+                check([n for n in names if n != removed])
+
+    def test_reject_duplicates_local_settings_and_legacy_only_entries(self):
+        check = shipping['check_members']
+        for extra in ('sisr studio.EXE', 'Data/settings.json', 'sisr.exe', '../outside/'):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                check([*shipping['PORTABLE'], extra])
+
+    def test_setup_footer_is_not_sufficient_proof(self):
+        payload = b'example ZIP'
+        footer = b'SISRPAYL' + (64).to_bytes(8, 'little')
+        with self.assertRaisesRegex(ValueError, 'payload'):
+            shipping['check_payload'](bytes(64) + b'changed ZIP' + footer, payload)
+
+    def test_all_stick_combinations_are_distinct(self):
+        check = qa['stick_results']
+        log = fixture_log()
+        self.assertEqual(check(log)['stick_combinations'], 18)
+        with self.assertRaisesRegex(AssertionError, 'matrix'):
+            check(log.replace('skin=1', 'skin=0', 1))
+        with self.assertRaises(AssertionError):
+            check(log.replace('analog_samples=10 angles', 'analog_samples=10 FAIL', 1))
+
+
+class UiChecks(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.ref = self.base/'reference'
+        self.fresh = self.base/'fresh'
+        self.ref.mkdir()
+        self.fresh.mkdir()
+        self.report = self.base/'UI.csv'
+
+    def compare(self):
+        # Use one miniature synthetic frame to isolate per-pixel behavior.
+        compare = ui['compare']
+        with patch.dict(compare.__globals__, {'REQUIRED': {'macro'}}):
+            return compare(self.ref, self.fresh, self.report)
+
+    def test_required_matrix_rejects_a_missing_state_even_with_extra_screenshots(self):
+        self.assertEqual(len(ui['REQUIRED']), 77)
+        for name in (ui['REQUIRED'] - {'macro-selection'}) | {'unused-page'}:
+            (self.fresh/f'{name}.png').touch()
+        with self.assertRaisesRegex(ValueError, 'macro-selection'):
+            ui['check_captures'](self.fresh)
+
+    def test_blank_screen_cannot_pass(self):
+        Image.new('RGB', (1400, 880)).save(self.fresh/'macro.png')
+        check = ui['check_captures']
+        with patch.dict(check.__globals__, {'REQUIRED': {'macro'}}):
+            with self.assertRaisesRegex(ValueError, 'Blank'):
+                check(self.fresh)
+
+    def test_single_rgb_or_alpha_change_is_reported(self):
+        image = Image.new('RGBA', (4, 4), (0, 0, 0, 255))
+        for directory in [self.ref, self.fresh]:
+            image.save(directory/'macro.png')
+        self.assertEqual(self.compare()['exact_matches'], 1)
+        for pixel in [(1, 0, 0, 255), (0, 0, 0, 254)]:
+            with self.subTest(pixel=pixel):
+                image.putpixel((1, 2), pixel)
+                image.save(self.fresh/'macro.png')
+                result = self.compare()
+                self.assertEqual(result['changed_states'], ['macro.png'])
+                self.assertEqual(result['exact_matches'], 0)
+                self.assertIn('(1, 2, 2, 3)', self.report.read_text(encoding='utf-8-sig'))
+
+    def test_new_captures_must_not_silently_crop_a_resolution_change(self):
+        Image.new('RGB', (4, 4)).save(self.ref/'macro.png')
+        Image.new('RGB', (5, 4)).save(self.fresh/'macro.png')
+        with self.assertRaisesRegex(ValueError, 'resolution'):
+            self.compare()
+
+    def test_stale_output_cannot_substitute_for_missing_fresh_capture(self):
+        for directory in [self.ref, self.base]:
+            Image.new('RGB', (4, 4)).save(directory/'macro.png')
+        with self.assertRaises(FileNotFoundError):
+            self.compare()
+
+    def test_refuse_comparison_with_itself(self):
+        with self.assertRaisesRegex(ValueError, 'must differ'):
+            ui['compare'](self.ref, self.ref, self.report)
+
+
+if __name__ == '__main__':
+    unittest.main()
