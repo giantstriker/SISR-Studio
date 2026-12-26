@@ -1,5 +1,40 @@
 use super::*;
 
+pub(super) fn sync_badge(u: &Studio) -> (&'static str, &'static str) {
+    sync_status(u.get_sync_result(), u.get_target_mode() >= 0, u.get_dirty(), u.get_syncing())
+}
+
+// A Steam refresh confirms the selection, not the individual commands.
+// Show a retry action only when the badge itself offers that action.
+fn sync_status(result: i32, switching: bool, dirty: bool, live: bool) -> (&'static str, &'static str) {
+    let label = match result {
+        _ if switching => "切换中…",
+        -2 if live => "同步已暂停",
+        _ if dirty && live => "待同步",
+        _ if dirty => "待保存",
+        2 => "同步中…",
+        4 => "等待输出",
+        3 => "已刷新布局",
+        1 => "已选中布局",
+        -1 => return ("未确认 · 重试", "retrylayout"),
+        _ if live => "同步已开启",
+        _ => "手动模式",
+    };
+    (label, "")
+}
+
+#[test]
+fn sync_badge_never_claims_binding_verification_or_hides_retry_behind_another_label() {
+    for live in [true, false] {
+        assert_eq!(sync_status(3, false, false, live), ("已刷新布局", ""));
+        assert_eq!(sync_status(1, false, false, live), ("已选中布局", ""));
+        assert_eq!(sync_status(-1, false, false, live), ("未确认 · 重试", "retrylayout"));
+        assert_eq!(sync_status(-1, true, false, live), ("切换中…", ""));
+        assert_eq!(sync_status(-1, false, true, live).1, "");
+    }
+    assert_eq!(sync_status(-2, false, true, true), ("同步已暂停", ""));
+}
+
 impl Desk {
     pub(super) fn shell(&self, f: &mut Frame, u: &Studio) {
         let (w, h) = (f.w, f.h);
@@ -421,39 +456,8 @@ impl Desk {
         let mut k = pos + 150;
         let save_x = w - 186;
         if k + 192 <= save_x {
-            f.btn(
-                k,
-                57,
-                85,
-                28,
-                if u.get_target_mode() >= 0 {
-                    "切换中…"
-                } else if u.get_sync_result() == -2 && u.get_syncing() {
-                    "同步已暂停"
-                } else if u.get_dirty() {
-                    if u.get_syncing() {
-                        "待同步"
-                    } else {
-                        "待保存"
-                    }
-                } else {
-                    match u.get_sync_result() {
-                        2 => "同步中…",
-                        4 => "等待输出",
-                        3 => "已刷新布局",
-                        1 => "已选中布局",
-                        -1 => "未确认 · 重试",
-                        _ if u.get_syncing() => "同步已开启",
-                        _ => "手动模式",
-                    }
-                },
-                if u.get_sync_result() == -1 && !u.get_dirty() {
-                    "retrylayout"
-                } else {
-                    ""
-                },
-                ROW,
-            )
+            let (label, action) = sync_badge(u);
+            f.btn(k, 57, 85, 28, label, action, ROW)
             .radius = 14;
             k += 90;
         }

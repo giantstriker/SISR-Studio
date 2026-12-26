@@ -480,40 +480,8 @@ impl Desk {
             12,
             DIM,
         );
-        let sync_badge = if u.get_target_mode() >= 0 {
-            "切换中…"
-        } else if u.get_sync_result() == -2 && u.get_syncing() {
-            "同步已暂停"
-        } else if u.get_dirty() {
-            if u.get_syncing() {
-                "待同步"
-            } else {
-                "待保存"
-            }
-        } else {
-            match u.get_sync_result() {
-                2 => "同步中…",
-                4 => "等待输出",
-                3 => "已应用",
-                1 => "已选中布局",
-                -1 => "未确认 · 重试",
-                _ if u.get_syncing() => "同步已开启",
-                _ => "手动模式",
-            }
-        };
-        let badge = f.btn(
-            f.w - 356,
-            f.h - 29,
-            84,
-            25,
-            sync_badge,
-            if u.get_sync_result() == -1 && !u.get_dirty() {
-                "retrylayout"
-            } else {
-                ""
-            },
-            ROW,
-        );
+        let (label, action) = super::shell_view::sync_badge(u);
+        let badge = f.btn(f.w - 356, f.h - 29, 84, 25, label, action, ROW);
         badge.radius = 12;
         badge.font = 11;
         f.toggle(f.w - 264, f.h - 26, u.get_syncing(), "sync");
