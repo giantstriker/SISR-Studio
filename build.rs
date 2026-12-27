@@ -4,6 +4,7 @@ use std::{
     process::Command,
 };
 fn main() {
+    println!("cargo:rerun-if-env-changed=SISR_BUILD_INPUT_SHA256");
     println!("cargo:rerun-if-changed=assets/app.ico");
     println!("cargo:rerun-if-changed=resources.rc");
     if !env::var("TARGET").unwrap().ends_with("windows-gnu") {

@@ -46,7 +46,7 @@ impl Desk {
         logo.kind = 1;
         logo.photo = u.get_brand();
         logo.action = "title".into();
-        f.text(51, 0, 120, 44, crate::PRODUCT_NAME, 13, WHITE).bold = true;
+        f.text(51, 0, 215, 44, crate::WINDOW_TITLE, 13, WHITE).bold = true;
         let game = u.get_game_mode();
         let running = u.get_running();
         let mut px = w - 225;
@@ -307,7 +307,12 @@ impl Desk {
         f.tile(189, 96, w - 189, 1, EDGE);
         let game = u.get_game_mode();
         let locating = game && (u.get_game() == "Steam" || u.get_game().is_empty());
-        let name = if locating {
+        // In a narrow translated toolbar the model and filename cannot share
+        // a single line. Use both lines and keep the user's filename verbatim.
+        let stacked = !game && w < 1280 && u.get_language_revision() != 0;
+        let name = if stacked {
+            u.get_file()
+        } else if locating {
             "正在检测游戏".into()
         } else if game {
             u.get_game()
@@ -333,7 +338,9 @@ impl Desk {
                 GREEN
             },
         );
-        f.text(227, 55, xx - 31, 18, name, 12, WHITE).bold = true;
+        let game_title=f.text(227, 55, xx - 31, 18, name, 12, WHITE);
+        game_title.bold=true;
+        game_title.verbatim = (game && !locating) || (stacked && u.get_layout_loaded());
         f.text(
             227,
             72,
@@ -343,6 +350,8 @@ impl Desk {
                 "等待游戏启动".to_owned()
             } else if game {
                 format!("布局 · {}", u.get_file())
+            } else if stacked {
+                crate::pads::model_name(selected_output(u)).to_owned()
             } else {
                 format!("目标 {} · {}", crate::pads::model_name(selected_output(u)), u.get_file())
             },
@@ -431,9 +440,10 @@ impl Desk {
         let caption = if !loaded { "操作集".to_owned() } else if width >= 126 {
             format!("操作集 · {n}  ▼")
         } else {
-            format!("{n} ▼")
+            format!("{} ▼",crate::i18n::set_title(n.as_str()))
         };
         let sets = f.btn(left, 57, width, 28, caption, if loaded {"sets"} else {""}, if loaded {KEY} else {ROW});
+        sets.verbatim=loaded && width<126;
         sets.font = 12;
         if !loaded { sets.ink = col(MUTED); }
         f.icon(left + width + 6, 57, 29, 28, "\u{e713}", if loaded {"cursor"} else {""}, if loaded {INK} else {MUTED})

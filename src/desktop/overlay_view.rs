@@ -103,6 +103,10 @@ impl Desk {
                 let mut y = self.menu_xy.1;
                 let mut width = 227;
                 match kind {
+                    "languages" => {
+                        width=230;
+                        entries=crate::i18n::menu();
+                    }
                     "psmodels" => {
                         x -= 31;
                         width = 202;
@@ -172,6 +176,7 @@ impl Desk {
                                 "fromset" => format!("copyfrom:{i}"),
                                 _ => format!("set:{i}"),
                             };
+                            let n=crate::i18n::set_title(n.as_str());
                             if kind == "sets" {
                                 add(&format!("{n}  ·  #{}", p.sets[i].id), &id)
                             } else {
@@ -421,6 +426,13 @@ impl Desk {
                             SURF,
                         );
                         a.align = 0;
+                        a.verbatim=matches!(kind,"languages"|"snapgames") || (kind=="filemenu" && id=="dismiss")
+                            || matches!(id.split(':').next(),Some("set"|"pair"|"copyfrom"|"target"|"pickdelete")) && id.contains(':');
+                        if kind=="languages" && s.starts_with('●') {
+                            a.ink=col(CYAN);
+                            a.bg=col(0x213c52);
+                            a.bold=true;
+                        }
                         if matches!(kind, "sets" | "setmenu") {
                             a.font = 13;
                             a.kind = 8;
@@ -449,7 +461,7 @@ impl Desk {
                 }
                 f.btn(x + 114, y + 16, 70, 32, "确定", "ok", BLUE);
                 f.btn(x + 189, y + 16, 70, 32, "取消", "cancelentry", KEY);
-                f.text(x + 14, y + 52, 265, 21, "延迟范围 0–1000 ms", 12, INK);
+                f.text(x + 14, y + 52, 265, 21, format!("延迟范围 0–{} ms", self.timeline.borrow().limit()), 12, INK);
             } else if matches!(
                 self.edit_cmd.as_str(),
                 "rename" | "newset" | "cloneset" | "addlayer"
@@ -476,6 +488,15 @@ impl Desk {
             } else {
                 let (x, y) = f.dialog(406, 166, &self.edit);
                 f.field(x + 16, y + 48, 374, 36);
+                if matches!(self.edit_cmd.as_str(), picker::MOUSE_POSITION | picker::MOUSE_DELTA) {
+                    let (tip, ink) = match picker::mouse_pair(&u.get_entry()) {
+                        Err(reason) => (reason, 0xffbf64),
+                        Ok(_) if self.edit_cmd == picker::MOUSE_DELTA =>
+                            ("输入水平、垂直偏移量，用逗号分隔，可填负数", DIM),
+                        Ok(_) => ("输入 X、Y 两个整数坐标，用逗号分隔", DIM),
+                    };
+                    f.text(x + 16, y + 85, 374, 21, tip, 12, ink);
+                }
                 f.btn(x + 16, y + 108, 181, 34, "确定", "ok", BLUE);
                 f.btn(x + 207, y + 108, 183, 34, "取消", "cancelentry", KEY);
             }

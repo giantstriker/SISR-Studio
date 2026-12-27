@@ -15,6 +15,9 @@ shipping = qa['release_checks']
 def fixture_log():
     rows = ['Steam native layout entry PASS', 'VDF 8 directional bindings + byte-exact undo PASS',
             'System/camera 19 commands + six activators + four mapping panels + byte-exact undo PASS',
+            'Extended delays + limits + manual recovery + undo + stale selection PASS',
+            'SDL queue + KBM-only + Steam slot + quick PASS',
+            'Output replay 6 models x 3 physical skins + short tap + keyboard + mouse PASS',
             'All 8 bindings active and undo PASS']
     for size, draft in [('1400x880 scale=1', 'false'), ('1400x880 scale=1', 'true'),
                         ('1120x720 scale=1.25', 'false')]:
@@ -28,6 +31,20 @@ def fixture_log():
 
 
 class PortableChecks(unittest.TestCase):
+    def test_missing_ps_face_does_not_pass_with_only_a_prefix(self):
+        with Image.new('RGB', (1400,880), '#4a391a') as image:
+            image.paste('white', (425, 828, 439, 838))
+            with self.assertRaisesRegex(AssertionError, 'output glyph'):
+                qa['check_face_glyphs'](image, 5)
+            for i in range(4):
+                image.paste('white', (444+82*i, 830, 447+82*i, 834))
+            qa['check_face_glyphs'](image, 5)
+            with self.assertRaisesRegex(AssertionError, 'physical glyph'):
+                qa['check_face_glyphs'](image, 2)
+            for i in range(4):
+                image.paste('white', (343+58*i, 793, 346+58*i, 797))
+            qa['check_face_glyphs'](image, 2)
+
     def test_omitted_art_requires_the_exact_original_bytes(self):
         check = shipping['check_asset']
         with tempfile.TemporaryDirectory() as tmp, patch.dict(check.__globals__, {'root': Path(tmp)}):

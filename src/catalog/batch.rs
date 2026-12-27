@@ -119,7 +119,7 @@ fn regular(file: &File) -> io::Result<()> {
 
 // Pin directory components from the root down, opening junctions themselves.
 // Omitting FILE_SHARE_DELETE prevents swapping already inspected parents.
-fn directories(dir: &Path, create: bool) -> io::Result<Vec<File>> {
+pub(crate) fn directories(dir: &Path, create: bool) -> io::Result<Vec<File>> {
     let mut guards = vec![];
     for path in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
         if path.parent().is_none() {
@@ -160,7 +160,8 @@ impl Drop for Staged {
         }
     }
 }
-fn stage(path: &Path, data: &str) -> io::Result<Staged> {
+fn stage(path: &Path, data: impl AsRef<[u8]>) -> io::Result<Staged> {
+    let data = data.as_ref();
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -171,22 +172,25 @@ fn stage(path: &Path, data: &str) -> io::Result<Staged> {
         .open(path)?;
     let mut pending = Staged { file, keep: false };
     regular(&pending.file)?;
-    pending.file.write_all(data.as_bytes())?;
+    pending.file.write_all(data)?;
     pending.file.sync_all()?;
     pending.file.rewind()?;
-    let mut verify = String::new();
-    pending.file.read_to_string(&mut verify)?;
+    let mut verify = Vec::with_capacity(data.len());
+    (&mut pending.file)
+        .take(data.len() as u64 + 1)
+        .read_to_end(&mut verify)?;
     if verify != data {
         return Err(io::Error::other("写入后校验失败"));
     }
     Ok(pending)
 }
 
-fn checked_source(path: &Path, expected: &str) -> io::Result<File> {
+fn checked_source(path: &Path, expected: impl AsRef<[u8]>) -> io::Result<File> {
     pin_source(path, expected, true)
 }
 
-fn pin_source(path: &Path, expected: &str, moving: bool) -> io::Result<File> {
+fn pin_source(path: &Path, expected: impl AsRef<[u8]>, moving: bool) -> io::Result<File> {
+    let expected = expected.as_ref();
     let mut file = OpenOptions::new()
         .read(true)
         .share_mode(1)
@@ -198,7 +202,7 @@ fn pin_source(path: &Path, expected: &str, moving: bool) -> io::Result<File> {
     (&mut file)
         .take(expected.len() as u64 + 1)
         .read_to_end(&mut actual)?;
-    if actual != expected.as_bytes() {
+    if actual != expected {
         return Err(io::Error::other("源布局已改变，请重新打开后重试"));
     }
     Ok(file)
@@ -304,6 +308,7 @@ struct Job {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
     Backup,
+    Shortcut,
     Transient,
     Edit,
     Physical,
@@ -357,13 +362,16 @@ pub(super) fn publish_physical(
 
 // The fingerprint only locates a candidate. Pin and compare every original
 // byte before relying on it for recovery. Never alias writable VDF files.
-fn reuse(dir: &Path, originals: &[(&Path, &str)]) -> io::Result<Vec<File>> {
+fn reuse(dir: &Path, originals: &[(&Path, &[u8])]) -> io::Result<Vec<File>> {
     let mut guards = directories(dir, false)?;
     if fs::read_dir(dir)?.count() != originals.len() {
         return Err(io::Error::other("备份数量不同"));
     }
     for (path, data) in originals {
-        guards.push(checked_source(&dir.join(path.file_name().unwrap()), data)?);
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("缺少备份文件名"))?;
+        guards.push(checked_source(&dir.join(name), data)?);
     }
     Ok(guards)
 }
@@ -374,7 +382,99 @@ fn run(
     purpose: Purpose,
     before_publish: impl FnOnce(),
 ) -> io::Result<()> {
-    let permanent = purpose == Purpose::Backup;
+    let jobs = files
+        .into_iter()
+        .map(|(path, old, next)| (path, old.map(String::into_bytes), next.into_bytes()))
+        .collect();
+    publish(jobs, backups, purpose, || {
+        before_publish();
+        Ok(())
+    })
+}
+
+pub(crate) const DISPLACED_SHORTCUTS: &str = ".sisr-shortcuts.original";
+fn shortcut_target(file: &Path) -> io::Result<&Path> {
+    let dir = file
+        .parent()
+        .ok_or_else(|| io::Error::other("快捷方式缺少目录"))?;
+    if !file.is_absolute()
+        || file.file_name() != Some("shortcuts.vdf".as_ref())
+        || dir.file_name() != Some("config".as_ref())
+    {
+        return Err(io::Error::other("Steam 快捷方式路径无效"));
+    }
+    Ok(dir)
+}
+fn backup_slot(root: &Path, originals: &[(&Path, &[u8])]) -> PathBuf {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    originals.hash(&mut hash);
+    root.join(format!("Batch-{:016x}", hash.finish()))
+}
+
+// Recover only the gap between moving the original and publishing its
+// replacement. Require the independent, byte-identical per-path backup.
+// Never remove an existing library or consume an unrecognized marker.
+pub(crate) fn restore_shortcuts(
+    file: &Path,
+    original: &[u8],
+    backups: &Path,
+    quiet: impl FnOnce() -> bool,
+) -> io::Result<()> {
+    let dir = shortcut_target(file)?;
+    let _dirs = directories(dir, false)?;
+    if file.try_exists()? {
+        return Err(io::Error::other("现有 Steam 快捷方式与恢复文件并存"));
+    }
+    let saved = checked_source(&dir.join(DISPLACED_SHORTCUTS), original)?;
+    let originals = [(file, original)];
+    let folder = backup_slot(&std::path::absolute(backups)?, &originals);
+    let _backup = reuse(&folder, &originals)?;
+    if !quiet() {
+        return Err(io::Error::other("Steam 已启动或账号已变化，无法恢复"));
+    }
+    move_new(&saved, file)
+}
+
+pub(crate) fn shortcut_recovery_pending(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path.with_file_name(DISPLACED_SHORTCUTS)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Steam's shortcuts.vdf is binary. Require this exact destination, pin all
+/// ancestors and the before-image, and never replace a concurrent creation.
+pub(crate) fn publish_shortcuts(
+    file: &Path,
+    old: Option<Vec<u8>>,
+    next: Vec<u8>,
+    backups: &Path,
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    shortcut_target(file)?;
+    if shortcut_recovery_pending(file)? {
+        return Err(io::Error::other(
+            "发现之前的 Steam 快捷方式恢复文件，未覆盖",
+        ));
+    }
+    publish(
+        vec![(file.to_owned(), old, next)],
+        backups,
+        Purpose::Shortcut,
+        check,
+    )
+}
+
+type BinaryChange = (PathBuf, Option<Vec<u8>>, Vec<u8>);
+fn publish(
+    files: Vec<BinaryChange>,
+    backups: &Path,
+    purpose: Purpose,
+    before_publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let permanent = matches!(purpose, Purpose::Backup | Purpose::Shortcut);
     let Some((first, _, _)) = files.first() else {
         return Ok(());
     };
@@ -391,6 +491,8 @@ fn run(
         // Never permit alternate data streams or internal layouts as sources.
         let existing = old.is_some() && !name.contains(':') && !super::is_internal_layout(path);
         let allowed = match (purpose, index) {
+            (Purpose::Shortcut, 0) => name == "shortcuts.vdf",
+            (Purpose::Shortcut, _) => false,
             (Purpose::Edit, 0) => existing,
             (Purpose::Physical, 0) => existing && old.as_ref() == Some(next),
             (Purpose::Physical, 1) => name == "_studio_physical.vdf",
@@ -416,7 +518,10 @@ fn run(
     let mut checked = vec![];
     let mut unchanged = vec![];
     for (path, old, new) in files {
-        let path = dir.join(path.file_name().unwrap());
+        let path = dir.join(
+            path.file_name()
+                .ok_or_else(|| io::Error::other("缺少文件名"))?,
+        );
         let file = if let Some(expected) = &old {
             let file = pin_source(&path, expected, expected != &new)?;
             if expected == &new {
@@ -464,11 +569,8 @@ fn run(
     let mut copies = vec![];
     let mut backup_guards = vec![];
     if permanent && !originals.is_empty() {
-        use std::hash::{DefaultHasher, Hash, Hasher};
         backup_guards = directories(&root, true)?;
-        let mut hash = DefaultHasher::new();
-        originals.hash(&mut hash);
-        let candidate = root.join(format!("Batch-{:016x}", hash.finish()));
+        let candidate = backup_slot(&root, &originals);
         if let Ok(verified) = reuse(&candidate, &originals) {
             backup_guards.extend(verified);
             backup_dir = candidate;
@@ -480,7 +582,10 @@ fn run(
             }
             backup_guards.extend(directories(&backup_dir, false)?);
             for (path, text) in originals {
-                copies.push(stage(&backup_dir.join(path.file_name().unwrap()), text)?);
+                let name = path
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("缺少备份文件名"))?;
+                copies.push(stage(&backup_dir.join(name), text)?);
             }
             for backup in &mut copies {
                 backup.keep = true;
@@ -489,12 +594,22 @@ fn run(
     }
     // Transient changes keep the original open under .old until every
     // replacement succeeds. Rollback uses that handle, never a fresh copy.
-    before_publish();
+    before_publish()?;
+    // A different writer can move the old library to its recovery name
+    // between planning and publication. Never fill that gap as a first run.
+    if purpose == Purpose::Shortcut && shortcut_recovery_pending(&dir.join("shortcuts.vdf"))? {
+        return Err(io::Error::other("Steam 快捷方式正在恢复，未覆盖"));
+    }
     for i in 0..jobs.len() {
         let job = &mut jobs[i];
         let result = (|| {
             if let Some(original) = &job.old {
-                move_new(original, &dir.join(format!(".{token}-{i}.old")))?;
+                let displaced = if purpose == Purpose::Shortcut {
+                    dir.join(DISPLACED_SHORTCUTS)
+                } else {
+                    dir.join(format!(".{token}-{i}.old"))
+                };
+                move_new(original, &displaced)?;
                 job.displaced = true;
             }
             move_new(&job.next.file, &job.path)

@@ -1,4 +1,50 @@
 use super::*;
+mod drag;
+#[cfg(test)]
+mod drag_tests;
+
+const ROW_HEIGHT: i32 = 67;
+const TRACK_HEIGHT: i32 = 264;
+const BLOCK_TOP: i32 = 13;
+const GAP: i32 = 6;
+const SELECTED: u32 = 0x12608b;
+const ACTIVE_EDGE: u32 = 0x63daff;
+
+// Tick only when an event enters/leaves the highlight interval. A long idle
+// delay should not rebuild the palette and reparse every activator 11 times/s.
+pub(super) struct Preview {
+    started: Instant,
+    changes: Vec<u32>,
+    cursor: usize,
+}
+impl Preview {
+    pub(super) fn start(t: &timeline::Timeline) -> Result<Self, String> {
+        let changes = t.preview_boundaries()?;
+        if changes.is_empty() {
+            return Err("请先添加按键".into());
+        }
+        Ok(Self {
+            started: Instant::now(),
+            changes,
+            cursor: 0,
+        })
+    }
+    fn active(&self, time: u32) -> bool {
+        let ms = self.started.elapsed().as_millis();
+        (time as u128..time as u128 + 160).contains(&ms)
+    }
+    pub(super) fn tick(preview: &mut Option<Self>) -> bool {
+        let Some(p) = preview else { return false };
+        let elapsed = p.started.elapsed().as_millis();
+        let next = p.changes.partition_point(|&time| (time as u128) <= elapsed);
+        let dirty = p.cursor != next;
+        p.cursor = next;
+        if next == p.changes.len() {
+            *preview = None;
+        }
+        dirty
+    }
+}
 
 const FIRST_BLOCK: i32 = 275;
 const RIGHT_INSET: i32 = 24;
@@ -85,12 +131,35 @@ fn toolbar(f: &mut Frame, u: &Studio, d: &timeline::Timeline, x: i32, y: i32, w:
     f.text(
         left + 233,
         rows[1],
-        325,
+        if d.recoverable() { 112 } else { 325 },
         27,
-        "各序列同时开始，延迟独立计算。",
+        if d.recoverable() {
+            "延迟可能已回退"
+        } else {
+            "各序列同时开始，延迟独立计算。"
+        },
         12,
         DIM,
     );
+    if d.extended() {
+        f.text(
+            left + 488,
+            rows[1],
+            right - left - 488 - if u.get_lane_count() > 4 { 174 } else { 0 },
+            27,
+            if u.get_syncing() {
+                "上限 60000 ms · 保存后防回退，Steam 可能不执行"
+            } else {
+                "上限 60000 ms · 实时同步关闭，自动保护暂停"
+            },
+            12,
+            0xffbf67,
+        );
+    }
+    if d.recoverable() {
+        f.btn(left + 354, rows[1], 119, 27, "恢复原延迟", "ma:17", BLUE)
+            .font = 12;
+    }
     let hint = "在空白处拖动框选，拖动按键块可跨序列移动，双击编辑。";
     f.text(
         left + 362,
@@ -127,7 +196,15 @@ fn palettes(desk: &Desk, f: &mut Frame, mode: i32, x: i32, y: i32, w: i32, h: i3
         (1, "鼠标", mouse),
     ] {
         f.text(left, top - 27, width, 23, title, 12, CYAN).bold = true;
-        palette::draw(f, mode, tab, (left, top, width, height), "",desk.art[mode as usize].clone());
+        palette::draw(
+            f,
+            mode,
+            tab,
+            (left, top, width, height),
+            "",
+            desk.art[mode as usize].clone(),
+            palette::Surface::Macro,
+        );
         left += width + gap;
     }
 }
@@ -153,7 +230,7 @@ impl Desk {
         f.text(
             x + 18,
             y + 4,
-            w - 416,
+            w - 562,
             33,
             format!(
                 "{}  ·  {}  ·  宏编辑器",
@@ -172,9 +249,9 @@ impl Desk {
         u.set_macro_max(limit(&lanes, view));
         let span = lanes.iter().map(|v| v.0).max().unwrap_or(0);
         f.text(
-            right - 376,
+            right - 312,
             y + 8,
-            376,
+            312,
             27,
             format!(
                 "{} 条序列    ·    {} 组    ·    {span} ms",
@@ -185,6 +262,18 @@ impl Desk {
             CYAN,
         )
         .align = 2;
+        let localized = u.get_language_revision() != 0;
+        let sw = f.text(
+            right - if localized { 525 } else { 506 },
+            y + 8,
+            if localized { 156 } else { 146 },
+            27,
+            "延长序列（不稳定）",
+            13,
+            if d.extended() { 0xffbf67 } else { INK },
+        );
+        sw.action = "ma:16".into();
+        f.toggle(right - 365, y + 12, d.extended(), "ma:16");
         toolbar(f, u, d, x, y, w);
         f.boxy(x + 18, track, w - 36, 306, 0x192531);
         let start = u.get_lane().max(0) as usize / 4 * 4;
@@ -213,7 +302,7 @@ impl Desk {
             }
         }
         for (n, (ms, items)) in lanes.iter().enumerate().skip(start).take(4) {
-            let yy = track + 13 + (n - start) as i32 * 67;
+            let yy = track + BLOCK_TOP + (n - start) as i32 * ROW_HEIGHT;
             let top = yy - 11;
             let active = n == u.get_lane() as usize;
             let title = f.btn(
@@ -243,7 +332,7 @@ impl Desk {
                     68,
                     21,
                     *label,
-                    11,
+                    if localized && !matches!(value, "开" | "关" | "空") { 10 } else { 11 },
                     if value == "空" { MUTED } else { WHITE },
                 )
                 .action = id.clone().into();
@@ -254,9 +343,9 @@ impl Desk {
                 } else {
                     // An omitted Steam field is not an explicit zero.
                     f.text(
-                        left + 53,
+                        left + if localized && value == "未设" { 58 } else { 53 },
                         y,
-                        24,
+                        if localized && value == "未设" { 17 } else { 24 },
                         21,
                         value,
                         10,
@@ -285,13 +374,7 @@ impl Desk {
                             s.clone()
                         },
                         format!("block:{n}:{i}"),
-                        if s.ends_with("↑") {
-                            0x655480
-                        } else if s.ends_with("↓") {
-                            0x185980
-                        } else {
-                            0x324052
-                        },
+                        block_color(s),
                     );
                     a.kind = 6;
                     a.clock = s.ends_with("ms") && x2 - x1 >= 72;
@@ -299,18 +382,16 @@ impl Desk {
                     a.seq = i as i32;
                     a.font = 12;
                     if d.selected(n, i) {
-                        a.bg = col(0x12608b);
-                        a.edge = col(0x63daff);
+                        a.bg = col(SELECTED);
+                        a.edge = col(ACTIVE_EDGE);
                         a.ink = col(WHITE);
                     } else if (n == u.get_lane() as usize && i == u.get_block() as usize)
-                        || self
-                            .preview
-                            .is_some_and(|p| p.elapsed().as_millis().abs_diff(*tm as u128) < 90)
+                        || self.preview.as_ref().is_some_and(|p| p.active(*tm))
                     {
                         a.edge = col(0xffdc27);
                     }
                 }
-                left += ww + 6;
+                left += ww + GAP;
             }
         }
         if d.overlaps() {
@@ -337,7 +418,7 @@ impl Desk {
             w - 264,
             29,
             if status.ends_with("份配置 · 点击打开") || status.is_empty() {
-                "开始延迟与按住时长各限 1000 毫秒。".into()
+                format!("开始延迟与按住时长各限 {} 毫秒。", d.limit()).into()
             } else {
                 status
             },
@@ -355,7 +436,9 @@ impl Desk {
         let value = u
             .get_rows()
             .row_data(u.get_selected() as usize)
-            .map_or("未绑定".to_string(), |b| mapping_caption(display_mode(u), &b.output));
+            .map_or("未绑定".to_string(), |b| {
+                mapping_caption(display_mode(u), &b.output)
+            });
         let key = NAMES
             .iter()
             .position(|n| *n == u.get_input_name().as_str())
@@ -381,7 +464,11 @@ impl Desk {
             .iter()
             .enumerate()
         {
-            let width = [54, 54, 80, 54, 67, 106][i];
+            let width = if u.get_language_revision() != 0 {
+                [85, 85, 85, 75, 96, 118][i]
+            } else {
+                [54, 54, 80, 54, 67, 106][i]
+            };
             let a = f.btn(x + dx, y + 54, width, 34, s, format!("picktab:{i}"), BASE);
             a.ink = col(if self.sub == i { WHITE } else { DIM });
             if self.sub == i {
@@ -405,6 +492,7 @@ impl Desk {
             INPUT,
         );
         btn.align = 0;
+        btn.verbatim = !self.filter.is_empty();
         btn.font = 12;
         btn.ink = col(DIM);
         if self.sub == 1 {
@@ -525,17 +613,27 @@ impl Desk {
 }
 
 type Lanes = [(u32, Vec<(String, u32)>)];
+fn block_color(s: &str) -> u32 {
+    if s.ends_with('↑') {
+        0x655480
+    } else if s.ends_with('↓') {
+        0x185980
+    } else {
+        0x324052
+    }
+}
+
 fn block_width(s: &str) -> i32 {
     if s.ends_with("ms") {
-        81
+        if s.len() >= 8 { 96 } else { 81 }
     } else {
-        (s.chars().count() as i32 * 10 + 7).clamp(38, 142)
+        (crate::i18n::tr(s).chars().count() as i32 * 10 + 7).clamp(38, 142)
     }
 }
 fn limit(lanes: &Lanes, view: i32) -> i32 {
     lanes
         .iter()
-        .map(|(_, v)| v.iter().map(|(s, _)| block_width(s) + 6).sum::<i32>())
+        .map(|(_, v)| v.iter().map(|(s, _)| block_width(s) + GAP).sum::<i32>())
         .max()
         .unwrap_or(0)
         .saturating_sub(view)
@@ -550,24 +648,8 @@ fn hit(u: &Studio, x: i32, y: i32) -> Option<Tile> {
         .iter()
         .find(|v| v.kind == 6 && (v.x..v.x + v.w).contains(&x) && (v.y..v.y + v.h).contains(&y))
 }
-fn slots(lanes: &Lanes, x: i32) -> Vec<usize> {
-    lanes
-        .iter()
-        .map(|(_, items)| {
-            let mut left = 0;
-            for (i, (s, _)) in items.iter().enumerate() {
-                let width = block_width(s);
-                if x < left + width / 2 {
-                    return i;
-                }
-                left += width + 6;
-            }
-            items.len()
-        })
-        .collect()
-}
-
 pub(super) fn wire_gestures(w: &Studio, desk: Rc<RefCell<Desk>>, state: State) {
+    let session = drag::wire(w, desk.borrow().timeline.clone());
     let weak = w.as_weak();
     let d = desk.clone();
     let st = state.clone();
@@ -605,6 +687,10 @@ pub(super) fn wire_gestures(w: &Studio, desk: Rc<RefCell<Desk>>, state: State) {
             return;
         }
         let click = (sx - ex).abs() < 4 && (sy - ey).abs() < 4;
+        let active = session.borrow_mut().take();
+        if click && active.is_some() {
+            return;
+        }
         let origin = hit(&u, sx, sy);
         if let Some(ref a) = origin
             && click
@@ -613,18 +699,23 @@ pub(super) fn wire_gestures(w: &Studio, desk: Rc<RefCell<Desk>>, state: State) {
             return;
         }
         let mut d = desk.borrow_mut();
+        let mut moved = false;
         {
             let mut t = d.timeline.borrow_mut();
-            if let Some(a) = origin {
-                if !(0..u.get_macro_width()).contains(&ex) || !(0..264).contains(&ey) {
+            if active.is_some() || origin.is_some() {
+                // Release can arrive before a move event (fast flick or coalesced input).
+                let Some(drag) =
+                    active.or_else(|| origin.and_then(|tile| drag::Drag::start(&u, &t, &tile, sx)))
+                else {
                     return;
-                }
-                let row = u.get_lane().max(0) / 4 * 4 + ey / 67;
-                let dest = slots(&t.view(), ex + d.scroll);
-                if let Err(e) = t.drop_at((a.lane as usize, a.seq as usize), row as usize, &dest) {
-                    u.set_status(e.into());
-                } else {
-                    u.set_status("已移动宏块".into());
+                };
+                match drag.commit(&u, &mut t, ex, ey) {
+                    Err(e) => u.set_status(e.into()),
+                    Ok(false) => return,
+                    Ok(true) => {
+                        moved = true;
+                        u.set_status("已移动宏块".into());
+                    }
                 }
             } else {
                 let (x, y) = (u.get_macro_left(), u.get_macro_top());
@@ -645,11 +736,14 @@ pub(super) fn wire_gestures(w: &Studio, desk: Rc<RefCell<Desk>>, state: State) {
             }
             t.draw(&u);
         }
+        if moved {
+            d.preview = None;
+        }
         d.paint(&u, &state.borrow().profile);
     });
 }
 #[test]
-fn scroll_covers_longest_row_and_hit_slots_use_real_widths() {
+fn scroll_covers_longest_row_with_native_widths() {
     let v = vec![
         (0, vec![("F2 ↓".to_string(), 0)]),
         (0, vec![("100 ms".to_string(), 0); 15]),
@@ -657,8 +751,8 @@ fn scroll_covers_longest_row_and_hit_slots_use_real_widths() {
     for window in [1120, 1240, 1400, 1920] {
         let view = track_width(window);
         assert_eq!(limit(&v, view), 15 * 87 - view);
-        assert_eq!(slots(&v, limit(&v, view) + view - 1), [1, 15]);
     }
-    assert_eq!(slots(&v, 0), [0, 0]);
-    assert_eq!(slots(&v, 30), [1, 0]);
+    assert_eq!(block_width("空格 ↑"), 47);
+    assert_eq!(block_width("2000 ms"), 81);
+    assert_eq!(block_width("60000 ms"), 96);
 }

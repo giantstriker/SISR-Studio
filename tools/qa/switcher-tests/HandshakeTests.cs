@@ -2,6 +2,18 @@ static class HandshakeTests
 {
     public static void Run(Action<bool,string> check, Action<Action> fails)
     {
+        // Use a private mutex. The installer must not signal a running session.
+        using (var gate = new Mutex(true))
+        {
+            int restores = 0;
+            int busy = Task.Run(() => Program.RestoreIfIdle(gate, () => ++restores)).GetAwaiter().GetResult();
+            check(busy == 4 && restores == 0, "an upgrade respects an active lease");
+            gate.ReleaseMutex();
+            check(Program.RestoreIfIdle(gate, () => ++restores) == 1 && restores == 1, "return the recovery status");
+            fails(() => Program.RestoreIfIdle(gate, () => throw new IOException("simulated recovery error")));
+            check(Task.Run(() => Program.RestoreIfIdle(gate, () => 0)).GetAwaiter().GetResult() == 0,
+                "always release the upgrade gate after an exception");
+        }
         int pid = Environment.ProcessId;
         Program.ValidateShieldRequest(true, [], ["studio"]);
         Program.ValidateShieldRequest(false, [@"HID\RELAY"], ["studio"]);

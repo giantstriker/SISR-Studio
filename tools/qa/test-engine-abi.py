@@ -35,6 +35,8 @@ def load():
         'SisrSwitchOutput': (c.c_int, [c.c_char_p]),
         'SisrSnapshot': (c.c_int, [c.c_void_p, c.c_int]),
         'StudioEffects': (c.c_int, [c.c_void_p, c.c_int]),
+        'StudioBridgePaddles': (c.c_int, [c.c_uint64, c.c_uint8]),
+        'StudioReadOutput': (c.c_int, [c.c_void_p, c.c_int, c.c_uint64]),
         'StudioRumble': (c.c_uint64, []),
     }
     for name, (result, args) in signatures.items():
@@ -55,7 +57,7 @@ def handle_count():
 
 def exercise(core, gate, worker):
     prefix = b'\xa5' * 8
-    full = prefix * 10
+    full = prefix * 195
     ready = prefix + bytes(32) + full[40:]
     buf = c.create_string_buffer(len(full))
     middle = c.byref(buf, len(prefix))
@@ -64,6 +66,9 @@ def exercise(core, gate, worker):
     for i in range(ITERATIONS):
         cap = capacities[(i + worker) % len(capacities)]
         buf.raw = full
+        bound = (-1, 0, 23, 24, 1535, 1536, 1537, 1544)[(i + worker) % 8]
+        assert core.StudioBridgePaddles((worker << 32) | i, i & 15) == 0
+        assert core.StudioReadOutput(middle, bound, (worker << 32) | i) == 0 and buf.raw == full
         assert core.SisrSnapshot(middle, cap) == 0 and buf.raw == full
         assert core.StudioEffects(middle, cap) == 0
         assert buf.raw == (ready if cap >= 32 else full)
@@ -90,6 +95,8 @@ def main():
         assert core.SisrSwitchOutput(name) == -1
     assert core.SisrSnapshot(None, 0) == 0
     assert core.StudioEffects(None, 32) == 0
+    assert core.StudioBridgePaddles(0, 0) == core.StudioBridgePaddles(1, 255) == 0
+    assert core.StudioReadOutput(None, 1536, 0) == 0
     handles = []
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         for index in range(args.rounds + 1):  # one warm-up batch

@@ -16,7 +16,7 @@ pub(crate) mod switcher;
 pub(crate) fn product(id:&str)->Option<(u16,u16)>{devices::product_id(id)}
 mod output;
 mod touch;
-pub(crate) use output::OutputPreview;
+pub(crate) use output::{OutputPreview,XInputTopology,xinput_topology};
 pub(crate) use touch::Touch;
 
 use std::{
@@ -196,7 +196,7 @@ fn checked_paths(g:Guid,id:*const u16)->Option<Vec<String>>{
             .collect())
     }
 }
-fn interface_id(path: &str) -> Option<String> {
+pub(crate) fn interface_id(path: &str) -> Option<String> {
     let (id, _) = path.strip_prefix(r"\\?\")?.split_once("#{")?;
     let id = id.replace('#', "\\").to_ascii_uppercase();
     id.starts_with("HID\\").then_some(id)
@@ -443,6 +443,7 @@ pub(super) fn ensure_monitor() {
                 let mut tick = 0u64;
                 let mut last_physical_ids: Vec<String> = Vec::new();
                 loop {
+                    reader_task::reap();
                     let pads = checked_pads();
                     if let Some(ref list) = pads {
                         upsert_known_devices_from_pads(list);
@@ -961,6 +962,8 @@ impl GyroReports {
 
 #[derive(Clone, Copy)]
 pub(crate) struct RawSample {
+    pub preview_buttons:u32,
+    pub source_epoch:u64,
     pub model: Sony,
     pub buttons: crate::stick::State,
     pub sticks: crate::stick::Axes,
@@ -970,6 +973,7 @@ pub(crate) struct RawSample {
 impl RawSample {
     fn merge(&mut self, other: Self) {
         self.gyro |= other.gyro;
+        self.preview_buttons |= other.preview_buttons;
         crate::stick::strongest(&mut self.sticks, other.sticks);
         for (current, button) in self.buttons.iter_mut().zip(other.buttons) {
             *current |= button;
@@ -979,11 +983,14 @@ impl RawSample {
         }
     }
 }
-type Sample = Arc<Mutex<Option<(Instant, RawSample)>>>;
+mod preview;
+mod reader_task;
+use preview::PreviewWindow;
+type Sample = Arc<Mutex<PreviewWindow>>;
 #[derive(Default)]
 pub struct Preview {
     direct: winusb::Direct,
-    readers: Vec<(String, Sample, std::thread::JoinHandle<()>)>,
+    readers: Vec<(String, Sample, reader_task::ReaderTask)>,
 }
 impl Preview {
     pub fn scan(&mut self) {
@@ -995,6 +1002,7 @@ impl Preview {
             return;
         }
         let Some(inventory)=inventory else {return};
+        self.readers.retain(|(old,_,_)|inventory.iter().any(|(id,_)|id==old));
         for (id, path) in inventory {
             let Some(model) = Sony::model(&id) else {
                 continue;
@@ -1002,9 +1010,14 @@ impl Preview {
             if self.readers.iter().any(|r| r.0 == id) {
                 continue;
             }
+            let kind=match devices::product_id(&id) {
+                Some((0x054c,0x0df2))=>7,
+                Some((0x054c,0x0ce6))=>6,
+                _=>1,
+            };
             let sample = Sample::default();
             let sink = Arc::downgrade(&sample);
-            let t = std::thread::spawn(move || {
+            let t = reader_task::ReaderTask::start(&id,move |stop| {
                 use std::io::Read;
                 let Ok(mut file) = fs::OpenOptions::new().read(true).share_mode(3).open(path)
                 else {
@@ -1013,7 +1026,7 @@ impl Preview {
                 let mut b = [0u8; 256];
                 let mut prior = [false; crate::stick::COUNT];
                 let mut reports = GyroReports::default();
-                while let Ok(n) = file.read(&mut b) {
+                while !stop.load(std::sync::atomic::Ordering::Acquire) && let Ok(n) = file.read(&mut b) {
                     if n == 0 {
                         break;
                     }
@@ -1023,25 +1036,31 @@ impl Preview {
                         let now = Instant::now();
                         let gyro = model == Sony::Ps4 && reports.observe(&b[..n], now);
                         if let Ok(mut s) = state.lock() {
-                            *s = Some((
+                            s.publish(
                                 now,
                                 RawSample {
+                                    source_epoch:0,
+                                    preview_buttons:preview::extra_buttons(kind,&b[..n]),
                                     model,
                                     buttons,
                                     sticks,
                                     gyro,
                                     touch,
                                 },
-                            ));
+                            );
                         }
                     }
                 }
             });
-            self.readers.push((id, sample, t))
+            if let Some(t)=t {self.readers.push((id, sample, t));}
         }
     }
     pub fn state(&self) -> Option<RawSample> {
-        if let Some(s) = self.direct.state() { return Some(s); }
+        self.read(None)
+    }
+    pub fn read(&self,mut events:Option<&mut Vec<RawSample>>) -> Option<RawSample> {
+        if let Some(s) = self.direct.read(events.as_deref_mut()) { return Some(s); }
+        if mapped::source_bridge() || switcher::taking() || switcher::restoring() { return None; }
         let mut result: Option<RawSample> = None;
         for (_, s, reader) in &self.readers {
             // A disconnected reader must not leave the previous position on screen
@@ -1049,9 +1068,8 @@ impl Preview {
             if reader.is_finished() {
                 continue;
             }
-            if let Ok(guard) = s.lock()
-                && let Some((t, sample)) = *guard
-                && t.elapsed().as_millis() < 500
+            if let Ok(mut guard) = s.lock()
+                && let Some(sample) = guard.read(events.as_deref_mut())
             {
                 if let Some(prev) = &mut result {
                     prev.merge(sample);
@@ -1060,6 +1078,9 @@ impl Preview {
                 }
             }
         }
+        // Parallel readers each expose a complete state. Never replay one
+        // controller's release as an event for a different controller.
+        if self.readers.len()>1 && let Some(out)=events { out.clear(); }
         result
     }
 }

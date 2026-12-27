@@ -1,5 +1,22 @@
 use super::*;
 
+// The diagram has 90px per callout, or 64px beside the "+N" badge.
+// The full coordinates stay visible in the quick panel and edit dialog.
+fn compact_mouse_label(label: String, badge: bool) -> String {
+    for (name, short) in [("鼠标定位", "定位"), ("鼠标偏移", "偏移")] {
+        let Some(pair) = label.strip_prefix(name)
+            .and_then(|s| s.strip_prefix(" ("))
+            .and_then(|s| s.strip_suffix(')')) else { continue };
+        let Ok((x, y)) = picker::mouse_pair(pair) else { continue };
+        let coords = format!("{x},{y}");
+        if !badge && coords.len() <= 8 {
+            return format!("{short} {coords}");
+        }
+        return name.into();
+    }
+    label
+}
+
 impl Desk {
     pub(super) fn artwork(&self, mode: usize, width: u32) -> Image {
         let original = &self.art[mode];
@@ -260,6 +277,7 @@ impl Desk {
                 f.boxy(lx, ey - 14, 108, 28, 0x243548).edge = col(BLUE);
             }
             let n = if count > 1 { 26 } else { 0 };
+            let label = compact_mouse_label(label, count > 1);
             let t = f.text(lx + 9, ey - 14, 90 - n, 28, label, 12, WHITE);
             t.align = if right { 0 } else { 2 };
             let action = if i == usize::MAX {

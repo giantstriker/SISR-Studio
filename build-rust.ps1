@@ -1,13 +1,33 @@
 [CmdletBinding()]
-param([switch]$Check,[switch]$Tests,[switch]$Format,[switch]$Publish,[switch]$Online)
+param([switch]$Check,[switch]$Tests,[switch]$DebugTests,[switch]$Format,[switch]$Publish,[switch]$Online)
 $ErrorActionPreference = 'Stop'
 if ($Check -and $Publish) { throw 'Cannot publish a check-only build' }
 $root = $PSScriptRoot
 $mapped = $false
 # Restore the caller's process environment before unmapping the temporary drive.
 $previousEnv = @{}
-foreach ($key in 'TEMP','TMP','PATH','RUSTC','CARGO_HOME','CARGO_TARGET_DIR','RUSTFLAGS','GIH_SWITCH_SHA256','GIH_MAPPED_SHA256') {
+foreach ($key in 'TEMP','TMP','PATH','RUSTC','CARGO_HOME','CARGO_TARGET_DIR','RUSTFLAGS','CARGO_PROFILE_TEST_DEBUG','CARGO_PROFILE_TEST_INCREMENTAL','GIH_SWITCH_SHA256','GIH_MAPPED_SHA256','SISR_BUILD_INPUT_SHA256') {
     $previousEnv[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
+}
+# Cargo's timestamp check can miss older files copied from another checkout.
+# Track the content of all application inputs without invalidating dependencies.
+function Get-StudioInputDigest {
+    $paths = [System.Collections.Generic.List[string]]::new()
+    foreach ($folder in 'src','examples','templates') {
+        foreach ($file in Get-ChildItem -LiteralPath (Join-Path $root $folder) -File -Recurse) {
+            $paths.Add([IO.Path]::GetRelativePath($root,$file.FullName))
+        }
+    }
+    foreach ($file in 'Cargo.toml','Cargo.lock','resources.rc','assets/app.ico','build.rs') {
+        $paths.Add($file)
+    }
+    $paths.Sort([StringComparer]::Ordinal)
+    $inputs = foreach ($relative in $paths) {
+        $hash = (Get-FileHash -LiteralPath (Join-Path $root $relative) -Algorithm SHA256).Hash
+        "$relative $hash"
+    }
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($inputs -join "`n"))
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
 }
 Push-Location $root
 try {
@@ -55,10 +75,21 @@ try {
         if ($LASTEXITCODE) { throw 'Cargo fetch failed' }
     }
     if ($Format) { cargo fmt; if ($LASTEXITCODE) { throw 'rustfmt failed' } }
+    $env:SISR_BUILD_INPUT_SHA256 = Get-StudioInputDigest
+    if ($DebugTests) {
+        # Keep overflow and debug assertions enabled without shipping symbols or incremental caches.
+        $env:CARGO_PROFILE_TEST_DEBUG = '0'
+        $env:CARGO_PROFILE_TEST_INCREMENTAL = 'false'
+        cargo test --workspace --offline --locked -j 5
+        if ($LASTEXITCODE) { throw 'Rust debug tests failed' }
+    }
     if ($Tests) { cargo test --workspace --offline --locked --release -j 6; if ($LASTEXITCODE) { throw 'Rust tests failed' } }
     if ($Check) { cargo check --offline --locked --release -j 6 }
     else { cargo build --offline --locked --release -j 6 }
     if ($LASTEXITCODE) { throw 'Rust build failed' }
+    if ($env:SISR_BUILD_INPUT_SHA256 -ne (Get-StudioInputDigest)) {
+        throw 'Studio source changed during compilation. Rerun the build before publishing.'
+    }
     if ($Publish) {
         foreach ($required in 'Engine\vcruntime140.dll','Engine\vcruntime140_1.dll','Engine\sisrcore.dll','Engine\SDL3.dll','Engine\StudioPads.dll','Drivers\USBip-0.9.8.1-x64.exe') {
             if (!(Test-Path -LiteralPath $required -PathType Leaf)) { throw "Missing $required. See docs/USER-GUIDE.md before publishing." }

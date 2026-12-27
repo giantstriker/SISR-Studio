@@ -1,27 +1,24 @@
-//! Two independent live signal histories:
-//! 1. `实体手柄 · 预览` (top row): physical controller buttons & sticks (`preview = true`, sky-cyan).
-//! 2. `虚拟手柄 · 输出` (bottom row): real outputs emitted by Steam Input & Virtual Controller B:
-//!    - Virtual Controller B gamepad state (`preview = false`, target-brand Xbox/PS/NS labels, amber-gold).
-//!    - Steam Input live keyboard outputs (`SendInput` / VIIPER USB/IP keyboard, teal-mint).
-//!    - Steam Input live mouse outputs (`SendInput` / VIIPER USB/IP mouse buttons, wheel & motion, violet).
+//! Upper row shows hardware input. Lower row shows confirmed writes, device
+//! readbacks and observed synthetic or virtual USB keyboard/mouse events.
 use crate::{
-    pads::Pads,
+    engine::output::Reports,
+    pads::{Pads, Readback},
     stick,
-    ui::{Mapping, SignalChip, Studio},
+    ui::{SignalChip, SignalMore, Studio},
 };
-use slint::{Model, ModelRc};
+use slint::{ComponentHandle, Model, ModelRc};
 use std::{
     collections::VecDeque,
     ffi::c_void,
     sync::{
-        Mutex, OnceLock,
+        Mutex,
         atomic::{AtomicBool, AtomicIsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 const START: i32 = 124;
-const MAX_CHIPS: usize = 32;
+const HISTORY_LIMIT: usize = 32;
 const CHIP_TTL: Duration = Duration::from_secs(7);
 const MOUSE_MOVE_IDLE: Duration = Duration::from_millis(120);
 const WHEEL_COALESCE: Duration = Duration::from_millis(45);
@@ -65,7 +62,7 @@ fn direction(x: f32, y: f32) -> usize {
 }
 
 fn mouse_direction(dx: f32, dy: f32) -> usize {
-    if dx.hypot(dy) < 2.2 {
+    if dx == 0. && dy == 0. {
         return 0;
     }
     1 + ((dy.atan2(dx) / std::f32::consts::FRAC_PI_4).round() as i32).rem_euclid(8) as usize
@@ -129,14 +126,7 @@ pub(crate) enum KbmEvent {
 }
 
 pub(crate) fn physical_mode(model: &str) -> i32 {
-    let lower = model.to_ascii_lowercase();
-    if lower.contains("xbox") {
-        0
-    } else if lower.contains("switch") {
-        2
-    } else {
-        1
-    }
+    crate::pads::physical_mode_from_name(model).unwrap_or(-1)
 }
 
 pub(crate) fn virtual_mode(virtual_model: i32, fallback_mode: i32) -> i32 {
@@ -150,21 +140,90 @@ pub(crate) fn virtual_mode(virtual_model: i32, fallback_mode: i32) -> i32 {
 
 pub(crate) fn pad_button_name(mode: i32, index: usize) -> &'static str {
     const XBOX: [&str; 18] = [
-        "A", "B", "X", "Y", "Back", "Guide", "Start", "L3", "R3", "LB", "RB", "十字↑", "十字↓",
-        "十字←", "十字→", "LT", "RT", "触控板",
+        "A",
+        "B",
+        "X",
+        "Y",
+        "Back",
+        "Guide",
+        "Start",
+        "L3",
+        "R3",
+        "LB",
+        "RB",
+        "十字↑",
+        "十字↓",
+        "十字←",
+        "十字→",
+        "LT",
+        "RT",
+        "分享",
     ];
     const PS: [&str; 18] = [
-        "✕", "○", "□", "△", "Share", "PS", "Options", "L3", "R3", "L1", "R1", "十字↑", "十字↓",
-        "十字←", "十字→", "L2", "R2", "触控板",
+        "×",
+        "○",
+        "□",
+        "△",
+        "Share",
+        "PS",
+        "Options",
+        "L3",
+        "R3",
+        "L1",
+        "R1",
+        "十字↑",
+        "十字↓",
+        "十字←",
+        "十字→",
+        "L2",
+        "R2",
+        "触控板",
     ];
     const NS: [&str; 18] = [
-        "B", "A", "Y", "X", "-", "Home", "+", "L3", "R3", "L", "R", "十字↑", "十字↓", "十字←",
-        "十字→", "ZL", "ZR", "触控板",
+        "B",
+        "A",
+        "Y",
+        "X",
+        "-",
+        "Home",
+        "+",
+        "L3",
+        "R3",
+        "L",
+        "R",
+        "十字↑",
+        "十字↓",
+        "十字←",
+        "十字→",
+        "ZL",
+        "ZR",
+        "截图",
+    ];
+    const GENERIC: [&str; 18] = [
+        "下方键",
+        "右方键",
+        "左方键",
+        "上方键",
+        "选择",
+        "主页",
+        "开始",
+        "L3",
+        "R3",
+        "左肩",
+        "右肩",
+        "十字↑",
+        "十字↓",
+        "十字←",
+        "十字→",
+        "左扳机",
+        "右扳机",
+        "触控板",
     ];
     let table = match mode {
         0 => &XBOX,
+        1 => &PS,
         2 => &NS,
-        _ => &PS,
+        _ => &GENERIC,
     };
     table.get(index).copied().unwrap_or("按键")
 }
@@ -221,7 +280,9 @@ pub(crate) fn vk_label(vk: u16) -> Option<String> {
         0x2E => Some("Delete".into()),
         0x30..=0x39 => Some(format!("键盘 {}", char::from(vk as u8))),
         0x41..=0x5A => Some(format!("键盘 {}", char::from(vk as u8))),
-        0x5B | 0x5C => Some("Win".into()),
+        0x5B => Some("左 Win".into()),
+        0x5C => Some("右 Win".into()),
+        0x10D => Some("小键盘回车".into()),
         0x5D => Some("菜单键".into()),
         0x60..=0x69 => Some(format!("小键盘 {}", vk - 0x60)),
         0x6A => Some("小键盘 *".into()),
@@ -270,9 +331,10 @@ struct Item {
 struct History {
     items: Vec<Item>,
     pad_keys: [bool; 18],
-    pad_device: Option<(u32, i32)>,
+    pad_device: Option<(u64, i32)>,
+    extensions: u32,
     pad_dirs: [usize; 2],
-    kbd_held: [u64; 4],
+    kbd_held: [u64; 5],
     mouse_btn_held: [bool; 5],
     mouse_dir: usize,
     mouse_smooth: [f32; 2],
@@ -302,11 +364,33 @@ impl History {
             },
             at: now,
         });
-        if self.items.len() > MAX_CHIPS {
-            let old = self.items.iter().position(|i| !i.chip.held).unwrap_or(0);
-            self.items.remove(old);
+        if !held {
+            self.trim_released();
         }
         self.changed = true;
+    }
+
+    // Only completed events use history capacity. A large held chord must
+    // not eject a wheel event the instant it arrives. Release order can
+    // differ from press order when e.g. a modifier is held for a long time.
+    fn trim_released(&mut self) {
+        if self.items.len() <= HISTORY_LIMIT {
+            return;
+        }
+        let mut released = 0;
+        let oldest = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| !i.chip.held)
+            .inspect(|_| released += 1)
+            .min_by_key(|(_, i)| i.at)
+            .map(|(n, _)| n);
+        if released > HISTORY_LIMIT
+            && let Some(n) = oldest
+        {
+            self.items.remove(n);
+        }
     }
 
     fn release(&mut self, key: usize, now: Instant) {
@@ -318,6 +402,7 @@ impl History {
         {
             i.chip.held = false;
             i.at = now;
+            self.trim_released();
             self.changed = true;
         }
     }
@@ -382,6 +467,7 @@ impl History {
     fn clear_virtual_pad(&mut self) {
         if self.pad_device.take().is_some() {
             self.pad_keys = [false; 18];
+            self.extensions = 0;
             self.pad_dirs = [0; 2];
             let before = self.items.len();
             self.items.retain(|item| !(200..300).contains(&item.key));
@@ -391,7 +477,7 @@ impl History {
 
     fn update_virtual_pad(
         &mut self,
-        id: u32,
+        id: u64,
         mode: i32,
         keys: [bool; 18],
         xy: [f32; 4],
@@ -442,12 +528,12 @@ impl History {
     }
 
     fn is_vk_held(&self, idx: usize) -> bool {
-        let word = (idx >> 6) & 3;
+        let word = idx >> 6;
         (self.kbd_held[word] & (1u64 << (idx & 63))) != 0
     }
 
     fn set_vk_held(&mut self, idx: usize, held: bool) {
-        let word = (idx >> 6) & 3;
+        let word = idx >> 6;
         let bit = 1u64 << (idx & 63);
         if held {
             self.kbd_held[word] |= bit;
@@ -459,7 +545,10 @@ impl History {
     fn apply_kbm_event(&mut self, event: KbmEvent, now: Instant) {
         match event {
             KbmEvent::Key { vk, down } => {
-                let idx = (vk as usize) & 0xFF;
+                if vk > 0xff && vk != 0x10d {
+                    return;
+                }
+                let idx = vk as usize;
                 if down {
                     if self.is_vk_held(idx) {
                         return;
@@ -471,31 +560,7 @@ impl History {
                     self.push(1000 + idx, ChipKind::Keyboard, label, true, now);
                 } else {
                     self.release_vk(idx, now);
-                    // Pair generic and left/right modifier VK codes so neither stays stuck.
-                    match vk {
-                        0x10 => {
-                            self.release_vk(0xA0, now);
-                            self.release_vk(0xA1, now);
-                        }
-                        0xA0 | 0xA1 if !self.is_vk_held(0xA0) && !self.is_vk_held(0xA1) => {
-                            self.release_vk(0x10, now);
-                        }
-                        0x11 => {
-                            self.release_vk(0xA2, now);
-                            self.release_vk(0xA3, now);
-                        }
-                        0xA2 | 0xA3 if !self.is_vk_held(0xA2) && !self.is_vk_held(0xA3) => {
-                            self.release_vk(0x11, now);
-                        }
-                        0x12 => {
-                            self.release_vk(0xA4, now);
-                            self.release_vk(0xA5, now);
-                        }
-                        0xA4 | 0xA5 if !self.is_vk_held(0xA4) && !self.is_vk_held(0xA5) => {
-                            self.release_vk(0x12, now);
-                        }
-                        _ => {}
-                    }
+                    // Buffer pairs generic and sided codes per device, before aggregation.
                 }
             }
             KbmEvent::MouseBtn { button, down } => {
@@ -536,40 +601,46 @@ impl History {
     }
 
     fn apply_mouse_delta(&mut self, dx: i32, dy: i32, now: Instant) {
-        if dx != 0 || dy != 0 {
-            self.mouse_smooth[0] = self.mouse_smooth[0] * 0.45 + dx as f32;
-            self.mouse_smooth[1] = self.mouse_smooth[1] * 0.45 + dy as f32;
-            let dir = mouse_direction(self.mouse_smooth[0], self.mouse_smooth[1]);
-            if dir != 0 {
-                self.last_mouse_move = Some(now);
-                if self.mouse_dir != dir {
-                    self.mouse_dir = dir;
-                    self.release(2200, now);
-                    self.push(
-                        2200,
-                        ChipKind::Mouse,
-                        format!("鼠标移动 {}", ARROW[dir]),
-                        true,
-                        now,
-                    );
-                } else if let Some(item) = self
-                    .items
-                    .iter_mut()
-                    .rev()
-                    .find(|i| i.key == 2200 && i.chip.held)
+        self.update_motion(dx, dy, dx != 0 || dy != 0, now);
+    }
+
+    fn update_motion(&mut self, dx: i32, dy: i32, moved: bool, now: Instant) {
+        if moved {
+            // Count single-pixel movement. The first absolute position and two
+            // opposite deltas in one tick prove motion but not a net direction.
+            let dir = if dx == 0 && dy == 0 {
+                9
+            } else {
+                self.mouse_smooth[0] = self.mouse_smooth[0] * 0.45 + dx as f32;
+                self.mouse_smooth[1] = self.mouse_smooth[1] * 0.45 + dy as f32;
+                let smooth = mouse_direction(self.mouse_smooth[0], self.mouse_smooth[1]);
+                if smooth == 0
+                    || self.mouse_smooth[0] * dx as f32 + self.mouse_smooth[1] * dy as f32 <= 0.0
                 {
-                    item.at = now;
+                    self.mouse_smooth = [dx as f32, dy as f32];
+                    mouse_direction(dx as f32, dy as f32)
+                } else {
+                    smooth
                 }
+            };
+            self.last_mouse_move = Some(now);
+            if self.mouse_dir != dir {
+                self.mouse_dir = dir;
+                self.release(2200, now);
+                let label = if dir == 9 {
+                    "鼠标移动".to_owned()
+                } else {
+                    format!("鼠标移动 {}", ARROW[dir])
+                };
+                self.push(2200, ChipKind::Mouse, label, true, now);
             }
-            return;
-        }
-        if self.mouse_dir != 0
+        } else if self.mouse_dir != 0
             && self
                 .last_mouse_move
                 .is_none_or(|last| now.duration_since(last) >= MOUSE_MOVE_IDLE)
         {
             self.mouse_dir = 0;
-            self.mouse_smooth = [0.0, 0.0];
+            self.mouse_smooth = [0.0; 2];
             self.last_mouse_move = None;
             self.release(2200, now);
         } else {
@@ -578,553 +649,210 @@ impl History {
         }
     }
 
-    fn render(&mut self) -> ModelRc<SignalChip> {
-        let mut x = START;
-        let mut chips = vec![];
-        for i in self.items.iter().rev() {
-            if x + i.chip.size > self.width - 200 {
-                break;
-            }
-            x += i.chip.size + 6;
-            chips.push(i.chip.clone());
+    fn clear_kbm(&mut self) {
+        let before = self.items.len();
+        self.items.retain(|i| !i.chip.keyboard && !i.chip.mouse);
+        self.kbd_held = [0; 5];
+        self.mouse_btn_held = [false; 5];
+        self.mouse_dir = 0;
+        self.mouse_smooth = [0.; 2];
+        self.last_mouse_move = None;
+        self.last_wheel = [None; 4];
+        self.changed |= before != self.items.len();
+    }
+
+    fn update_extensions(&mut self, bits: u32, mode: i32, physical: bool, now: Instant) {
+        let delta = bits ^ self.extensions;
+        self.extensions = bits;
+        if delta == 0 {
+            return;
         }
-        chips.reverse();
-        x = START;
-        for c in &mut chips {
-            c.offset = x;
-            x += c.size + 6;
+        let names = if physical {
+            [
+                "左触控板按下",
+                "右触控板按下",
+                "触摸 · 左",
+                "触摸 · 右",
+                "触摸",
+                match mode {
+                    0 => "背键 P3",
+                    2 => "GL",
+                    _ => "背键 L4",
+                },
+                match mode {
+                    0 => "背键 P1",
+                    2 => "GR",
+                    _ => "背键 R4",
+                },
+                if mode == 0 { "背键 P4" } else { "左 Fn" },
+                if mode == 0 { "背键 P2" } else { "右 Fn" },
+                "麦克风",
+                "C",
+                "截图",
+            ]
+        } else if mode == 2 {
+            ["GL", "GR", "", "", "", "", "", "C", "", "", "", ""]
+        } else {
+            [
+                "L4",
+                "R4",
+                "左 Fn",
+                "右 Fn",
+                "麦克风",
+                "触点 1",
+                "触点 2",
+                "",
+                "",
+                "",
+                "",
+                "",
+            ]
+        };
+        for (i, label) in names.into_iter().enumerate() {
+            if label.is_empty() || delta & (1 << i) == 0 {
+                continue;
+            }
+            let key = if physical { 130 + i } else { 230 + i };
+            if bits & (1 << i) == 0 {
+                self.release(key, now);
+            } else if physical {
+                self.push(key, ChipKind::PhysicalPad, label.into(), true, now);
+            } else {
+                self.push(
+                    key,
+                    ChipKind::VirtualPad,
+                    format!("{} {label}", virtual_brand_prefix(mode)),
+                    true,
+                    now,
+                );
+            }
+        }
+    }
+
+    fn more(&self, visible: usize) -> SignalMore {
+        let hidden = self.items.len().saturating_sub(visible);
+        if hidden == 0 {
+            return Default::default();
+        }
+        let labels = |held: bool| {
+            self.items
+                .iter()
+                .filter(|i| i.chip.held == held)
+                .map(|i| i.chip.label.as_str())
+                .collect::<Vec<_>>()
+                .join("   ·   ")
+                .into()
+        };
+        SignalMore {
+            hidden_count: hidden as i32,
+            held: labels(true),
+            recent: labels(false),
+        }
+    }
+
+    fn present(&mut self, w: &Studio, physical: bool) {
+        let chips = self.render();
+        let more = self.more(chips.row_count());
+        if physical {
+            w.set_physical_signals(chips);
+            w.set_physical_more(more);
+        } else {
+            w.set_signals(chips);
+            w.set_signal_more(more);
+        }
+    }
+
+    // Reserve one visible chip for each active channel. Then prefer held
+    // buttons over released history, preserving chronological order on screen.
+    fn render(&mut self) -> ModelRc<SignalChip> {
+        let available = (self.width - 200 - START).max(0);
+        let mut choices = [None; 3];
+        for (i, item) in self.items.iter().enumerate() {
+            let lane = if item.chip.keyboard {
+                1
+            } else if item.chip.mouse {
+                2
+            } else {
+                0
+            };
+            if item.chip.held || choices[lane].is_none_or(|j: usize| !self.items[j].chip.held) {
+                choices[lane] = Some(i);
+            }
+        }
+        let mut widths = vec![0i32; self.items.len()];
+        let overflow = self.items.iter().map(|i| i.chip.size + 6).sum::<i32>() > available + 6;
+        let mut room = available + 6 - if overflow { 44 } else { 0 };
+        let mut left = choices.iter().flatten().count() as i32;
+        for i in choices.into_iter().flatten() {
+            let size = self.items[i].chip.size.min(room / left - 6);
+            left -= 1;
+            if size >= 40 {
+                widths[i] = size;
+                room -= size + 6;
+            }
+        }
+        // Give space left by short labels back to long ones.
+        for (i, item) in self.items.iter().enumerate() {
+            if widths[i] > 0 {
+                let extra = (item.chip.size - widths[i]).min(room);
+                widths[i] += extra;
+                room -= extra;
+            }
+        }
+        for held in [true, false] {
+            for (i, item) in self.items.iter().enumerate().rev() {
+                let size = item.chip.size;
+                if widths[i] == 0 && item.chip.held == held && room >= size + 6 {
+                    widths[i] = size;
+                    room -= size + 6;
+                }
+            }
+        }
+        let mut x = START;
+        let mut chips = Vec::new();
+        for (item, size) in self.items.iter().zip(widths) {
+            if size == 0 {
+                continue;
+            }
+            let mut chip = item.chip.clone();
+            chip.size = size;
+            chip.offset = x;
+            x += size + 6;
+            chips.push(chip);
         }
         self.changed = false;
         ModelRc::from(chips.as_slice())
     }
 }
 
-/// Live observer for Steam Input `SendInput` (`LLKHF_INJECTED` / `LLMHF_INJECTED`)
-/// and VIIPER USB/IP virtual Keyboard & Mouse (`WM_INPUT` on `ROOT\USBIP_WIN2\UDE`).
-/// Physical keyboard typing and physical mouse clicks/movement are strictly ignored.
-mod kbm {
-    use super::{
-        AtomicBool, AtomicIsize, Duration, Instant, KbmEvent, MouseButton, Mutex, OnceLock,
-        Ordering, VecDeque, WheelDir, c_void,
-    };
-    use windows_sys::Win32::{
-        Foundation::{LPARAM, LRESULT, WPARAM},
-        UI::WindowsAndMessaging::{
-            CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HHOOK,
-            KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostMessageW, RegisterClassW, SetWindowsHookExW,
-            TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_INPUT,
-            WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-            WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-            WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
-        },
-    };
+mod kbm;
 
-    const LLKHF_INJECTED: u32 = 0x0000_0010;
-    const LLKHF_LOWER_IL_INJECTED: u32 = 0x0000_0002;
-    const LLMHF_INJECTED: u32 = 0x0000_0001;
-    const LLMHF_LOWER_IL_INJECTED: u32 = 0x0000_0002;
-    const WM_SYNC_HOOKS: u32 = WM_APP + 1;
-
-    const RIDEV_INPUTSINK: u32 = 0x0000_0100;
-    const RID_INPUT: u32 = 0x1000_0003;
-    const RIDI_DEVICENAME: u32 = 0x2000_0007;
-    const RIM_TYPEMOUSE: u32 = 0;
-    const RIM_TYPEKEYBOARD: u32 = 1;
-    const MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
-    const RI_KEY_BREAK: u16 = 0x0001;
-
-    #[repr(C)]
-    pub(super) struct RawInputDevice {
-        pub us_usage_page: u16,
-        pub us_usage: u16,
-        pub dw_flags: u32,
-        pub hwnd_target: *mut c_void,
-    }
-
-    #[repr(C)]
-    pub(super) struct RawInputHeader {
-        pub dw_type: u32,
-        pub dw_size: u32,
-        pub h_device: *mut c_void,
-        pub w_param: usize,
-    }
-
-    #[repr(C)]
-    pub(super) struct RawMouse {
-        pub us_flags: u16,
-        pub _pad: u16,
-        pub us_button_flags: u16,
-        pub us_button_data: u16,
-        pub ul_raw_buttons: u32,
-        pub l_last_x: i32,
-        pub l_last_y: i32,
-        pub ul_extra_information: u32,
-    }
-
-    #[repr(C)]
-    pub(super) struct RawKeyboard {
-        pub make_code: u16,
-        pub flags: u16,
-        pub reserved: u16,
-        pub vkey: u16,
-        pub message: u32,
-        pub extra_information: u32,
-    }
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn RegisterRawInputDevices(
-            devices: *const RawInputDevice,
-            num_devices: u32,
-            cb_size: u32,
-        ) -> i32;
-        fn GetRawInputData(
-            h_raw_input: *mut c_void,
-            ui_command: u32,
-            p_data: *mut c_void,
-            pcb_size: *mut u32,
-            cb_size_header: u32,
-        ) -> u32;
-        fn GetRawInputDeviceInfoW(
-            handle: usize,
-            command: u32,
-            data: *mut u32,
-            size: *mut u32,
-        ) -> u32;
-    }
-
-    #[derive(Default)]
-    struct Buffer {
-        events: VecDeque<KbmEvent>,
-        dx: i32,
-        dy: i32,
-        last_raw_move: Option<Instant>,
-        last_abs: Option<(Instant, i32, i32)>,
-        last_ll_pt: Option<(Instant, i32, i32)>,
-        usbip_cache: Vec<(usize, bool)>,
-    }
-
-    impl Buffer {
-        fn push_event(&mut self, ev: KbmEvent) {
-            if self.events.len() >= 192 {
-                self.events.pop_front();
-            }
-            self.events.push_back(ev);
-        }
-
-        fn add_delta(&mut self, dx: i32, dy: i32) {
-            self.dx = self.dx.saturating_add(dx);
-            self.dy = self.dy.saturating_add(dy);
-        }
-
-        fn clear(&mut self) {
-            self.events.clear();
-            self.dx = 0;
-            self.dy = 0;
-            self.last_raw_move = None;
-            self.last_abs = None;
-            self.last_ll_pt = None;
-        }
-    }
-
-    static CAPTURING: AtomicBool = AtomicBool::new(false);
-    static HWND_ADDR: AtomicIsize = AtomicIsize::new(0);
-    static WORKER: OnceLock<()> = OnceLock::new();
-    static BUF: Mutex<Buffer> = Mutex::new(Buffer {
-        events: VecDeque::new(),
-        dx: 0,
-        dy: 0,
-        last_raw_move: None,
-        last_abs: None,
-        last_ll_pt: None,
-        usbip_cache: Vec::new(),
-    });
-
-    fn is_usbip_device(buf: &mut Buffer, h_device: *mut c_void) -> bool {
-        let key = h_device as usize;
-        if let Some(&(_, cached)) = buf.usbip_cache.iter().find(|&&(k, _)| k == key) {
-            return cached;
-        }
-        let mut chars = 512u32;
-        let mut wide = [0u16; 512];
-        let is_usbip = unsafe {
-            GetRawInputDeviceInfoW(
-                key,
-                RIDI_DEVICENAME,
-                wide.as_mut_ptr().cast(),
-                &mut chars,
-            ) != u32::MAX
-        } && {
-            let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
-            let path = String::from_utf16_lossy(&wide[..end]);
-            crate::hid::is_usbip_hid_path(&path)
-        };
-        if buf.usbip_cache.len() >= 32 {
-            buf.usbip_cache.clear();
-        }
-        buf.usbip_cache.push((key, is_usbip));
-        is_usbip
-    }
-
-    unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code >= 0 && CAPTURING.load(Ordering::Relaxed) {
-            let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-            if (info.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0 {
-                let msg = wparam as u32;
-                let down = match msg {
-                    WM_KEYDOWN | WM_SYSKEYDOWN => Some(true),
-                    WM_KEYUP | WM_SYSKEYUP => Some(false),
-                    _ => None,
-                };
-                if let Some(down) = down
-                    && info.vkCode <= 0xFE
-                    && let Ok(mut b) = BUF.try_lock()
-                {
-                    b.push_event(KbmEvent::Key {
-                        vk: info.vkCode as u16,
-                        down,
-                    });
-                }
-            }
-        }
-        unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
-    }
-
-    unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code >= 0 && CAPTURING.load(Ordering::Relaxed) {
-            let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-            if (info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0
-                && let Ok(mut b) = BUF.try_lock()
-            {
-                let now = Instant::now();
-                match wparam as u32 {
-                    WM_LBUTTONDOWN => b.push_event(KbmEvent::MouseBtn {
-                        button: MouseButton::Left,
-                        down: true,
-                    }),
-                    WM_LBUTTONUP => b.push_event(KbmEvent::MouseBtn {
-                        button: MouseButton::Left,
-                        down: false,
-                    }),
-                    WM_RBUTTONDOWN => b.push_event(KbmEvent::MouseBtn {
-                        button: MouseButton::Right,
-                        down: true,
-                    }),
-                    WM_RBUTTONUP => b.push_event(KbmEvent::MouseBtn {
-                        button: MouseButton::Right,
-                        down: false,
-                    }),
-                    WM_MBUTTONDOWN => b.push_event(KbmEvent::MouseBtn {
-                        button: MouseButton::Middle,
-                        down: true,
-                    }),
-                    WM_MBUTTONUP => b.push_event(KbmEvent::MouseBtn {
-                        button: MouseButton::Middle,
-                        down: false,
-                    }),
-                    WM_XBUTTONDOWN | WM_XBUTTONUP => {
-                        let down = (wparam as u32) == WM_XBUTTONDOWN;
-                        let which = (info.mouseData >> 16) as u16;
-                        let button = if which == 2 {
-                            MouseButton::Side2
-                        } else {
-                            MouseButton::Side1
-                        };
-                        b.push_event(KbmEvent::MouseBtn { button, down });
-                    }
-                    WM_MOUSEWHEEL => {
-                        let delta = (info.mouseData >> 16) as i16;
-                        if delta > 0 {
-                            b.push_event(KbmEvent::Wheel(WheelDir::Up));
-                        } else if delta < 0 {
-                            b.push_event(KbmEvent::Wheel(WheelDir::Down));
-                        }
-                    }
-                    WM_MOUSEHWHEEL => {
-                        let delta = (info.mouseData >> 16) as i16;
-                        if delta > 0 {
-                            b.push_event(KbmEvent::Wheel(WheelDir::Right));
-                        } else if delta < 0 {
-                            b.push_event(KbmEvent::Wheel(WheelDir::Left));
-                        }
-                    }
-                    WM_MOUSEMOVE => {
-                        // Fallback when WM_INPUT has not supplied raw relative deltas recently.
-                        let raw_fresh = b
-                            .last_raw_move
-                            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(50));
-                        if !raw_fresh
-                            && let Some((prev_t, px, py)) = b.last_ll_pt
-                            && now.duration_since(prev_t) < Duration::from_millis(120)
-                        {
-                            b.add_delta(info.pt.x - px, info.pt.y - py);
-                        }
-                        b.last_ll_pt = Some((now, info.pt.x, info.pt.y));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
-    }
-
-    unsafe extern "system" fn wnd_proc(
-        hwnd: *mut c_void,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if msg == WM_INPUT && CAPTURING.load(Ordering::Relaxed) {
-            let mut bytes = [0u8; 64];
-            let mut size = bytes.len() as u32;
-            let header_size = std::mem::size_of::<RawInputHeader>() as u32;
-            let copied = unsafe {
-                GetRawInputData(
-                    lparam as *mut c_void,
-                    RID_INPUT,
-                    bytes.as_mut_ptr().cast(),
-                    &mut size,
-                    header_size,
-                )
-            };
-            if copied != u32::MAX && (copied as usize) >= std::mem::size_of::<RawInputHeader>() {
-                let header = unsafe { &*(bytes.as_ptr() as *const RawInputHeader) };
-                let payload = &bytes[std::mem::size_of::<RawInputHeader>()..];
-                if let Ok(mut b) = BUF.lock() {
-                    let injected = header.h_device.is_null();
-                    let usbip = !injected && is_usbip_device(&mut b, header.h_device);
-                    let now = Instant::now();
-                    if header.dw_type == RIM_TYPEMOUSE
-                        && (injected || usbip)
-                        && payload.len() >= std::mem::size_of::<RawMouse>()
-                    {
-                        let mouse = unsafe { &*(payload.as_ptr() as *const RawMouse) };
-                        if (mouse.us_flags & MOUSE_MOVE_ABSOLUTE) == 0 {
-                            if mouse.l_last_x != 0 || mouse.l_last_y != 0 {
-                                b.add_delta(mouse.l_last_x, mouse.l_last_y);
-                                b.last_raw_move = Some(now);
-                            }
-                        } else {
-                            if let Some((prev_t, px, py)) = b.last_abs
-                                && now.duration_since(prev_t) < Duration::from_millis(150)
-                            {
-                                let dx = (mouse.l_last_x - px) / 24;
-                                let dy = (mouse.l_last_y - py) / 24;
-                                if dx != 0 || dy != 0 {
-                                    b.add_delta(dx, dy);
-                                    b.last_raw_move = Some(now);
-                                }
-                            }
-                            b.last_abs = Some((now, mouse.l_last_x, mouse.l_last_y));
-                        }
-                        // For USB/IP virtual mouse hardware, LL hooks have INJECTED == 0,
-                        // so decode buttons and wheel directly from RAWMOUSE here.
-                        if usbip {
-                            let f = mouse.us_button_flags;
-                            for (bit, btn, down) in [
-                                (0x0001, MouseButton::Left, true),
-                                (0x0002, MouseButton::Left, false),
-                                (0x0004, MouseButton::Right, true),
-                                (0x0008, MouseButton::Right, false),
-                                (0x0010, MouseButton::Middle, true),
-                                (0x0020, MouseButton::Middle, false),
-                                (0x0040, MouseButton::Side1, true),
-                                (0x0080, MouseButton::Side1, false),
-                                (0x0100, MouseButton::Side2, true),
-                                (0x0200, MouseButton::Side2, false),
-                            ] {
-                                if (f & bit) != 0 {
-                                    b.push_event(KbmEvent::MouseBtn { button: btn, down });
-                                }
-                            }
-                            if (f & 0x0400) != 0 {
-                                let d = mouse.us_button_data as i16;
-                                if d > 0 {
-                                    b.push_event(KbmEvent::Wheel(WheelDir::Up));
-                                } else if d < 0 {
-                                    b.push_event(KbmEvent::Wheel(WheelDir::Down));
-                                }
-                            }
-                            if (f & 0x0800) != 0 {
-                                let d = mouse.us_button_data as i16;
-                                if d > 0 {
-                                    b.push_event(KbmEvent::Wheel(WheelDir::Right));
-                                } else if d < 0 {
-                                    b.push_event(KbmEvent::Wheel(WheelDir::Left));
-                                }
-                            }
-                        }
-                    } else if header.dw_type == RIM_TYPEKEYBOARD
-                        && usbip
-                        && payload.len() >= std::mem::size_of::<RawKeyboard>()
-                    {
-                        let kb = unsafe { &*(payload.as_ptr() as *const RawKeyboard) };
-                        if kb.vkey <= 0xFE {
-                            let down = (kb.flags & RI_KEY_BREAK) == 0;
-                            b.push_event(KbmEvent::Key {
-                                vk: kb.vkey,
-                                down,
-                            });
-                        }
-                    }
-                }
-            }
-            return 0;
-        }
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    }
-
-    fn sync_hooks(kb: &mut HHOOK, ms: &mut HHOOK) {
-        let want = CAPTURING.load(Ordering::Acquire);
-        unsafe {
-            if want {
-                if kb.is_null() {
-                    *kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), std::ptr::null_mut(), 0);
-                }
-                if ms.is_null() {
-                    *ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), std::ptr::null_mut(), 0);
-                }
-            } else {
-                if !kb.is_null() {
-                    UnhookWindowsHookEx(*kb);
-                    *kb = std::ptr::null_mut();
-                }
-                if !ms.is_null() {
-                    UnhookWindowsHookEx(*ms);
-                    *ms = std::ptr::null_mut();
-                }
-            }
-        }
-    }
-
-    fn ensure_worker() {
-        WORKER.get_or_init(|| {
-            let _ = std::thread::Builder::new()
-                .name("kbm-output-monitor".into())
-                .spawn(|| unsafe {
-                    let class_name: Vec<u16> =
-                        "SISRStudioKbmSignalSink\0".encode_utf16().collect();
-                    let mut wc: WNDCLASSW = std::mem::zeroed();
-                    wc.lpfnWndProc = Some(wnd_proc);
-                    wc.lpszClassName = class_name.as_ptr();
-                    let _ = RegisterClassW(&wc);
-                    let hwnd_message = (-3isize) as *mut c_void;
-                    let hwnd = CreateWindowExW(
-                        0,
-                        class_name.as_ptr(),
-                        class_name.as_ptr(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        hwnd_message,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                    );
-                    if hwnd.is_null() {
-                        return;
-                    }
-                    let devices = [
-                        RawInputDevice {
-                            us_usage_page: 0x01,
-                            us_usage: 0x02,
-                            dw_flags: RIDEV_INPUTSINK,
-                            hwnd_target: hwnd,
-                        },
-                        RawInputDevice {
-                            us_usage_page: 0x01,
-                            us_usage: 0x06,
-                            dw_flags: RIDEV_INPUTSINK,
-                            hwnd_target: hwnd,
-                        },
-                    ];
-                    let _ = RegisterRawInputDevices(
-                        devices.as_ptr(),
-                        devices.len() as u32,
-                        std::mem::size_of::<RawInputDevice>() as u32,
-                    );
-                    let mut kb_hook: HHOOK = std::ptr::null_mut();
-                    let mut ms_hook: HHOOK = std::ptr::null_mut();
-                    HWND_ADDR.store(hwnd as isize, Ordering::Release);
-                    sync_hooks(&mut kb_hook, &mut ms_hook);
-
-                    let mut msg: MSG = std::mem::zeroed();
-                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                        if msg.message == WM_SYNC_HOOKS {
-                            sync_hooks(&mut kb_hook, &mut ms_hook);
-                            continue;
-                        }
-                        TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                    if !kb_hook.is_null() {
-                        UnhookWindowsHookEx(kb_hook);
-                    }
-                    if !ms_hook.is_null() {
-                        UnhookWindowsHookEx(ms_hook);
-                    }
-                });
-        });
-    }
-
-    pub(super) fn set_active(active: bool) {
-        if active {
-            ensure_worker();
-        }
-        let prev = CAPTURING.swap(active, Ordering::AcqRel);
-        if prev != active {
-            if !active && let Ok(mut b) = BUF.lock() {
-                b.clear();
-            }
-            let h = HWND_ADDR.load(Ordering::Acquire);
-            if h != 0 {
-                unsafe {
-                    let _ = PostMessageW(h as *mut c_void, WM_SYNC_HOOKS, 0, 0);
-                }
-            }
-        }
-    }
-
-    pub(super) fn clear() {
-        if let Ok(mut b) = BUF.lock() {
-            b.clear();
-        }
-    }
-
-    pub(super) fn drain(out: &mut Vec<KbmEvent>) -> (i32, i32) {
-        let Ok(mut b) = BUF.lock() else {
-            return (0, 0);
-        };
-        out.extend(b.events.drain(..));
-        let delta = (b.dx, b.dy);
-        b.dx = 0;
-        b.dy = 0;
-        delta
-    }
+#[derive(Clone, Copy)]
+struct Route {
+    model: i32,
+    game: bool,
+    local: bool,
 }
-
 #[derive(PartialEq)]
 struct Layout {
-    rows: ModelRc<Mapping>,
     game: bool,
     mode: i32,
-    set: i32,
     file: slint::SharedString,
+    local: bool,
 }
-
 #[derive(Default)]
 pub struct Monitor {
     physical: History,
     output: History,
     layout: Option<Layout>,
     source_device: slint::SharedString,
+    source_epoch: u64,
     scratch: Vec<KbmEvent>,
+    cursor: u64,
+    origins: [Option<Instant>; 2],
 }
-
 fn width(w: &Studio) -> i32 {
-    w.get_frame_w()
+    w.get_frame_w().max(1120)
         - if w.get_input_name().is_empty() {
             0
         } else {
@@ -1132,144 +860,444 @@ fn width(w: &Studio) -> i32 {
         }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Evidence {
+    Idle,
+    Waiting,
+    Submitted,
+    Local,
+    Matched,
+    Device,
+    Steam,
+}
+
+fn live(w: &Studio) -> bool {
+    !w.get_stopping() && !w.get_paused() && (w.get_running() || w.get_game_mode() || standalone())
+}
+fn standalone() -> bool {
+    crate::hid::mapped::started() && !crate::hid::mapped::source_bridge()
+}
+pub(crate) fn visible(w: &Studio) -> bool {
+    w.get_monitor() && w.window().is_visible() && !w.window().is_minimized()
+}
+fn expected(w: &Studio, local: bool) -> i32 {
+    if local {
+        crate::hid::mapped::model() + 1
+    } else {
+        crate::ps::active(w.get_mode()) + 1
+    }
+}
+
+fn output_enabled(visible: bool, live: bool, attached: bool, standby: bool) -> bool {
+    visible && live && attached && !standby
+}
+
+fn native_keys(mode: i32, mut keys: [bool; 18], extensions: u32) -> [bool; 18] {
+    // Apply this to every queued report as well as the final live state.
+    // A tap may have ended before the next frame is drawn.
+    match mode {
+        0 => keys[17] |= extensions & (1 << 12) != 0,
+        2 if extensions & (3 << 10) != 0 => keys[17] = false,
+        _ => {}
+    }
+    keys
+}
+
+fn touch_bits(left: bool, right: bool, touched: bool, click: bool) -> u32 {
+    u32::from(click && left)
+        | (u32::from(click && right) << 1)
+        | (u32::from(left) << 2)
+        | (u32::from(right) << 3)
+        | (u32::from(touched && !left && !right) << 4)
+}
+
 impl Monitor {
-    fn reset_context(&mut self, layout: Layout, source_device: slint::SharedString) {
-        // Editor::draw replaces the rows model on every layout edit, including
-        // changes to a file with the same name and set index.
+    fn reset_context(
+        &mut self,
+        layout: Layout,
+        source_device: slint::SharedString,
+        source_epoch: u64,
+    ) {
+        // The editor replaces its Slint rows on every repaint. Live input is
+        // scoped to a device and layout, not to the UI model's allocation.
         if self.layout.as_ref() != Some(&layout) {
             self.layout = Some(layout);
             self.output = History::default();
             self.physical = History::default();
+            self.cursor = 0;
+            self.origins = [None; 2];
             kbm::clear();
         }
-        if self.source_device != source_device {
+        if source_epoch != self.source_epoch
+            || (source_epoch == 0 && self.source_device != source_device)
+        {
+            self.source_epoch = source_epoch;
             self.source_device = source_device;
-            self.physical = History::default();
+            self.physical = History {
+                changed: true,
+                ..Default::default()
+            };
         }
     }
 
-    pub fn tick(&mut self, w: &Studio, pads: Option<&Pads>) {
-        if !w.get_monitor() {
+    pub fn reports(&mut self, w: &Studio) -> Option<Reports> {
+        if !visible(w) || !live(w) || w.get_game_mode() {
+            return None;
+        }
+        let local = standalone();
+        let switching = self.layout.as_ref().is_none_or(|l| {
+            l.game || l.mode != w.get_mode() || l.file != w.get_file() || l.local != local
+        });
+        let cursor = if switching { 0 } else { self.cursor };
+        let reports = if local {
+            crate::hid::mapped::standalone_reports(cursor)
+        } else if w.get_output_active() {
+            Reports::read(cursor)
+        } else {
+            None
+        };
+        reports.filter(|batch| batch.last.model == expected(w, local))
+    }
+
+    fn apply_pad(
+        &mut self,
+        route: Route,
+        frames: Option<&Reports>,
+        readback: Option<Readback>,
+        width: i32,
+        now: Instant,
+    ) -> (Evidence, i32) {
+        let Route {
+            model: target,
+            game,
+            local,
+        } = route;
+        let frames = frames.filter(|f| !game && f.last.model == target);
+        let readback = readback.filter(|f| game || f.model == target);
+        self.output.expire(width, now);
+        if let Some(batch) = frames {
+            let frame = batch.last;
+            let mode = virtual_mode(frame.model, -1);
+            // Disjoint namespaces for the DLL, mapped helper and OS handles.
+            let id = (if local { 2u64 } else { 1 }) << 32 | u64::from(frame.generation);
+            if frame.overflow {
+                self.output.clear_virtual_pad();
+            }
+            if frame.cursor() != self.cursor || self.output.pad_device != Some((id, mode)) {
+                for r in batch.iter() {
+                    let keys = std::array::from_fn(|i| r.keys & (1 << i) != 0);
+                    self.output.update_virtual_pad(
+                        id,
+                        mode,
+                        keys,
+                        stick::positions(r.axes),
+                        width,
+                        now,
+                    );
+                    self.output
+                        .update_extensions(r.keys >> 18, mode, false, now);
+                }
+            }
+            self.cursor = frame.cursor();
+            // A neutral endpoint snapshot cannot confirm a short tap, and
+            // a basic SDL readback cannot vouch for extra buttons/contacts.
+            let matching = readback.is_some_and(|f| {
+                !frame.overflow
+                    && f.extra == 0
+                    && self.output.extensions == 0
+                    && (self.output.pad_keys.contains(&true) || self.output.pad_dirs != [0, 0])
+                    && self
+                        .output
+                        .items
+                        .iter()
+                        .filter(|i| (200..300).contains(&i.key))
+                        .all(|i| i.chip.held && !(230..250).contains(&i.key))
+                    && self.output.pad_keys == f.keys
+                    && self.output.pad_dirs
+                        == [direction(f.xy[0], f.xy[1]), direction(f.xy[2], f.xy[3])]
+            });
+            let evidence = if !frame.mapped {
+                Evidence::Waiting
+            } else if matching {
+                Evidence::Matched
+            } else if local {
+                Evidence::Local
+            } else {
+                Evidence::Submitted
+            };
+            return (evidence, frame.model);
+        }
+
+        // Keep listening from the start of a *new* controller generation.
+        // No data received yet is distinct from returning from a hidden page.
+        // Keep the last valid cursor across a transient read failure. Only
+        // request all available frames while awaiting the initial generation.
+        if self.cursor == 0 {
+            self.cursor = u64::MAX;
+        }
+        if let Some(f) = readback {
+            let mode = virtual_mode(f.model, -1);
+            if f.pulses.keys != 0 || f.pulses.extra != 0 {
+                self.output.update_virtual_pad(
+                    u64::from(f.id),
+                    mode,
+                    f.pulses.overlay(f.keys),
+                    f.xy,
+                    width,
+                    now,
+                );
+                self.output
+                    .update_extensions(f.extra | f.pulses.extra, mode, false, now);
+            }
+            self.output
+                .update_virtual_pad(u64::from(f.id), mode, f.keys, f.xy, width, now);
+            self.output.update_extensions(f.extra, mode, false, now);
+            return (
+                if game {
+                    Evidence::Steam
+                } else {
+                    Evidence::Device
+                },
+                f.model,
+            );
+        }
+        self.output.clear_virtual_pad();
+        (Evidence::Idle, 0)
+    }
+
+    fn physical_tick(&mut self, w: &Studio, pads: Option<&Pads>, width: i32, now: Instant) {
+        let mode = crate::pads::detected_physical_mode(w)
+            .unwrap_or_else(|| physical_mode(w.get_physical_model().as_str()));
+        if let Some(p) = pads {
+            for sample in &p.physical_reports {
+                let xy = stick::positions(sample.sticks);
+                self.physical.update_physical(
+                    mode,
+                    native_keys(
+                        mode,
+                        std::array::from_fn(|i| sample.buttons[i]),
+                        sample.preview_buttons,
+                    ),
+                    xy,
+                    width,
+                );
+                let touch = sample.touch.map_or(0, |t| {
+                    let [left, right] = t.halves();
+                    touch_bits(left, right, t.fingers[0].is_some(), t.click)
+                });
+                self.physical
+                    .update_extensions(touch | sample.preview_buttons, mode, true, now);
+            }
+        }
+        let pressed = w.get_pressed();
+        let mut keys: [bool; 18] = std::array::from_fn(|i| pressed.row_data(i).unwrap_or(false));
+        keys[17] |= w.get_touch_click() || w.get_touch_left_click() || w.get_touch_right_click();
+        let xy = [
+            w.get_left_x(),
+            w.get_left_y(),
+            w.get_right_x(),
+            w.get_right_y(),
+        ];
+        keys = native_keys(mode, keys, pads.map_or(0, |p| p.extra_buttons));
+        let extra = touch_bits(
+            w.get_touch_left(),
+            w.get_touch_right(),
+            w.get_touch_down(),
+            w.get_touch_click(),
+        ) | pads.map_or(0, |p| p.extra_buttons);
+        if let Some(p) = pads {
+            let taps = p.physical_pulses(mode);
+            if taps.keys != 0 || taps.extra != 0 {
+                self.physical
+                    .update_physical(mode, taps.overlay(keys), xy, width);
+                self.physical
+                    .update_extensions(extra | taps.extra, mode, true, now);
+            }
+        }
+        self.physical.update_physical(mode, keys, xy, width);
+        self.physical.update_extensions(extra, mode, true, now);
+        if self.physical.changed {
+            self.physical.present(w, true);
+        }
+    }
+
+    fn publish(
+        &mut self,
+        w: &Studio,
+        observation: (Evidence, i32),
+        ready: u8,
+        enabled: bool,
+        now: Instant,
+    ) {
+        let (evidence, model) = observation;
+        let seen = !self.output.items.is_empty();
+        if w.get_output_seen() != seen {
+            w.set_output_seen(seen);
+        }
+        if self.output.changed {
+            self.output.present(w, false);
+        } else if !seen && w.get_signals().row_count() != 0 {
+            w.set_signals(ModelRc::default());
+            w.set_signal_more(Default::default());
+        }
+        let kbm = self
+            .output
+            .items
+            .iter()
+            .any(|i| i.chip.keyboard || i.chip.mouse);
+        let (origin, short) = match self
+            .origins
+            .map(|stamp| stamp.is_some_and(|t| now.saturating_duration_since(t) < CHIP_TTL))
+        {
+            [true, true] => ("合成与虚拟 USB", "混合"),
+            [false, true] => ("虚拟 USB", "USB"),
+            [true, false] => ("系统合成", "合成"),
+            _ => ("键鼠输出", "键鼠"),
+        };
+        let brand = if model == 0 {
+            ""
+        } else {
+            virtual_brand_prefix(virtual_mode(model, -1))
+        };
+        let mut label = match evidence {
+            Evidence::Idle if kbm => origin.to_owned(),
+            Evidence::Idle if w.get_game_mode() => "Steam 直连".to_owned(),
+            Evidence::Idle if w.get_paused() => "已暂停".to_owned(),
+            Evidence::Idle if w.get_stopping() => "停止中".to_owned(),
+            Evidence::Idle if !w.get_running() && !standalone() => "未启动".to_owned(),
+            Evidence::Idle => "等待输出".to_owned(),
+            Evidence::Waiting => format!("{brand} · 待配对"),
+            Evidence::Matched | Evidence::Device => format!("{brand} · 已回读"),
+            Evidence::Steam => format!("{brand} · Steam"),
+            Evidence::Local => format!("{brand} · 本地已发"),
+            Evidence::Submitted => format!("{brand} · 引擎已发"),
+        };
+        if kbm && model != 0 {
+            let state = match evidence {
+                Evidence::Matched | Evidence::Device => "回读",
+                Evidence::Local => "本地",
+                Evidence::Steam => "直连",
+                Evidence::Submitted => "已发",
+                _ => "待配对",
+            };
+            label = format!("{brand} {state} · {short}");
+        }
+        if w.get_signal_source().as_str() != label {
+            w.set_signal_source(label.into());
+        }
+        let detail = if kbm {
+            origin
+        } else if enabled && ready & 3 != 3 {
+            "键鼠连接中"
+        } else if enabled {
+            "键鼠就绪"
+        } else {
+            ""
+        };
+        if w.get_signal_kbm().as_str() != detail {
+            w.set_signal_kbm(detail.into());
+        }
+    }
+
+    pub fn tick(&mut self, w: &Studio, pads: Option<&Pads>, frames: Option<&Reports>) {
+        if pads.is_none() {
+            w.set_virtual_readback(false);
+            w.set_virtual_model(frames.filter(|_| live(w)).map_or(0, |f| f.last.model));
+        }
+        if !visible(w) {
             kbm::set_active(false);
             if self.layout.is_some() {
                 *self = Self::default();
             }
             if w.get_physical_signals().row_count() != 0 {
                 w.set_physical_signals(ModelRc::default());
+                w.set_physical_more(Default::default());
             }
             if w.get_signals().row_count() != 0 {
                 w.set_signals(ModelRc::default());
+                w.set_signal_more(Default::default());
             }
             if w.get_output_seen() {
                 w.set_output_seen(false);
             }
+            if !w.get_signal_source().is_empty() {
+                w.set_signal_source("".into());
+                w.set_signal_kbm("".into());
+            }
             return;
         }
-        let rows = w.get_rows();
-        let game = w.get_game_mode();
-        let mode = w.get_mode();
+        let (game, mode, local) = (w.get_game_mode(), w.get_mode(), standalone());
         self.reset_context(
             Layout {
-                rows,
                 game,
                 mode,
-                set: w.get_set_index(),
+                local,
                 file: w.get_file(),
             },
             w.get_device(),
+            pads.map_or(0, |p| p.source_epoch),
         );
         let width = width(w);
-        let pressed = w.get_pressed();
-        let mut phys_keys: [bool; 18] =
-            std::array::from_fn(|i| pressed.row_data(i).unwrap_or(false));
-        phys_keys[17] |= w.get_touch_click() || w.get_touch_left_click() || w.get_touch_right_click();
-        let phys_xy = [
-            w.get_left_x(),
-            w.get_left_y(),
-            w.get_right_x(),
-            w.get_right_y(),
-        ];
-        let phys_mode = physical_mode(w.get_physical_model().as_str());
-        // Physical row shows ONLY physical controller inputs (sky-cyan preview theme).
-        self.physical
-            .update_physical(phys_mode, phys_keys, phys_xy, width);
-        if self.physical.changed {
-            w.set_physical_signals(self.physical.render());
-        }
-
-        let relay_live = !game && w.get_running() && !w.get_stopping() && !w.get_paused();
-        kbm::set_active(relay_live && w.get_output_active());
-
-        if !relay_live {
+        let now = Instant::now();
+        self.physical_tick(w, pads, width, now);
+        let relay = live(w);
+        let model = expected(w, local);
+        let readback = pads.and_then(|p| {
+            if !relay {
+                None
+            } else if game {
+                p.steam_preview()
+            } else if local || w.get_output_active() {
+                p.output_preview(model)
+            } else {
+                None
+            }
+        });
+        let standby =
+            crate::hid::mapped::source_bridge() && !crate::hid::winusb::physical_connected();
+        let attached = w.get_physical_count() > 0
+            || crate::hid::winusb::physical_connected()
+            || (game && readback.is_some())
+            || frames.is_some_and(|f| f.last.mapped);
+        let enabled = output_enabled(pads.is_some() || frames.is_some(), relay, attached, standby);
+        let ready = kbm::set_active(enabled);
+        if !relay {
             self.output = History::default();
-            if w.get_output_seen() {
-                w.set_output_seen(false);
-            }
-            if w.get_signals().row_count() != 0 {
-                w.set_signals(ModelRc::default());
-            }
+            self.cursor = 0;
+            self.origins = [None; 2];
+            self.publish(w, (Evidence::Idle, 0), 0, false, now);
             return;
         }
-
-        let now = Instant::now();
-        let vmode = virtual_mode(w.get_virtual_model(), mode);
-        let out = pads.and_then(|p| p.output_preview(vmode).or_else(|| p.output_preview(mode)));
-        if let Some((id, keys, xy)) = out {
-            self.output
-                .update_virtual_pad(id, vmode, keys, xy, width, now);
+        let observed = self.apply_pad(Route { model, game, local }, frames, readback, width, now);
+        if enabled {
+            self.scratch.clear();
+            let input = kbm::drain(&mut self.scratch);
+            if input.reset {
+                self.output.clear_kbm();
+                self.origins = [None; 2];
+            }
+            for (i, stamp) in self.origins.iter_mut().enumerate() {
+                if input.origins & (1 << i) != 0 {
+                    *stamp = Some(now);
+                }
+            }
+            for event in self.scratch.drain(..) {
+                self.output.apply_kbm_event(event, now);
+            }
+            if input.moved && input.dx == 0 && input.dy == 0 {
+                self.output.update_motion(0, 0, true, now);
+            } else {
+                self.output.apply_mouse_delta(input.dx, input.dy, now);
+            }
         } else {
-            self.output.clear_virtual_pad();
-            self.output.expire(width, now);
+            self.output.clear_kbm();
+            self.origins = [None; 2];
         }
-
-        self.scratch.clear();
-        let (dx, dy) = kbm::drain(&mut self.scratch);
-        for ev in self.scratch.drain(..) {
-            self.output.apply_kbm_event(ev, now);
-        }
-        self.output.apply_mouse_delta(dx, dy, now);
-
-        let seen = out.is_some() || !self.output.items.is_empty();
-        if w.get_output_seen() != seen {
-            w.set_output_seen(seen);
-        }
-        if self.output.changed {
-            w.set_signals(self.output.render());
-        } else if self.output.items.is_empty() && w.get_signals().row_count() != 0 {
-            w.set_signals(ModelRc::default());
-        }
-    }
-
-    pub fn demo(w: &Studio) {
-        let width = width(w);
-        let now = Instant::now();
-
-        let mut phys = History::default();
-        for k in [0, 2, 9, 15] {
-            let mut keys = [false; 18];
-            keys[k] = true;
-            phys.update_physical(1, keys, [0.; 4], width);
-        }
-        phys.update_physical(1, phys.pad_keys, [0., 0., 0.7, -0.7], width);
-        w.set_physical_signals(phys.render());
-
-        let mut out = History::default();
-        let mut vkeys = [false; 18];
-        vkeys[0] = true;
-        out.update_virtual_pad(1, 1, vkeys, [0.; 4], width, now);
-        out.apply_kbm_event(KbmEvent::Key { vk: b'R' as u16, down: true }, now);
-        out.apply_kbm_event(KbmEvent::Key { vk: 0x20, down: true }, now);
-        out.apply_kbm_event(
-            KbmEvent::MouseBtn {
-                button: MouseButton::Left,
-                down: true,
-            },
-            now,
-        );
-        out.apply_mouse_delta(14, -14, now);
-        w.set_signals(out.render());
+        self.publish(w, observed, ready, enabled, now);
     }
 }
+
+mod replay;
 
 #[cfg(test)]
 mod tests {
@@ -1298,8 +1326,12 @@ mod tests {
         phys.update_physical(1, keys, [0., -0.9, 0., 0.], 1120);
         let phys_chips: Vec<_> = phys.render().iter().collect();
         assert_eq!(phys_chips.len(), 4);
-        assert!(phys_chips.iter().all(|c| c.preview && !c.keyboard && !c.mouse));
-        assert_eq!(phys_chips[0].label.as_str(), "✕");
+        assert!(
+            phys_chips
+                .iter()
+                .all(|c| c.preview && !c.keyboard && !c.mouse)
+        );
+        assert_eq!(phys_chips[0].label.as_str(), "×");
         assert_eq!(phys_chips[1].label.as_str(), "L1");
         assert_eq!(phys_chips[2].label.as_str(), "L2");
         assert_eq!(phys_chips[3].label.as_str(), "左摇杆↑");
@@ -1309,8 +1341,12 @@ mod tests {
         out.update_virtual_pad(7, 1, keys, [0., -0.9, 0., 0.], 1120, now);
         let ps_chips: Vec<_> = out.render().iter().collect();
         assert_eq!(ps_chips.len(), 4);
-        assert!(ps_chips.iter().all(|c| !c.preview && !c.keyboard && !c.mouse));
-        assert_eq!(ps_chips[0].label.as_str(), "PS ✕");
+        assert!(
+            ps_chips
+                .iter()
+                .all(|c| !c.preview && !c.keyboard && !c.mouse)
+        );
+        assert_eq!(ps_chips[0].label.as_str(), "PS ×");
         assert_eq!(ps_chips[1].label.as_str(), "PS L1");
         assert_eq!(ps_chips[2].label.as_str(), "PS L2");
         assert_eq!(ps_chips[3].label.as_str(), "PS 左摇杆↑");
@@ -1319,7 +1355,11 @@ mod tests {
         out.update_virtual_pad(8, 0, keys, [0., 0., 0.9, 0.], 1120, now);
         let xbox_chips: Vec<_> = out.render().iter().collect();
         assert_eq!(xbox_chips.len(), 4);
-        assert!(xbox_chips.iter().all(|c| !c.preview && !c.keyboard && !c.mouse));
+        assert!(
+            xbox_chips
+                .iter()
+                .all(|c| !c.preview && !c.keyboard && !c.mouse)
+        );
         assert_eq!(xbox_chips[0].label.as_str(), "Xbox A");
         assert_eq!(xbox_chips[1].label.as_str(), "Xbox LB");
         assert_eq!(xbox_chips[2].label.as_str(), "Xbox LT");
@@ -1330,11 +1370,7 @@ mod tests {
         ns_keys[4] = true; // -
         ns_keys[6] = true; // +
         out.update_virtual_pad(9, 2, ns_keys, [0.; 4], 1120, now);
-        let ns_labels: Vec<_> = out
-            .render()
-            .iter()
-            .map(|c| c.label.to_string())
-            .collect();
+        let ns_labels: Vec<_> = out.render().iter().map(|c| c.label.to_string()).collect();
         assert_eq!(ns_labels, ["NS B", "NS -", "NS +", "NS L", "NS ZL"]);
     }
 
@@ -1349,17 +1385,42 @@ mod tests {
             out.apply_kbm_event(KbmEvent::Key { vk, down: true }, now);
         }
         // Unassigned & IME packet keys are ignored.
-        out.apply_kbm_event(KbmEvent::Key { vk: 0xE7, down: true }, now);
+        out.apply_kbm_event(
+            KbmEvent::Key {
+                vk: 0xE7,
+                down: true,
+            },
+            now,
+        );
         let chips: Vec<_> = out.render().iter().collect();
         let labels: Vec<_> = chips.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(
             labels,
-            ["键盘 W", "键盘 R", "空格", "左 Shift", "Tab", "回车", "Esc", "方向键↑"]
+            [
+                "键盘 W",
+                "键盘 R",
+                "空格",
+                "左 Shift",
+                "Tab",
+                "回车",
+                "Esc",
+                "方向键↑"
+            ]
         );
-        assert!(chips.iter().all(|c| !c.preview && c.keyboard && !c.mouse && c.held));
+        assert!(
+            chips
+                .iter()
+                .all(|c| !c.preview && c.keyboard && !c.mouse && c.held)
+        );
 
-        // Releasing generic VK_SHIFT also releases held VK_LSHIFT.
-        out.apply_kbm_event(KbmEvent::Key { vk: 0x10, down: false }, now);
+        // The observer normalizes a nonspecific release to the held side.
+        out.apply_kbm_event(
+            KbmEvent::Key {
+                vk: 0xA0,
+                down: false,
+            },
+            now,
+        );
         for vk in [b'W' as u16, b'R' as u16, 0x20, 0x09, 0x0D, 0x1B, 0x26] {
             out.apply_kbm_event(KbmEvent::Key { vk, down: false }, now);
         }
@@ -1388,8 +1449,14 @@ mod tests {
         );
         out.apply_kbm_event(KbmEvent::Wheel(WheelDir::Up), t0);
         // Sub-45ms smooth-scroll burst coalesces into one wheel chip; later wheel adds a new chip.
-        out.apply_kbm_event(KbmEvent::Wheel(WheelDir::Up), t0 + Duration::from_millis(10));
-        out.apply_kbm_event(KbmEvent::Wheel(WheelDir::Down), t0 + Duration::from_millis(10));
+        out.apply_kbm_event(
+            KbmEvent::Wheel(WheelDir::Up),
+            t0 + Duration::from_millis(10),
+        );
+        out.apply_kbm_event(
+            KbmEvent::Wheel(WheelDir::Down),
+            t0 + Duration::from_millis(10),
+        );
         out.apply_mouse_delta(-12, -12, t0 + Duration::from_millis(16));
 
         let chips: Vec<_> = out.render().iter().collect();
@@ -1399,7 +1466,9 @@ mod tests {
             ["鼠标左键", "鼠标右键", "滚轮↑", "滚轮↓", "鼠标移动 ↖"]
         );
         assert!(chips.iter().all(|c| !c.preview && !c.keyboard && c.mouse));
-        assert!(chips[0].held && chips[1].held && !chips[2].held && !chips[3].held && chips[4].held);
+        assert!(
+            chips[0].held && chips[1].held && !chips[2].held && !chips[3].held && chips[4].held
+        );
 
         // Release mouse buttons and let mouse motion idle out after MOUSE_MOVE_IDLE.
         let t1 = t0 + Duration::from_millis(200);
@@ -1447,37 +1516,32 @@ mod tests {
         for k in 0..60 {
             m.push(3000 + k, ChipKind::Keyboard, "空格".into(), false, now);
         }
-        assert_eq!(m.items.len(), MAX_CHIPS);
+        assert_eq!(m.items.len(), HISTORY_LIMIT);
     }
 
     #[test]
     fn virtual_pad_disconnect_preserves_recent_kbm_chips_while_layout_change_clears_all() {
         let now = Instant::now();
-        let rows = ModelRc::from(
-            [Mapping {
-                source: "下方键".into(),
-                trigger: "普通按压".into(),
-                output: "键盘 · W".into(),
-            }]
-            .as_slice(),
-        );
         let mk_layout = |game: bool| Layout {
-            rows: rows.clone(),
             game,
             mode: 0,
-            set: 0,
+            local: false,
             file: "same.vdf".into(),
         };
         let mut monitor = Monitor::default();
-        monitor.reset_context(mk_layout(false), "DualShock 4".into());
+        monitor.reset_context(mk_layout(false), "DualShock 4".into(), 0);
         let mut keys = [false; 18];
         keys[0] = true;
         monitor
             .output
             .update_virtual_pad(3, 0, keys, [0.; 4], 1120, now);
-        monitor
-            .output
-            .apply_kbm_event(KbmEvent::Key { vk: b'W' as u16, down: true }, now);
+        monitor.output.apply_kbm_event(
+            KbmEvent::Key {
+                vk: b'W' as u16,
+                down: true,
+            },
+            now,
+        );
         assert_eq!(monitor.output.items.len(), 2);
 
         // Losing the virtual pad clears only the virtual gamepad chip, keeping live KBM output.
@@ -1486,7 +1550,7 @@ mod tests {
         assert_eq!(monitor.output.items[0].chip.label.as_str(), "键盘 W");
 
         // Changing layout/mode resets both histories cleanly.
-        monitor.reset_context(mk_layout(true), "DualShock 4".into());
+        monitor.reset_context(mk_layout(true), "DualShock 4".into(), 0);
         assert!(monitor.physical.items.is_empty());
         assert!(monitor.output.items.is_empty());
     }
@@ -1508,6 +1572,52 @@ mod tests {
             names(physical),
             ["左触控板", "中触控板", "左触控板触摸", "中触控板触摸"]
         );
+    }
+
+    #[test]
+    fn a_pixel_per_tick_is_real_mouse_output_and_idles_out() {
+        let t = Instant::now();
+        let mut history = History::default();
+        for n in 0..10 {
+            history.apply_mouse_delta(1, 0, t + Duration::from_millis(n * 16));
+        }
+        assert!(
+            history
+                .items
+                .iter()
+                .any(|e| e.chip.mouse && e.chip.held && e.chip.label.ends_with('→'))
+        );
+        history.apply_mouse_delta(0, 0, t + Duration::from_millis(320));
+        assert!(history.items.iter().all(|i| !i.chip.held));
+    }
+
+    #[test]
+    fn narrow_editor_retains_all_three_sources_when_history_overflows() {
+        let now = Instant::now();
+        let mut h = History::default();
+        let mut keys = [false; 18];
+        keys[0] = true;
+        h.update_virtual_pad(3, 0, keys, [0.; 4], 1120 - 435, now);
+        h.apply_kbm_event(KbmEvent::Key { vk: 87, down: true }, now);
+        for t in 1..16 {
+            h.apply_kbm_event(
+                KbmEvent::Wheel(WheelDir::Up),
+                now + Duration::from_millis(t * 50),
+            );
+        }
+        let chips = h.render();
+        assert!(chips.iter().any(|c| c.held && c.label == "Xbox A"));
+        assert!(chips.iter().any(|c| c.held && c.keyboard));
+        assert!(chips.iter().any(|c| c.mouse));
+        assert!(chips.iter().all(|c| c.offset + c.size <= 1120 - 435 - 189));
+    }
+
+    #[test]
+    fn unknown_controller_is_not_playstation_by_default() {
+        assert_eq!(physical_mode("XInput Controller"), 0);
+        assert_eq!(physical_mode("Joy-Con"), 2);
+        assert_ne!(physical_mode("2 个实体手柄"), 1);
+        assert_eq!(pad_button_name(2, 17), "截图");
     }
 
     #[test]

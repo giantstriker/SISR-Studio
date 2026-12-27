@@ -1,6 +1,7 @@
 //! Single-owner DS4 interrupt transport. The caller verifies the physical
 //! device ancestry and selects its WinUSB interface before opening it.
 use super::winusb::feedback::{Feedback, Output};
+mod xbox;
 use std::{
     sync::Arc,
     cell::UnsafeCell,
@@ -533,6 +534,7 @@ impl SonyImuCalib {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PhysicalPacket {
     pub frame: [u8; SIZE],
+    pub native_buttons: u32,
     pub ns1_subframes: Option<[[i16; 6]; 3]>,
     pub dt_sec: Option<f32>,
     pub has_imu: bool,
@@ -541,6 +543,7 @@ pub(super) struct PhysicalPacket {
 // Distinguish a real controller report from a heartbeat used solely to keep
 // the existing virtual pad attached. An idle controller may still be held.
 pub(super) struct ReportWatch {
+    native_buttons:u32,
     instance: Option<Vec<u16>>,
     last_report: Option<std::time::Instant>,
     last_check: std::time::Instant,
@@ -549,6 +552,7 @@ pub(super) struct ReportWatch {
 impl ReportWatch {
     pub(super) fn new(id: Option<&str>) -> Self {
         Self {
+            native_buttons:0,
             instance: id.map(super::wide),
             last_report: None,
             last_check: std::time::Instant::now(),
@@ -582,6 +586,7 @@ impl ReportWatch {
     ) -> Result<PhysicalPacket, String> {
         if let Some(report) = packet {
             self.last_report = Some(now);
+            self.native_buttons = report.native_buttons;
             self.last_check = now;
             return Ok(report);
         }
@@ -597,6 +602,7 @@ impl ReportWatch {
         frame[13..19].fill(0);
         Ok(PhysicalPacket {
             frame,
+            native_buttons: self.native_buttons,
             ns1_subframes: None,
             dt_sec: None,
             has_imu: false,
@@ -1057,6 +1063,7 @@ pub(super) struct Reader {
     slots: Vec<Slot>,
     next: usize,
     last_frame: [u8; SIZE],
+    xbox: xbox::Controls,
 }
 
 // The first RW open must succeed. Probe equivalent and read-only clients.
@@ -1121,6 +1128,7 @@ impl Reader {
             slots: Vec::with_capacity(DEPTH),
             next: 0,
             last_frame: neutral,
+            xbox: xbox::Controls::default(),
         };
         reader.configure()?;
         for _ in 0..DEPTH {
@@ -1175,6 +1183,7 @@ impl Reader {
             )?;
             let dev_desc = self.descriptor(1)?;
             self.kind = detect_kind(dev_desc).ok_or("WinUSB 设备不是受支持的实体手柄")?;
+            self.xbox = xbox::Controls::new(u16::from_le_bytes([dev_desc[10], dev_desc[11]]));
             let mut pipes = vec![Pipe::default(); iface[4] as usize];
             for (i, pipe) in pipes.iter_mut().enumerate() {
                 check(WinUsb_QueryPipe(self.connection.usb, 0, i as u8, pipe), "QueryPipe")?;
@@ -1415,6 +1424,8 @@ impl Reader {
         Ok(())
     }
 
+    pub(super) fn native_buttons(&self) -> u32 { self.watch.native_buttons }
+
     pub(super) fn read(&mut self) -> Result<[u8; SIZE], String> {
         // A quiet device may legitimately send nothing while a button is held.
         // Only a real decoded report can satisfy the FIRST-report launch gate.
@@ -1501,6 +1512,7 @@ impl Reader {
                     self.last_frame = out;
                     return Ok(Some(PhysicalPacket {
                         frame: out,
+                        native_buttons: 0,
                         ns1_subframes: None,
                         dt_sec,
                         has_imu: out[19..25] != [0; 6],
@@ -1522,6 +1534,7 @@ impl Reader {
                         self.last_frame = out;
                         return Ok(Some(PhysicalPacket {
                             frame: out,
+                            native_buttons: super::preview::extra_buttons(self.kind_code(), &data[..(len as usize).min(data.len())]),
                             ns1_subframes: None,
                             dt_sec,
                             has_imu: out[19..25] != [0; 6],
@@ -1535,6 +1548,7 @@ impl Reader {
                         self.last_frame = out;
                         return Ok(Some(PhysicalPacket {
                             frame: out,
+                            native_buttons: super::preview::extra_buttons(self.kind_code(), &data[..(len as usize).min(data.len())]),
                             ns1_subframes: Some(subs),
                             dt_sec: Some(wall_dt.unwrap_or(0.005).clamp(0.001, 0.025)),
                             has_imu: true,
@@ -1564,6 +1578,7 @@ impl Reader {
                         self.last_frame = frame;
                         return Ok(Some(PhysicalPacket {
                             frame,
+                            native_buttons: super::preview::extra_buttons(self.kind_code(), &data[..(len as usize).min(data.len())]),
                             ns1_subframes: None,
                             dt_sec,
                             has_imu,
@@ -1575,6 +1590,7 @@ impl Reader {
                         self.last_frame = translate_xbox360(&data);
                         return Ok(Some(PhysicalPacket {
                             frame: self.last_frame,
+                            native_buttons: 0,
                             ns1_subframes: None,
                             dt_sec: None,
                             has_imu: false,
@@ -1582,10 +1598,16 @@ impl Reader {
                     }
                 }
                 DeviceKind::XboxOne => {
-                    if len >= 18 && data[0] == 0x20 {
+                    let accepted = self.xbox.update(&data[..(len as usize).min(data.len())]);
+                    let state = len >= 18 && data[0] == 0x20;
+                    if state {
                         self.last_frame = translate_xbox_one(&data);
+                    }
+                    if state || accepted {
+                        self.last_frame[7] = u8::from(self.xbox.guide());
                         return Ok(Some(PhysicalPacket {
                             frame: self.last_frame,
+                            native_buttons: if accepted { self.xbox.buttons() } else { 0 },
                             ns1_subframes: None,
                             dt_sec: None,
                             has_imu: false,
@@ -1597,6 +1619,7 @@ impl Reader {
                         self.last_frame = translate_xbox360(&data);
                         return Ok(Some(PhysicalPacket {
                             frame: self.last_frame,
+                            native_buttons: 0,
                             ns1_subframes: None,
                             dt_sec: None,
                             has_imu: false,
@@ -1606,6 +1629,7 @@ impl Reader {
                         self.last_frame = translate_xbox_one(&data);
                         return Ok(Some(PhysicalPacket {
                             frame: self.last_frame,
+                            native_buttons: 0,
                             ns1_subframes: None,
                             dt_sec: None,
                             has_imu: false,
@@ -1620,6 +1644,7 @@ impl Reader {
                                 self.last_frame = translate_generic_hid(slice, layout);
                                 return Ok(Some(PhysicalPacket {
                                     frame: self.last_frame,
+                                    native_buttons: 0,
                                     ns1_subframes: None,
                                     dt_sec: None,
                                     has_imu: false,
@@ -1629,6 +1654,7 @@ impl Reader {
                             self.last_frame = translate_generic_hid_fallback(slice);
                             return Ok(Some(PhysicalPacket {
                                 frame: self.last_frame,
+                                native_buttons: 0,
                                 ns1_subframes: None,
                                 dt_sec: None,
                                 has_imu: false,
@@ -1840,6 +1866,7 @@ mod tests {
         assert_eq!(&idle.frame[13..19], &[0; 6]);
         let real = PhysicalPacket {
             frame: raw,
+            native_buttons: 1<<6,
             ns1_subframes: None,
             dt_sec: Some(0.004),
             has_imu: true,
@@ -1848,6 +1875,7 @@ mod tests {
         assert!(watch.has_report());
         for seconds in [1, 30, 3600] {
             let replay = watch.finish_at(None, &raw, now + Duration::from_secs(seconds), |_| false).unwrap();
+            assert_eq!(replay.native_buttons, 1<<6);
             assert_eq!(replay.frame[5], raw[5]);
             assert_eq!(replay.frame[19..25], raw[19..25]);
             assert_eq!(replay.frame[13..19], [0; 6]);

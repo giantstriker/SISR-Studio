@@ -9,11 +9,17 @@ use std::{
 
 mod controller;
 mod mirror;
+pub(crate) mod polling;
+mod retry;
 mod transport;
 use controller::{controller_type_mismatched, friendly_controller_type, target_controller_type};
 use mirror::{cleanup_stale_internal_files, is_physical_mirror_stem};
 use transport::request_input;
 type Res<T> = Result<T, String>;
+
+pub(crate) fn submit_shortcut(account:u32, registration:Value)->Res<Value>{
+    request_input(account,None,None,Some(json!({"studioShortcut":registration})),None)
+}
 // Compare the saved VDF with the active groups exposed by Steam's configurator.
 // These are source/mode enum values, not the capability bit masks. Send only
 // numeric identifiers, never commands, labels, or other layout contents.
@@ -597,6 +603,22 @@ pub(crate) fn is_newer_than(candidate: &Path, reference: &Path) -> bool {
 }
 
 type Candidate = (PathBuf, String, bool);
+// A named destination is usually newer immediately after importing an
+// autosave. For a pending recovery both sides must still be present or the
+// only active side must itself be the observed source. Never accept a third.
+fn recovery_candidate<'a>(current:Option<&Path>, peer:Option<&Path>, source:Option<&'a Candidate>, output:Option<&'a Candidate>) -> Option<&'a Candidate> {
+    let dest=current?;
+    let expected=peer.unwrap_or(dest);
+    let mut found=None;
+    for c in source.into_iter().chain(output) {
+        if c.0==expected && (peer.is_none() || c.2) {
+            // The same physical file can be advertised via two URL schemes.
+            if c.2 || found.is_none(){found=Some(c);}
+        }
+        else if c.0!=dest {return None;}
+    }
+    found
+}
 fn newest_peer(
     source: Option<Candidate>,
     output: Option<Candidate>,
@@ -649,8 +671,14 @@ fn resume_draft(
         ed.file
     );
     crate::sync::write_file(&backups.join(name), &ed.profile.text)?;
-    if *auto && !catalog::adopt_autosave(&mut next, path, mode, game, backups)? {
-        return Err("未能确认 Steam 自动保存内容".into());
+    if *auto {
+        next.profile = next.profile.keep_external_layer(&ed.profile);
+        if !catalog::adopt_autosave(&mut next, path, mode, game, backups)? {
+            return Err("未能确认 Steam 自动保存内容".into());
+        }
+        // Taking an external draft after editing in Steam is not a request
+        // to replace the newly accepted delays.
+        next.delays.cancel();
     }
     *ed = next;
     Ok(true)
@@ -744,6 +772,10 @@ fn resolve_steam_vdf(url: &str, game: bool, id: u32) -> Option<(PathBuf, String,
         return None;
     }
     let bytes = std::fs::read(&path).ok()?;
+    // A freshly generated empty game template is not a newer user edit.
+    if game && std::str::from_utf8(&bytes).is_ok_and(|s| catalog::blank_game_autosave(&path, s)) {
+        return None;
+    }
     let sig = format!("{lower}#{:016x}", fnv1a64(&bytes));
     Some((path, sig, is_autosave))
 }
@@ -780,13 +812,17 @@ fn load_external_named(ed: &mut crate::Editor, u: &Studio, path: &Path) -> bool 
     };
     *ed = next;
     u.set_sync_result(0);
-    ed.draw(u, 0);
+    ed.draw_external(u, 0);
     u.set_status("已切换至 Steam 当前布局。".into());
     true
 }
 
 #[derive(Default)]
 pub struct Sync {
+    last_applied: Option<(PathBuf,u64,Instant)>,
+    native_interaction: Option<Instant>,
+    import_retry: retry::Backoff,
+    gyro_retry: retry::Backoff,
     permit: WritePermit,
     native_seen: Option<Instant>,
     deferred_save: Option<(PathBuf, u64)>,
@@ -806,6 +842,82 @@ pub struct Sync {
     output_wait: OutputWait,
 }
 impl Sync {
+    // A positive read of the active file and a known idle editor are required.
+    // Never call SetSelectedConfigForApp or force a reload from this branch.
+    fn recover_delays(&mut self, u:&Studio, ed:&mut crate::Editor, v:&Value,
+        active:Option<&Candidate>,backups:&Path) -> bool {
+        if !ed.delays.pending(){return false;}
+        if !u.get_syncing() || u.get_dirty() || u.get_modal() || u.get_timeline()
+            || u.get_paused() || u.get_stopping() || self.peer_sync.is_some()
+            || self.deferred_save.is_some() || self.pending_write()
+            || self.native_interaction.is_some_and(|t|t.elapsed()<Duration::from_secs(20))
+            || v["connected"]!=true || v["editorKnown"]!=true || v["editorBusy"]!=false
+            || active.is_none()
+        {
+            ed.delays.cancel();
+            u.set_status("已暂停自动恢复，请在宏编辑器核对 1000 ms 延迟。".into());
+            return false;
+        }
+        let Some((path,_,autosave))=active else {return false};
+        let recent=(*autosave && Some(path)==ed.path.as_ref()) || self.last_applied.as_ref().is_some_and(|(p,version,t)|
+            Some(p)==ed.path.as_ref() && Some(*version)==ed.delays.prior_version() && t.elapsed()<Duration::from_secs(15));
+        match catalog::restore_delays(ed,path,u.get_game_mode(),recent,backups) {
+            Ok(true)=>{
+                self.last_applied=None;
+                u.set_sync_result(0);
+                ed.draw_external(u,u.get_set_index() as usize);
+                crate::notify(u,1,"已备份布局并恢复本地长延迟。Steam 实际时长待验证，必要时请点「应用改动」。");
+                true
+            }
+            Ok(false)=>ed.delays.pending(),
+            Err(reason)=>{
+                ed.delays.cancel();
+                u.set_status(format!("延长序列 · {reason}").into());
+                false
+            }
+        }
+    }
+
+    // Only acknowledge a Steam signature once its import has a definite outcome.
+    fn import_peer(&mut self, u: &Studio, ed: &mut crate::Editor, path: &Path, sig: &str,
+        game: bool, backups: &Path) -> Option<bool> {
+        match self.import_retry.run(sig, Instant::now(), || {
+            catalog::adopt_autosave(ed, path, u.get_mode(), game, backups)
+        }) {
+            Ok(result) => {
+                if !u.get_syncing(){ed.delays.cancel();}
+                result
+            }
+            Err(reason) => {
+                u.set_status(format!("Steam 自动保存暂时无法导入，将重试 · {reason}").into());
+                None
+            }
+        }
+    }
+
+    fn heal_gyro(&mut self, u: &Studio, ed: &crate::Editor, path: &Path, sig: &str) -> bool {
+        let game = u.get_game_mode();
+        if !catalog::is_current_layout(path, game) || !crate::motion_ms::vdf_needs_lossless_heal(path) {
+            return false;
+        }
+        match self.gyro_retry.run(sig, Instant::now(), || {
+            crate::motion_ms::heal_vdf_file_in_place(path).then_some(()).ok_or_else(|| "陀螺仪底座尚未修复，稍后重新检查".into())
+        }) {
+            Ok(Some(())) => {
+                u.set_status("已回正 MS 陀螺仪底座。".into());
+                if u.get_syncing() && !ed.sync_blocked && ed.path.as_deref() == Some(path)
+                    && ed.base == ed.profile.text && catalog::is_current_layout(path,game)
+                    && std::fs::read_to_string(path).is_ok_and(|s| s == ed.base)
+                {
+                    self.auto_send(u, path, ed.version);
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(msg) => { u.set_status(msg.into()); false }
+        }
+    }
+
     fn queue_mirror(&mut self, id: u32, path: PathBuf, expected: Option<String>, repair: bool, observed: Option<&Value>) {
         let observed = observed.cloned();
         let permit = self.permit.clone();
@@ -837,6 +949,8 @@ impl Sync {
     }
 
     pub fn protect_native_editor(&mut self) {
+        self.last_applied=None;
+        self.native_interaction=Some(Instant::now());
         let saved = self
             .pending
             .take()
@@ -948,6 +1062,7 @@ impl Sync {
             },
         );
         if self.last_target.replace(key).is_some_and(|old| old != key) {
+            self.last_applied=None;
             self.native_seen = None;
             self.pending = None;
             self.interrupted(u);
@@ -1121,6 +1236,9 @@ impl Sync {
                 let activated = r.as_ref().is_ok_and(|v| v["activated"] == true)
                     && ed.base == ed.profile.text
                     && std::fs::read_to_string(&p).is_ok_and(|text| text == ed.base);
+                if activated && r.as_ref().is_ok_and(|v|v["verified"]==true) {
+                    self.last_applied=Some((p.clone(),ed.version, Instant::now()));
+                }
                 let selected_url = r
                     .as_ref()
                     .ok()
@@ -1185,6 +1303,7 @@ impl Sync {
                     return;
                 }
                 if v["editorBusy"] == true {
+                    ed.delays.cancel();
                     self.protect_native_editor();
                     return;
                 }
@@ -1225,6 +1344,10 @@ impl Sync {
                             )
                         })
                         .flatten();
+                    if ed.delays.pending() {
+                        let active=recovery_candidate(ed.path.as_deref(),ed.delays.pending_peer(),src_pad.as_ref(),virt.as_ref());
+                        if self.recover_delays(u,ed,&v,active,&backups) {return;}
+                    }
                     let (src_pad, virt) = match newest_peer(src_pad, virt) {
                         Ok(pair) => pair,
                         Err(msg) => {
@@ -1240,7 +1363,7 @@ impl Sync {
                         if let Some(peer) = src_pad.as_ref().or(virt.as_ref()) {
                             match resume_draft(ed, peer, u.get_mode(), game, &backups) {
                                 Ok(true) => {
-                                    ed.draw(u, u.get_set_index() as usize);
+                                    ed.draw_external(u, u.get_set_index() as usize);
                                     u.set_dirty(false);
                                     u.set_sync_result(0);
                                     u.set_status("已加载较新的 Steam 布局，原草稿已备份".into());
@@ -1287,23 +1410,22 @@ impl Sync {
                     }
                     let mut handled_src = false;
                     if let Some((sp, ssig, sauto)) = src_pad {
-                        let src_dirty_base = crate::motion_ms::vdf_needs_lossless_heal(&sp);
                         let first_src = self.reading || self.previous_source.is_empty();
+                        let imported = if sauto && (first_src || ssig != self.previous_source)
+                            && ed.path.as_deref().is_some_and(|cur| catalog::is_current_layout(cur,false)
+                                && (!first_src || is_newer_than(&sp,cur))) {
+                            let Some(done) = self.import_peer(u,ed,&sp,&ssig,false,&backups) else { return };
+                            done
+                        } else { false };
                         if first_src {
-                            self.previous_source = ssig;
+                            self.previous_source = ssig.clone();
                             if !sauto && load_external_named(ed, u, &sp) {
                                 handled_src = true;
-                            } else if sauto
-                                && ed
-                                    .path
-                                    .as_deref()
-                                    .is_some_and(|cur| is_newer_than(&sp, cur))
-                                && catalog::adopt_autosave(ed, &sp, u.get_mode(), false, &backups)
-                                    .unwrap_or(false)
-                            {
+                            } else if imported {
                                 u.set_sync_result(0);
-                                ed.draw(u, u.get_set_index() as usize);
+                                ed.draw_external(u, u.get_set_index() as usize);
                                 u.set_status("已同步 Steam 控制器布局的更改。".into());
+                                if ed.delays.pending() && u.get_syncing() { return; }
                                 if let Some(cur) = ed.path.clone() {
                                     if let Some(csig) = expected_cloud_sig(&cur, false, id) {
                                         self.previous = csig;
@@ -1324,19 +1446,18 @@ impl Sync {
                                 self.queue_mirror(id, cur, Some(ed.base.clone()), false, v.get("mirrorGuard"));
                             }
                         } else if ssig != self.previous_source {
-                            self.previous_source = ssig;
+                            self.previous_source = ssig.clone();
                             if sauto
                                 && ed
                                     .path
                                     .as_ref()
                                     .is_some_and(|cur| catalog::is_current_layout(cur, false))
                             {
-                                if catalog::adopt_autosave(ed, &sp, u.get_mode(), false, &backups)
-                                    .unwrap_or(false)
-                                {
+                                if imported {
                                     u.set_sync_result(0);
-                                    ed.draw(u, u.get_set_index() as usize);
+                                    ed.draw_external(u, u.get_set_index() as usize);
                                     u.set_status("已同步 Steam 控制器布局的更改。".into());
+                                    if ed.delays.pending() && u.get_syncing() { return; }
                                     if let Some(cur) = ed.path.clone() {
                                         if let Some(csig) = expected_cloud_sig(&cur, false, id) {
                                             self.previous = csig;
@@ -1354,51 +1475,31 @@ impl Sync {
                             }
                             handled_src = true;
                         }
-                        if src_dirty_base {
-                            let _ = crate::motion_ms::heal_vdf_file_in_place(&sp);
+                        if self.heal_gyro(u, ed, &sp, &ssig) {
                             if let Some((_, healed_sig, _)) = resolve_steam_vdf(
-                                v["sourceUrl"].as_str().unwrap_or_default(),
-                                false,
-                                id,
-                            ) {
+                                v["sourceUrl"].as_str().unwrap_or_default(),false,id)
+                            {
                                 self.previous_source = healed_sig;
                             }
-                            if let Some(cur) = ed
-                                .path
-                                .clone()
-                                .filter(|p| catalog::is_current_layout(p, false))
-                            {
-                                u.set_status(
-                                    "检测到陀螺仪底座参数被修改，已自动回正为 MS 无损线性底座。"
-                                        .into(),
-                                );
-                                self.auto_send(u, &cur, ed.version);
-                                handled_src = true;
-                            }
+                            handled_src = true;
                         }
                     }
                     if !handled_src && let Some((vp, vsig, vauto)) = virt {
-                        let virt_dirty_base = crate::motion_ms::vdf_needs_lossless_heal(&vp);
                         let first_virt = self.reading || self.previous.is_empty();
+                        let imported = if vauto && (first_virt || vsig != self.previous)
+                            && ed.path.as_deref().is_some_and(|cur| catalog::is_current_layout(cur,game)
+                                && (!first_virt || is_newer_than(&vp,cur))) {
+                            let Some(done) = self.import_peer(u,ed,&vp,&vsig,game,&backups) else { return };
+                            done
+                        } else { false };
                         if first_virt {
-                            self.previous = vsig;
+                            self.previous = vsig.clone();
                             if vauto {
-                                if ed
-                                    .path
-                                    .as_deref()
-                                    .is_some_and(|cur| is_newer_than(&vp, cur))
-                                    && catalog::adopt_autosave(
-                                        ed,
-                                        &vp,
-                                        u.get_mode(),
-                                        game,
-                                        &backups,
-                                    )
-                                    .unwrap_or(false)
-                                {
+                                if imported {
                                     u.set_sync_result(0);
-                                    ed.draw(u, u.get_set_index() as usize);
+                                    ed.draw_external(u, u.get_set_index() as usize);
                                     u.set_status("已同步 Steam 控制器布局的更改。".into());
+                                    if ed.delays.pending() && u.get_syncing() { return; }
                                     if !game && let Some(cur) = ed.path.clone() {
                                         self.queue_mirror(id, cur, Some(ed.base.clone()), false, v.get("mirrorGuard"));
                                     }
@@ -1428,19 +1529,18 @@ impl Sync {
                                 self.queue_mirror(id, cur, Some(ed.base.clone()), false, v.get("mirrorGuard"));
                             }
                         } else if vsig != self.previous {
-                            self.previous = vsig;
+                            self.previous = vsig.clone();
                             if vauto
                                 && ed
                                     .path
                                     .as_ref()
                                     .is_some_and(|cur| catalog::is_current_layout(cur, game))
                             {
-                                if catalog::adopt_autosave(ed, &vp, u.get_mode(), game, &backups)
-                                    .unwrap_or(false)
-                                {
+                                if imported {
                                     u.set_sync_result(0);
-                                    ed.draw(u, u.get_set_index() as usize);
+                                    ed.draw_external(u, u.get_set_index() as usize);
                                     u.set_status("已同步 Steam 控制器布局的更改。".into());
+                                    if ed.delays.pending() && u.get_syncing() { return; }
                                     if !game && let Some(cur) = ed.path.clone() {
                                         self.queue_mirror(id, cur, Some(ed.base.clone()), false, v.get("mirrorGuard"));
                                     }
@@ -1456,22 +1556,10 @@ impl Sync {
                                 }
                             }
                         }
-                        if virt_dirty_base {
-                            let _ = crate::motion_ms::heal_vdf_file_in_place(&vp);
-                            if let Some((_, healed_sig, _)) = resolve_steam_vdf(raw_url, game, id) {
-                                self.previous = healed_sig;
-                            }
-                            if let Some(cur) = ed
-                                .path
-                                .clone()
-                                .filter(|p| catalog::is_current_layout(p, game))
-                            {
-                                u.set_status(
-                                    "检测到陀螺仪底座参数被修改，已自动回正为 MS 无损线性底座。"
-                                        .into(),
-                                );
-                                self.auto_send(u, &cur, ed.version);
-                            }
+                        if self.heal_gyro(u, ed, &vp, &vsig)
+                            && let Some((_, healed_sig, _)) = resolve_steam_vdf(raw_url, game, id)
+                        {
+                            self.previous = healed_sig;
                         }
                     }
                 }
@@ -2256,4 +2344,22 @@ fn opening_steam_keeps_the_pending_saved_version_until_close() {
     assert_eq!(sync.deferred_save, Some((path, 7)));
     sync.cancel();
     assert!(sync.deferred_save.is_none());
+}
+
+#[test]
+fn delay_protection_checks_both_ends_before_discarding_older_autosave() {
+    let named=(PathBuf::from("owned.vdf"),String::new(),false);
+    let source=(PathBuf::from("a.vdf"),String::new(),true);
+    let other=(PathBuf::from("foreign.vdf"),String::new(),false);
+    let find=|s,o|recovery_candidate(Some(&named.0),Some(&source.0),s,o);
+    assert_eq!(find(Some(&source),Some(&named)),Some(&source));
+    assert_eq!(find(Some(&named),Some(&source)),Some(&source));
+    assert_eq!(find(Some(&other),Some(&source)),None);
+    assert_eq!(find(Some(&named),None),None);
+    assert_eq!(find(Some(&source),None),Some(&source));
+    let same=(named.0.clone(),String::new(),true);
+    for (a,b) in [(&named,&same),(&same,&named)]{
+        assert_eq!(recovery_candidate(Some(&named.0),None,Some(a),Some(b)),Some(&same));
+    }
+    assert!(recovery_candidate(Some(&named.0),None,Some(&named),Some(&other)).is_none());
 }

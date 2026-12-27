@@ -43,13 +43,13 @@ impl Desk {
                 401,
                 20,
                 if u.get_layout_loaded() {
-                    format!("{set}  ·  {}", group_label(&input))
+                    format!("{}  ·  {}", crate::i18n::set_title(set.as_str()),crate::i18n::tr(group_label(&input)))
                 } else {
                     group_label(&input).to_string()
                 },
                 11,
                 DIM,
-            );
+            ).verbatim=u.get_layout_loaded();
         }
         if input == "陀螺仪" {
             let ms_on = crate::motion_ms::enabled();
@@ -263,7 +263,11 @@ impl Desk {
         // Leave room for action-set, record, macro and native layout controls
         // even with a chord modifier and the touchpad header at minimum size.
         let height = (f.h - 65 - top - 132).clamp(140, 208);
-        palette::draw(f, target_mode, u.get_category(), (x + 2, top, 406, height), &current,self.art[target_mode as usize].clone());
+        let area = (x + 2, top, 406, height);
+        palette::draw(
+            f, target_mode, u.get_category(), area, &current,
+            self.art[target_mode as usize].clone(), palette::Surface::Quick,
+        );
         let y = top + height + 2;
         let tight = y + 172 > f.h - 65;
         let pair = profile

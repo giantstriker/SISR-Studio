@@ -215,6 +215,36 @@ func StudioEffects(dst *C.uint8_t, capacity C.int) C.int {
 	return 1
 }
 
+// StudioReadOutput snapshots the live, successfully written controller reports.
+// Only the returned byte count is valid. The caller owns all memory.
+//
+//export StudioReadOutput
+func StudioReadOutput(dst *C.uint8_t, capacity C.int, cursor C.uint64_t) C.int {
+	if dst == nil || capacity < sisrcmd.OutputBufferSize {
+		return 0
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if cancel == nil || session == nil || session.Err() != nil {
+		return 0
+	}
+	out := unsafe.Slice((*byte)(unsafe.Pointer(dst)), sisrcmd.OutputBufferSize)
+	return C.int(sisrcmd.ReadOutput(out, uint64(cursor)))
+}
+
+//export StudioBridgePaddles
+func StudioBridgePaddles(epoch C.uint64_t, keys C.uint8_t) C.int {
+	if epoch == 0 || keys > 15 {
+		return 0
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if cancel != nil && session != nil && session.Err() == nil && sisrcmd.PostBridgePaddles(uint64(epoch), uint8(keys)) {
+		return 1
+	}
+	return 0
+}
+
 //export SisrOutputActive
 func SisrOutputActive() C.int {
 	if sisrcmd.OutputActive() {

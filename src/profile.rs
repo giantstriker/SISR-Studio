@@ -166,8 +166,9 @@ fn output(raw: &str, titles: &HashMap<u32, String>) -> String {
     }
     let name = fields.next().unwrap_or("").trim();
     let label = match kind.as_str() {
-        "controller_action" => crate::picker::system_view_label(command)
-            .unwrap_or("进阶指令").to_owned(),
+        "controller_action" => crate::picker::mouse_caption(command).unwrap_or_else(|| {
+            crate::picker::system_view_label(command).unwrap_or("进阶指令").to_owned()
+        }),
         "key_press" => crate::picker::system_view_label(command)
             .map(str::to_owned).unwrap_or_else(|| format!("键盘 · {arg}")),
         "mouse_button" | "mouse_wheel" => format!("鼠标 · {arg}"),

@@ -79,7 +79,6 @@ pub(super) struct Panel {
     scrub_sync_pending: bool,
     manual_native_override: bool,
     auto_shield_attempted: bool,
-    subtitle: String,
     target_id: Option<String>,
     apps: Vec<String>,
     switch_status: Option<String>,
@@ -101,7 +100,6 @@ impl Panel {
     pub(super) fn refresh(&mut self) {
         self.checked = Some(Instant::now());
         self.switch_status = switcher::status();
-        self.subtitle = Self::detected_usb_subtitle();
         let usb = winusb::status();
         if usb.is_some() {
             self.update(usb, || (String::new(), false, false, false));
@@ -301,7 +299,11 @@ impl Panel {
                     self.target_in_flight = None;
                     self.manual_native_override = true;
                     self.resync_at.clear();
-                    notify(u, -1, "虚拟手柄释放未确认，已取消屏蔽切换，请检查设备后重试");
+                    notify(
+                        u,
+                        -1,
+                        "虚拟手柄释放未确认，已取消屏蔽切换，请检查设备后重试",
+                    );
                     return (true, PollAction::ScrubSyncOnly);
                 }
                 match switcher::transition_to(target, clear_archive) {
@@ -328,11 +330,7 @@ impl Panel {
                         self.target_in_flight = None;
                         self.manual_native_override = true;
                         self.refresh();
-                        notify(
-                            u,
-                            -1,
-                            format!("启动后台模式切换失败 · {e}"),
-                        );
+                        notify(u, -1, format!("启动后台模式切换失败 · {e}"));
                         return (true, PollAction::ScrubSyncOnly);
                     }
                 }
@@ -351,7 +349,11 @@ impl Panel {
                     u.invoke_toggle();
                 }
                 let err = outcome.err().unwrap_or_else(|| "屏蔽状态已变化".into());
-                notify(u, -1, format!("{err} · 恢复尚未确认，已暂停输出，请重试取消屏蔽"));
+                notify(
+                    u,
+                    -1,
+                    format!("{err} · 恢复尚未确认，已暂停输出，请重试取消屏蔽"),
+                );
                 return (true, PollAction::ScrubSyncOnly);
             }
             if game_mode {
@@ -363,11 +365,18 @@ impl Panel {
                 return (true, action);
             }
             if u.get_pending_release_mask() != 0 {
-                self.source_cloaked = matches!(&outcome, Ok(switcher::ShieldMode::Gih | switcher::ShieldMode::HidHide));
+                self.source_cloaked = matches!(
+                    &outcome,
+                    Ok(switcher::ShieldMode::Gih | switcher::ShieldMode::HidHide)
+                );
                 self.resync_at.clear();
                 u.set_paused(true);
                 let status = outcome.err().unwrap_or_else(|| "屏蔽切换完成".into());
-                notify(u, -1, format!("{status} · 虚拟手柄释放未确认，输出保持暂停"));
+                notify(
+                    u,
+                    -1,
+                    format!("{status} · 虚拟手柄释放未确认，输出保持暂停"),
+                );
                 return (true, PollAction::ScrubSyncOnly);
             }
             match outcome {
@@ -422,7 +431,8 @@ impl Panel {
             && (u.get_output_active() || u.get_output_stage() == 4);
         if stage4_now && !self.was_stage4 {
             self.was_stage4 = true;
-            self.resync_at.push(now + std::time::Duration::from_millis(1200));
+            self.resync_at
+                .push(now + std::time::Duration::from_millis(1200));
             if action == PollAction::None {
                 action = PollAction::FollowupSync;
             }
@@ -442,7 +452,9 @@ impl Panel {
             5
         };
         if (!on_access_page && !self.active && self.pending.is_none() && !self.is_transitioning())
-            || self.checked.is_some_and(|t| t.elapsed().as_secs() < interval)
+            || self
+                .checked
+                .is_some_and(|t| t.elapsed().as_secs() < interval)
         {
             return (action != PollAction::None, action);
         }
@@ -554,7 +566,11 @@ impl Panel {
             );
         }
         if key == "accessforget" {
-            if self.direct || mapped::source_bridge() || self.is_transitioning() || switcher::recovery_pending() {
+            if self.direct
+                || mapped::source_bridge()
+                || self.is_transitioning()
+                || switcher::recovery_pending()
+            {
                 return Err("请先点击「取消屏蔽」后再清空记忆存档".into());
             }
             crate::hid::clear_known_devices()?;
@@ -627,7 +643,11 @@ impl Panel {
                     .ok_or_else(|| "未检测到可隔离的物理手柄".to_string())?;
                 let apps = self.apps.clone();
                 self.session.enable(&id, &apps, self.compat)?;
-                notify(u, 1, "已开启 HidHide 访问限制（仅允许 Steam 与 SISR Studio）");
+                notify(
+                    u,
+                    1,
+                    "已开启 HidHide 访问限制（仅允许 Steam 与 SISR Studio）",
+                );
             }
             "accessrelease" if self.active => {
                 self.release_all()?;
@@ -673,27 +693,12 @@ impl Panel {
         res
     }
 
-    fn detected_usb_subtitle() -> String {
-        let pads = crate::hid::pads();
-        if let Some((id, path)) = pads.first() {
-            let name = crate::hid::physical_name(id, path);
-            if pads.len() == 1 {
-                return format!("双模独立屏蔽（GIH / HIDHIDE）与原生访问   /   已检测：{name}");
-            }
-            return format!(
-                "双模独立屏蔽（GIH / HIDHIDE）与原生访问   /   已检测 {} 只物理手柄（{name} 等）",
-                pads.len()
-            );
-        }
-        "双模独立屏蔽（GIH / HIDHIDE）与原生访问   /   支持 Xbox / PlayStation / Switch 有线与蓝牙手柄".into()
+    #[cfg(test)]
+    pub(super) fn draw(&self, f: &mut Frame, _busy: bool) {
+        self.draw_mode(f, None, false);
     }
 
-#[cfg(test)]
-    pub(super) fn draw(&self, f: &mut Frame, busy: bool) {
-        self.draw_mode(f, busy, false);
-    }
-
-    pub(super) fn draw_mode(&self, f: &mut Frame, _busy: bool, game_mode: bool) {
+    pub(super) fn draw_mode(&self, f: &mut Frame, fixture: Option<bool>, game_mode: bool) {
         let (x, w) = (209, f.w - 230);
         let is_source = mapped::source_bridge();
         let shielding = self.direct || is_source;
@@ -704,7 +709,8 @@ impl Panel {
         };
         let transitioning = self.is_transitioning();
 
-        f.text(x, 56, (w - 535).max(140), 34, "实体手柄访问", 20, WHITE).bold = true;
+        f.text(x, 56, (w - 535).max(140), 34, "实体手柄访问", 20, WHITE)
+            .bold = true;
         f.btn(x + w - 88, 58, 88, 31, "重新检测", "accessrefresh", KEY);
         if !game_mode || shielding {
             if transitioning {
@@ -734,36 +740,20 @@ impl Panel {
                 );
             }
         }
+        Self::draw_bridge_guide(f, x, w);
+        if let Some(status) = &self.switch_status {
+            f.boxy(x, 473, w, 38, ROW);
+            f.text(x + 14, 473, w - 28, 38, status, 13, CYAN);
+        }
         if game_mode {
-            f.text(
-                x,
-                94,
-                w,
-                24,
-                "Steam 游戏模式   /   原生实体手柄直连（Steam 原生游戏）",
-                13,
-                DIM,
-            );
-            f.boxy(x, 132, w, 116, SURF);
-            f.text(
-                x + 20,
-                147,
-                w - 40,
-                30,
-                "Steam 游戏模式直连原生实体手柄",
-                17,
-                0x9ed474,
-            )
-            .bold = true;
-            f.text(
-                x + 20,
-                189,
-                w - 40,
-                38,
-                "Steam 游戏模式直连原生实体手柄 · 无需开启屏蔽与虚拟输出手柄（切换至全局模式将按上次选择的屏蔽模式运行）。",
-                13,
-                INK,
-            );
+            let (status, tint) = if shielding || transitioning || self.active {
+                ("Steam 游戏模式 · 等待恢复原生访问", CYAN)
+            } else if fixture.unwrap_or(self.connected) {
+                ("Steam 游戏模式 · 实体手柄已连接", 0x9ed474)
+            } else {
+                ("Steam 游戏模式 · 等待连接实体手柄", CYAN)
+            };
+            Self::draw_status(f, x, w, status, tint);
             return;
         }
 
@@ -848,182 +838,94 @@ impl Panel {
                 );
             }
         }
-        if let Some(status) = &self.switch_status {
-            f.boxy(x, 598, w, 38, ROW);
-            f.text(x + 14, 598, w - 28, 38, status, 13, CYAN);
-        }
-        if self.direct {
-            self.draw_direct(f, x, w);
-            return;
-        }
-        let subtitle = if self.subtitle.is_empty() {
-            "GIH 屏蔽与原生访问   /   支持 Xbox / PlayStation / Switch / 第三方 USB 手柄"
-        } else {
-            self.subtitle.as_str()
-        };
-        f.text(x, 94, w, 24, subtitle, 13, DIM);
-
-        f.boxy(x, 132, w, 116, SURF);
-        if !self.available && !self.active && self.pending.is_none() {
-            f.text(
-                x + 20,
-                147,
-                w - 40,
-                30,
-                if self.connected {
-                    "USB 手柄已连接 · 原生 HID 未截流"
-                } else {
-                    "未确认单只 USB 手柄 · 未截流"
-                },
-                17,
-                0xf3c475,
+        let (state, tint) = if self.direct || is_source {
+            Self::direct_headline_for(
+                active_mode,
+                is_source,
+                self.ready,
+                self.physical_online || winusb::physical_connected(),
             )
-            .bold = true;
-            let display_msg = if self.message.contains("已有设备或应用规则") {
-                "点击上方「GIH 屏蔽模式」或「HIDHIDE 屏蔽模式」即可开启互斥中转屏蔽；点击「取消屏蔽」恢复真实手柄直连。"
-            } else {
-                self.message.as_str()
-            };
-            f.text(x + 20, 189, w - 40, 38, display_msg, 13, INK);
-            f.boxy(x, 265, w, 198, SURF);
-            f.boxy(x, 265, w, 40, ROW);
-            f.text(x + 20, 265, w - 40, 40, "三种手柄访问模式", 14, WHITE)
-                .bold = true;
-            for (i, (name, detail)) in [
-                (
-                    "原生 HID",
-                    "撤销 Studio 的屏蔽设置，Steam 和游戏能否访问实体手柄还取决于其他应用的规则。",
-                ),
-                (
-                    "HIDHIDE",
-                    "无需更换驱动，通过 HidHide 隐藏实体手柄，使用中转手柄和 MS 曲线。",
-                ),
-                (
-                    "WinUSB",
-                    "GIH 使用 WinUSB 读取有线手柄，通过中转手柄和 HidHide 减少重复输入。",
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let y = 306 + i as i32 * 52;
-                if i > 0 {
-                    f.tile(x + 20, y, w - 40, 1, EDGE);
-                }
-                f.text(x + 20, y, 155, 51, name, 14, WHITE).bold = true;
-                f.text(x + 190, y, w - 210, 51, detail, 13, INK);
-            }
-            let (heading, hint) = if self.connected {
-                (
-                    "当前未开启屏蔽（原生 HID 直连）",
-                    "已识别物理手柄。按需选择上方「GIH 屏蔽模式」或「HIDHIDE 屏蔽模式」，两种模式互斥且可随时一键切换。",
-                )
-            } else {
-                (
-                    "检查手柄识别状态",
-                    "请确认仅连接一只支持的有线或蓝牙手柄，或直接提前开启任一屏蔽模式进入预备接管状态。",
-                )
-            };
-            f.text(x, 474, w, 28, heading, 15, WHITE).bold = true;
-            f.text(x, 505, w, 25, hint, 13, DIM);
-            f.text(
-                x,
-                531,
-                w,
-                25,
-                "「取消屏蔽」仅撤销 Studio 接管的规则和驱动更改，保留其他应用的规则。恢复未确认时请重试。",
-                13,
-                DIM,
-            );
-            let known = crate::hid::known_devices();
-            if !known.is_empty() {
-                let names: String = known
-                    .iter()
-                    .take(3)
-                    .map(|d| format!("{} ({}:{})", d.name, d.vid, d.pid))
-                    .collect::<Vec<_>>()
-                    .join("、");
-                let summary = format!(
-                    "已记忆手柄存档 ({} 台)：{names} · 支持先开游戏后插手柄 0ms 零暴露直连",
-                    known.len()
-                );
-                f.text(x, 562, w - 130, 27, summary, 13, CYAN);
-                if shielding {
-                    f.btn(x + w - 120, 560, 120, 28, "恢复后可清空", "", ROW).ink = col(DIM);
-                } else {
-                    f.btn(x + w - 120, 560, 120, 28, "清空记忆存档", "accessforget", KEY);
-                }
-            }
-            return;
-        }
-        let (state, tint, action, caption) = if self.active {
-            ("GIH 会话已建立", 0x9ed474, "accessrelease", "取消屏蔽")
+        } else if self.active {
+            ("GIH 会话已建立", 0x9ed474)
         } else if self.pending.is_some() {
-            ("等待驱动确认", CYAN, "", "正在确认…")
+            ("等待驱动确认", CYAN)
+        } else if self.connected {
+            ("原生 HID · 实体手柄已连接", 0x9ed474)
         } else {
-            ("GIH 可用 · 尚未启用", CYAN, "", "")
+            ("原生 HID · 等待连接实体手柄", CYAN)
         };
-        f.text(x + 20, 147, w - 220, 30, state, 17, tint).bold = true;
-        if !caption.is_empty() {
-            f.btn(
-                x + w - 178,
-                146,
-                158,
-                34,
-                caption,
-                action,
-                if self.active || action.is_empty() {
-                    KEY
-                } else {
-                    BLUE
-                },
-            );
+        Self::draw_status(f, x, w, state, tint);
+        if self.active {
+            f.btn(x + w - 176, 119, 156, 32, "取消屏蔽", "accessrelease", KEY);
+        } else if self.direct && !is_source {
+            // Legacy local takeover retains the actual operator diagnostics.
+            f.text(x + 20, 522, w - 40, 30, &self.message, 13, INK);
+            if let Some(msg) = &self.mapped_status {
+                f.text(x + 20, 556, w - 40, 30, msg, 13, INK);
+            }
+        } else if !self.direct && !is_source && !self.available && self.pending.is_none() {
+            if !self.message.is_empty()
+                && self.message != "未检测到已核验的物理手柄。"
+                && !self.message.contains("已有设备或应用规则")
+            {
+                f.text(x, 523, w, 30, &self.message, 13, 0xf3c475);
+            }
+            let count = crate::hid::known_devices().len();
+            if count != 0 {
+                f.text(
+                    x,
+                    560,
+                    w - 150,
+                    28,
+                    format!("已记住 {count} 只手柄"),
+                    13,
+                    DIM,
+                );
+                f.btn(
+                    x + w - 142,
+                    560,
+                    142,
+                    28,
+                    "清空记忆存档",
+                    "accessforget",
+                    KEY,
+                );
+            }
         }
-        f.text(x + 20, 189, w - 40, 38, &self.message, 13, INK);
+    }
 
-        f.boxy(x, 265, w, 176, SURF);
-        f.boxy(x, 265, w, 42, ROW);
-        f.text(x + 20, 265, w - 40, 42, "GIH 读取白名单", 14, WHITE)
+    fn draw_status(f: &mut Frame, x: i32, w: i32, state: &str, tint: u32) {
+        f.boxy(x, 103, w, 64, SURF);
+        f.text(x + 18, 103, 92, 64, "当前状态", 13, DIM);
+        f.text(x + 118, 103, w - 310, 64, state, 16, tint).bold = true;
+    }
+
+    fn draw_bridge_guide(f: &mut Frame, x: i32, w: i32) {
+        f.boxy(x, 185, w, 265, SURF);
+        f.boxy(x, 185, w, 46, ROW);
+        f.text(x + 18, 185, w - 36, 46, "三种手柄访问模式", 15, WHITE)
             .bold = true;
-        for (i, (icon, app, detail)) in [
+        for (i, (mode, route)) in [
+            ("原生 HID", "实体手柄直接连接 Steam 或游戏。"),
             (
-                "\u{e713}",
-                crate::PRODUCT_NAME,
-                "检测按键、摇杆和触摸板，显示实时输入",
+                "HidHide",
+                "保留原驱动，隐藏实体手柄。Studio 通过中转手柄将输入交给 Steam。",
             ),
             (
-                "\u{e7fc}",
-                "Steam",
-                "读取实体手柄，通过 Steam Input 应用当前布局",
+                "GIH",
+                "用 WinUSB 读取有线手柄，通过中转手柄将输入交给 Steam。",
             ),
         ]
         .into_iter()
         .enumerate()
         {
-            let y = 308 + i as i32 * 66;
-            f.icon(x + 18, y + 12, 40, 40, icon, "", CYAN).font = 21;
-            f.text(x + 70, y, 230, 65, app, 14, WHITE).bold = true;
-            f.text(x + 305, y, w - 325, 65, detail, 13, INK);
+            let y = 231 + i as i32 * 73;
+            if i > 0 {
+                f.tile(x + 18, y, w - 36, 1, EDGE);
+            }
+            f.text(x + 18, y, 128, 73, mode, 15, WHITE).bold = true;
+            f.text(x + 155, y, w - 173, 73, route, 14, INK);
         }
-        f.tile(x + 20, 373, w - 40, 1, EDGE);
-
-        f.text(x, 462, w, 30, "使用说明", 15, WHITE).bold = true;
-        for (i, note) in [
-            "保留原生 HID，启动 Steam 后点击「开启 HID 截流」。切换到 WinUSB 将中断 Steam 输入。",
-            "会话状态仅反映驱动授权，无法证明所有其他应用都已被隔离。",
-            "退出 Studio 或授权超时后，限制会解除。重启 Steam 或重新连接手柄后，请检查状态并重新启用。",
-        ].into_iter().enumerate() {
-            f.text(x, 500 + i as i32 * 30, w, 27, note, 13, DIM);
-        }
-    }
-
-    fn direct_headline(is_source: bool, ready: bool, physical_online: bool) -> (&'static str, u32) {
-        Self::direct_headline_for(
-            switcher::active_shield_mode(),
-            is_source,
-            ready,
-            physical_online,
-        )
     }
 
     fn direct_headline_for(
@@ -1032,160 +934,19 @@ impl Panel {
         ready: bool,
         physical_online: bool,
     ) -> (&'static str, u32) {
-        if is_source {
-            if mode == switcher::ShieldMode::HidHide {
-                if ready {
-                    if physical_online {
-                        (
-                            "HIDHIDE 屏蔽运行中 · 免换驱动已隐藏真实手柄，中转手柄正在驱动 Steam",
-                            0x9ed474,
-                        )
-                    } else {
-                        (
-                            "HIDHIDE 预备屏蔽已就绪 · 中转手柄与虚拟输出手柄在线，插入或蓝牙连接手柄即刻接管",
-                            CYAN,
-                        )
-                    }
-                } else {
-                    ("HIDHIDE 屏蔽准备中 · 正在等待中转手柄就绪", CYAN)
-                }
-            } else if ready {
-                if physical_online {
-                    ("GIH 屏蔽运行中 · 实体手柄已隔离，Steam 正在驱动虚拟输出手柄", 0x9ed474)
-                } else {
-                    ("GIH 预备屏蔽已就绪 · 中转手柄与虚拟输出手柄已在线，等待插入实体手柄", CYAN)
-                }
-            } else {
-                ("GIH 屏蔽准备中 · 正在等待中转手柄就绪", CYAN)
+        match (is_source, mode, ready, physical_online) {
+            (true, switcher::ShieldMode::HidHide, false, _) => ("HidHide · 正在准备中转手柄", CYAN),
+            (true, switcher::ShieldMode::HidHide, true, false) => {
+                ("HidHide · 等待连接实体手柄", CYAN)
             }
-        } else if ready {
-            ("WinUSB 直读中 · 已检测到单个虚拟输出手柄", CYAN)
-        } else {
-            ("WinUSB 输出未确认 · 请暂勿启动游戏", CYAN)
+            (true, switcher::ShieldMode::HidHide, true, true) => ("HidHide · 屏蔽运行中", 0x9ed474),
+            (true, switcher::ShieldMode::Gih, false, _) => ("GIH · 正在准备中转手柄", CYAN),
+            (true, switcher::ShieldMode::Gih, true, false) => ("GIH · 等待连接实体手柄", CYAN),
+            (true, switcher::ShieldMode::Gih, true, true) => ("GIH · 屏蔽运行中", 0x9ed474),
+            (true, _, _, _) => ("正在确认屏蔽状态", CYAN),
+            (false, _, true, _) => ("WinUSB · 本地映射已连接", CYAN),
+            (false, _, false, _) => ("WinUSB 输出未确认 · 请暂勿启动游戏", CYAN),
         }
-    }
-
-    fn draw_direct(&self, f: &mut Frame, x: i32, w: i32) {
-        let is_source = mapped::source_bridge();
-        let hh = is_source && switcher::is_hidhide_only();
-        f.text(
-            x,
-            94,
-            w,
-            24,
-            if hh {
-                "HIDHIDE 免换驱动屏蔽   /   真实手柄仅对 Studio 可见   /   中转手柄 + Steam Input + 虚拟输出手柄"
-            } else {
-                "GIH WinUSB 物理截流   /   中转手柄 + HidHide 全隔离   /   Steam Input + 虚拟输出手柄"
-            },
-            13,
-            DIM,
-        );
-        f.boxy(x, 132, w, 116, SURF);
-        let (headline, headline_color) = Self::direct_headline(
-            is_source,
-            self.ready,
-            self.physical_online || winusb::physical_connected(),
-        );
-        f.text(x + 20, 147, w - 40, 30, headline, 17, headline_color)
-            .bold = true;
-        f.text(x + 20, 189, w - 40, 38, &self.message, 13, INK);
-        f.boxy(x, 265, w, 206, SURF);
-        f.boxy(x, 265, w, 42, ROW);
-        f.text(
-            x + 20,
-            265,
-            w - 40,
-            42,
-            if hh {
-                "HIDHIDE 屏蔽链路状态（免换 WinUSB 驱动）"
-            } else if is_source {
-                "GIH 屏蔽链路状态（WinUSB + HidHide 深度隔离）"
-            } else {
-                "WinUSB 本地映射"
-            },
-            14,
-            WHITE,
-        )
-        .bold = true;
-        let rows: [(&str, &str); 3] = if hh {
-            [
-                (
-                    "真实手柄 (HidHide)",
-                    "免换驱动原位隐藏（支持有线与蓝牙），仅允许 SISR Studio 白名单直读并计算 MS 曲线",
-                ),
-                (
-                    "中转手柄 → Steam",
-                    "生成中转 DS4 作为 Steam 唯一输入源，实时同步布局与 1:1 陀螺仪无损底座",
-                ),
-                (
-                    "虚拟输出手柄 / 键鼠",
-                    "输出映射后的目标手柄或键鼠（注：有线 Xbox 玩抢 1P 的 XInput 游戏建议切至 GIH 模式）",
-                ),
-            ]
-        } else if is_source {
-            [
-                (
-                    "中转手柄",
-                    "真实手柄经 WinUSB 独占截流转为中转 DS4，并由 HidHide 仅对 Steam 与 Studio 放行",
-                ),
-                (
-                    "Steam Input",
-                    "实时应用当前布局与 MS 前置曲线无损底座，支持按键、摇杆鼠标与陀螺仪映射",
-                ),
-                (
-                    "虚拟输出手柄",
-                    "全系统所有游戏唯一可见的手柄输出，可随时热切换型号",
-                ),
-            ]
-        } else {
-            [
-                (
-                    "SISR Studio",
-                    "使用接管时的布局快照。修改布局后需恢复 HID，再重新接管。",
-                ),
-                ("Steam Input", "此路数据不会交给 Steam Input 映射。"),
-                (
-                    "虚拟输出手柄",
-                    self.mapped_status
-                        .as_deref()
-                        .unwrap_or("未确认本地输出。检测到 WinUSB 接口不代表已生成虚拟输出手柄。"),
-                ),
-            ]
-        };
-        for (i, (name, detail)) in rows.into_iter().enumerate() {
-            let y = 308 + i as i32 * 54;
-            if i > 0 {
-                f.tile(x + 20, y, w - 40, 1, EDGE);
-            }
-            f.text(x + 20, y, 180, 53, name, 14, WHITE).bold = true;
-            f.text(x + 210, y, w - 230, 53, detail, 13, INK);
-        }
-        f.text(x, 491, w, 30, "模式切换与恢复", 15, WHITE).bold = true;
-        f.text(
-            x,
-            529,
-            w,
-            27,
-            if hh {
-                "可直接点击上方「GIH 屏蔽模式」无缝切换至 WinUSB 深度隔离，或点击「取消屏蔽」恢复真实手柄直连。"
-            } else if is_source {
-                "可直接点击上方「HIDHIDE 屏蔽模式」切换至免换驱动屏蔽，或点击「取消屏蔽」恢复真实手柄直连。"
-            } else {
-                "需要 Steam 映射时，请点击「取消屏蔽」，等待手柄重新连接后再选择屏蔽模式。"
-            },
-            13,
-            DIM,
-        );
-        f.text(
-            x,
-            559,
-            w,
-            27,
-            "请在输出确认后启动游戏，退出游戏后再恢复 HID。切换期间可能出现原生输入。",
-            13,
-            DIM,
-        );
     }
 }
 
@@ -1267,8 +1028,8 @@ mod tests {
             ..Frame::default()
         };
         panel.draw(&mut f, false);
-        assert!(f.v.iter().any(|t| t.label.contains("仅连接一只")));
-        assert!(!f.v.iter().any(|t| t.label.contains("USB 手柄已连接")));
+        assert!(f.v.iter().any(|t| t.label.contains("等待连接实体手柄")));
+        assert!(!f.v.iter().any(|t| t.label.contains("实体手柄已连接")));
     }
 
     #[test]
@@ -1293,9 +1054,9 @@ mod tests {
                 | "accesshidhide"
                 | "accessforget"
         )));
-        assert!(f.v.iter().any(|t| t.label.contains("USB 手柄已连接")));
+        assert!(f.v.iter().any(|t| t.label.contains("实体手柄已连接")));
         assert!(!f.v.iter().any(|t| t.label.contains("仅连接一只")));
-        for label in ["原生 HID", "HIDHIDE", "WinUSB", "未检测到驱动"] {
+        for label in ["原生 HID", "HidHide", "GIH", "未检测到驱动"] {
             assert!(f.v.iter().any(|t| t.label.as_str() == label));
         }
         for (label, action) in [
@@ -1337,7 +1098,10 @@ mod tests {
             assert!(f.v.iter().any(|t| t.action == "accessrestore"));
             assert_eq!(panel.take_blocker(busy).is_none(), allow_usb);
             assert_eq!(f.v.iter().any(|t| t.action == "accesssource"), allow_source);
-            assert_eq!(f.v.iter().any(|t| t.action == "accesshidhide"), allow_source);
+            assert_eq!(
+                f.v.iter().any(|t| t.action == "accesshidhide"),
+                allow_source
+            );
         }
     }
 
@@ -1378,24 +1142,56 @@ mod tests {
     fn direct_headline_distinguishes_prearmed_standby_from_connected_shielding() {
         let (standby, standby_col) =
             Panel::direct_headline_for(switcher::ShieldMode::Gih, true, true, false);
-        assert!(standby.contains("预备屏蔽已就绪") && standby.contains("等待插入实体手柄"));
+        assert!(standby == "GIH · 等待连接实体手柄");
         assert_eq!(standby_col, CYAN);
         let (active, active_col) =
             Panel::direct_headline_for(switcher::ShieldMode::Gih, true, true, true);
-        assert!(active.contains("GIH 屏蔽运行中") && active.contains("实体手柄已隔离"));
+        assert!(active == "GIH · 屏蔽运行中");
         assert_eq!(active_col, 0x9ed474);
         let (preparing, _) =
             Panel::direct_headline_for(switcher::ShieldMode::Gih, true, false, false);
-        assert!(preparing.contains("GIH 屏蔽准备中"));
+        assert!(preparing == "GIH · 正在准备中转手柄");
 
         let (hh_standby, hh_scol) =
             Panel::direct_headline_for(switcher::ShieldMode::HidHide, true, true, false);
-        assert!(hh_standby.contains("HIDHIDE 预备屏蔽已就绪"));
+        assert!(hh_standby == "HidHide · 等待连接实体手柄");
         assert_eq!(hh_scol, CYAN);
         let (hh_active, hh_acol) =
             Panel::direct_headline_for(switcher::ShieldMode::HidHide, true, true, true);
-        assert!(hh_active.contains("HIDHIDE 屏蔽运行中") && hh_active.contains("免换驱动"));
+        assert!(hh_active == "HidHide · 屏蔽运行中");
         assert_eq!(hh_acol, 0x9ed474);
+    }
+
+    #[test]
+    fn bridge_guide_is_identical_in_all_panel_states() {
+        let mut reference = None;
+        for (direct, active, connected, game) in [
+            (false, false, false, false),
+            (false, false, true, false),
+            (true, false, true, false),
+            (false, true, true, false),
+            (false, false, true, true),
+        ] {
+            let panel = Panel {
+                direct,
+                active,
+                connected,
+                ..Panel::default()
+            };
+            let mut f = Frame {
+                w: 1120,
+                h: 720,
+                ..Frame::default()
+            };
+            panel.draw_mode(&mut f, None, game);
+            let guide: Vec<_> =
+                f.v.iter()
+                    .filter(|t| t.y >= 185 && t.y < 450 && !t.label.is_empty())
+                    .map(|t| (t.x, t.y, t.label.clone()))
+                    .collect();
+            assert_eq!(guide.len(), 7);
+            assert_eq!(&guide, reference.get_or_insert_with(|| guide.clone()));
+        }
     }
 
     #[test]

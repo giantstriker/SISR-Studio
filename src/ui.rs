@@ -1,11 +1,27 @@
 slint::slint! {
 #[edition = "1.19"]
+export struct SignalMore { hidden-count:int, held:string, recent:string }
 export struct SignalChip { offset:int, size:int, label:string, held:bool, mouse:bool, preview:bool, keyboard:bool }
 export struct Mapping { source:string, trigger:string, output:string }
 export struct Tile {
     x:int, y:int, w:int, h:int, radius:int, align:int, font:int, bold:bool,
-    bg:color, ink:color, edge:color, label:string, action:string, icon:bool, clock:bool,
+    bg:color, ink:color, edge:color, label:string, action:string, icon:bool, clock:bool, verbatim:bool,
     pad:int, kind:int, lane:int, seq:int, photo:image, selected-part:int,
+}
+// Drag positions are snapped to the same column boundaries used for the drop.
+// The natural width is never animated, even when a chip is partly clipped.
+export struct MacroPiece {
+    x:int, y:int, w:int, label:string, bg:color, ink:color, edge:color,
+    clock:bool, moving:bool, lead:bool,
+}
+component ClockFace inherits Rectangle {
+    in property<color> ink;
+    width:13px; height:13px; border-radius:7px; border-width:1.3px; border-color:root.ink;
+    Path {
+        width:100%; height:100%; viewbox-width:13; viewbox-height:13;
+        stroke:root.ink; stroke-width:1.3px;
+        commands:"M6.5 2.8 L6.5 6.5 L9.4 8.1";
+    }
 }
 // One control covers the entire disk. Geometry is expressed in a 100x100
 // viewbox: radius 26 for the click, 29..48 for the annulus.
@@ -232,7 +248,12 @@ component TouchGuide inherits Rectangle {
 }
 
 export component Studio inherits Window {
-    title:"SISR Studio"; no-frame:true;
+    in property<string> window-caption: "SISR Studio"; title:window-caption; no-frame:true;
+    in property<int> language-revision:0;
+    pure callback localized(string,int)->string;
+    pure function display-label(value:string)->string {
+        return root.language-revision==0 ? value : root.localized(value,root.language-revision);
+    }
     in property <image> brand;
     icon: root.brand;
     preferred-width:1400px;preferred-height:880px;min-width:1120px;min-height:720px;
@@ -248,6 +269,11 @@ export component Studio inherits Window {
     callback drag(int,int,int);
     callback macro-hit(int,int)->string;
     callback macro-gesture(int,int,int,int);
+    callback macro-motion(int,int,int,int);
+    callback macro-stop();
+    in property<[MacroPiece]> macro-pieces;
+    in property<int> macro-target: -1;
+    in property<string> macro-rejection;
     callback macro-scroll(int);
     in property<int> macro-pos;
     in property<int> macro-max;
@@ -259,6 +285,7 @@ export component Studio inherits Window {
     callback title-drag;
     in-out property <int> pointer-owner:0;
     public function cancel-interaction(){
+        if root.timeline { root.macro-stop(); }
         root.pointer-owner=0;
     }
     in property <string> file;
@@ -290,8 +317,12 @@ export component Studio inherits Window {
     in property <bool> touch-right-click;
     in property <[SignalChip]> signals;
     in property <[SignalChip]> physical-signals;
+    in property <SignalMore> physical-more;
+    in property <SignalMore> signal-more;
     in property <bool> show-signals;
     in property <bool> output-seen;
+    in property<string> signal-source;
+    in property<string> signal-kbm;
     out property <bool> monitor: root.show-signals && !root.timeline && !root.modal;
     in property<int> mouse-sticks;
     in property<float> left-x;
@@ -327,6 +358,7 @@ export component Studio inherits Window {
     in property <bool> timeline;
     in property <bool> modal; in property <bool> busy;
     in property <bool> block-sync: false;
+    in property <bool> stale-mapping: false;
     in property <int> vscroll-max: 0;
     in-out property <int> vscroll-pos: 0;
     in property <int> vscroll-view: 600;
@@ -365,7 +397,13 @@ export component Studio inherits Window {
 
 
     controller:=FocusScope {
-        key-pressed(event)=>{if root.startup-check != "" { return accept; } if root.capture(event.text){return accept;}
+        key-pressed(event)=>{
+            if root.startup-check != "" { return accept; }
+            if root.timeline && root.pointer-owner == 1 {
+                root.cancel-interaction();
+                if event.text==Key.Escape { return accept; }
+            }
+            if root.capture(event.text){return accept;}
             if event.text==Key.Escape {root.operate("escape",0);return accept;}
             if event.text==Key.PageUp {root.operate("pageup",0);return accept;}
             if event.text==Key.PageDown {root.operate("pagedown",0);return accept;}
@@ -434,18 +472,26 @@ export component Studio inherits Window {
             if t.kind==10: Rectangle {
                 width:100%; height:100%; clip:true;
                 private property<bool> physical: t.seq==0;
-                Text { x:15px; width:105px; height:100%; text:parent.physical ? "实体手柄 · 预览" : "虚拟输出手柄";
-                    color:parent.physical ? #76ceff : #abe98e; font-size:12px;vertical-alignment:center; }
+                Text { x:13px; y:2px; width:108px; height:17px;
+                    text:root.display-label(parent.physical ? "实体手柄" : "手柄 · 键盘 · 鼠标");
+                    color:parent.physical ? #76ceff : #d6e6f5; font-size:12px; font-weight:600; vertical-alignment:center; }
+                Text { x:13px; y:18px; width:108px; height:16px; overflow:elide;
+                    text:root.display-label(parent.physical ? "原生输入" : root.signal-source=="" ? "虚拟输出" : root.signal-source);
+                    color:parent.physical ? #85a4bc : #aabfd3; font-size:10px;vertical-alignment:center; }
+                Rectangle { x:114px; y:7px; width:1px; height:22px; background:#2b3c4b; }
                 if (t.seq==0 ? root.physical-signals : root.signals).length==0: Text {
                     x:124px; width:parent.width - 132px; height:100%; overflow:elide;
-                    text:parent.physical ? (root.physical-count==0 ? "等待实体手柄连接" : "按下手柄按键或移动摇杆") :
-                        root.game-mode ? "Steam 游戏模式不启用虚拟输出手柄" :
+                    text:root.display-label(parent.physical ? (root.physical-count==0 ? "等待实体手柄连接" : "按下手柄按键或移动摇杆") :
+                        root.game-mode ? (root.signal-kbm=="" ? "Steam 游戏直连，等待可读取的手柄或键鼠输出" : "游戏直连 · 仅显示可读的 Steam 手柄和系统合成键鼠") :
+
                         root.stopping ? "正在停止虚拟输出" :
-                        !root.running ? "虚拟输出已停止" :
                         root.paused ? "虚拟输出已暂停" :
+                        root.signal-source!="" && root.signal-source!="未启动" && root.signal-source!="等待输出" ?
+                            (root.signal-kbm=="" ? "等待手柄输出信号" : "等待手柄、键盘或鼠标输出  ·  " + root.signal-kbm) :
+                        !root.running ? "虚拟输出已停止" :
+                        root.signal-kbm!="" ? "等待虚拟手柄连接  ·  " + root.signal-kbm :
                         !root.output-active ? "等待虚拟输出启动" :
-                        root.virtual-model==0 ? "等待虚拟手柄连接" :
-                        !root.output-seen ? "引擎已识别虚拟手柄，等待 Steam 输出信号" : "等待 Steam 键鼠或虚拟手柄输出信号";
+                        "等待手柄、键盘或鼠标输出");
                     color:#859aaf; font-size:12px;vertical-alignment:center;
                 }
                 for chip in (t.seq==0 ? root.physical-signals : root.signals): Rectangle {
@@ -464,7 +510,7 @@ export component Studio inherits Window {
                         text:chip.keyboard ? "\u{e765}" : chip.mouse ? "\u{e962}" : chip.preview ? "\u{e7fc}" : "\u{e8ab}";
                         color:parent.accent;vertical-alignment:center;}
                     Text {x:28px; width:parent.width - 30px; height:100%; font-size:12px; overflow:elide; color:chip.held ? #ffffff : parent.accent;
-                        text:chip.label;vertical-alignment:center;}
+                        text:root.display-label(chip.label);vertical-alignment:center;}
                 }
             }
             if t.kind==9: StickDial {
@@ -531,18 +577,14 @@ export component Studio inherits Window {
                 fill:#66caff; stroke:transparent; stroke-width:1.4px;
                 commands:"M47 12 L55 2 L63 12 Z M47 62 H63 L55 72 Z";
             }
-            if t.clock: Rectangle {
-                x:9px; y:(parent.height - self.height)/2;
-                width:13px; height:13px; border-radius:7px; border-width:1.3px; border-color:t.ink;
-                Path {
-                    width:100%; height:100%; viewbox-width:13; viewbox-height:13;
-                    stroke:t.ink; stroke-width:1.3px;
-                    commands:"M6.5 2.8 L6.5 6.5 L9.4 8.1";
-                }
+            if t.clock: ClockFace {
+                x:9px; y:(parent.height - self.height)/2; ink:t.ink;
             }
             if t.label!="":Text {
                 x:t.clock ? 18px : 0px; width:parent.width - self.x; height:100%;
-                text:t.label;color:parent.held?#fff:t.ink; overflow:elide;
+                text:t.icon || t.verbatim ? t.label : root.display-label(t.label);
+                wrap:root.language-revision!=0 && !t.verbatim && t.h>=t.font*3 ? word-wrap : no-wrap;
+                color:parent.held?#fff:t.ink; overflow:elide;
                 horizontal-alignment:t.align==1?center:t.align==2?right:left;
                 vertical-alignment:center;font-weight:t.bold?700:400;
                 font-family:t.icon?"Segoe MDL2 Assets":"Microsoft YaHei UI";
@@ -629,29 +671,54 @@ export component Studio inherits Window {
                     width: abs(area.ax - plane.mouse-x); height: abs(area.ay - plane.mouse-y);
                     background: #26a8ff33; border-color:#45c2ff; border-width:1px;
                 }
-                if area.active && area.source != "": Rectangle {
-                    x:0; y:floor(plane.mouse-y / 67px)*67px;
-                    width:100%; height:60px; background:#26a8ff1a;
-                    Rectangle { x:plane.mouse-x; y:7px; width:2px; height:44px; background:#60d8ff; }
+                if area.active && area.source != "" && root.macro-pieces.length>0: Rectangle {
+                    x:0; y:0; width:100%; height:260px;
+                    background:#192531;
+                    // Draw the insertion at its actual size. The original model
+                    // stays underneath this opaque, clipped layer for hit tests.
                     Rectangle {
-                        x:clamp(plane.mouse-x + 7px,0px,parent.width - self.width);
-                        y:11px; width:122px; height:32px; border-radius:4px;
-                        background:#196a99; border-width:1px; border-color:#65deff;
-                        Text { text:area.source; color:white; font-size:12px; horizontal-alignment:center; vertical-alignment:center; overflow:elide; }
+                        x:0; y:root.macro-target*67px + 2px; width:100%; height:59px;
+                        background:#1c3446; border-radius:4px;
+                    }
+                    for p in root.macro-pieces: Rectangle {
+                        // Bound the settling motion to the 6px gutter. Sliding
+                        // a whole width underneath the new slot hides its text.
+                        private property<length> eased-x:p.x*1px;
+                        animate eased-x { duration: 95ms; easing:ease-out; }
+                        x:p.x*1px + (p.moving ? 0px : clamp((self.eased-x - p.x*1px)*0.04, -2px, 2px));
+                        y:p.y*1px;
+                        width:p.w*1px; height:34px; border-radius:3px;
+                        background:p.bg; border-width:p.edge.alpha>0 ? 1px : 0px; border-color:p.edge;
+                        if p.lead: Rectangle {
+                            x:parent.x < 4px ? 0px : -4px; y:-4px;
+                            width:2px; height:42px; border-radius:1px; background:#68dbff;
+                        }
+                        if p.clock: ClockFace { x:9px; y:(parent.height - self.height)/2; ink:p.ink; }
+                        Text {
+                            x:p.clock ? 18px : 0px; width:parent.width - self.x; height:100%;
+                            text:root.display-label(p.label); color:p.ink; font-family:"Microsoft YaHei UI"; font-size:12px; overflow:elide;
+                            horizontal-alignment:center; vertical-alignment:center;
+                        }
                     }
                 }
                 plane := TouchArea {
                     width:100%; height:100%;
-                    mouse-cursor: crosshair;
+                    mouse-cursor: area.active && area.source!="" ? move : crosshair;
+                    moved=>{
+                        if area.active && area.source!="" {
+                            root.macro-motion(round(area.ax/1px),round(area.ay/1px),round(self.mouse-x/1px),round(self.mouse-y/1px));
+                        }
+                    }
                     pointer-event(e)=>{
                         if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
-                            controller.focus(); root.pointer-owner = 1;
+                            controller.focus(); root.macro-stop(); root.pointer-owner = 1;
                             area.ax = self.mouse-x; area.ay = self.mouse-y;
                             area.source = root.macro-hit(round(area.ax/1px),round(area.ay/1px));
                         }
                         if e.kind == PointerEventKind.up && e.button == PointerEventButton.left && root.pointer-owner == 1 {
                             root.pointer-owner = 0;
                             root.macro-gesture(round(area.ax/1px),round(area.ay/1px),round(self.mouse-x/1px),round(self.mouse-y/1px));
+                            root.macro-stop();
                         }
                         if e.kind == PointerEventKind.cancel {root.cancel-interaction();}
                     }
@@ -661,6 +728,10 @@ export component Studio inherits Window {
                         return accept;
                     }
                 }
+            }
+            if area.active && area.source!="" && root.macro-rejection!="": Rectangle {
+                x:0px; y:260px; width:100%; height:22px; background:#192531;
+                Text { text:root.display-label(root.macro-rejection); font-size:12px; color:#ffb573; vertical-alignment:center; }
             }
             bar := Rectangle {
                 y:282px; width:100%; height:20px;
@@ -737,10 +808,37 @@ export component Studio inherits Window {
             }
         }
     }
+    if root.monitor: Rectangle {
+        x:root.width - (root.input-name=="" ? 0px : 435px) - 48px;
+        y:root.height - 101px; width:40px; height:72px;
+        for info[row] in [root.physical-more,root.signal-more]: Rectangle {
+            visible:info.hidden-count>0;
+            y:5px + 36px * row; width:40px; height:26px; border-radius:5px;
+            background:more-hit.has-hover ? #275779 : #233344;
+            border-color:more-hit.has-hover ? #65c4ff : #415568; border-width:1px;
+            Text {text:"+" + info.hidden-count; color:#d3e9fd; font-size:12px;
+                width:100%;height:100%;horizontal-alignment:center;vertical-alignment:center;}
+            more-hit:=TouchArea {width:100%;height:100%;mouse-cursor:pointer;}
+            if more-hit.has-hover: Rectangle {
+                x:parent.width - self.width; y:-self.height - 9px;
+                width:446px; height:details.preferred-height;
+                border-color:#425971; border-width:1px; border-radius:7px; background:#172330;
+                details:=VerticalLayout {
+                    width:parent.width; padding:15px; spacing:7px;
+                    Text {text:root.display-label(row==0 ? "实体手柄" : "手柄 · 键盘 · 鼠标"); color:#ffffff; font-weight:700; font-size:14px;}
+                    Text {text:root.display-label("正在按住"); color:#6dcbff; font-size:11px;}
+                    Text {text:root.display-label(info.held=="" ? "无" : info.held); wrap:word-wrap; color:#f2f6fa; font-size:13px;}
+                    Rectangle {height:1px; background:#344659;}
+                    Text {text:root.display-label("最近松开"); color:#9bb1c5; font-size:11px;}
+                    Text {text:root.display-label(info.recent=="" ? "无" : info.recent); wrap:word-wrap; color:#bfd1df; font-size:12px;}
+                }
+            }
+        }
+    }
     if root.startup-check != "": Rectangle {
         y: 44px; height: root.height - 44px; width: root.width;
         background: #10151af8;
-        Text { text: root.startup-check; color: #adddff; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+        Text { text:root.display-label(root.startup-check); color: #adddff; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
         TouchArea { }
     }
     if root.notice != "": Rectangle {
@@ -753,7 +851,7 @@ export component Studio inherits Window {
         }
         Text {
             x: 18px; width: parent.width - 32px; height: parent.height;
-            text: root.notice; color: #f2f6fc; wrap: word-wrap; overflow: elide;
+            text:root.display-label(root.notice); color: #f2f6fc; wrap: word-wrap; overflow: elide;
             font-size: 14px; vertical-alignment: center;
         }
     }

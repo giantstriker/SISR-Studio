@@ -38,6 +38,7 @@ impl Desk {
             let tile = f.btn(x + 4, y, nav - 8, 32, format!("   {}", display_title(&name)),
                 format!("folder:{i}"), if selected { 0x224a6b } else { SURF });
             tile.align = 0;
+            tile.verbatim=true;
             tile.bold = selected;
         }
         if folders.row_count() == 0 {
@@ -85,7 +86,7 @@ impl Desk {
                     let enabled = snapshot.is_some();
                     let b = f.btn(x + width - dx, 124, ww, 25, label,
                         if enabled { action } else { "" }, if enabled { KEY } else { SURF });
-                    b.font = 12;
+                    b.font = if action == "delsnap" && u.get_language_revision() != 0 { 10 } else { 12 };
                     if !enabled { b.ink = col(MUTED); }
                 }
                 f.text(x + 12, 151, width - 24, 22,
@@ -97,6 +98,7 @@ impl Desk {
                     if enabled { "snapgame" } else { "" }, if enabled { KEY } else { SURF });
                 b.align = 0;
                 b.font = 12;
+                b.verbatim=enabled;
                 if !enabled { b.ink = col(MUTED); }
                 let arrow = f.btn(x + width - 35, 178, 25, 28, "▼",
                     if enabled { "snapgame" } else { "" }, if enabled { KEY } else { SURF });
@@ -105,8 +107,10 @@ impl Desk {
             } else {
                 f.text(x + 12, 151, width - 24, 22, "双击目标布局可应用，其他仅预览", 11, DIM);
                 f.boxy(x + 10, 178, width - 20, 28, BASE);
-                f.text(x + 19, 178, width - 37, 28,
-                    folder.as_ref().map_or("请选择目标游戏", |name| display_title(name)), 12, CYAN).bold = true;
+                let target=f.text(x + 19, 178, width - 37, 28,
+                    folder.as_ref().map_or("请选择目标游戏", |name| display_title(name)), 12, CYAN);
+                target.bold=true;
+                target.verbatim=folder.is_some();
             }
             if count == 0 {
                 let hint = if saved && snapshot.is_none() { "尚未选择快照" }
@@ -131,6 +135,7 @@ impl Desk {
                     if !active { ROW } else if saved { 0x295044 } else { 0x224a6b });
                 t.align = 0;
                 t.font = 12;
+                t.verbatim=true;
                 t.bold = active;
                 if active {
                     t.ink = col(WHITE);
@@ -194,7 +199,7 @@ impl Desk {
             rumble::PAGE => self.rumble_panel(f, u),
             1 => self.access.draw_mode(
                 f,
-                access::output_busy(u) || self.pending_mode.get().is_some(),
+                self.snapshot_native_connected,
                 u.get_game_mode(),
             ),
             2 => {
@@ -210,25 +215,31 @@ impl Desk {
                 let x = (w + 189 - 960) / 2;
                 let x = x.max(209);
                 let width = (w - x - 20).min(960);
-                f.text(x, 58, 370, 30, "应用设置", 20, WHITE).bold = true;
+                f.text(x, 58, 260, 30, "应用设置", 20, WHITE).bold = true;
                 f.text(
                     x,
                     87,
-                    width - 132,
+                    width - 547,
                     22,
                     "设置 Steam 安装位置、备份目录和保存选项。",
                     12,
                     DIM,
                 );
-                f.btn(x + width - 90, 68, 90, 30, "保存设置", "saveprefs", BLUE);
+                let right = x + width;
+                f.text(right-531,68,78,30,"界面语言",13,INK).align=2;
+                let lang=crate::i18n::label();
+                let text=if lang=="跟随系统"{crate::i18n::tr(&lang)}else{lang};
+                f.btn(right-443,68,193,30,format!("{text}   ▼"),"languages",KEY).verbatim=true;
+                f.btn(right-242,68,144,30,"语言包目录","langdir",KEY);
+                f.btn(right-90,68,90,30,"保存设置","saveprefs",BLUE);
                 f.tile(189, 119, w - 189, 1, EDGE);
                 for (y, title) in [
                     (126, "Steam 安装位置"),
-                    (222, "备份与快照"),
-                    (366, "保存与键鼠接管选项"),
-                    (560, "MS 陀螺仪进阶曲线"),
+                    (262, "备份与快照"),
+                    (406, "保存与键鼠接管选项"),
+                    (600, "MS 陀螺仪进阶曲线"),
                 ] {
-                    f.text(x, y, width, 22, title, 11, if y == 560 { CYAN } else { DIM })
+                    f.text(x, y, width, 22, title, 11, if y == 600 { CYAN } else { DIM })
                         .bold = true;
                 }
                 for (y, a, b, path, id) in [
@@ -240,22 +251,22 @@ impl Desk {
                         "steamdir",
                     ),
                     (
-                        246,
+                        286,
                         "备份目录",
                         "存放布局快照和备份清单的文件夹".into(),
                         folder.display().to_string(),
                         "backupdir",
                     ),
                 ] {
-                    let hh = if y == 150 { 62 } else { 54 };
+                    let hh = if y == 150 { 51 } else { 54 };
                     f.boxy(x, y, width, hh, SURF);
                     f.text(x + 17, y + 7, 254, 21, a, 14, WHITE);
                     f.text(x + 17, y + 29, 254, 18, b, 11, DIM);
                     let len = width - 367 - if y == 150 { 86 } else { 0 };
                     f.boxy(x + 277, y + hh / 2 - 18, len, 36, INPUT).action = id.into();
-                    f.text(x + 293, y + hh / 2 - 18, len - 22, 36, path, 13, WHITE);
+                    f.text(x + 293, y + hh / 2 - 18, len - 22, 36, path, 13, WHITE).verbatim=true;
                     if y == 150 {
-                        f.btn(x + width - 167, y + 17, 78, 28, "自动检测", "detect", KEY);
+                        f.btn(x + width - 167, y + hh / 2 - 14, 78, 28, "自动检测", "detect", KEY);
                     }
                     f.btn(
                         x + width - 81,
@@ -267,60 +278,76 @@ impl Desk {
                         KEY,
                     );
                 }
-                f.boxy(x, 304, width, 52, SURF);
-                f.text(x + 17, 310, 250, 21, format!("手动备份和删除备份各保留 {} 份", self.settings.keep), 13, WHITE);
+                let retry = self.polling.retry_label();
+                let confirmed = self.polling.confirmed();
+                let card = f.boxy(x, 205, width, 50, SURF);
+                if confirmed {
+                    card.edge = col(BLUE);
+                }
+                f.text(x + 17, 211, width - 196, 20, "解锁 Steam 轮询率（实验性）", 13, WHITE);
+                let hint_width = width - if retry.is_some() { 200 } else { 88 };
+                let tint = if confirmed { CYAN } else if retry.is_some() { 0xf1b654 } else { DIM };
+                f.text(x + 17, 231, hint_width, 18, self.polling.hint(), 11, tint);
+                if let Some(label) = retry {
+                    f.btn(right - 172, 216, 98, 28, label, "steam_polling_retry", KEY);
+                }
+                f.toggle(right - 57, 220, self.polling.enabled, "steam_polling");
+
+                f.boxy(x, 344, width, 52, SURF);
+                f.text(x + 17, 350, 250, 21, format!("手动备份和删除备份各保留 {} 份", self.settings.keep), 13, WHITE);
                 f.text(
                     x + 17,
-                    331,
+                    371,
                     250,
                     18,
                     "保存设置后，各类超出限额的旧备份移入 Archive",
                     11,
                     DIM,
                 );
-                f.tile(x + 277, 329, 260, 4, KEY);
+                f.tile(x + 277, 369, 260, 4, KEY);
                 let n = self.settings.keep as i32;
-                f.tile(x + 277, 329, n * 260 / 100, 4, BLUE);
-                f.boxy(x + 270 + n * 260 / 100, 324, 14, 14, WHITE).radius = 7;
+                f.tile(x + 277, 369, n * 260 / 100, 4, BLUE);
+                f.boxy(x + 270 + n * 260 / 100, 364, 14, 14, WHITE).radius = 7;
 
                 for j in 0..=50 {
-                    f.tile(x + 277 + 5 * j, 320, 5, 24, 0).action =
+                    f.tile(x + 277 + 5 * j, 360, 5, 24, 0).action =
                         format!("keep:{}", (j * 2).max(1)).into();
                 }
-                f.btn(x + 550, 320, 62, 22, format!("{n}  份"), "retention", ROW)
+                f.btn(x + 550, 360, 62, 22, format!("{n}  份"), "retention", ROW)
                     .font = 12;
 
-                f.boxy(x, 390, width, 50, SURF);
-                f.text(x + 17, 396, 264, 20, "保存布局前确认", 13, WHITE);
+                f.boxy(x, 430, width, 50, SURF);
+                f.text(x + 17, 436, 264, 20, "保存布局前确认", 13, WHITE);
                 f.text(
                     x + 17,
-                    416,
+                    456,
                     width - 88,
                     18,
                     "手动保存至 Steam 原布局文件前，询问是否继续",
                     11,
                     DIM,
                 );
-                f.toggle(x + width - 57, 405, self.settings.confirm, "confirm");
+                f.toggle(x + width - 57, 445, self.settings.confirm, "confirm");
 
-                f.boxy(x, 446, width, 50, SURF);
-                f.text(x + 17, 452, 264, 20, "VIIPER 虚拟 USB 键鼠接管", 13, WHITE);
+                if crate::engine::USB_KBM_CAPABLE {
+                f.boxy(x, 486, width, 50, SURF);
+                f.text(x + 17, 492, 264, 20, "VIIPER 虚拟 USB 键鼠接管", 13, WHITE);
                 f.text(
                     x + 17,
-                    472,
+                    512,
                     width - 88,
                     18,
                     "每次启动需手动开启，不自启（通过 VIIPER + USB/IP 接管 Steam 键鼠映射）",
                     11,
                     DIM,
                 );
-                f.toggle(x + width - 57, 461, kbm_enabled(), "kbm_toggle");
+                f.toggle(x + width - 57, 501, kbm_enabled(), "kbm_toggle");
 
                 let rem = crate::hid::kbm_guard::remaining_secs();
-                f.boxy(x, 502, width, 50, SURF);
+                f.boxy(x, 542, width, 50, SURF);
                 f.text(
                     x + 17,
-                    508,
+                    548,
                     420,
                     20,
                     if crate::hid::kbm_guard::recovery_pending() {
@@ -335,22 +362,32 @@ impl Desk {
                 );
                 f.text(
                     x + 17,
-                    528,
+                    568,
                     width - 88,
                     18,
                     "开启上方接管后屏蔽实体键鼠 2 分钟，倒计时结束后自动恢复（关闭接管也会立即恢复）",
                     11,
                     DIM,
                 );
-                f.toggle(x + width - 57, 517, kbm_block_real_enabled(), "kbm_block_toggle");
+                f.toggle(x + width - 57, 557, kbm_block_real_enabled(), "kbm_block_toggle");
+                } else {
+                    f.boxy(x,486,width,50,SURF);
+                    f.text(x+17,492,width-34,20,"Steam 键盘与鼠标映射",13,WHITE);
+                    f.text(x+17,512,width-34,18,"直接使用 Steam 输出。简易布局底栏显示系统合成的按键、鼠标移动和滚轮。",11,DIM);
+                    f.boxy(x,542,width,50,SURF);
+                    let pending=crate::hid::kbm_guard::recovery_pending();
+                    f.text(x+17,548,width-150,20,if pending {"真实键鼠恢复未确认"} else {"实体键盘与鼠标"},13,if pending {0xf1a742} else {WHITE});
+                    f.text(x+17,568,width-150,18,"内嵌引擎只提供虚拟手柄，USB 键鼠接管和临时屏蔽不可用。",11,DIM);
+                    if pending {f.btn(x+width-114,554,98,26,"重试恢复","kbm_block_toggle",ROW);}
+                }
 
                 // Dedicated MS Gyro Engine section (independent of 保存选项)
                 let ms_on = crate::motion_ms::enabled();
-                let ms_card = f.boxy(x, 584, width, 60, SURF);
+                let ms_card = f.boxy(x, 624, width, 60, SURF);
                 ms_card.edge = col(if ms_on { BLUE } else { EDGE });
                 f.text(
                     x + 17,
-                    591,
+                    631,
                     460,
                     22,
                     "开启 MS 进阶曲线（中转手柄前置陀螺仪引擎）",
@@ -360,14 +397,14 @@ impl Desk {
                 .bold = ms_on;
                 f.text(
                     x + 17,
-                    615,
+                    655,
                     width - 88,
                     20,
                     "自动记忆开关状态；强制所有 VDF 陀螺仪转为 Steam 无损线性底座，空间与 8 种响应曲线按布局与操作集独立存档",
                     11,
                     DIM,
                 );
-                f.toggle(x + width - 57, 604, ms_on, "ms_gyro_toggle");
+                f.toggle(x + width - 57, 644, ms_on, "ms_gyro_toggle");
             }
             _ => {
                 f.text(209, 58, 430, 32, "组件管理", 20, WHITE).bold = true;

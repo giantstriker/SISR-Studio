@@ -1,6 +1,6 @@
 //! Independent, read-only monitor. Steam may expose only an XInput slot to SDL.
 //! This reader is never included in physical input, gyro or action-set tracking.
-use super::{Origin, Sony, ancestry, devices, interface_id, interfaces, origin};
+use super::{Origin, Sony, ancestry, checked_interfaces, devices, interface_id, origin};
 use crate::stick;
 use std::{
     ffi::c_void,
@@ -8,7 +8,6 @@ use std::{
     io::Read,
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     sync::{Arc, Mutex},
-    thread::JoinHandle,
     time::Instant,
 };
 
@@ -25,35 +24,77 @@ fn studio_ds4(report: &[u8]) -> bool {
         && report[2..9] == [0xa5, 0x19, 0xf6, 0x0b, 0x02, 0x11, 0x11]
 }
 
-fn unique_path() -> Option<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct XInputTopology {
+    pub usbip: usize,
+    pub physical: usize,
+    pub other: usize,
+}
+static XINPUT: Mutex<Option<(Instant, XInputTopology)>> = Mutex::new(None);
+
+pub(crate) fn xinput_topology() -> Option<(Instant, XInputTopology)> {
+    let (at, topology) = (*XINPUT.lock().ok()?)?;
+    (at.elapsed() < std::time::Duration::from_secs(2)).then_some((at, topology))
+}
+
+// Share the hardware monitor's HID enumeration. Do not scan PnP from the
+// rendering thread for each anonymous XInput slot.
+fn scan_interfaces() -> (Option<String>, Option<XInputTopology>) {
+    let Some(paths) = checked_interfaces(std::ptr::null()) else {
+        return (None, None);
+    };
+    let mut topology = Some(XInputTopology::default());
     let source_a = super::mapped::source_hid_id();
-    let mut matches = interfaces(std::ptr::null()).into_iter().filter(|path| {
-        let Some(id) = interface_id(path) else {
-            return false;
+    let mut sony = None;
+    let mut multiple = false;
+    for path in paths {
+        let Some(id) = interface_id(&path) else {
+            continue;
         };
-        if source_a
-            .as_deref()
-            .is_some_and(|src| src.eq_ignore_ascii_case(&id))
-            || id.contains("C1EA054CD4A1")
-            || id.contains("A1D44C05EAC1")
-            || id.contains("GIHSRCDS4")
-        {
-            return false;
+        let pair = devices::product_id(&id);
+        if id.contains("&IG_") || pair == Some((0x045e, 0x028e)) {
+            if let Some((parents, bus)) = ancestry(&id) {
+                if let Some(t) = &mut topology {
+                    match origin(&id, &parents, bus) {
+                        Origin::UsbIp(0) => t.usbip += 1,
+                        Origin::Physical => t.physical += 1,
+                        _ => t.other += 1,
+                    }
+                }
+            } else {
+                // The collection changed during the snapshot. Defer anonymous slots.
+                topology = None;
+            }
         }
-        matches!(
-            devices::product_id(&id),
-            Some((0x054c, 0x09cc | 0x0ce6 | 0x0df2))
-        ) && ancestry(&id)
+        if !matches!(pair, Some((0x054c, 0x09cc | 0x0ce6 | 0x0df2)))
+            || source_a
+                .as_deref()
+                .is_some_and(|src| src.eq_ignore_ascii_case(&id))
+            || ["C1EA054CD4A1", "A1D44C05EAC1", "GIHSRCDS4"]
+                .iter()
+                .any(|tag| id.contains(tag))
+        {
+            continue;
+        }
+        if ancestry(&id)
             .is_some_and(|(parents, bus)| origin(&id, &parents, bus) == Origin::UsbIp(1))
-    });
-    let path = matches.next()?;
-    matches.next().is_none().then_some(path)
+        {
+            if sony.is_some() {
+                multiple = true;
+            } else {
+                sony = Some(path);
+            }
+        }
+    }
+    (if multiple { None } else { sony }, topology)
 }
 
 static CACHED_UNIQUE_PATH: Mutex<Option<String>> = Mutex::new(None);
 
 pub(super) fn refresh_unique_path() {
-    let next = unique_path();
+    let start = Instant::now();
+    let (next, topology) = scan_interfaces();
+    *XINPUT.lock().unwrap_or_else(|e| e.into_inner()) = topology.map(|t| (start, t));
     *CACHED_UNIQUE_PATH.lock().unwrap_or_else(|e| e.into_inner()) = next;
 }
 
@@ -69,11 +110,11 @@ struct Reader {
     path: String,
     model_id: i32,
     sample: Arc<Mutex<Option<Frame>>>,
-    worker: JoinHandle<()>,
+    worker: super::reader_task::ReaderTask,
 }
 
 impl Reader {
-    fn start(path: String) -> Self {
+    fn start(path: String) -> Option<Self> {
         let sample = Arc::new(Mutex::new(None));
         let weak = Arc::downgrade(&sample);
         let device = path.clone();
@@ -83,7 +124,7 @@ impl Reader {
             Some((0x054c, 0x0df2)) => 5,
             _ => 0,
         };
-        let worker = std::thread::spawn(move || {
+        let worker = super::reader_task::ReaderTask::start(&path, move |stop| {
             let model = match model_id {
                 2 => Sony::Ps4,
                 4 | 5 => Sony::Ps5,
@@ -111,13 +152,11 @@ impl Reader {
             {
                 return;
             }
-            if let Some(sink) = weak.upgrade()
-                && let Ok(mut current) = sink.lock()
-            {
-                *current = Some((Instant::now(), [false; 18], [0; 4]));
-            }
+            // A feature serial proves identity only. Wait for a real input report.
             let mut bytes = [0u8; 128];
-            while let Ok(n) = file.read(&mut bytes) {
+            while !stop.load(std::sync::atomic::Ordering::Acquire)
+                && let Ok(n) = file.read(&mut bytes)
+            {
                 if n == 0 {
                     break;
                 }
@@ -128,13 +167,13 @@ impl Reader {
                     *current = Some((Instant::now(), std::array::from_fn(|i| keys[i]), axes));
                 }
             }
-        });
-        Self {
+        })?;
+        Some(Self {
             path,
             model_id,
             sample,
             worker,
-        }
+        })
     }
 }
 
@@ -168,7 +207,7 @@ impl OutputPreview {
             return;
         }
         self.generation = self.generation.wrapping_sub(1);
-        self.reader = Some(Reader::start(path));
+        self.reader = Reader::start(path);
     }
 
     pub fn model(&self) -> Option<i32> {
@@ -188,7 +227,10 @@ impl OutputPreview {
         {
             return None;
         }
-        let (_stamp, keys, axes) = (*reader.sample.lock().ok()?)?;
+        let (stamp, keys, axes) = (*reader.sample.lock().ok()?)?;
+        if stamp.elapsed() >= std::time::Duration::from_millis(750) {
+            return None;
+        }
         Some((self.generation, keys, stick::positions(axes)))
     }
 }

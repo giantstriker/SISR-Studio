@@ -20,6 +20,7 @@ mod overlay_view;
 mod pad_fields;
 mod palette;
 mod ps_model;
+pub(crate) use ps_model::with_replay_model;
 mod quick_view;
 mod region_fields;
 mod region_guide;
@@ -253,6 +254,8 @@ pub(super) enum CopiedLayout {
 pub struct Desk {
     // Render-only fixture label. All backup operations still use settings.backup().
     pub(crate) snapshot_backup_label: Option<PathBuf>,
+    pub(crate) snapshot_native_connected: Option<bool>,
+    pub(crate) polling: steam::polling::Controller,
     installer: Option<std::thread::JoinHandle<Result<bool, String>>>,
     removal: Option<Removal>,
     timeline: Rc<RefCell<timeline::Timeline>>,
@@ -305,7 +308,7 @@ pub struct Desk {
     showing: [i32; 2],
     inline_cursor: bool,
     key_mode: i32,
-    preview: Option<Instant>,
+    preview: Option<macro_view::Preview>,
     listen: bool,
     menu_xy: (i32, i32),
     selected_menu: usize,
@@ -423,6 +426,19 @@ pub(crate) fn output(o: &str) -> String {
 }
 impl Desk {
     fn paint(&mut self, u: &Studio, p: &Profile) {
+        if u.get_stale_mapping() {
+            self.popup.clear();
+            self.filter.clear();
+            self.motion_choice.clear();
+            self.context_set = None;
+            self.key_mode = 0;
+            self.listen = false;
+            if self.ms_calib_open {
+                crate::motion_ms::cancel_manual_calibration();
+                self.ms_calib_open = false;
+            }
+            u.set_stale_mapping(false);
+        }
         let mut f = Frame {
             w: u.get_frame_w().max(1120),
             h: u.get_frame_h().max(720),
@@ -449,6 +465,8 @@ impl Desk {
         }
         if u.get_timeline() {
             self.scroll = self.scroll.clamp(0, macro_view::scroll_limit(&self.timeline.borrow(), f.w));
+        } else {
+            self.preview = None;
         }
         self.overlays(&mut f, u, p);
         u.set_modal(!self.popup.is_empty() || !self.edit.is_empty());
@@ -579,7 +597,7 @@ struct BrowseInfo {
     image: i32,
 }
 fn browse() -> Option<String> {
-    let title: Vec<_> = "选择目录\0".encode_utf16().collect();
+    let title = crate::i18n::wide("选择目录");
     let mut path = [0u16; 260];
     let mut display = [0u16; 260];
     unsafe {
@@ -737,7 +755,7 @@ static PREFS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn prefs() -> serde_json::Value {
     let _g = PREFS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    fs::read_to_string(root().join("Data/settings.json"))
+    crate::editor_files::settings(&crate::editor_files::root().join("Data"), &root().join("Data"))
         .ok()
         .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_else(|| serde_json::json!({}))
@@ -768,7 +786,9 @@ pub(crate) fn update_settings(
     edit: impl FnOnce(&mut serde_json::Value),
 ) -> Result<(), String> {
     let _g = PREFS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut j = match fs::read_to_string(dir.join("settings.json")) {
+    let user_dir = crate::editor_files::root().join("Data");
+    let target = if dir == root().join("Data") { user_dir.as_path() } else { dir };
+    let mut j = match crate::editor_files::settings(target, dir) {
         Ok(text) => serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
             .map_err(|e| e.to_string())?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
@@ -778,7 +798,7 @@ pub(crate) fn update_settings(
         return Err("设置文件格式错误，已保留原文件".into());
     }
     edit(&mut j);
-    write_preferences(dir, &j)
+    write_preferences(target, &j)
 }
 
 pub fn remember(u: &Studio, key: &str, enabled: bool) {
@@ -807,11 +827,7 @@ fn global_switches_survive_restart_and_keep_other_preferences() {
 }
 
 pub fn backup_dir() -> PathBuf {
-    prefs()["BackupDirectory"]
-        .as_str()
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or(root().join("Backups"))
+    crate::editor_files::backups(&root(), crate::editor_files::root(), prefs()["BackupDirectory"].as_str())
 }
 impl Preferences {
     fn load() -> Self {
@@ -846,7 +862,7 @@ unsafe extern "system" {
 }
 pub fn ask(msg: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    let m: Vec<_> = format!("{msg}\0").encode_utf16().collect();
+    let m = crate::i18n::wide(msg);
     let t = crate::dialog_title("");
     unsafe {
         MessageBoxW(
@@ -1344,6 +1360,11 @@ pub fn wire(
             return;
         };
 
+        if u.get_stale_mapping() {
+            desk.paint(&u, &st.borrow().profile);
+            u.set_status("布局已由外部更新，请重新选择指令".into());
+            return;
+        }
         if let Err(e) = desk.action(&u, &st, id.as_str(), mouse) {
             let action = id.split(':').next().unwrap_or_default();
             match action {
@@ -1411,6 +1432,7 @@ pub fn wire(
                     _ => 30,
                 };
                 let max = match d.popup.as_str() {
+                    "languages" => (crate::i18n::count() - (u.get_frame_h()-140)/30).max(0)*30,
                     "props" => (1300 - u.get_frame_h()).max(0),
                     "group" => d.motion_max(&st.borrow().profile,&u).unwrap_or_else(||(advanced::controls(&d.group).len() as i32 * 74 + 510 - u.get_frame_h()).max(0)),
                     "sets" | "pair" | "target" | "fromset" | "pickdelete" => {
@@ -1552,6 +1574,9 @@ pub fn wire(
             let Ok(mut d) = d.try_borrow_mut() else {
                 return;
             };
+            if d.polling.tick() && u.get_page() == 3 {
+                d.last.clear();
+            }
             if d.guide.enabled { d.guide.refresh(&u); }
             if d.native_editor.as_ref().is_some_and(|job| job.is_finished()) {
                 match d.native_editor.take().unwrap().join() {
@@ -1645,13 +1670,11 @@ pub fn wire(
                 sig.push_str(&format!("|mscal:{}", crate::motion_ms::calib_tick()));
             }
             let Ok(e) = state.try_borrow() else { return };
-            if (painted != e.version || d.last != sig || d.preview.is_some() )
+            let preview_changed = macro_view::Preview::tick(&mut d.preview);
+            if (painted != e.version || d.last != sig || preview_changed || u.get_stale_mapping())
                 && d.edit.is_empty()
-                && d.popup != "picker"
+                && (d.popup != "picker" || u.get_stale_mapping())
             {
-                if d.preview.is_some_and(|t| t.elapsed().as_millis() > 2600) {
-                    d.preview = None
-                }
                 d.last = sig;
                 painted = e.version;
                 d.paint(&u, &e.profile)

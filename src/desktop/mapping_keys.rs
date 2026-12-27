@@ -163,6 +163,7 @@ pub(crate) fn macro_caption(u: &Studio, cmd: &str) -> Option<String> {
                 .to_owned(),
         ),
         "mouse_button" | "mouse_wheel" => Some(key_label(name).to_owned()),
+        "controller_action" => picker::mouse_caption(cmd),
         _ => None,
     }
 }

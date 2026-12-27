@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import './shortcut-bridge.mjs';
+import './steam-polling.mjs';
 
 const code = readFileSync(new URL('../../src/steam_input.js', import.meta.url), 'utf8');
 const choice = { stem: '中文', local:'autosave://D:/Steam/42/中文.vdf', cloud:'usercloud://42/中文' };
@@ -872,3 +874,19 @@ for(const check of ['enabled unknown','scope unknown','scope mismatch','UI scope
         assert.deepEqual(writes,[[42,7,choice.cloud,true,selection]]);
     });
 }
+
+test('Delay recovery distinguishes unknown editor state, preview and confirmed idle',async()=>{
+    for (const [editor,known,busy] of [
+        [undefined,false,false],[{},false,false],
+        [{EditingConfigurationAppId:0},true,false],
+        [{EditingConfigurationAppId:42},true,true],
+        [{EditingConfigurationAppId:0,BIsPreviewing:true},true,true],
+        [{EditingConfigurationAppId:0,m_nEditNumber:2,m_nLastSavedEditNumber:1},true,true],
+    ]) {
+        const {bridge,writes}=setup({editor,previous:{URL:choice.cloud}});
+        const r=await bridge(42,null);
+        assert.equal(r.editorKnown,known);
+        assert.equal(r.editorBusy,busy);
+        assert.deepEqual(writes,[]);
+    }
+});

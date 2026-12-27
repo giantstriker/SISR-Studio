@@ -1,6 +1,7 @@
 //! UI regression scenarios, executed only by the --smoke entry point.
 use super::*;
 mod mapping;
+mod signals;
 
 type LayoutList = Rc<RefCell<Vec<(String, PathBuf)>>>;
 
@@ -92,9 +93,19 @@ pub(super) fn run(
     assert_eq!(w.get_set_index(), 1);
     w.invoke_change_set(0);
     w.invoke_select_row(0);
+    let captions = std::cell::RefCell::new(Vec::new());
     let shot = |file: &str| -> Result<(), Box<dyn std::error::Error>> {
         desk.borrow_mut().paint_now(&w, &state.borrow().profile);
         let image = w.window().take_snapshot()?;
+        if crate::i18n::auditing_english() {
+            use slint::Model;
+            for t in w.get_tiles().iter().filter(|t| !t.icon && !t.verbatim && !t.label.is_empty()) {
+                captions.borrow_mut().push((
+                    file.to_string(), t.label.to_string(), crate::i18n::tr(t.label.as_str()),
+                    t.w - if t.clock {18} else {0}, t.h, t.font, t.bold, t.action.to_string()
+                ));
+            }
+        }
         let mut encoder = png::Encoder::new(
             fs::File::create(root().join(file))?,
             image.width(),
@@ -161,12 +172,39 @@ pub(super) fn run(
         let folder = root().join("visual-tests");
         fs::create_dir_all(&folder)?;
         let show = |name: &str| shot(&format!("visual-tests/{name}.png"));
+        crate::pads::verify_event_queue()?;
         for (idx, skin) in ["xbox", "ps", "switch"].iter().enumerate() {
             act("closequick");
             preview(idx as i32);
             show(skin)?;
+            for &model in [[1u8].as_slice(),&[2,4,5],&[3,6]][idx] {
+                for hardware in 0..3 {
+                    signals::capture(&w,model,hardware,||{
+                        if hardware==1 {show(&format!("signals-{model}"))?;}
+                        Ok(())
+                    })?;
+                }
+            }
+            if idx==0 {
+                signals::capture(&w,0,0,||show("signals-kbm"))?;
+                signals::capture(&w,7,0,||show("signals-steam"))?;
+            }
             w.invoke_hot("下方键".into());
             show(&format!("{skin}-quick"))?;
+            if idx==2 {
+                signals::capture(&w,6,1,||{
+                    show("signals-quick")?;
+                    assert!(w.get_signal_more().hidden_count>0);
+                    assert!(w.get_signal_more().held.contains("Ctrl"));
+                    for (x,y,save) in [(937.,833.,true),(195.,50.,false)]{
+                        w.window().dispatch_event(WindowEvent::PointerMoved{
+                            position:slint::LogicalPosition::new(x,y)
+                        });
+                        if save {show("signals-overflow")?;}
+                    }
+                    Ok(())
+                })?;
+            }
             // The WPF reference enumerates gamepad, keyboard, mouse.
             for (j, tab) in [2, 0, 1].into_iter().enumerate() {
                 act(&format!("keys:{tab}"));
@@ -176,6 +214,9 @@ pub(super) fn run(
         }
         preview(1);
         mapping::quick(&w, &state, &redraw, &click, &shot)?;
+        stick_log.push_str("SDL queue + KBM-only + Steam slot + quick PASS\n");
+        stick_log.push_str("Output replay 6 models x 3 physical skins + short tap + keyboard + mouse PASS\n");
+        stick_log.push_str("Extended delays + limits + manual recovery + undo + stale selection PASS\n");
         stick_log.push_str("System/camera 19 commands + six activators + four mapping panels + byte-exact undo PASS\n");
         for (j, name) in edit::TRIGGERS.iter().enumerate() {
             act(&format!("trig:{j}"));
@@ -393,7 +434,11 @@ pub(super) fn run(
             .enumerate()
         {
             act(&format!("nav:{}", j + 1));
-            show(name)?
+            // A background HID scan can finish on either side of this snapshot.
+            // Fix only its display input, leaving access probes and actions live.
+            desk.borrow_mut().snapshot_native_connected = (j == 0).then_some(true);
+            show(name)?;
+            desk.borrow_mut().snapshot_native_connected = None;
         }
         if args.iter().any(|arg| arg == "--check-backup-ui") {
             use slint::Model;
@@ -915,6 +960,32 @@ pub(super) fn run(
     ] {
         w.invoke_operate(id.into(), 0);
         shot(&format!("{name}-test.png"))?;
+        if id=="nav:3" && std::env::var_os("SISR_QA_LANGUAGE_TEST").is_some() {
+            use slint::Model;
+            let raw=state.borrow().profile.text.clone();
+            let template = crate::i18n::prepare_folder()?.join("en-US.example.json");
+            assert_eq!(fs::read_to_string(&template)?, include_str!("i18n/en-US.json"));
+            assert_eq!(crate::i18n::count(), 4, "should ignore examples, invalid and duplicate packs");
+            let previous_status=w.get_status();
+            let old=std::env::var("SISR_QA_LANGUAGE").unwrap_or_else(|_|"zh-CN".into());
+            for (key,name,label) in [("zh-CN","zh","应用设置"),("en-US","en","Settings"),("qa-QA","custom","Test settings")] {
+                w.invoke_operate("languages".into(),0);
+                shot(&format!("settings-menu-{name}.png"))?;
+                let action=format!("uilang:{key}");
+                assert!(w.get_tiles().iter().any(|t| t.action==action.as_str()));
+                w.invoke_operate(action.into(),0);
+                shot(&format!("settings-{name}.png"))?;
+                assert_eq!(crate::i18n::tr("应用设置"),label);
+                if key=="qa-QA" {
+                    assert_eq!(crate::i18n::tr("已识别 12 个布局文件"),"12 layouts found");
+                }
+                assert!(w.get_tiles().iter().any(|t|t.label=="应用设置"));
+                assert_eq!(state.borrow().profile.text,raw,"UI locale changed layout data");
+            }
+            w.invoke_operate("languages".into(),0);
+            w.invoke_operate(format!("uilang:{old}").into(),0);
+            w.set_status(previous_status);
+        }
         if id == "nav:0" {
             use slint::Model;
             w.invoke_operate("psmodels".into(), 0);
@@ -1005,6 +1076,18 @@ pub(super) fn run(
     assert_eq!(w.get_frame_h(), 720);
     w.invoke_hot("下方键".into());
     shot("minimum-dpi-test.png")?;
+    let previous_tab = w.get_category();
+    w.invoke_operate("keys:1".into(), 0);
+    shot("minimum-mouse-test.png")?;
+    {
+        use slint::Model;
+        let tiles = w.get_tiles();
+        let footer = tiles.iter().find(|t| t.action == "pair").unwrap();
+        let moves: Vec<_> = tiles.iter().filter(|t| t.action.starts_with("mousecoord:")).collect();
+        assert_eq!(moves.len(), 2);
+        assert!(moves.iter().all(|t| t.y + t.h < footer.y && t.x + t.w <= w.get_frame_w()));
+    }
+    w.invoke_operate(format!("keys:{previous_tab}").into(), 0);
     w.invoke_operate("qsystem".into(), 0);
     assert!(w.get_modal());
     shot("minimum-system-test.png")?;
@@ -1018,16 +1101,29 @@ pub(super) fn run(
     assert!(!w.get_timeline());
     w.invoke_operate("nav:1".into(), 0);
     shot("access-minimum.png")?;
+    w.invoke_operate("nav:3".into(), 0);
+    shot("settings-minimum.png")?;
+    {
+        use slint::Model;
+        let tiles = w.get_tiles();
+        let mut last = 0;
+        for action in ["steamdir", "steam_polling", "backupdir", "confirm", "ms_gyro_toggle"] {
+            let tile = tiles.iter().find(|t| t.action == action).expect("missing setting");
+            assert!(tile.y > last && tile.x >= 189 && tile.x + tile.w <= w.get_frame_w());
+            last = tile.y + tile.h;
+            assert!(last <= w.get_frame_h() - 29);
+        }
+        // A smoke invocation must never contact Steam, even via an explicit UI command.
+        w.invoke_operate("steam_polling".into(), 0);
+        assert!(!desk.borrow().polling.enabled);
+    }
     w.invoke_operate("nav:0".into(), 0);
     diagnostic::verify_sticks(&w, redraw, &mut stick_log)?;
     fs::write(root().join("stick-check.txt"), stick_log)?;
     w.invoke_operate("view:0".into(), 0);
     redraw();
     diagnostic::verify_pointer_cancel(&w);
-    signal_row::Monitor::demo(&w);
-    assert!(slint::Model::row_count(&w.get_signals()) > 0);
-    assert!(slint::Model::row_count(&w.get_physical_signals()) > 0);
-    shot("signal-row.png")?;
+    signals::capture(&w,6,0,||shot("signal-row.png"))?;
     // A lost virtual handle must clear even a full row, regardless of raw input.
     let old = w.get_pressed();
     let old_rows = w.get_rows();
@@ -1043,7 +1139,7 @@ pub(super) fn run(
     ));
     w.set_pressed(ModelRc::from([true; stick::COUNT].as_slice()));
     let mut monitor = signal_row::Monitor::default();
-    monitor.tick(&w, None);
+    monitor.tick(&w, None, None);
     assert_eq!(slint::Model::row_count(&w.get_signals()), 0);
     assert!(slint::Model::row_count(&w.get_physical_signals()) > 0);
     w.set_rows(old_rows);
@@ -1052,5 +1148,8 @@ pub(super) fn run(
     w.invoke_operate("cursor".into(), 0);
     shot("minimum-dialog-test.png")?;
     w.hide()?;
+    if !captions.borrow().is_empty() {
+        fs::write(root().join("qa-ui-metrics.json"),serde_json::to_vec(&*captions.borrow())?)?;
+    }
     Ok(())
 }

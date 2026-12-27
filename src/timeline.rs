@@ -109,6 +109,7 @@ fn trigger_defaults(act: &Entry) -> String {
             "chord_button",
             "gyro_ratchet_button_mask",
             "hold_time",
+            "long_press_time",
             "double_tap_time",
         ] {
             if let Some(v) = s.get(key).and_then(|e| e.value.as_deref()) {
@@ -118,9 +119,12 @@ fn trigger_defaults(act: &Entry) -> String {
     }
     defaults
 }
+pub mod protection;
 #[cfg(test)]
 mod roundtrip;
 mod selection;
+pub const NORMAL_DELAY: u32 = 1000;
+pub const LONG_DELAY: u32 = 60_000;
 #[derive(Default, Clone)]
 pub struct Timeline {
     clipboard: Option<selection::Clipboard>,
@@ -131,8 +135,12 @@ pub struct Timeline {
     lanes: Vec<Vec<Event>>,
     line: usize,
     at: Option<usize>,
-    basis: Option<String>,
-    original: String,
+    basis: Option<std::rc::Rc<str>>,
+    original: std::rc::Rc<str>,
+    extended: bool,
+    was_extended: bool,
+    recovery: Option<std::rc::Rc<protection::Recovery>>,
+    default_before_extension: Option<SharedString>,
     layer: Option<String>,
     defaults: String,
     ranges: Vec<Range<usize>>,
@@ -166,8 +174,13 @@ fn update(raw: &str, start: u32, end: u32) -> Result<String, String> {
             continue;
         }
         if let Some(s) = settings {
-            if s.value.is_some() {
-                return Err("设置格式无效".into());
+            if node.all("settings").count() != 1
+                || s.value.is_some()
+                || s.all(key).count() > 1
+                || s.all(alias).count() > 1
+                || s.all(key).chain(s.all(alias)).any(|v| v.value.is_none())
+            {
+                return Err("延迟字段重复或格式异常，未覆盖原设置".into());
             }
             // Keep untouched aliases byte-for-byte. On edits write one canonical
             // value, so Steam cannot read a conflicting legacy delay.
@@ -197,6 +210,65 @@ pub const FLAGS: [(&str, &str); 4] = [
     ("反转输入", crate::advanced::INVERT_INPUT),
 ];
 impl Timeline {
+    pub fn extended(&self) -> bool {
+        self.extended
+    }
+    pub fn limit(&self) -> u32 {
+        if self.extended {
+            LONG_DELAY
+        } else {
+            NORMAL_DELAY
+        }
+    }
+
+    pub fn delay_ms(&self, raw: &str) -> Result<u32, String> {
+        raw.trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n <= self.limit())
+            .ok_or_else(|| format!("请输入 0–{} 毫秒", self.limit()))
+    }
+
+    fn restore_default(&mut self, w: &Studio) {
+        if w.get_delay().parse::<u32>().is_ok_and(|n| n > NORMAL_DELAY) {
+            w.set_delay(
+                self.default_before_extension
+                    .take()
+                    .unwrap_or_else(|| "100".into()),
+            );
+        }
+        self.default_before_extension = None;
+    }
+
+    pub fn close(&mut self, w: &Studio) {
+        self.restore_default(w);
+        *self = Self::default();
+        w.set_blocks(ModelRc::default());
+        w.set_block(-1);
+        w.set_lane(0);
+        w.set_lane_count(0);
+        w.set_timeline(false);
+    }
+
+    pub fn preview_boundaries(&self) -> Result<Vec<u32>, String> {
+        let mut frames = Vec::new();
+        for lane in &self.lanes {
+            let mut time = 0u32;
+            for e in lane {
+                if let Event::Delay(n) = e {
+                    time = time
+                        .checked_add(*n)
+                        .filter(|&n| n <= 2 * LONG_DELAY)
+                        .ok_or("预览超过 120 秒，请缩短延迟")?;
+                }
+                frames.extend([time, time + 160]);
+            }
+        }
+        frames.sort_unstable();
+        frames.dedup();
+        Ok(frames)
+    }
+
     fn lane_steps(&self, lane: usize) -> impl Iterator<Item = usize> + '_ {
         self.lanes
             .get(lane)
@@ -233,11 +305,15 @@ impl Timeline {
             "开" => "0",
             _ => "1",
         };
-        let mut draft = self.steps.clone();
+        let mut changes = Vec::new();
         for i in self.lane_steps(lane) {
-            draft[i].set_flag(key, value)?;
+            let mut step = self.steps[i].clone();
+            step.set_flag(key, value)?;
+            changes.push((i, step));
         }
-        self.steps = draft;
+        for (i, step) in changes {
+            self.steps[i] = step;
+        }
         Ok(())
     }
 
@@ -260,7 +336,7 @@ impl Timeline {
         let q = Profile::parse_selected(added.text, p.layer.as_deref())?;
         let row = locate(&q).ok_or("找不到新指令")?;
         let mut draft = Self::load_prepared(&q, set, row)?;
-        draft.basis = Some(p.text.clone());
+        draft.basis = Some(p.text.as_str().into());
         draft.steps.clear();
         draft.lanes = vec![vec![]];
         draft.line = 0;
@@ -284,7 +360,7 @@ impl Timeline {
                 return Err("指令已变化，请重新选择".into());
             }
             let mut draft = Self::load_prepared(&next, set, row)?;
-            draft.basis = Some(p.text.clone());
+            draft.basis = Some(p.text.as_str().into());
             return Ok(draft);
         }
         Self::load_prepared(p, set, row)
@@ -319,7 +395,7 @@ impl Timeline {
                 .iter()
                 .position(|t| *t == b.trigger)
                 .ok_or("不支持此触发方式")?,
-            original: p.text.clone(),
+            original: p.text.as_str().into(),
             layer: p.layer.clone(),
             defaults: trigger_defaults(a),
             insert: acts.span.end - 1,
@@ -410,17 +486,36 @@ impl Timeline {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         identity.hash(&mut h);
-        crate::root()
+        crate::editor_files::root()
             .join("Data/Macros")
             .join(format!("{:016x}.json", h.finish()))
     }
-    fn save_lanes(&self) {
+    fn save_lanes(&self) -> std::io::Result<()> {
         let Some((id, text)) = self.encode_lanes() else {
-            return;
+            // Disarming an unchanged, out-of-range timeline needs no new cache.
+            return Ok(());
         };
-        let path = Self::lane_path(&id);
-        let _ = std::fs::create_dir_all(path.parent().unwrap());
-        let _ = std::fs::write(path, text);
+        Self::write_lanes(&Self::lane_path(&id), &text)
+    }
+    fn write_lanes(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+        use std::io::{Error, Write};
+        let dir = path.parent().ok_or_else(|| Error::other("无宏目录"))?;
+        let _pins = crate::catalog::pin_directories(dir, true)?;
+        let tmp = dir.join(format!(
+            ".lanes-{}-{}.tmp",
+            std::process::id(),
+            crate::version()
+        ));
+        let mut file = std::fs::File::create_new(&tmp)?;
+        let write = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        let result = write.and_then(|()| std::fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        result
     }
     fn encode_lanes(&self) -> Option<(String, String)> {
         let terms = self.times().ok()?;
@@ -451,7 +546,12 @@ impl Timeline {
         let Some(id) = self.identity(terms) else {
             return;
         };
-        let Ok(raw) = std::fs::read_to_string(Self::lane_path(&id)) else {
+        let active = Self::lane_path(&id);
+        let Some(name) = active.file_name() else {
+            return;
+        };
+        let legacy = crate::root().join("Data/Macros").join(name);
+        let Ok(raw) = crate::editor_files::lanes(&active, &legacy) else {
             return;
         };
         self.decode_lanes(&id, &raw, terms);
@@ -468,7 +568,7 @@ impl Timeline {
         for line in lines {
             let mut lane = vec![];
             for [tag, num] in line {
-                if tag == 0 && num >= 0 && num <= 1000 {
+                if tag == 0 && (0..=i64::from(LONG_DELAY)).contains(&num) {
                     lane.push(Event::Delay(num as u32));
                     continue;
                 }
@@ -621,7 +721,9 @@ impl Timeline {
                     &format!(" \"binding\" {} ", quote(&format!("{cmd}, , "))),
                 ),
                 2 => {
-                    let last = crate::profile::real_bindings(list).last().unwrap();
+                    let last = crate::profile::real_bindings(list)
+                        .last()
+                        .ok_or("没有指令")?;
                     s.replace_range(last.key_start..last.span.end, "");
                 }
                 _ => s.replace_range(
@@ -639,9 +741,12 @@ impl Timeline {
         Ok(())
     }
     fn times(&self) -> Result<Vec<Term>, String> {
+        self.times_in(&self.lanes)
+    }
+    fn times_in(&self, lanes: &[Vec<Event>]) -> Result<Vec<Term>, String> {
         let mut result = vec![];
         let mut seen = HashSet::new();
-        for lane in &self.lanes {
+        for lane in lanes {
             let mut t = 0u32;
             let mut down = HashMap::new();
             let mut held = HashSet::new();
@@ -700,7 +805,13 @@ impl Timeline {
         false
     }
     fn compile(&self) -> Result<Profile, String> {
-        let mut s = self.original.clone();
+        if !self.extended
+            && self.was_extended
+            && self.recovery.as_ref().is_some_and(|r| r.unchanged(self))
+        {
+            return Profile::parse_selected(self.original.to_string(), self.layer.as_deref());
+        }
+        let mut s = self.original.to_string();
         let mut content = vec![];
         if self
             .lanes
@@ -709,10 +820,18 @@ impl Timeline {
         {
             return Err("最后一个延迟后没有按键动作，请添加动作或移除延迟".into());
         }
-        for (i, start, duration) in self.times()? {
-            if start > 1000 || duration > 1000 {
-                return Err("开始延迟或按住时长超过 1000 毫秒，请缩短相应延迟".into());
-            }
+        let terms = self.times()?;
+        let over = terms
+            .iter()
+            .any(|&(_, start, duration)| start > self.limit() || duration > self.limit());
+        // Disarming a protected, otherwise untouched macro must never clip it.
+        if over && !(self.was_extended && !self.extended) {
+            return Err(format!(
+                "累计开始延迟和按住时长各限 {} 毫秒，请缩短延迟或检查延长开关",
+                self.limit()
+            ));
+        }
+        for (i, start, duration) in terms {
             let step = &self.steps[i];
             let raw = step.payload();
             content.push(update(&raw, start, duration)?);
@@ -729,6 +848,9 @@ impl Timeline {
             } else {
                 s.replace_range(range.clone(), "");
             }
+        }
+        if over && s != self.original.as_ref() {
+            return Err("关闭延长后，修改的宏须符合 1000 毫秒限制。原值未截短。".into());
         }
         Profile::parse_selected(s, self.layer.as_deref())
     }
@@ -752,7 +874,7 @@ impl Timeline {
                 Event::Up(id) => ends.push((id, time)),
             }
         }
-        if ends.len() < 2 || time > 1000 || matches!(lane.last(), Some(Event::Delay(_))) {
+        if ends.len() < 2 || time > self.limit() || matches!(lane.last(), Some(Event::Delay(_))) {
             return Err(invalid.into());
         }
         let mut last = start.ok_or(invalid)?;
@@ -814,26 +936,49 @@ impl Timeline {
         op: i32,
         value: i32,
         p: &Profile,
-    ) -> Result<Option<Profile>, String> {
-        if op == 0 {
-            let set = w.get_set_index() as usize;
-            let name = w.get_input_name();
-            let act = w.get_trigger_index() as usize;
-            let row = w.get_selected() as usize;
-            // A newly selected stick direction may not yet have a binding row.
-            let matching = p
-                .sets
-                .get(set)
-                .and_then(|s| s.rows.get(row))
-                .is_some_and(|b| {
-                    b.source == name.as_str()
-                        && crate::edit::LABELS.get(act).copied() == Some(b.trigger.as_str())
-                });
-            *self = if matching {
-                Self::load(p, set, row)?
+        rules: &protection::Rules,
+    ) -> Result<Option<(Profile, protection::Rules)>, String> {
+        if op == 0 || op == 17 {
+            if op == 17 {
+                self.recover_original(p)?;
+                w.set_status("已将原延迟恢复到草稿，检查后保存宏。取消不会改动文件。".into());
             } else {
-                Self::open_input(p, set, &name, act)?
-            };
+                let set = w.get_set_index() as usize;
+                let name = w.get_input_name();
+                let act = w.get_trigger_index() as usize;
+                let row = w.get_selected() as usize;
+                // A newly selected stick direction may not yet have a binding row.
+                let matching = p
+                    .sets
+                    .get(set)
+                    .and_then(|s| s.rows.get(row))
+                    .is_some_and(|b| {
+                        b.source == name.as_str()
+                            && crate::edit::LABELS.get(act).copied() == Some(b.trigger.as_str())
+                    });
+                *self = if matching {
+                    Self::load(p, set, row)?
+                } else {
+                    Self::open_input(p, set, &name, act)?
+                };
+                rules.open(self, &p.sets.get(set).ok_or("操作集不存在")?.id);
+                if self.extended {
+                    self.default_before_extension = Some(w.get_delay());
+                }
+                if self.recoverable() {
+                    w.set_status(
+                        "检测到延迟变为 1000 ms。可恢复原延迟，或保留当前值并保存宏。".into(),
+                    );
+                } else if !self.extended
+                    && self.times().is_ok_and(|terms| {
+                        terms
+                            .iter()
+                            .any(|&(_, a, b)| a > NORMAL_DELAY || b > NORMAL_DELAY)
+                    })
+                {
+                    w.set_status("此布局已有长延迟，启用「延长序列」后可编辑并登记保护。".into());
+                }
+            }
             // Reopened blocks use the same captions as newly inserted ones.
             for step in &mut self.steps {
                 for (label, command) in step.labels.iter_mut().zip(&step.commands) {
@@ -852,6 +997,20 @@ impl Timeline {
         }
         if self.lanes.is_empty() {
             return Err("请重新打开宏".into());
+        }
+        if op == 16 {
+            self.extended = !self.extended;
+            if self.extended {
+                self.default_before_extension = Some(w.get_delay());
+                w.set_status(
+                    "实验功能：保存布局并开启实时同步后才会尝试保护。Steam 可能仍限制实际时长。"
+                        .into(),
+                );
+            } else {
+                self.restore_default(w);
+                w.set_status("已关闭延长。保存后停用此宏保护，已有延迟不会自动截短。".into());
+            }
+            return Ok(None);
         }
         if op == 15 {
             self.combo = if self.combo.is_some() {
@@ -891,6 +1050,11 @@ impl Timeline {
         if op != 2 {
             self.selection.clear();
         }
+        let delay = match op {
+            3 => Some(self.delay_ms(w.get_delay().as_str())?),
+            9 => Some(self.delay_ms(&value.to_string())?),
+            _ => None,
+        };
         let lane_count = self.lanes.len();
         let line = &mut self.lanes[self.line];
         match op {
@@ -904,17 +1068,20 @@ impl Timeline {
                     return Err("布局已变化，请重新打开宏".into());
                 }
                 let next = self.compile()?;
-                self.save_lanes();
+                let preset = &p.sets.get(self.set).ok_or("操作集不存在")?.id;
+                let updated = rules.revised(self, preset, &next.text)?;
+                if let Err(reason) = self.save_lanes() {
+                    crate::notify(
+                        w,
+                        -1,
+                        format!("已保留宏指令，但未能记录序列分组。重开时可能合并 · {reason}"),
+                    );
+                }
                 w.set_timeline(false);
-                return Ok(Some(next));
+                return Ok(Some((next, updated)));
             }
             3 => {
-                let n = w
-                    .get_delay()
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|n| *n <= 1000)
-                    .ok_or("请输入 0–1000 毫秒")?;
+                let n = delay.ok_or("无效延迟")?;
                 let at = self.at.map_or(line.len(), |i| i + 1);
                 line.insert(at, Event::Delay(n));
                 self.at = Some(at)
@@ -937,7 +1104,8 @@ impl Timeline {
                             line.retain(|e| !matches!(e,Event::Down(j)|Event::Up(j) if *j==id))
                         }
                     }
-                    self.at = None
+                    self.at = None;
+                    self.compact_steps();
                 }
             }
             6 if (value as usize) < line.len() => self.at = Some(value as usize),
@@ -947,10 +1115,7 @@ impl Timeline {
             }
             9 => {
                 if let Some(Event::Delay(d)) = self.at.and_then(|i| line.get_mut(i)) {
-                    if !(0..=1000).contains(&value) {
-                        return Err("请输入 0–1000 毫秒".into());
-                    }
-                    *d = value as u32
+                    *d = delay.ok_or("无效延迟")?;
                 }
             }
             11 => {

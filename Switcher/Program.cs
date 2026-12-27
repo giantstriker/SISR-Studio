@@ -780,6 +780,14 @@ internal static class Program
             catch { }
         }
     }
+    // Upgrades must not preempt another Studio's live or retiring lease.
+    // Take the gate in the process doing recovery, never check it in the parent.
+    internal static int RestoreIfIdle(Mutex gate, Func<int> restore)
+    {
+        if (!Lock(gate, 0)) return 4;
+        try { return restore(); }
+        finally { gate.ReleaseMutex(); }
+    }
     static int Run(string[] args)
     {
         if(args is ["--check"]) {Inspect(readOnly:true); return 0;}
@@ -787,6 +795,7 @@ internal static class Program
         int? targetPid = args.Length >= 2 && args[0] == "--take" && int.TryParse(args[1], out int p) && p > 0 ? p : null;
         bool canPreempt = args is ["--restore"] || targetPid.HasValue;
         using var gate=new Mutex(false,Gate);
+        if (args is ["--restore-if-idle"]) return RestoreIfIdle(gate, () => Restore());
         if(!Lock(gate,0))
         {
             if(!canPreempt) return 4;

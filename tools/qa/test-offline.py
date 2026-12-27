@@ -32,25 +32,37 @@ def count(pattern, text):
     return int(match[1])
 
 
-def prepare(out, cargo_log):
-    if cargo_log is None:
-        cargo = run(out/'build.log', 'pwsh.exe', '-NoProfile', '-File', ROOT/'build-rust.ps1',
-                    '-Tests', limit=2700)
+def copy_test_program(out, log, debug):
+    profile = 'debug' if debug else 'release'
+    name = 'studio-debug' if debug else 'studio'
+    if log is not None:
+        cargo = log.read_text(encoding='utf-8-sig')
     else:
-        cargo = cargo_log.read_text(encoding='utf-8-sig')
-    # Use only the harness from this build, never the shipping executable or
-    # another previously compiled test program left in target/.
-    m = re.search(r'Running unittests src[\\/]main\.rs \((target[\\/]release[\\/][^)\r\n]+)\)', cargo)
-    if not m or 'test result: ok.' not in cargo:
-        raise ValueError('Missing successful cargo test output')
-    harness = (ROOT/m[1]).resolve(strict=True)
-    if (not harness.is_relative_to((ROOT/'target/release').resolve())
+        switches = ['-DebugTests', '-Check'] if debug else ['-Tests']
+        cargo = run(out/f'{profile}-build.log', 'pwsh.exe', '-NoProfile', '-File',
+                    ROOT/'build-rust.ps1', *switches, limit=2700)
+    # Only accept the exact test program identified by this successful build.
+    pattern = rf'Running unittests src[\\/]main\.rs \((target[\\/]{profile}[\\/][^)\r\n]+)\)'
+    match = re.search(pattern, cargo)
+    if not match:
+        raise ValueError(f'Missing {profile} cargo test path')
+    harness = (ROOT/match[1]).resolve(strict=True)
+    if (not harness.is_relative_to((ROOT/'target'/profile).resolve())
             or not re.fullmatch(r'sisr_studio-[0-9a-f]+\.exe', harness.name)):
         raise ValueError('Unexpected test program')
-    if any(p.stat().st_mtime_ns > harness.stat().st_mtime_ns
-           for p in (ROOT/'src').rglob('*') if p.is_file()):
-        raise ValueError('Sources changed since compilation. Rerun without --cargo-log.')
-    shutil.copyfile(harness, out/'studio-tests.exe')
+    sources = [ROOT/'Cargo.toml', ROOT/'Cargo.lock', ROOT/'build.rs', *(ROOT/'src').rglob('*')]
+    if any(p.stat().st_mtime_ns > harness.stat().st_mtime_ns for p in sources if p.is_file()):
+        raise ValueError(f'Sources changed since {profile} compilation. Rerun with fresh binaries.')
+    result = cargo[match.end():].split('Running unittests', 1)[0]
+    passed = count(r'test result: ok\. (\d+) passed; 0 failed;', result)
+    shutil.copyfile(harness, out/f'{name}-tests.exe')
+    return passed
+
+
+def prepare(out, cargo_log, debug=False, debug_log=None):
+    expected = {'studio': copy_test_program(out, cargo_log, False)}
+    if debug or debug_log is not None:
+        expected['studio-debug'] = copy_test_program(out, debug_log, True)
     rust = BUILD/'tools/rust'
     if not (rust/'bin/rustc.exe').is_file():
         compiler = run(out/'rustup.log', 'rustup', 'which', '--toolchain',
@@ -74,7 +86,7 @@ def prepare(out, cargo_log):
             out/f'gih-{level}.exe', env=compiler_env)
     run(out/'switcher-build.log', 'dotnet', 'build', QA/'switcher-tests/Recovery.csproj',
         '-c', 'Release', '-warnaserror')
-    return count(r'test result: ok\. (\d+) passed;', cargo)
+    return expected
 
 
 def relay_race(out, rounds):
@@ -88,7 +100,8 @@ def relay_race(out, rounds):
         ('devices', viiper, ['./internal/studiofeedback', './device/ns2pro', './device/dualshock4',
                              './device/xbox360', './device/dualsense', './embedded']),
         ('relay', stage/'SISR', ['./input', './input/viiperdevice', './cli/cmd/sisr',
-                                 './cmd/sisrcore', './event/handler/gamepadupdated']),
+                                 './cmd/sisrcore', './event/handler/gamepadupdated',
+                                 './event/handler/touchpadupdated']),
         ('mapped', helper, ['.']),
     ]
     go_root = BUILD/'tools/go'
@@ -132,13 +145,13 @@ def exercise(index, out, expected, reference):
     threads = (1, 4, 8, 2)[(index-1) % 4]
     data = {'round': index, 'threads': threads}
     started = time.monotonic()
-    parts = ['studio', 'setup', 'uninstall']
+    parts = [*expected, 'setup', 'uninstall']
     for name in (parts if index % 2 else reversed(parts)):
-        flags = [] if name == 'studio' else ['--skip', 'usbip::registry_read_only']
+        flags = [] if name in expected else ['--skip', 'usbip::registry_read_only']
         text = run(directory/f'{name}.log', out/f'{name}-tests.exe', *flags,
                    f'--test-threads={threads}')
         data[name] = count(r'test result: ok\. (\d+) passed; 0 failed;', text)
-        if name == 'studio' and data[name] != expected:
+        if name in expected and data[name] != expected[name]:
             raise ValueError('Test count does not match the build')
     for level in (0, 2):
         run(directory/f'gih-{level}.log', out/f'gih-{level}.exe')
@@ -165,6 +178,8 @@ def main():
     parser.add_argument('output', type=Path, help='New folder for test binaries and logs')
     parser.add_argument('--rounds', type=int, default=1)
     parser.add_argument('--cargo-log', type=Path, help='Reuse a recent build-rust.ps1 -Tests log')
+    parser.add_argument('--debug', action='store_true', help='Also build and run the debug assertion suite each round')
+    parser.add_argument('--debug-log', type=Path, help='Reuse a recent build-rust.ps1 -DebugTests log')
     parser.add_argument('--relay-race', action='store_true', help='Check staged Go packages with -race')
     parser.add_argument('--reference', type=Path, help='Additionally check dist and compare all reference PNGs')
     args = parser.parse_args()
@@ -181,7 +196,8 @@ def main():
     results = {'requested': args.rounds, 'status': 'running', 'rounds': []}
     report = out/'results.json'
     try:
-        expected = prepare(out, args.cargo_log)
+        expected = prepare(out, args.cargo_log, args.debug, args.debug_log)
+        results['expected'] = expected
         for index in range(1, args.rounds+1):
             data = exercise(index, out, expected, args.reference.resolve() if args.reference else None)
             results['rounds'].append(data)

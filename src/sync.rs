@@ -1,4 +1,4 @@
-use crate::Editor;
+use crate::{Editor, profile::Profile};
 use std::{fs, io::Write, path::Path};
 pub enum Change {
     No,
@@ -11,6 +11,48 @@ pub(crate) fn write_file(path: &Path, s: &str) -> Result<(), String> {
         .and_then(|_| f.sync_all())
         .map_err(|e| e.to_string())
 }
+impl Profile {
+    pub(crate) fn visible_set(&self, requested: usize) -> usize {
+        // parse_selected appends the selected layer after all base presets.
+        let last = self.sets.len().saturating_sub(1);
+        if self.layer.is_some() {
+            last
+        } else {
+            requested.min(last)
+        }
+    }
+
+    // Steam may reorder presets or remove a layer. A row number is never
+    // proof that the same layer still belongs to the original parent.
+    pub(crate) fn keep_external_layer(self, previous: &Self) -> Self {
+        let Some(layer) = previous.layer.as_deref().filter(|id| !id.is_empty()) else {
+            return self;
+        };
+        let parent = |text: &str| -> Option<String> {
+            let tree = crate::vdf::read(text).ok()?;
+            let mut entries = tree.all("preset").filter(|p| p.text("id") == layer);
+            let entry = entries.next()?;
+            let owner = entry.text("parent_preset");
+            if owner.is_empty()
+                || entries.next().is_some()
+                || entry.all("id").count() != 1
+                || entry.all("parent_preset").count() != 1
+                || tree.all("preset").filter(|p| p.text("id") == owner).count() != 1
+            {
+                return None;
+            }
+            Some(owner.to_owned())
+        };
+        if let Some(owner) = parent(&previous.text)
+            && parent(&self.text).as_ref() == Some(&owner)
+            && let Ok(active) = Profile::parse_selected(self.text.clone(), Some(layer))
+        {
+            return active;
+        }
+        self
+    }
+}
+
 impl Editor {
     pub fn sync(&mut self, allow: bool, backups: &Path) -> Result<Change, String> {
         let Some(path) = self.path.as_ref() else {
@@ -29,7 +71,14 @@ impl Editor {
                     "布局文件和当前草稿均有更改，已暂停同步。请先另存副本，再重新打开布局。".into(),
                 );
             }
-            *self = Editor::load(path)?;
+            let mut replacement = Editor::load(path)?;
+            replacement.profile = replacement.profile.keep_external_layer(&self.profile);
+            if self.base == self.profile.text && replacement.base == disk {
+                replacement
+                    .delays
+                    .carry_from(&self.delays, self.version, &self.base, &disk);
+            }
+            *self = replacement;
             return Ok(Change::Read);
         }
         if crate::motion_ms::enabled()

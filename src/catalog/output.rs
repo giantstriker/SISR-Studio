@@ -209,7 +209,8 @@ fn save_as(
                 return Err("两边修改时间相同，已保留草稿和磁盘文件".into());
             }
             if remote > local || disk == ed.profile.text {
-                let next = mapped(path)?;
+                let mut next = mapped(path)?;
+                next.profile = next.profile.keep_external_layer(&ed.profile);
                 if next.base != disk {
                     return Err("Steam 正在保存布局，请稍后重试".into());
                 }
@@ -235,7 +236,10 @@ fn save_as(
         ed.base = base;
     }
     let (doc, changed) = result?;
+    // An explicit retry of a previously unreadable document can be a no-op.
+    // update_as has revalidated the target, kind and exact bytes at this point.
     ed.edited_at = None;
+    ed.sync_blocked = false;
     if !dirty && !changed {
         return Ok(Change::No);
     }
@@ -243,7 +247,6 @@ fn save_as(
     ed.profile = doc.profile;
     ed.base = doc.base;
     ed.saved = doc.saved;
-    ed.sync_blocked = false;
     Ok(Change::Written)
 }
 
@@ -274,9 +277,14 @@ fn update_as(
             batch::commit_transient(files, backups)?;
         }
     }
-    let doc = mapped(path)?;
+    let mut doc = mapped(path)?;
     if !current() || doc.base != text || doc.profile.controller != kind {
         return Err("布局或目标已改变，请重新加载".into());
+    }
+    // mapped() deliberately opens only base presets. Stay on the selected
+    // layer when saving the same document, including an automatic save.
+    if let Some(layer) = ed.profile.layer.as_deref() {
+        doc.profile = Profile::parse_selected(doc.profile.text, Some(layer))?;
     }
     Ok((doc, changed))
 }
@@ -296,6 +304,96 @@ mod tests {
         ));
         fs::create_dir(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn revalidated_same_bytes_resume_after_transient_read_error() {
+        let root = sandbox();
+        let path = root.join("retry.vdf");
+        fs::write(&path, RAW).unwrap();
+        let mut doc = mapped(&path).unwrap();
+        doc.sync_blocked = true;
+        assert!(save_as(&mut doc, "controller_ps4", &root, || false).is_err());
+        let still_blocked = doc.sync_blocked;
+        let saved = save_as(&mut doc, "controller_ps4", &root, || true).unwrap();
+        let recovered = !doc.sync_blocked;
+        fs::remove_dir_all(root).unwrap();
+        assert!(still_blocked && recovered && matches!(saved, Change::No));
+    }
+
+    #[test]
+    fn saving_while_editing_a_layer_preserves_its_index_and_edits() {
+        let root = sandbox();
+        let path = root.join("layer.vdf");
+        let original = Profile::parse(include_str!("../../examples/demo.vdf").into())
+            .unwrap()
+            .add_layer(0, "测试层")
+            .unwrap();
+        let id = original.layers(&original.sets[0].id)[0].0.clone();
+        let idx = original.sets.len();
+        fs::write(&path, &original.text).unwrap();
+        let mut doc = mapped(&path).unwrap();
+        let active = Profile::parse_selected(doc.base.clone(), Some(&id)).unwrap();
+        let next = active.replace(idx, 0, "key_press Z").unwrap();
+        doc.profile = Profile::parse_selected(next.text, Some(&id)).unwrap();
+        assert!(matches!(
+            save_as(&mut doc, "controller_ps4", &root.join("session"), || true),
+            Ok(Change::Written)
+        ));
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(doc.profile.layer.as_deref(), Some(id.as_str()));
+        assert_eq!(doc.profile.sets[idx].id, id);
+        assert!(doc.profile.replace(idx, 0, "key_press G").is_ok());
+    }
+
+    #[test]
+    fn external_disk_refresh_keeps_the_selected_layer_unless_it_was_removed() {
+        let root = sandbox();
+        let path = root.join("selected.vdf");
+        let plain = include_str!("../../examples/demo.vdf");
+        let layered = Profile::parse(plain.into())
+            .unwrap()
+            .add_layer(0, "测试层")
+            .unwrap();
+        let id = layered.layers(&layered.sets[0].id)[0].0.clone();
+        fs::write(&path, &layered.text).unwrap();
+        let mut doc = mapped(&path).unwrap();
+        doc.profile = Profile::parse_selected(doc.base.clone(), Some(&id)).unwrap();
+        let modified = doc
+            .profile
+            .replace(doc.profile.sets.len() - 1, 0, "key_press Q")
+            .unwrap();
+        fs::write(&path, &modified.text).unwrap();
+        assert!(matches!(doc.sync(false, &root), Ok(Change::Read)));
+        assert_eq!(doc.profile.layer.as_ref(), Some(&id));
+        assert_eq!(doc.profile.sets.last().unwrap().id, id);
+        assert_eq!(doc.profile.text, modified.text);
+        assert_eq!(fs::read_to_string(&path).unwrap(), modified.text);
+        let old_index = doc.profile.sets.len() - 1;
+        let with_new_set = Profile::parse(modified.text.clone())
+            .unwrap()
+            .manage_set(0, 1, "外部新增")
+            .unwrap();
+        fs::write(&path, &with_new_set.text).unwrap();
+        assert!(matches!(doc.sync(false, &root), Ok(Change::Read)));
+        assert_eq!(doc.profile.layer.as_ref(), Some(&id));
+        assert_eq!(doc.profile.visible_set(old_index), old_index + 1);
+        assert_eq!(doc.profile.sets[doc.profile.visible_set(old_index)].id, id);
+        doc.history.push(crate::Revision {
+            text: modified.text,
+            rules: Default::default(),
+        });
+        assert!(doc.restore_revision(false).unwrap());
+        assert_eq!(doc.profile.visible_set(old_index + 1), old_index);
+        assert!(doc.restore_revision(true).unwrap());
+        assert_eq!(doc.profile.visible_set(old_index), old_index + 1);
+        assert_eq!(doc.profile.layer.as_ref(), Some(&id));
+        fs::write(&path, plain).unwrap();
+        assert!(matches!(doc.sync(false, &root), Ok(Change::Read)));
+        assert!(doc.profile.layer.is_none());
+        assert_eq!(doc.profile.text, plain);
+        assert_eq!(fs::read_to_string(&path).unwrap(), plain);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -406,7 +504,7 @@ mod tests {
         let xbox = TYPES[0].1;
         assert!(update_as(&doc, xbox, false, &backups, || false).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), RAW);
-        doc.history.push(doc.base.clone());
+        doc.remember_revision(doc.base.clone());
         doc.profile = doc.profile.replace(0, 0, "key_press Q").unwrap();
         let expected = typed(&doc.profile.text, xbox).unwrap();
         assert!(matches!(

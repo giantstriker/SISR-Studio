@@ -6,6 +6,8 @@ import (
 
 	"github.com/Alia5/SISR/cmd"
 	"github.com/Alia5/SISR/event/handler"
+	"github.com/Alia5/SISR/event/handler/touchpadupdated"
+	"github.com/Alia5/SISR/input"
 	"github.com/Alia5/SISR/input/viiperdevice"
 	"github.com/Alia5/SISR/sdl"
 )
@@ -37,7 +39,9 @@ func gpUpdate(c *cmd.SISRContext) func(ctx context.Context, ev *sdl.GamepadDevic
 		physical := dev.RealGamepad.ID() == gpID
 		mapped := dev.SteamVirtualGamepad.ID() == gpID
 		back, touch := false, false
-		if physical && dev.ViiperDevice != nil {
+		// The mapped converter rebuilds the button mask on every update.
+		// Restore held physical paddles and the touch click on those frames too.
+		if (physical || mapped) && dev.ViiperDevice != nil {
 			c.Config.Lock()
 			back, touch = passthrough(dev.ViiperDevice.Type(), c.Config.BackButtonPassthrough, c.Config.TouchpadPassthrough)
 			c.Config.Unlock()
@@ -60,36 +64,57 @@ func gpUpdate(c *cmd.SISRContext) func(ctx context.Context, ev *sdl.GamepadDevic
 			dev.DetachOutput()
 			return nil
 		}
-		dType := dev.ViiperDevice.Type()
-
-		switch dType {
-		case viiperdevice.DeviceTypeXbox360:
-			toXbox360State(dev.SteamVirtualGamepad, dev.ViiperDevice.State())
-		case viiperdevice.DeviceTypeDualShock4:
-			toDualShock4State(dev.SteamVirtualGamepad, dev.ViiperDevice.State())
-			if touch {
-				ds4TouchpadClickPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
-			}
-		case viiperdevice.DeviceTypeDualSense, viiperdevice.DeviceTypeDualSenseEdge:
-			toDualSenseState(dev.SteamVirtualGamepad, dev.ViiperDevice.State())
-			if back {
-				dualSenseBackButtonPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
-			}
-			if touch {
-				dualSenseTouchpadClickPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
-			}
-		case viiperdevice.DeviceTypeNS1Pro, viiperdevice.DeviceTypeNS2Pro:
-			toNS2ProState(dev.SteamVirtualGamepad, dev.ViiperDevice.State())
-			if back {
-				ns2ProBackButtonPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
-			}
-		default:
-			slog.Warn("Cant update unknown VIIPER device type", "device_type", dType)
-		}
-		dev.ViiperDevice.QueueStateSend()
-
+		sendState(dev, back, touch)
 		return nil
 	}
+}
+
+// PrimeOutput runs exactly once for a newly authorized pair, on the SDL event
+// thread with the device already locked. A held button need not generate an
+// event between attaching a new USB model and the user's eventual release.
+func PrimeOutput(c *cmd.SISRContext, dev *input.Device) bool {
+	if dev == nil || dev.ViiperDevice == nil || dev.ViiperDevice.IsClosed() || !dev.CheckOutputSource() {
+		return false
+	}
+	c.Config.Lock()
+	back, touch := passthrough(dev.ViiperDevice.Type(), c.Config.BackButtonPassthrough, c.Config.TouchpadPassthrough)
+	c.Config.Unlock()
+	dev.ViiperDevice.EnableBridgePaddles(back && dev.BridgeSource())
+	if touch {
+		touchpadupdated.PrimeContacts(dev.RealGamepad, dev.ViiperDevice.Type(), dev.ViiperDevice.State())
+	}
+	sendState(dev, back, touch)
+	return true
+}
+
+func sendState(dev *input.Device, back, touch bool) {
+	dType := dev.ViiperDevice.Type()
+
+	switch dType {
+	case viiperdevice.DeviceTypeXbox360:
+		toXbox360State(dev.SteamVirtualGamepad, dev.ViiperDevice.State())
+	case viiperdevice.DeviceTypeDualShock4:
+		toDualShock4State(dev.SteamVirtualGamepad, dev.ViiperDevice.State())
+		if touch {
+			ds4TouchpadClickPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
+		}
+	case viiperdevice.DeviceTypeDualSense, viiperdevice.DeviceTypeDualSenseEdge:
+		toDualSenseState(dev.SteamVirtualGamepad, dev.ViiperDevice.State())
+		if back {
+			dualSenseBackButtonPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
+		}
+		if touch {
+			dualSenseTouchpadClickPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
+		}
+	case viiperdevice.DeviceTypeNS1Pro, viiperdevice.DeviceTypeNS2Pro:
+		toNS2ProState(dev.SteamVirtualGamepad, dev.ViiperDevice.State())
+		if back {
+			ns2ProBackButtonPassthrough(dev.RealGamepad, dev.ViiperDevice.State())
+		}
+	default:
+		slog.Warn("Cant update unknown VIIPER device type", "device_type", dType)
+	}
+	dev.ViiperDevice.QueueStateSend()
 }
 
 func passthrough(kind viiperdevice.Type, back, touch bool) (bool, bool) {

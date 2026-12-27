@@ -56,6 +56,6 @@ func registerEventHandlers(r event.Router, c *cmd.SISRContext, window *sdl.Windo
 	event.RegisterHandler(r, sensorupdated.SensorUpdated(c))
 	event.RegisterHandler(r, touchpadupdated.TouchpadDown(c))
 	event.RegisterHandler(r, touchpadupdated.TouchpadMotion(c))
-	event.RegisterHandler(r, touchpadupdated.TouchpadUp(c))
+	event.RegisterHandler(r, touchpadupdated.StudioTouchpadUp(c))
 
 }

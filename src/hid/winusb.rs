@@ -1,5 +1,7 @@
 //! Studio owns the GIH DS4 reader. Start mapped output only after real input arrives.
 pub(super) mod feedback;
+#[cfg(test)]
+mod relay_replay;
 #[path = "raw_guard.rs"]
 pub(super) mod raw_guard;
 use super::{
@@ -94,15 +96,14 @@ fn verified(path: &str) -> bool {
 enum State {
     Off,
     Message(String),
-    Reading(Weak<Mutex<Option<(Instant, RawSample)>>>),
+    Reading(Weak<Mutex<super::PreviewWindow>>),
 }
 static STATUS: Mutex<State> = Mutex::new(State::Off);
 fn set(s: State) {
     *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = s
 }
 fn fresh(s: &Sample) -> Option<RawSample> {
-    let (t, v) = (*s.lock().ok()?)?;
-    (t.elapsed().as_millis() < 500).then_some(v)
+    s.lock().ok()?.latest()
 }
 pub(crate) fn attached() -> bool {
     checked_paths(INTERFACE, std::ptr::null()).is_none_or(|paths| !paths.is_empty())
@@ -120,6 +121,18 @@ static PHYSICAL_CONNECTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static PHYSICAL_KIND: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
+
+// A real cable reconnect can occur while the neutral relay stays present.
+static SOURCE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn mark_connected() {
+    SOURCE_EPOCH.fetch_add(1,std::sync::atomic::Ordering::Release);
+    PHYSICAL_CONNECTED.store(true,std::sync::atomic::Ordering::Release);
+}
+pub(crate) fn source_epoch() -> u64 {
+    if PHYSICAL_CONNECTED.load(std::sync::atomic::Ordering::Acquire) {
+        SOURCE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+    } else {0}
+}
 
 pub fn physical_label() -> Option<&'static str> {
     match PHYSICAL_KIND.load(std::sync::atomic::Ordering::Relaxed) {
@@ -425,11 +438,18 @@ impl Direct {
         self.worker = Some((path.unwrap_or_default(), sample, thread));
     }
     pub(super) fn state(&self) -> Option<RawSample> {
+        self.read(None)
+    }
+    pub(super) fn read(&self,events: Option<&mut Vec<RawSample>>) -> Option<RawSample> {
         let (_, s, t) = self.worker.as_ref()?;
         if t.is_finished() {
             return None;
         }
-        fresh(s)
+        let epoch=source_epoch();
+        let mut events=events;
+        let current=s.lock().ok()?.read(events.as_deref_mut());
+        if let Some(out)=events {out.retain(|s|s.source_epoch==epoch);}
+        current.filter(|s|s.source_epoch==epoch)
     }
 }
 fn decode(
@@ -439,6 +459,8 @@ fn decode(
 ) -> Option<RawSample> {
     let ((buttons, sticks), touch) = Sony::Ps4.read(frame, prior)?;
     Some(RawSample {
+        source_epoch:source_epoch(),
+        preview_buttons:0,
         model: Sony::Ps4,
         buttons,
         sticks,
@@ -480,6 +502,7 @@ fn is_virtual_source_a(pad_id: &str) -> bool {
         || up.contains("C1EA054CD4A1")
         || up.contains("A1D44C05EAC1")
 }
+mod paddles;
 struct PhysicalGuard;
 impl Drop for PhysicalGuard {
     fn drop(&mut self) {
@@ -491,10 +514,11 @@ impl Drop for PhysicalGuard {
 
 fn consume(
     initial_path: Option<&str>,
-    sink: &Weak<Mutex<Option<(Instant, RawSample)>>>,
+    sink: &Weak<Mutex<super::PreviewWindow>>,
 ) -> Result<(), String> {
     let _reader_guard = super::switcher::reader_lock()?;
     let _phys_guard = PhysicalGuard;
+    let mut paddles = paddles::Feed::default();
     let live = || sink.strong_count() > 0 && !super::switcher::restoring()
         && !super::switcher::is_hidhide_only();
     if !live() { return Ok(()) }
@@ -518,19 +542,20 @@ fn consume(
         if !live() { return Ok(()) }
         if let Some(ref r) = attached_r {
             PHYSICAL_KIND.store(r.kind_code(), std::sync::atomic::Ordering::Relaxed);
-            PHYSICAL_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            mark_connected();
         } else {
             PHYSICAL_KIND.store(0, std::sync::atomic::Ordering::Relaxed);
             PHYSICAL_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(ref mut stream) = out {
+            paddles.release();
             stream.send(&neutral)?;
         }
         if let Some(frame) = decode(&neutral, &prior, &mut gyro)
             && let Some(s) = sink.upgrade()
         {
             prior = frame.buttons;
-            *s.lock().map_err(|_| "预览已终止")? = Some((Instant::now(), frame));
+            s.lock().map_err(|_| "预览已终止")?.publish(Instant::now(),frame);
         }
         refresh_output_ready();
         (attached_r, out)
@@ -560,15 +585,16 @@ fn consume(
             },
         )?;
         raw_guard::verify()?;
-        PHYSICAL_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(frame) = decode(&first, &prior, &mut gyro)
+        mark_connected();
+        if let Some(mut frame) = decode(&first, &prior, &mut gyro)
             && let Some(s) = sink.upgrade()
         {
             if let Some(ref mut stream) = out {
                 stream.send(&first)?;
             }
+            frame.preview_buttons=r.native_buttons();
             prior = frame.buttons;
-            *s.lock().map_err(|_| "预览已终止")? = Some((Instant::now(), frame));
+            s.lock().map_err(|_| "预览已终止")?.publish(Instant::now(),frame);
         }
         (Some(r), out)
     } else {
@@ -576,13 +602,14 @@ fn consume(
         let mut out = super::mapped::output()?;
         PHYSICAL_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
         if let Some(ref mut stream) = out {
+            paddles.release();
             stream.send(&neutral)?;
         }
         if let Some(frame) = decode(&neutral, &prior, &mut gyro)
             && let Some(s) = sink.upgrade()
         {
             prior = frame.buttons;
-            *s.lock().map_err(|_| "预览已终止")? = Some((Instant::now(), frame));
+            s.lock().map_err(|_| "预览已终止")?.publish(Instant::now(),frame);
         }
         (None, out)
     };
@@ -597,12 +624,13 @@ fn consume(
                 }
                 if last_hb.elapsed().as_millis() >= 250 {
                     if let Some(ref mut stream) = output {
+                        paddles.release();
                         stream.send(&neutral)?;
                     }
                     if let Some(frame) = decode(&neutral, &prior, &mut gyro)
                         && let Some(s) = sink.upgrade()
                     {
-                        *s.lock().map_err(|_| "预览已终止")? = Some((Instant::now(), frame));
+                        s.lock().map_err(|_| "预览已终止")?.publish(Instant::now(),frame);
                     }
                     last_hb = Instant::now();
                 }
@@ -620,7 +648,7 @@ fn consume(
             match reattached {
                 Some(new_r) => {
                     reader = Some(new_r);
-                    PHYSICAL_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    mark_connected();
                     prior = [false; crate::stick::COUNT];
                     gyro = GyroReports::default();
                     ms_proc.reset_device();
@@ -655,13 +683,14 @@ fn consume(
                 PHYSICAL_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
                 PHYSICAL_KIND.store(0, std::sync::atomic::Ordering::Relaxed);
                 if let Some(ref mut stream) = output {
+                    paddles.release();
                     stream.send(&neutral)?;
                 }
                 if let Some(frame) = decode(&neutral, &prior, &mut gyro)
                     && let Some(s) = sink.upgrade()
                 {
                     prior = frame.buttons;
-                    *s.lock().map_err(|_| "预览已终止")? = Some((Instant::now(), frame));
+                    s.lock().map_err(|_| "预览已终止")?.publish(Instant::now(),frame);
                 }
                 // Clear held inputs before waiting for the old writer to drain.
                 reader = None;
@@ -671,7 +700,8 @@ fn consume(
         };
         // A blocking read can finish after the owner starts restoring HID.
         if !live() || (output.is_some() && !super::switcher::taking()) { break; }
-        let frame = decode(&pkt.frame, &prior, &mut gyro).ok_or("DS4 报告无效")?;
+        let mut frame = decode(&pkt.frame, &prior, &mut gyro).ok_or("DS4 报告无效")?;
+        frame.preview_buttons=pkt.native_buttons;
         let Some(s) = sink.upgrade() else { break };
         if let Some(ref mut stream) = output {
             if !super::mapped::source_bridge() && verified.elapsed().as_millis() >= 100 {
@@ -689,16 +719,18 @@ fn consume(
                 pkt.frame
             };
             stream.send(&relay_bytes)?;
+            paddles.submit(pkt.native_buttons);
         }
         prior = frame.buttons;
-        *s.lock().map_err(|_| "预览已终止")? = Some((Instant::now(), frame));
+        s.lock().map_err(|_| "预览已终止")?.publish(Instant::now(),frame);
     }
     Ok(())
 }
 
-fn consume_hidhide(sink: &Weak<Mutex<Option<(Instant, RawSample)>>>) -> Result<(), String> {
+fn consume_hidhide(sink: &Weak<Mutex<super::PreviewWindow>>) -> Result<(), String> {
     let _reader_guard = super::switcher::reader_lock()?;
     let _phys_guard = PhysicalGuard;
+    let mut paddles = paddles::Feed::default();
     let live = || sink.strong_count() > 0 && !super::switcher::restoring()
         && super::switcher::is_hidhide_only() && super::switcher::taking();
     if !live() { return Ok(()) }
@@ -717,19 +749,20 @@ fn consume_hidhide(sink: &Weak<Mutex<Option<(Instant, RawSample)>>>) -> Result<(
     if !live() { return Ok(()) }
     if let Some(ref r) = reader {
         PHYSICAL_KIND.store(r.kind_code(), std::sync::atomic::Ordering::Relaxed);
-        PHYSICAL_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        mark_connected();
     } else {
         PHYSICAL_KIND.store(0, std::sync::atomic::Ordering::Relaxed);
         PHYSICAL_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(ref mut stream) = output {
+        paddles.release();
         stream.send(&neutral)?;
     }
     if let Some(frame) = decode(&neutral, &prior, &mut gyro)
         && let Some(s) = sink.upgrade()
     {
         prior = frame.buttons;
-        *s.lock().map_err(|_| "预览已终止")? = Some((Instant::now(), frame));
+        s.lock().map_err(|_| "预览已终止")?.publish(Instant::now(),frame);
     }
     refresh_output_ready();
 
@@ -743,12 +776,13 @@ fn consume_hidhide(sink: &Weak<Mutex<Option<(Instant, RawSample)>>>) -> Result<(
                 }
                 if last_hb.elapsed().as_millis() >= 250 {
                     if let Some(ref mut stream) = output {
+                        paddles.release();
                         stream.send(&neutral)?;
                     }
                     if let Some(frame) = decode(&neutral, &prior, &mut gyro)
                         && let Some(s) = sink.upgrade()
                     {
-                        *s.lock().map_err(|_| "预览已终止")? = Some((Instant::now(), frame));
+                        s.lock().map_err(|_| "预览已终止")?.publish(Instant::now(),frame);
                     }
                     last_hb = Instant::now();
                 }
@@ -761,7 +795,7 @@ fn consume_hidhide(sink: &Weak<Mutex<Option<(Instant, RawSample)>>>) -> Result<(
             match reattached {
                 Some(new_r) => {
                     reader = Some(new_r);
-                    PHYSICAL_CONNECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    mark_connected();
                     prior = [false; crate::stick::COUNT];
                     gyro = GyroReports::default();
                     ms_proc.reset_device();
@@ -781,13 +815,14 @@ fn consume_hidhide(sink: &Weak<Mutex<Option<(Instant, RawSample)>>>) -> Result<(
                 PHYSICAL_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
                 PHYSICAL_KIND.store(0, std::sync::atomic::Ordering::Relaxed);
                 if let Some(ref mut stream) = output {
+                    paddles.release();
                     stream.send(&neutral)?;
                 }
                 if let Some(frame) = decode(&neutral, &prior, &mut gyro)
                     && let Some(s) = sink.upgrade()
                 {
                     prior = frame.buttons;
-                    *s.lock().map_err(|_| "预览已终止")? = Some((Instant::now(), frame));
+                    s.lock().map_err(|_| "预览已终止")?.publish(Instant::now(),frame);
                 }
                 // Clear held inputs before waiting for the old writer to drain.
                 reader = None;
@@ -796,7 +831,8 @@ fn consume_hidhide(sink: &Weak<Mutex<Option<(Instant, RawSample)>>>) -> Result<(
         };
 
         if !live() { break; }
-        let frame = decode(&pkt.frame, &prior, &mut gyro).ok_or("DS4 报告无效")?;
+        let mut frame = decode(&pkt.frame, &prior, &mut gyro).ok_or("DS4 报告无效")?;
+        frame.preview_buttons=pkt.native_buttons;
         let Some(s) = sink.upgrade() else { break };
         if let Some(ref mut stream) = output {
             let relay_bytes = ms_proc.process(
@@ -806,9 +842,10 @@ fn consume_hidhide(sink: &Weak<Mutex<Option<(Instant, RawSample)>>>) -> Result<(
                 pkt.has_imu,
             );
             stream.send(&relay_bytes)?;
+            paddles.submit(pkt.native_buttons);
         }
         prior = frame.buttons;
-        *s.lock().map_err(|_| "预览已终止")? = Some((Instant::now(), frame));
+        s.lock().map_err(|_| "预览已终止")?.publish(Instant::now(),frame);
     }
     Ok(())
 }
@@ -910,10 +947,8 @@ mod tests {
         assert!(!neutral.buttons.iter().any(|v| *v));
         b[0] = 2;
         assert!(decode(&b, &a.buttons, &mut gyro).is_none());
-        let s = Arc::new(Mutex::new(Some((
-            Instant::now() - std::time::Duration::from_secs(1),
-            a,
-        ))));
+        let s = Sample::default();
+        s.lock().unwrap().publish(Instant::now()-std::time::Duration::from_secs(1),a);
         assert!(fresh(&s).is_none())
     }
 }

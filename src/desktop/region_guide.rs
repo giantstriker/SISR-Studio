@@ -72,7 +72,7 @@ impl Window {
                     | WS_EX_LAYERED
                     | WS_EX_TOPMOST,
                 windows_sys::w!("STATIC"),
-                windows_sys::w!("SISR Studio · 鼠标区域校正"),
+                crate::i18n::wide("SISR Studio · 鼠标区域校正").as_ptr(),
                 WS_POPUP,
                 0,
                 0,

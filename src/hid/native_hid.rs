@@ -570,6 +570,7 @@ impl NativeReader {
                     self.last_frame = frame;
                     Some(PhysicalPacket {
                         frame,
+                        native_buttons: 0,
                         ns1_subframes: None,
                         dt_sec: dt,
                         has_imu: true,
@@ -594,6 +595,7 @@ impl NativeReader {
                     self.last_frame = frame;
                     Some(PhysicalPacket {
                         frame,
+                        native_buttons: 0,
                         ns1_subframes: None,
                         dt_sec: dt,
                         has_imu: true,
@@ -607,6 +609,7 @@ impl NativeReader {
                     self.last_frame = frame;
                     Some(PhysicalPacket {
                         frame,
+                        native_buttons: 0,
                         ns1_subframes: None,
                         dt_sec: None,
                         has_imu: false,
@@ -644,6 +647,7 @@ impl NativeReader {
                     self.last_frame = frame;
                     Some(PhysicalPacket {
                         frame,
+                        native_buttons: super::preview::extra_buttons(self.kind_code(), data),
                         ns1_subframes: None,
                         dt_sec: dt,
                         has_imu: true,
@@ -663,6 +667,7 @@ impl NativeReader {
                     self.last_frame = frame;
                     Some(PhysicalPacket {
                         frame,
+                        native_buttons: super::preview::extra_buttons(self.kind_code(), data),
                         ns1_subframes: None,
                         dt_sec: None,
                         has_imu: false,
@@ -682,6 +687,7 @@ impl NativeReader {
                     self.last_frame = frame;
                     Some(PhysicalPacket {
                         frame,
+                        native_buttons: super::preview::extra_buttons(self.kind_code(), data),
                         ns1_subframes: Some(subframes),
                         dt_sec: Some(wall_dt.unwrap_or(0.015).clamp(0.003, 0.035)),
                         has_imu: true,
@@ -695,6 +701,7 @@ impl NativeReader {
                     self.last_frame = frame;
                     Some(PhysicalPacket {
                         frame,
+                        native_buttons: super::preview::extra_buttons(self.kind_code(), data),
                         ns1_subframes: None,
                         dt_sec: None,
                         has_imu: false,
@@ -729,6 +736,7 @@ impl NativeReader {
                 self.last_frame = frame;
                 Some(PhysicalPacket {
                     frame,
+                    native_buttons: super::preview::extra_buttons(self.kind_code(), data),
                     ns1_subframes: None,
                     dt_sec,
                     has_imu,
@@ -739,6 +747,7 @@ impl NativeReader {
                 self.last_frame = frame;
                 Some(PhysicalPacket {
                     frame,
+                    native_buttons: 0,
                     ns1_subframes: None,
                     dt_sec: None,
                     has_imu: false,

@@ -4,6 +4,14 @@ use std::collections::{BTreeSet, HashMap};
 type Cell = (usize, usize);
 type Group = BTreeSet<Cell>;
 
+// The UI uses original cell IDs for geometry. The validated events below
+// are built from that same order, including automatic cross-lane pairs.
+pub(crate) struct DropPlan {
+    pub order: Vec<Vec<Cell>>,
+    pub moved: Group,
+    lanes: Vec<Vec<Event>>,
+}
+
 #[derive(Clone)]
 pub(super) struct Clipboard {
     rows: Vec<Vec<Event>>,
@@ -104,7 +112,12 @@ impl Timeline {
     }
 
     pub fn mark(&mut self, cells: Vec<Cell>) {
-        self.selection = self.paired(cells.into_iter().collect());
+        self.selection = self.paired(
+            cells
+                .into_iter()
+                .filter(|&(r, i)| self.lanes.get(r).and_then(|l| l.get(i)).is_some())
+                .collect(),
+        );
         self.combo = None;
         self.at = None;
         if let Some(&(r, i)) = self.selection.last() {
@@ -113,15 +126,46 @@ impl Timeline {
         }
     }
 
-    fn commit_group(&mut self, mut draft: Self, selected: Group) -> Result<(), String> {
-        draft.combo = None;
-        draft.times()?;
-        draft.at = None;
-        if let Some(&(r, i)) = selected.last() {
-            draft.line = r;
-            draft.at = Some(i);
+    // Indices refer to native activator order. Keep that order when reclaiming
+    // deleted steps. Clipboard indices are independent and must not be remapped.
+    pub(super) fn compact_steps(&mut self) {
+        if self.steps.len().saturating_sub(self.count()) < 8 {
+            return;
         }
-        draft.selection = selected;
+        let mut index = vec![usize::MAX; self.steps.len()];
+        for event in self.lanes.iter().flatten() {
+            if let Event::Down(i) = event {
+                index[*i] = 0;
+            }
+        }
+        let mut kept = Vec::with_capacity(self.count());
+        for (i, step) in self.steps.drain(..).enumerate() {
+            if index[i] == 0 {
+                index[i] = kept.len();
+                kept.push(step);
+            }
+        }
+        self.steps = kept;
+        for event in self.lanes.iter_mut().flatten() {
+            if let Event::Down(i) | Event::Up(i) = event {
+                *i = index[*i];
+            }
+        }
+    }
+
+    fn select_group(&mut self, selected: Group) {
+        self.combo = None;
+        self.at = None;
+        if let Some(&(r, i)) = selected.last() {
+            self.line = r;
+            self.at = Some(i);
+        }
+        self.selection = selected;
+    }
+
+    fn commit_group(&mut self, mut draft: Self, selected: Group) -> Result<(), String> {
+        draft.times()?;
+        draft.select_group(selected);
         *self = draft;
         Ok(())
     }
@@ -166,11 +210,19 @@ impl Timeline {
                 _ => return Err("不支持的批量操作".into()),
             }
         }
+        if op == 5 {
+            draft.compact_steps();
+        }
         self.commit_group(draft, selected)
     }
 
     // Destination slots refer to the original lanes, before removal.
-    pub fn drop_at(&mut self, from: Cell, to: usize, slots: &[usize]) -> Result<(), String> {
+    pub(crate) fn plan_drop(
+        &self,
+        from: Cell,
+        to: usize,
+        slots: &[usize],
+    ) -> Result<DropPlan, String> {
         let (r, i) = from;
         if self.lanes.get(r).and_then(|l| l.get(i)).is_none()
             || to >= self.lanes.len()
@@ -187,16 +239,23 @@ impl Timeline {
         if r != to {
             cells = self.paired(cells);
         }
-        let mut draft = self.clone();
-        let mut selected = Group::new();
-        for &(row, col) in cells.iter().rev() {
-            draft.lanes[row].remove(col);
-        }
+        // Slot indices always refer to the unmodified lanes. Remove all
+        // sources before inserting anything, so adjacent selected rows can
+        // move into one another without shifting later source indices.
+        let mut order: Vec<Vec<Cell>> = self
+            .lanes
+            .iter()
+            .enumerate()
+            .map(|(row, lane)| {
+                (0..lane.len())
+                    .map(|j| (row, j))
+                    .filter(|c| !cells.contains(c))
+                    .collect()
+            })
+            .collect();
+        let mut moved = Group::new();
         for row in 0..self.lanes.len() {
-            let subset: Vec<_> = cells
-                .range((row, 0)..=(row, usize::MAX))
-                .map(|&(_, j)| self.lanes[row][j].clone())
-                .collect();
+            let subset: Vec<_> = cells.range((row, 0)..=(row, usize::MAX)).copied().collect();
             if subset.is_empty() {
                 continue;
             }
@@ -206,13 +265,38 @@ impl Timeline {
             }
             let dest = dest as usize;
             let slot = slots[dest].min(self.lanes[dest].len());
-            let at = slot - cells.range((dest, 0)..(dest, slot)).count();
-            for j in 0..subset.len() {
-                selected.insert((dest, at + j));
+            // Pair expansion can leave an unselected delay between two
+            // selected endpoints. Until an outside neighbour is crossed, do
+            // not gather those endpoints together or change the hold time.
+            if row == dest
+                && subset.len() > 1
+                && (subset[0].1..=subset[subset.len() - 1].1 + 1).contains(&slot)
+            {
+                order[dest] = (0..self.lanes[dest].len()).map(|j| (dest, j)).collect();
+                moved.extend(subset);
+                continue;
             }
-            draft.lanes[dest].splice(at..at, subset);
+            let at = slot - cells.range((dest, 0)..(dest, slot)).count();
+            moved.extend((0..subset.len()).map(|j| (dest, at + j)));
+            order[dest].splice(at..at, subset);
         }
-        self.commit_group(draft, selected)?;
+        let lanes: Vec<Vec<Event>> = order
+            .iter()
+            .map(|row| row.iter().map(|&(r, i)| self.lanes[r][i].clone()).collect())
+            .collect();
+        self.times_in(&lanes)?;
+        Ok(DropPlan {
+            order,
+            moved,
+            lanes,
+        })
+    }
+
+    pub fn drop_at(&mut self, from: Cell, to: usize, slots: &[usize]) -> Result<(), String> {
+        let plan = self.plan_drop(from, to, slots)?;
+        let group = self.selection.contains(&from);
+        self.lanes = plan.lanes;
+        self.select_group(plan.moved);
         if !group {
             self.selection.clear();
         }
@@ -224,6 +308,47 @@ impl Timeline {
 mod tests {
     use super::*;
     use Event::*;
+    impl Timeline {
+        // Four down / delay / up triplets from the extended macro drag case.
+        pub(crate) fn drag_fixture(rows: usize, groups: usize) -> Self {
+            let mut t = Self {
+                lanes: vec![vec![]; rows],
+                extended: true,
+                ..Default::default()
+            };
+            for i in 0..groups {
+                let (label, key) = match i {
+                    0 => ("进阶指令", "F2"),
+                    _ => ("空格", "SPACE"),
+                };
+                t.add(label.into(), format!("key_press {key}")).unwrap();
+                t.lanes[0].insert(3 * i + 1, Delay(if i == 4 { 60_000 } else { 2000 }));
+                t.at = None;
+            }
+            t.at = Some(5);
+            t
+        }
+    }
+
+    #[test]
+    fn preview_is_read_only_and_matches_the_committed_pair_and_delay() {
+        let mut t = Timeline::drag_fixture(3, 4);
+        let before = t.lanes.clone();
+        let proposal = t.plan_drop((0, 5), 0, &[4, 0, 0]).unwrap();
+        assert_eq!(t.lanes, before);
+        assert_eq!(proposal.order[0][4..6], [(0, 5), (0, 4)]);
+        t.drop_at((0, 5), 0, &[4, 0, 0]).unwrap();
+        assert_eq!(t.lanes, proposal.lanes);
+        assert_eq!(t.times().unwrap()[1], (1, 2000, 0));
+        assert!(t.plan_drop((0, 4), 0, &[0, 0, 0]).is_err());
+        assert_eq!(t.lanes, proposal.lanes);
+        let pair = t.plan_drop((0, 4), 1, &[0, 0, 0]).unwrap();
+        assert_eq!(pair.order[1], [(0, 3), (0, 4)]);
+        t.drop_at((0, 4), 1, &[0, 0, 0]).unwrap();
+        assert_eq!(t.lanes, pair.lanes);
+        assert_eq!(t.lanes[1], [Down(1), Up(1)]);
+    }
+
     fn sample() -> Timeline {
         let mut d = Timeline {
             lanes: vec![vec![], vec![], vec![]],
@@ -247,6 +372,21 @@ mod tests {
         d.steps[1].labels[0] = "other".into();
         assert_eq!(d.steps[2].label(), "F2");
     }
+    #[test]
+    fn repeated_deletions_release_payloads_without_breaking_the_clipboard() {
+        let mut d = sample();
+        d.mark(vec![(0, 0), (0, 1), (50, 300)]);
+        d.copy_blocks().unwrap();
+        for _ in 0..128 {
+            d.batch(5, 0).unwrap();
+            d.paste_blocks().unwrap();
+            assert!(d.steps.len() <= 8);
+            let times = d.times().unwrap();
+            assert_eq!((times.len(), times[0].1, times[0].2), (1, 0, 100));
+            assert_eq!(d.steps[times[0].0].label(), "F2");
+        }
+    }
+
     #[test]
     fn box_copy_move_delete() {
         let mut d = sample();

@@ -6,6 +6,10 @@ use crate::{
 use slint::ModelRc;
 use std::ffi::{CStr, c_char, c_void};
 use std::time::{Duration, Instant};
+mod events;
+pub(crate) use events::verify_event_queue;
+mod preview;
+pub(crate) use preview::{Readback,clear_source};
 type Pad = *mut c_void;
 type HasSensor = unsafe extern "C" fn(Pad, i32) -> bool;
 type ReadFinger =
@@ -16,6 +20,9 @@ struct OpenPad {
     id: u32,
     handle: Pad,
     physical: bool,
+    verified_slot: bool,
+    opened:Instant,
+    waiting_scan:bool,
     physical_gyro: bool,
     // None for unverified devices. A simple Bluetooth report can still
     // carry the physical click even when SDL exposes no touch contacts.
@@ -310,9 +317,20 @@ pub struct Pads {
     open: unsafe extern "C" fn(u32) -> Pad,
     close: unsafe extern "C" fn(Pad),
     update: unsafe extern "C" fn(),
+    peep:events::Peep,
+    flush:events::Flush,
+    events:events::Events,
+    raw_present:bool,
     connected: unsafe extern "C" fn(Pad) -> bool,
     instance: unsafe extern "C" fn(Pad) -> u32,
     is_virtual: unsafe extern "C" fn(u32) -> bool,
+    steam_handle: unsafe extern "C" fn(Pad) -> u64,
+    real_type: unsafe extern "C" fn(Pad) -> i32,
+    pump: slint::Timer,
+    vendor: unsafe extern "C" fn(Pad) -> u16,
+    product: unsafe extern "C" fn(Pad) -> u16,
+    pub(crate) physical_reports:Vec<crate::hid::RawSample>,
+    pub(crate) extra_buttons:u32,
     wired: Option<String>,
     pulse: Option<std::sync::mpsc::Sender<()>>,
     rumble: unsafe extern "C" fn(Pad, u16, u16, u32) -> bool,
@@ -339,6 +357,8 @@ pub struct Pads {
     raw: crate::hid::Preview,
     output: crate::hid::OutputPreview,
     preview_source: Option<PreviewSource>,
+    pub source_epoch: u64,
+    xinput: Option<crate::hid::XInputTopology>,
     ticks: u32,
     old: stick::State,
     touch: Touch,
@@ -365,9 +385,20 @@ impl Pads {
                 open: sym!("OpenGamepad"),
                 close: sym!("CloseGamepad"),
                 update: sym!("UpdateGamepads"),
+                peep:sym!("PeepEvents"),
+                flush:sym!("FlushEvents"),
+                events:Default::default(),
+                raw_present:false,
                 connected: sym!("GamepadConnected"),
                 instance: sym!("GetGamepadID"),
                 is_virtual: sym!("IsJoystickVirtual"),
+                steam_handle:sym!("GetGamepadSteamHandle"),
+                real_type:sym!("GetRealGamepadType"),
+                pump:Default::default(),
+                vendor:sym!("GetGamepadVendor"),
+                product:sym!("GetGamepadProduct"),
+                physical_reports:Vec::new(),
+                extra_buttons:0,
                 wired: None,
                 pulse: None,
                 rumble: sym!("RumbleGamepad"),
@@ -400,6 +431,8 @@ impl Pads {
                 raw: Default::default(),
                 output: Default::default(),
                 preview_source: None,
+                source_epoch:0,
+                xinput:None,
                 ticks: 0,
                 old: [false; stick::COUNT],
                 touch: Touch::default(),
@@ -635,9 +668,9 @@ impl Pads {
             self.devices.iter().filter(|d| d.physical).count(),
             w.get_gyro_available(),
             self.has_sensor.is_some(),
-            (0..3)
-                .find(|&mode| self.output_preview(mode).is_some())
-                .map(|mode| ["Xbox", "PS", "NS"][mode as usize]),
+            (1..=6)
+                .find(|&model| self.output_preview(model).is_some())
+                .map(model_name),
             self.rumble_id().is_some(),
             w.get_physical_count(),
             w.get_physical_model(),
@@ -646,38 +679,16 @@ impl Pads {
             w.get_virtual_readback()
         )
     }
-    // Virtual output is never passed to the physical preview or action-set tracking.
-    pub fn output_preview(&self, mode: i32) -> Option<(u32, [bool; 18], [f32; 4])> {
-        if mode == 1
-            && let Some(frame) = self.output.state()
-        {
-            return Some(frame);
-        }
-        let (id, p, kind) = self.display_only?;
-        if kind != mode {
-            return None;
-        }
-        unsafe {
-            if !(self.connected)(p) {
-                return None;
-            }
-            let mut keys = [false; 18];
-            for (i, k) in keys[..15].iter_mut().enumerate() {
-                *k = (self.button)(p, i as i32);
-            }
-            keys[15] = (self.axis)(p, 4) > 8000;
-            keys[16] = (self.axis)(p, 5) > 8000;
-            keys[17] = (self.button)(p, TOUCH_BUTTON);
-            Some((
-                id,
-                keys,
-                stick::positions(std::array::from_fn(|i| (self.axis)(p, i as i32))),
-            ))
-        }
+    pub fn poll(&mut self, w:&Studio) {
+        self.poll_with_output(w,None);
     }
-    pub fn poll(&mut self, w: &Studio) {
+
+    pub fn poll_with_output(&mut self,w:&Studio,sent:Option<i32>){
+        self.physical_reports.clear();
+        self.extra_buttons=0;
         unsafe {
             (self.update)();
+            self.events.collect(self.peep,self.flush,crate::signal_row::visible(w));
             let raw_period = if crate::hid::switcher::taking() && !crate::hid::winusb::output_ready() {
                 12
             } else {
@@ -686,7 +697,12 @@ impl Pads {
             if self.ticks % raw_period == 0 {
                 self.raw.scan()
             }
-            let rescan = self.ticks % 45 == 0;
+            let epoch=crate::hid::winusb::source_epoch();
+            let evidence=crate::hid::xinput_topology();
+            let xinput=evidence.map(|(_,info)|info);
+            let rescan = self.ticks % 45 == 0 || epoch!=self.source_epoch || self.xinput!=xinput || self.events.rescan;
+            self.xinput=xinput;
+            self.source_epoch=epoch;
             let mut enumerated = false;
             self.output.poll(
                 (crate::hid::mapped::started() && !crate::hid::mapped::source_bridge())
@@ -753,6 +769,7 @@ impl Pads {
                                     id,
                                     handle: p,
                                     physical: false,
+                                    verified_slot:false,opened:Instant::now(),waiting_scan:false,
                                     physical_gyro: false,
                                     physical_fingers: None,
                                 });
@@ -767,6 +784,16 @@ impl Pads {
             let mut travel = [0; 4];
             let mut gyro_available = false;
             let mut touch = Touch::default();
+            let source_bridge=crate::hid::mapped::source_bridge();
+            let mut others=([false;stick::COUNT],[0;4]);
+            let xbox_live=sent==Some(1) || (w.get_running() && !w.get_game_mode() && w.get_mode()==0)
+                || (crate::hid::mapped::started() && !source_bridge && crate::hid::mapped::model()==0);
+            let anonymous_count=self.devices.iter().filter(|d|{
+                let p=d.handle;
+                if !(self.connected)(p) || (self.is_virtual)(d.id) || (self.steam_handle)(p)!=0{return false;}
+                let path=(self.path)(p);
+                path.is_null() || preview::anonymous_slot(CStr::from_ptr(path).to_str().unwrap_or_default())
+            }).count();
             // Do not keep a disconnected handle in the label or preview while
             // waiting for the next SDL enumeration (which can itself fail).
             self.devices.retain_mut(|dev| {
@@ -775,9 +802,13 @@ impl Pads {
                     (self.close)(p);
                     return false;
                 }
+                let live_steam=(self.steam_handle)(p);
+                let virtual_slot=(self.is_virtual)(dev.id);
                 // The serial can arrive after SDL_OpenGamepad. Recheck existing
                 // handles before reading any input on every enumeration.
-                if rescan {
+                let fresh_scan=evidence.is_some_and(|(at,_)|at>=dev.opened);
+                if rescan || dev.verified_slot || (dev.waiting_scan && fresh_scan) {
+                    dev.waiting_scan=false;
                     let path = (self.path)(p);
                     let path_str = if path.is_null() {
                         ""
@@ -795,7 +826,6 @@ impl Pads {
                     } else {
                         CStr::from_ptr(serial).to_str().unwrap_or_default()
                     };
-                    let source_bridge = crate::hid::mapped::source_bridge();
                     if is_gih_source(path_str, serial) {
                         dev.physical = source_bridge;
                     } else {
@@ -810,17 +840,27 @@ impl Pads {
                         ) {
                             return false;
                         }
-                        // Physical Xbox/XInput (IG_00..IG_03 or NULL path) and
-                        // third-party controllers may return Unknown from preview_origin.
-                        // Never classify non-gihsrcds4 USBIP/VIIPER or steamxbox/ROOT\SYSTEM virtual slots as physical.
-                        if !source_bridge
-                            && origin == Origin::Unknown
-                            && !(self.is_virtual)(dev.id)
-                            && !is_virtual_bus_path(path_str)
+                        if preview::steam_slot(path_str,live_steam,(self.vendor)(p),(self.product)(p))
+                            || virtual_slot || is_virtual_bus_path(path_str)
                         {
-                            dev.physical = true;
+                            dev.physical=false;
+                            dev.verified_slot=false;
+                        } else if !source_bridge && origin==Origin::Unknown {
+                            if preview::anonymous_slot(path_str) {
+                                dev.waiting_scan=!fresh_scan;
+                                (dev.physical,dev.verified_slot)=preview::xinput_source(
+                                    xinput,!fresh_scan,dev.verified_slot,anonymous_count);
+                            } else {
+                                dev.physical=preview::physical_candidate(path_str,live_steam,virtual_slot,xbox_live);
+                                dev.verified_slot=false;
+                            }
                         }
                     }
+                }
+                // The Steam handle may change between two hardware scans.
+                if !source_bridge && (live_steam!=0 || virtual_slot) {
+                    dev.physical=false;
+                    dev.verified_slot=false;
                 }
                 // Keep unresolved handles available for a later scan but never
                 // merge Steam XInput slots or unknown virtual devices into raw input.
@@ -842,15 +882,37 @@ impl Pads {
                     dev.physical_fingers =
                         (count > 0 || (self.has_button)(p, TOUCH_BUTTON)).then_some(count);
                 }
+                // Source A remains available for existing feedback routing,
+                // but is never substituted for a native report in the UI.
+                if source_bridge {return true;}
                 gyro_available |= dev.physical_gyro;
-                for i in 0..15 {
-                    down[i] |= (self.button)(p, i as i32)
+                let mut keys=[false;stick::COUNT];
+                for (i,k) in keys[..15].iter_mut().enumerate() {
+                    *k=(self.button)(p,i as i32);
                 }
                 let axes = std::array::from_fn(|axis| (self.axis)(p, axis as i32));
                 stick::strongest(&mut travel, axes);
-                stick::preview(axes, &self.old, &mut down);
-                down[15] |= (self.axis)(p, 4) > 8000;
-                down[16] |= (self.axis)(p, 5) > 8000;
+                stick::preview(axes, &self.old, &mut keys);
+                keys[15]=(self.axis)(p,4)>8000;
+                keys[16]=(self.axis)(p,5)>8000;
+                let vendor=(self.vendor)(p);
+                // Display Capture and C independently, never as a touch action.
+                if vendor==0x057e {
+                    if (self.button)(p,15) {self.extra_buttons|=1<<11;}
+                    if (self.button)(p,21) {self.extra_buttons|=1<<10;}
+                }
+                for (dst,k) in down.iter_mut().zip(keys){*dst|=k;}
+                if vendor!=0x054c {
+                    for (dst,k) in others.0.iter_mut().zip(keys){*dst|=k;}
+                    stick::strongest(&mut others.1,axes);
+                }
+                for (bit,btn) in [(5,17),(6,16),(7,19),(8,18)] {
+                    if (self.button)(p,btn){self.extra_buttons|=1<<bit;}
+                }
+                if vendor==0x054c && (self.button)(p,15){self.extra_buttons|=1<<9;}
+                if (vendor==0x045e || matches!((self.real_type)(p),2|3)) && (self.button)(p,15){
+                    self.extra_buttons|=1<<12;
+                }
                 if let Some(count) = dev.physical_fingers {
                     touch.consider(sdl_touch(
                         p,
@@ -872,15 +934,16 @@ impl Pads {
             if self.display_only.is_none() || rescan {
                 self.display_model = self.display_only.and_then(|(_, p, _)| {
                     let serial = (self.serial)(p);
-                    if serial.is_null() { return None; }
-                    studio_model(CStr::from_ptr(serial).to_str().ok()?)
+                    let text=if serial.is_null(){""}else{CStr::from_ptr(serial).to_str().ok()?};
+                    preview::endpoint_model(self.display_only?.2,text,(self.product)(p))
                 });
             }
             let active = (!w.get_game_mode() && w.get_running()
                 && !w.get_stopping() && !w.get_paused())
                 .then(|| crate::ps::active(w.get_mode()));
-            let observed = self.output.model().or(self.display_model);
-            let virtual_model = self.relay_model.poll(active, observed);
+            let valid = |m:&i32|active.is_none_or(|id| *m==id+1);
+            let observed = self.output.model().filter(valid).or(self.display_model.filter(valid));
+            let virtual_model = self.relay_model.poll(active, sent.or(observed));
             if w.get_virtual_readback() != observed.is_some() {
                 w.set_virtual_readback(observed.is_some());
             }
@@ -904,10 +967,33 @@ impl Pads {
                     None
                 };
             }
-            let sample = self.raw.state();
+            let sample = self.raw.read(Some(&mut self.physical_reports));
+            self.raw_present=sample.is_some();
+            // GameInput can expose only the latest reading. Pump the local
+            // StudioPads event queue between paints, on the same UI thread.
+            // No extra polling for raw-only sessions or a hidden editor.
+            let fast=crate::signal_row::visible(w) && !w.get_stopping() && !w.get_paused() &&
+                ((!source_bridge && !self.raw_present && self.devices.iter().any(|d|d.physical))
+                 || (w.get_game_mode() && !self.devices.is_empty())
+                 || (sent.is_none() && self.display_only.is_some()));
+            if fast!=self.pump.running(){
+                if fast {
+                    let update=self.update;
+                    self.pump.start(slint::TimerMode::Repeated,Duration::from_millis(4),move || update());
+                }else {self.pump.stop();}
+            }
             if let Some(raw) = sample {
+                if source_bridge {self.extra_buttons=raw.preview_buttons;}
+                else {self.extra_buttons |= raw.preview_buttons;}
                 down = raw.buttons;
                 travel = raw.sticks;
+                if !source_bridge {
+                    for (dst,k) in down.iter_mut().zip(others.0){*dst|=k;}
+                    stick::strongest(&mut travel,others.1);
+                    if others.0.iter().any(|b|*b) || others.1!=[0;4] {
+                        self.physical_reports.clear();
+                    }
+                }
                 gyro_available |= raw.gyro;
                 // Do not double-count the same fingers via both SDL and HID.
                 // A full HID report also authoritatively clears a stale SDL touch.
@@ -991,6 +1077,7 @@ impl Pads {
 }
 impl Drop for Pads {
     fn drop(&mut self) {
+        self.pump.stop();
         self.triggers([0; 32]);
         unsafe {
             if let Some((_, p, _)) = self.display_only.take() {
@@ -1043,7 +1130,8 @@ fn is_gih_source(path: &str, serial: &str) -> bool {
 
 fn is_virtual_bus_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.contains("usbip")
+    preview::steam_pipe(path)
+        || lower.contains("usbip")
         || lower.contains("viiper")
         || lower.contains("root\\system")
         || lower.contains("root#system")
@@ -1125,6 +1213,7 @@ fn route_output(
         Some(kind) => kind,
         None => match origin {
             Origin::UsbIp(0) if serial.trim().is_empty() => 0,
+            Origin::UsbIp(2) if preview::switch_descriptor(serial) => 2,
             _ => return false,
         },
     };
@@ -1194,6 +1283,7 @@ fn sdl_preview_does_not_double_count_hid_or_lose_an_unnamed_pad() {
         id,
         handle: std::ptr::null_mut(),
         physical: true,
+        verified_slot:false,opened:Instant::now(),waiting_scan:false,
         physical_gyro: false,
         physical_fingers: None,
     });
@@ -1222,6 +1312,7 @@ fn rumble_requires_one_sdl_pad_and_one_matching_physical_hid_interface() {
         id,
         physical,
         handle: std::ptr::null_mut(),
+        verified_slot:false,opened:Instant::now(),waiting_scan:false,
         physical_gyro: false,
         physical_fingers: None,
     };
@@ -1284,6 +1375,7 @@ fn delayed_serial_moves_open_handle_to_output_and_switches_without_waiting_for_u
         id,
         handle: std::ptr::without_provenance_mut(id as usize),
         physical: false,
+        verified_slot:false,opened:Instant::now(),waiting_scan:false,
         physical_gyro: false,
         physical_fingers: None,
     };

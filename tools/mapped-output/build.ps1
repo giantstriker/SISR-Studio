@@ -28,6 +28,50 @@ try {
     $needle = 'dev, err := s.handleImport(conn)'
     if ($body.IndexOf($needle) -lt 0 -or $body.IndexOf($needle) -ne $body.LastIndexOf($needle)) { throw 'Review USB/IP import handler' }
     $body = $body.Replace($needle, 'if !studioClaimImport() { return fmt.Errorf("mapped controller already imported") }' + [char]10 + $needle)
+    # Reserve IN requests in wire order, before scheduling workers. Only
+    # Studio's private DS4 source participates. OUT and unlink never queue.
+    $hooks = [ordered]@{
+        'var writeMu sync.Mutex' = "var studioReads usbip.InputOrder`n`tvar writeMu sync.Mutex"
+        'interval := endpointInterval(dev.GetDescriptor(), ep)' = 'interval, turn := studioInputWait(dev, ep, &studioReads)'
+        'defer urbCancel()' = @'
+defer urbCancel()
+				if turn != nil {
+				    defer turn.Finish()
+				    if !turn.Wait(urbCtx) { return }
+				}
+'@
+        'delete(pending, seq)' = @'
+if _, active := pending[seq]; turn != nil && !active {
+				    pendingMu.Unlock()
+				    return
+				}
+				delete(pending, seq)
+'@
+    }
+    $at = $body.IndexOf('func (s *Server) handleUrbStream(')
+    if ($at -lt 0) { throw 'Review USB/IP request handler' }
+    foreach ($hook in $hooks.Keys) {
+        $next = $body.IndexOf($hook)
+        if ($next -le $at -or $next -ne $body.LastIndexOf($hook)) {
+            throw "Review USB/IP request order at $hook"
+        }
+        $at = $next
+        $body = $body.Replace($hook, $hooks[$hook])
+    }
+    # Keep a short IN reply and its header together. No flush timer or
+    # cross-report batching. Larger descriptors keep the original write path.
+    $headerWrite = 'if _, err := writer.Write(retOut.Bytes()); err != nil {'
+    $at = $body.IndexOf($headerWrite)
+    $start = $body.IndexOf('writeRet := func(')
+    if ($start -lt 0 -or $at -le $start -or $at -ne $body.LastIndexOf($headerWrite) -or
+        $body.IndexOf('writer.Write(respData)', $at) -lt 0) { throw 'Review USB/IP response writer' }
+    $pack = @'
+if len(respData) > 0 && len(respData) <= 64 {
+			retOut.Write(respData)
+			respData = nil
+		}
+'@
+    $body = $body.Replace($headerWrite, $pack + [char]10 + "`t`t" + $headerWrite)
     $body += [IO.File]::ReadAllText("$PSScriptRoot/import.go.inc")
     $single = "$build\rust-ui\go\mapped_usb_server.go"
     [IO.File]::WriteAllText($single,$body)

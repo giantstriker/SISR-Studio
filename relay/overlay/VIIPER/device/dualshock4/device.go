@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -20,9 +19,8 @@ import (
 )
 
 type DualShock4 struct {
-	inputCh    chan *InputState
-	inputState *InputState
-	metaState  *MetaState
+	inputReports
+	metaState *MetaState
 
 	feedback   studiofeedback.Slot[OutputState]
 	descriptor usb.Descriptor
@@ -32,7 +30,6 @@ type DualShock4 struct {
 
 	usbPacketCounter uint32
 	timestampBase    time.Time
-	lastReport       time.Time
 
 	mtx sync.Mutex
 }
@@ -98,9 +95,7 @@ func New(o *device.CreateOptions) (*DualShock4, error) {
 		"pid", d.descriptor.Device.IDProduct,
 		"interfaces", len(d.descriptor.Interfaces))
 
-	d.inputState = NewInputState()
-	d.inputCh = make(chan *InputState, 1)
-	d.inputCh <- d.inputState
+	d.initInputReports()
 	d.timestampBase = time.Now()
 
 	return d, nil
@@ -118,25 +113,6 @@ func (d *DualShock4) SetOutputCallback(f func(OutputState)) {
 
 func (d *DualShock4) deliverOutput(data []byte) {
 	d.feedback.Emit(parseOutputReport(data))
-}
-
-func (d *DualShock4) UpdateInputState(state *InputState) {
-	if state == nil {
-		return
-	}
-	d.mtx.Lock()
-	hasGyro := state.GyroX != 0 || state.GyroY != 0 || state.GyroZ != 0
-	unchanged := !hasGyro && d.inputState != nil && *state == *d.inputState && !d.lastReport.IsZero() && time.Since(d.lastReport) < 8*time.Millisecond
-	d.inputState = state
-	d.mtx.Unlock()
-	if unchanged {
-		return
-	}
-	select {
-	case <-d.inputCh:
-	default:
-	}
-	d.inputCh <- state
 }
 
 func (d *DualShock4) GetDescriptor() *usb.Descriptor {
@@ -163,42 +139,7 @@ func (d *DualShock4) HandleTransfer(ctx context.Context, ep uint32, dir uint32, 
 	if dir == usbip.DirIn {
 		switch ep {
 		case 4:
-			select {
-			case <-ctx.Done():
-				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					d.mtx.Lock()
-					is := d.inputState
-					ms := *d.metaState
-					d.mtx.Unlock()
-					return d.buildUSBInputReport(is, &ms)
-				}
-				return nil
-			case is := <-d.inputCh:
-				const minInterval = 1 * time.Millisecond // Follow real controller rate (125/250/500/1000 Hz), capped at 1000 Hz USB FS frame ceiling
-				d.mtx.Lock()
-				lastReport := d.lastReport
-				d.mtx.Unlock()
-				if !lastReport.IsZero() {
-					if wait := minInterval - time.Since(lastReport); wait > 0 {
-						t := time.NewTimer(wait)
-						select {
-						case <-ctx.Done():
-							t.Stop()
-							return nil
-						case <-t.C:
-						}
-					}
-				}
-				d.mtx.Lock()
-				d.lastReport = time.Now()
-				latest := d.inputState
-				if latest != nil {
-					is = latest
-				}
-				ms := *d.metaState
-				d.mtx.Unlock()
-				return d.buildUSBInputReport(is, &ms)
-			}
+			return d.interruptInput(ctx)
 		default:
 			return nil
 		}
@@ -223,7 +164,7 @@ func (d *DualShock4) HandleControl(bmRequestType, bRequest uint8, wValue, wIndex
 		case hidGetReport:
 			if reportType == reportTypeInput && reportID == ReportIDInput {
 				d.mtx.Lock()
-				is := *d.inputState
+				is := d.inputState
 				ms := *d.metaState
 				d.mtx.Unlock()
 				b := d.buildUSBInputReport(&is, &ms)

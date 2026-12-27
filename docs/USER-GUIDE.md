@@ -10,11 +10,49 @@
 You can edit a local VDF file offline. Sign in to Steam for live mappings. Start with one controller so you can identify which device is producing each signal.
 
 1. **Choose a Windows x64 package.** Run Setup or extract the full Portable ZIP to a writable folder. Keep the helpers, engine and drivers together. Before upgrading, create a backup and copy it outside the installation folder.
-2. **Check your Steam library.** Reuse the existing SISR Studio shortcut to keep its layout directory. If missing, add `SISR Studio.exe` as a non-Steam game, name it SISR Studio and enable Steam Input in the shortcut’s controller settings.
+2. **Check the Steam entry.** Setup selects **Add to Steam library (non-Steam game)** by default. The desktop shortcut is a separate option. Check the result after installation and enable Steam Input in the entry’s controller properties. Upgrades retain the recognized entry’s name, ID and layout folder.
 3. **Check components.** Launch Studio from Steam. Global output requires USB/IP. Open Component Management (组件管理), install missing components as prompted and complete any requested restart. Check basic input before enabling controller hiding.
 4. **Verify input.** Open Button Mapping (按键映射). Press a face button and move a stick. If the diagram does not respond, check the connection and the device indicators at the lower left.
 
+If Studio cannot write to the installation’s `Data` folder, it stores editor preferences, macro records and default backups in a folder specific to the installation path under `%LOCALAPPDATA%\SISR Studio\Editor`. Writable portable copies keep these files alongside Studio. The previous default backup location follows this change. Studio preserves custom locations and leaves existing backups in place.
+
 **To practice offline**, use **··· → Open local layout file** (打开本地布局文件…) to open the [sample layout](../examples/demo.vdf) from the source tree. Change a button and use **Save a copy** (另存副本) to preserve the original.
+
+### Choose a display language
+
+On first launch Studio follows the Windows display language. It uses Simplified Chinese for Chinese locales and English for other locales without a matching pack. Open **Settings → Language** to select **System default**, **简体中文** or **English**. Changes take effect immediately and persist across launches. Layout names, VDF data, Steam commands and backend logs keep their original text.
+
+Select **Language folder** to open the active directory and get the full `en-US.example.json` template. The default installation uses `%LOCALAPPDATA%\SISR Studio\Languages`. A writable portable copy uses `Languages` next to the executable. Save a UTF-8 file such as `fr-FR.json` in that folder and reopen the language menu.
+
+```json
+{
+  "schema": 1,
+  "id": "fr-FR",
+  "name": "Français",
+  "fallback": "en-US",
+  "strings": {
+    "应用设置": "Paramètres",
+    "已识别 {0} 个布局文件": "{0} configurations détectées"
+  }
+}
+```
+
+Keep the Chinese source keys and all numbered placeholders. You can reorder the placeholders in a translation. Set `fallback` to `en-US` or `zh-CN` for missing translations. Use a unique language ID. Studio reads only the top level of the folder and skips `*.example.json`, invalid packs and files larger than 2 MiB.
+
+### If Setup reports that Studio is running
+
+Studio can still be sending output or restoring devices with its window hidden. Save your layout, check the process IDs in Setup and allow a normal exit. Respond to any save prompts in Studio. **Cancel wait** stops installation. It cannot recall a close request already sent. If Setup identifies a copy in another folder, close that copy first.
+
+Setup waits up to 30 seconds. If an older installer destroyed the internal message window of a single registered Studio process owned by the current user, Setup may ask separately whether to end that process. The default is **No**. Choosing **Yes** can discard unsaved layouts. Steam settings may need to be restored on the next launch. Setup skips this option if it detects a save dialog.
+
+Setup then waits for the controller helpers to exit and checks device recovery before replacing files. Resolve any active session or recovery warning and retry.
+
+### If the Steam entry is missing
+
+- Setup uses the Windows desktop user. With Steam running, it tries the client’s existing local interface only after checking the account and library. It never forces Steam to quit or enables debugging. If prompted, save your game, exit Steam from its menu, then choose **Retry**. Canceling skips registration and leaves Studio installed.
+- With Steam closed, Setup needs an unambiguous account. Conflicting accounts, unreadable shortcuts, unrelated programs with the same name, custom working directories and custom launch options block automatic changes. Setup backs up an existing library before changes under `%LOCALAPPDATA%\SISR Studio\ShortcutBackups`.
+- If Setup reports an interrupted registration, exit Steam and keep both `shortcuts.vdf` and `.sisr-shortcuts.original` if present under the account’s `userdata\<account ID>\config` folder. Retry Setup with Steam closed. Setup restores a missing library only when the recovery file matches its backup byte for byte. If both files exist, back them up and check them before replacing a file or creating another shortcut.
+- For a portable copy or skipped registration, check for an existing entry first. If none exists, choose **Add a Game → Add a Non-Steam Game → Browse**, select `SISR Studio.exe` from your install or extraction folder, name it SISR Studio and set the launch options to `--engine --studio-relay`. Enable Steam Input for this shortcut and start it from the library.
 
 <a id="mode"></a>
 ## 2. Choose the target
@@ -22,8 +60,10 @@ You can edit a local VDF file offline. Sign in to Steam for live mappings. Start
 ### A Steam game
 
 1. Launch the game from Steam. Select its name in the upper-right mode menu. This stops Global output and lets Steam handle the physical controller.
-2. Choose an existing layout at the upper left or select **Create default mapping** (创建默认手柄映射…). Choose the standard gamepad or keyboard/mouse FPS template, name it and select **Create and apply**. A template preview alone is not an active layout.
+2. Choose an existing layout at the upper left or select **Create default mapping** (创建默认手柄映射…). Choose the standard gamepad or keyboard/mouse FPS template, name it and select **Create and apply**. Once Studio confirms the account and target game, it creates a standard gamepad layout called `controller.vdf` for the detected controller if the game has no usable layout or only a recognized empty autosave. Studio preserves existing mappings and uses a numbered filename if the name is taken.
 3. Test in the game. Starting a second game leaves the current target selected. Save or discard a pending draft before changing games.
+
+Steam can name an autosave after the device, for example `controller_ps5.vdf`. In the Steam folder, check `steamapps\common\Steam Controller Configs\<account>\config\<AppID>\`. [Valve also documents](https://partner.steamgames.com/doc/features/steam_controller/iga_file?l=english) the `userdata\<account>\241100\remote\controller_config\<AppID>\<save name>.vdf` path for layouts explicitly saved as local configurations. While Steam is starting, Studio may show a template preview. Check the selected game and layout file and confirm that Steam has applied it.
 
 ### An external game or desktop application
 
@@ -48,6 +88,8 @@ Open **Macro / Multi-binding** (宏 / 多重绑定), click **Add simultaneous pr
 
 The keyboard, numpad, mouse and gamepad each have their own tab. Page Up, Page Down and the arrow keys sit to the right of the main keyboard. Numpad digits have their own bindings. Gamepad symbols follow the output controller type.
 
+On the **Mouse** tab, choose **Move to (X, Y)** for a target such as `960, 540` or **Move by (ΔX, ΔY)** for a relative offset such as `-20, 10`. Enter two integers separated by a comma. Reopening the command restores the saved values.
+
 **System and camera commands**. Select a button and a press type, then choose **System / Camera** (系统 / 视角) to the right of **Macro / Multi-binding**. Screenshot, recording, touchscreen, volume and all three camera commands appear on one page. Clicking a command binds it to the selected input. Press Esc to cancel or Ctrl+Z to undo an edit. Some commands require compatible Steam features or hardware.
 
 ### Action sets
@@ -68,9 +110,17 @@ Use the horizontal scrollbar to inspect long sequences. Drag from empty space to
 
 Each row has separate settings. 未设 means the field is absent from the VDF. 混合 means commands have different values. If Invert Input shows 旧值, select On or Off and save to replace the legacy field.
 
-Parallel sequences start together and accumulate delays independently. The start delay is the elapsed time before a press. The end delay is the duration between that press and its release. Each delay can be edited from 0 to 1,000 ms. The preview shows the sequence timing. Steam also takes account of when you release the physical button, so the result can vary with how long you hold it.
+Parallel sequences start together and accumulate delays independently. The start delay is the elapsed time before a press. The end delay is the duration between that press and its release. In normal mode each of these two values can range from 0 to 1,000 ms. The preview shows the sequence timing. Steam also takes account of when you release the physical button, so the result can vary with how long you hold it.
 
 For a Shift+A chord, arrange Shift down → A down → A up → Shift up. To stagger two presses, insert a delay between the two down events.
+
+### Extended sequence (unstable)
+
+1. Back up your layout. Open the macro editor for the button and press type you want to change. Enable **Extended sequence** (延长序列（不稳定）) at the upper right. The setting applies only to this macro.
+2. Enter 3000 beside the clock and insert a delay, or double-click a delay block to edit it. For each action, the total time to press and the time held can each reach 60,000 ms. Preview, save the macro and save the layout. Canceling the draft discards the new setting.
+3. For automatic recovery, keep Studio running with Live sync enabled and the Steam layout and editor state accessible. If a protected delay drops to 1,000 ms, Studio checks the source, target, commands and file revision. It backs up the file before restoring matching delay fields. Studio attempts at most two automatic restorations per saved configuration while the layout is open, at least five seconds apart. Review the restored local file and choose **Apply changes** to submit it to Steam if needed.
+4. If the source is unclear, the Steam editor is busy or you have a draft, check the macro. **Restore original delays** (恢复原延迟) edits the draft only. Save it after review. Save the current values instead to accept Steam’s change. To stop protection, turn the switch off and save. This leaves existing long values intact.
+5. The record is local and tied to the path of the saved Steam layout. Check it again after a rename, export or computer change. **Verify timing in the game.** Steam may shorten, ignore or rewrite delays even when the preview and VDF show the intended values.
 
 <a id="sync"></a>
 ## 4. Save and apply layouts
@@ -119,9 +169,23 @@ The physical controller is in your hands. The relay presents input to Steam. The
 2. Open **Controller Access** (手柄访问). Choose one mode. GIH takes over supported USB devices through WinUSB. HidHide keeps the native HID path and controls device visibility. Reopen Studio if prompted.
 3. Compare the two signal rows and test one press in the game. To restore direct access, choose **Disable hiding** (取消屏蔽), wait for completion and reconnect the pad.
 
-In Simple layout, **Physical controller · Preview** (实体手柄 · 预览) shows a preview of mapped input. The diagram independently highlights raw physical controls. **Virtual controller · Output** (虚拟手柄 · 输出) reads buttons and stick directions from Studio's virtual device. It never substitutes physical input, keyboard or mouse activity when the device is unavailable.
+The two rows at the bottom of Simple layout highlight held inputs. Released inputs dim for about seven seconds. In a narrow window the row reserves space for each active category, then gives priority to held inputs. If the row runs out of space, hover over **+N** to see the held and recently released inputs for that row. Leaving the layout or minimizing the window clears the display. Studio does not log individual keyboard or mouse events.
 
-Read events from left to right. Held inputs stay highlighted and remain visible for about seven seconds after release. Stopping output, disconnecting, switching modes or leaving Simple layout clears the virtual history. Studio keeps this history in memory.
+- **Physical controller** (实体手柄) shows native buttons, sticks and available touch contacts, including while virtual output is stopped.
+- **Controller · Keyboard · Mouse** (手柄 · 键盘 · 鼠标) shows controller output in gold, keyboard in teal and mouse in violet. Global mode covers Xbox 360, DualShock 4, DualSense, DualSense Edge, Switch Pro and Switch 2 Pro. GIH and HidHide use the same display. The intermediate controller is excluded.
+- **Sent** (引擎已发) means the local virtual device stream accepted a complete report. **Local** (本地已发) means the standalone mapper submitted it. **Read back** (已回读) indicates a matching device reading. **Waiting for pairing** (待配对) means the USB controller is online but has no active Steam gamepad mapping. A keyboard-only layout may never produce a gamepad button event.
+- **Synthetic** (系统合成) indicates Windows-generated keyboard or mouse events. Other remappers can generate these too. **Virtual USB** (虚拟 USB) indicates an identified VIIPER keyboard or mouse. Ordinary physical typing and mouse input are excluded. Steam keyboard and mouse mappings work independently of USB takeover. The embedded engine creates controllers only, so the unsupported USB keyboard and mouse takeover and blocking controls are unavailable.
+
+In Steam game mode, Steam sends input directly to the game. Studio displays only identifiable Steam controller slots and observed keyboard or mouse events. Exclusive access may prevent a controller reading. In either mode, check the final response in the target application.
+
+### Unlock Steam polling rate (experimental)
+
+In **Settings**, turn on **Unlock Steam polling rate** below the Steam folder. The switch starts off and saves changes automatically. It targets active polling across the Steam client. Studio leaves game VDFs, startup shortcuts and idle polling untouched.
+
+- **Connect.** Studio uses the existing Steam layout sync connection. If prompted, review the option under **Components**, enable it if desired and restart Steam yourself. The polling switch never enables remote debugging. If Steam is closed, Studio waits for it to start.
+- **Verify.** Studio saves the current interval before requesting `controller_rate 0`. Confirmation requires a separate query that returns 0. If the console API or the original value is unavailable, Studio skips the write. If a write cannot be confirmed, it keeps the recovery record. Select **Retry**, or enter just `controller_rate` in the Steam console to inspect the current value.
+- **Restore.** Turning the switch off in the same Steam session restores the previous value and checks it again. Studio preserves an existing zero or a later manual change. Choose **Reapply** to override that change. Closing Studio leaves Steam running. If the switch stays on, Studio checks again on launch and when it detects a new Steam session.
+- **Latency.** Steam reports the setting in microseconds. A readout of 0 confirms the requested value. Measure actual polling separately. With fresh reports and uniformly timed arrivals, increasing actual sampling from 500 Hz to 1000 Hz reduces average waiting at this stage from about 1 ms to 0.5 ms. Controller reports, system scheduling and frame rate still affect total latency. Turn this off if CPU usage or stutter increases.
 
 <a id="rumble"></a>
 ## 7. Test vibration from the virtual controller
@@ -200,8 +264,21 @@ The engine staging step produces `.build/rust-ui/go/sisrcore.dll`. Compare its S
 2. Extract a clean matching portable ZIP into `dist/SISR-Studio-Portable/`. The packaging script includes this entire directory. Keep personal layouts, backups and logs out of it.
 3. Open `Packaging` at the repository root or beside `Source`. **Build.cmd** runs the Rust build and tests, updates the existing package file list and builds both archives. **Repack.cmd** reuses the staged program. Both overwrite matching files in `Release`.
 4. Run `python tools/qa/verify-portable.py` from the project root. Test physical input, mode changes and rumble separately. Export maintained source files with `python tools/source_snapshot.py outputs/SISR-source.zip` using a new filename.
-5. After a full packaging build, run `python tools/qa/test-offline.py verification/check-20 --rounds 20 --relay-race` with a new output directory. Use Windows with the project toolchain, .NET 8 SDK, Node.js and Python with Pillow. Add `--reference <reviewed screenshot directory>` to check the portable package and compare every screen in each round. Check completed rounds in `results.json`. The suite leaves installed drivers and Steam settings unchanged.
-6. On 64-bit Windows, run `python tools/qa/test-engine-abi.py --rounds 20` with 64-bit Python to exercise the packaged DLL offline. This checks buffer boundaries and concurrent stop requests and records the test process handle count after each round. It does not create a virtual controller.
+5. After a full packaging build, run `python tools/qa/test-offline.py verification/check-30 --rounds 30 --debug --relay-race` with a new output directory. Use Windows with the project toolchain, .NET 8 SDK, Node.js and Python with Pillow. Add `--reference <reviewed screenshot directory>` to check the portable package and compare every screen in each round. Check completed rounds in `results.json`. The suite leaves installed drivers and Steam settings unchanged.
+6. On 64-bit Windows, run `python tools/qa/test-engine-abi.py --rounds 30` with 64-bit Python to exercise the packaged DLL offline. This checks buffer boundaries and concurrent stop requests and records the test process handle count after each round. It does not create a virtual controller.
+7. Run `python tools/qa/verify-localization.py dist verification/languages` with a new output directory. This extracts the ZIP to a temporary folder and checks Simplified Chinese, English, custom packs, malformed JSON and layout preservation. For a separate release folder, replace `dist` with `../Release`.
+
+### Relay latency replay
+
+After step 1, run this command from the source directory in PowerShell 7. Use a new result file for each run. The test leaves physical controllers, virtual driver attachments and Steam settings untouched.
+
+~~~powershell
+pwsh -File ./tools/qa/test-relay-latency.ps1 -Result verification/relay.json
+~~~
+
+The default replay sends continuous synthetic input at 125, 250, 500 and 1000 Hz. Timing starts at the relay pipe write and ends when a simulated host reads the USB/IP response. Add `-WaitForAck` to wait for each report or `-PacedHost` to model polling at the advertised input interval. Add `-PendingReads 4` to exercise four concurrent host reads and check order and cancellation. Run this pipe test separately from `-PacedHost` and `-WithMotion`. Use `-WithMotion` to include the Rust decoder and compare normalized input without motion, with one IMU sample and with three IMU subframes. This mode requires Python and the Rust test build. To repeat it without rebuilding, use `-WithMotion -CargoLog <log>` with a successful `pwsh -File ./build-rust.ps1 -Tests` log from the current tree. Check `actual_hz` and `input_spacing` for pauses in the sender. The pipe write and host wait can overlap, so their timings should not be added together.
+
+P99 covers received samples only. Also check the counts for reports over 2 ms, missing samples and missed taps. Hardware sampling, the driver, Steam and the game need separate measurements on a real system.
 
 <a id="notices"></a>
 ## Third-party software and assets
@@ -230,6 +307,8 @@ Direct dependencies from [Cargo.toml](../Cargo.toml) and [Cargo.lock](../Cargo.l
 | slint | 1.19.1 | GPL-3.0-only, selected from Slint's alternatives |
 | libloading | 0.8.9 | ISC |
 | png | 0.18.1 | MIT OR Apache-2.0 |
+| crc32fast | 1.5.6 | MIT OR Apache-2.0 |
+| serde | 1.0.230 | MIT OR Apache-2.0 |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 |
 

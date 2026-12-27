@@ -1,4 +1,8 @@
 mod batch;
+pub(crate) use batch::{
+    DISPLACED_SHORTCUTS, directories as pin_directories, publish_shortcuts,
+    restore_shortcuts, shortcut_recovery_pending,
+};
 mod family_name;
 pub mod removal;
 pub use family_name::visible_for_mode;
@@ -9,6 +13,8 @@ pub(crate) fn physical_layout(text: &str, kind: &str) -> Result<String, String> 
 }
 pub use output::{for_output, for_selection};
 mod named;
+mod placeholder;
+pub(crate) use placeholder::blank_game_autosave;
 mod running;
 pub mod snapshot;
 use crate::Editor;
@@ -67,10 +73,17 @@ fn reg(hive: isize, sub: &str, k: &str, flag: u32) -> Option<Vec<u16>> {
     buf.truncate((size / 2) as usize);
     Some(buf)
 }
+pub(crate) fn steam_user_setting(key:&str) -> Option<String> {
+    let value=reg(HKCU,r"Software\Valve\Steam",key,2)?;
+    String::from_utf16(&value).ok().map(|s|s.trim_end_matches('\0').to_owned()).filter(|s|!s.is_empty())
+}
 fn number(sub: &str, key: &str) -> u32 {
     reg(HKCU, &format!("Software\\Valve\\Steam{sub}"), key, 16)
         .filter(|v| v.len() == 2)
         .map_or(0, |v| v[0] as u32 | ((v[1] as u32) << 16))
+}
+pub(crate) fn steam_pid() -> u32 {
+    number("\\ActiveProcess", "pid")
 }
 pub fn active() -> u32 {
     number("", "RunningAppID")
@@ -533,10 +546,20 @@ unsafe extern "system" {
     fn MoveFileW(old: *const u16, new: *const u16) -> i32;
 }
 
-// Publish a fully written, verified file. In contrast to fs::rename,
-// MoveFileW never overwrites an existing layout, even if Steam races us.
-fn publish_new(path: &Path, text: &str) -> Result<bool, String> {
+// Publish a fully written file without replacing a concurrent creation.
+pub(crate) fn publish_absent(tmp:&Path,path:&Path)->std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let from = wide(tmp);
+    let to = wide(path);
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn publish_new(path: &Path, text: &str) -> Result<bool, String> {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
     let result = (|| {
@@ -548,13 +571,7 @@ fn publish_new(path: &Path, text: &str) -> Result<bool, String> {
         if Editor::load(&tmp)?.profile.text != text {
             return Err("副本校验失败".into());
         }
-        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-        let from = wide(&tmp);
-        let to = wide(path);
-        if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } != 0 {
-            return Ok(true);
-        }
-        let err = std::io::Error::last_os_error();
+        let Err(err) = publish_absent(&tmp,path) else { return Ok(true) };
         if err.kind() == std::io::ErrorKind::AlreadyExists {
             Ok(false)
         } else {
@@ -803,7 +820,50 @@ fn select_into(src: &Path, dest: &Path, imported: bool) -> Result<(Editor, bool)
 }
 
 pub fn preferred(game: bool) -> Option<PathBuf> {
-    preferred_in(&target(game)?)
+    preferred_in(&target(game)?, game)
+}
+
+/// Repair only a validated change on the active named document. The batch
+/// transaction pins both observed files, stages a backup and checks link counts.
+pub(crate) fn restore_delays(
+    ed:&mut Editor, active:&Path, game:bool, recent_apply:bool, backups:&Path,
+) -> Result<bool,String> {
+    restore_delays_in(ed,active,recent_apply,backups,std::time::Instant::now(),|p|is_current_layout(p,game))
+}
+pub(crate) fn restore_delays_in(
+    ed:&mut Editor, active:&Path, recent_apply:bool, backups:&Path, now:std::time::Instant,
+    current:impl Fn(&Path)->bool,
+) -> Result<bool,String> {
+    let path=ed.path.as_deref().ok_or("缺少布局路径")?;
+    if ed.sync_blocked || ed.profile.text!=ed.base || ed.saved!=ed.base || !current(path) || !current(active) {
+        ed.delays.cancel();
+        return Err("检测到草稿、冲突或目标切换，未恢复延迟".into());
+    }
+    let Some((text,peer))=ed.delays.prepared(path,&ed.base,active,recent_apply,now)? else {return Ok(false)};
+    let profile=crate::profile::Profile::parse_selected(text.clone(),ed.profile.layer.as_deref())?;
+    require_mapping(&profile)?;
+    let mut files=vec![(path.to_owned(),Some(ed.base.clone()),text.clone())];
+    if let Some((source,raw))=peer {
+        if source.parent()!=path.parent() || source!=active || source==path {
+            return Err("Steam 自动保存目标已变化".into());
+        }
+        files.push((source,Some(raw.clone()),raw));
+    }
+    if !current(path) || !current(active) {return Err("映射目标已切换，未恢复延迟".into());}
+    let _lease=ed.delays.authorize(path)?;
+    batch::commit(files,backups)?;
+    if fs::read_to_string(path).ok().as_ref()!=Some(&text) {
+        return Err("Steam 再次修改布局，已暂停恢复".into());
+    }
+    ed.profile=profile;
+    ed.saved=text.clone();
+    ed.base=text;
+    ed.version=crate::version();
+    ed.edited_at=None;
+    ed.history.clear();
+    ed.redo.clear();
+    ed.delays.repaired(now);
+    Ok(true)
 }
 
 pub fn adopt_autosave(
@@ -818,7 +878,7 @@ pub fn adopt_autosave(
     })
 }
 
-fn adopt_autosave_in(
+pub(crate) fn adopt_autosave_in(
     ed: &mut Editor,
     autosave_path: &Path,
     mode: i32,
@@ -830,6 +890,9 @@ fn adopt_autosave_in(
         return Err("无效的自动保存布局".into());
     }
     let raw = fs::read_to_string(autosave_path).map_err(|e| e.to_string())?;
+    if game && blank_game_autosave(autosave_path, &raw) {
+        return Ok(false);
+    }
     let Some(cur_path) = ed.path.clone().filter(|p| current(p)) else {
         return Ok(false);
     };
@@ -841,28 +904,28 @@ fn adopt_autosave_in(
         .as_os_str()
         .eq_ignore_ascii_case(autosave_path.as_os_str())
     {
-        let typed_raw = output::typed(&raw, kind)?;
-        if typed_raw == ed.base {
-            return Ok(false);
+        if ed.sync_blocked || ed.profile.text != ed.base || ed.saved != ed.base {
+            return Err("已有草稿或冲突，未导入自动保存布局".into());
         }
-        let doc = mapped(autosave_path)?;
-        if doc.profile.controller == kind {
-            *ed = doc;
-            return Ok(true);
+        if raw == ed.base {return Ok(false);}
+        // Like the regular disk poll, adopt this same-file revision as read.
+        // A read must not overwrite an external change of controller type.
+        let next = crate::profile::Profile::parse(raw.clone())?.keep_external_layer(&ed.profile);
+        require_mapping(&next)?;
+        if !current(&cur_path) || fs::read_to_string(&cur_path).map_err(|e|e.to_string())?!=raw {
+            return Err("自动保存布局已再次变化，请稍后重试".into());
         }
-        let next_profile = crate::profile::Profile::parse(typed_raw)?;
-        let prev = std::mem::replace(&mut ed.profile, next_profile);
-        match ed.sync(true, backups) {
-            Ok(crate::sync::Change::Written | crate::sync::Change::Read) => {
-                ed.version = crate::version();
-                return Ok(true);
-            }
-            Ok(crate::sync::Change::No) => return Ok(false),
-            Err(e) => {
-                ed.profile = prev;
-                return Err(e);
-            }
-        }
+        let mut guard=ed.delays.reload(&cur_path);
+        guard.carry_from(&ed.delays,ed.version,&ed.base,&raw);
+        ed.delays=guard;
+        ed.profile=next;
+        ed.saved=raw.clone();
+        ed.base=raw;
+        ed.history.clear();
+        ed.redo.clear();
+        ed.edited_at=None;
+        ed.version=crate::version();
+        return Ok(true);
     }
     // A signature change may be an old autosave becoming visible again.
     // Import only into a clean document, and pin the destination bytes at commit.
@@ -873,9 +936,7 @@ fn adopt_autosave_in(
     if rendered == ed.base {
         return Ok(false);
     }
-    let next =
-        crate::profile::Profile::parse_selected(rendered.clone(), ed.profile.layer.as_deref())
-            .or_else(|_| crate::profile::Profile::parse(rendered.clone()))?;
+    let next = crate::profile::Profile::parse(rendered.clone())?.keep_external_layer(&ed.profile);
     require_mapping(&next)?;
     if !current(&cur_path)
         || !crate::steam::is_newer_than(autosave_path, &cur_path)
@@ -889,15 +950,22 @@ fn adopt_autosave_in(
         // A no-op source job pins and verifies it without rewriting or backing it up.
         changes.push((autosave_path.to_owned(), Some(raw.clone()), raw));
     }
+    let observed=if ed.delays.has_rules() && autosave_path.parent()==cur_path.parent() {changes.get(1).map(|c|c.2.clone())} else {None};
     batch::commit(changes, backups)?;
+    if let Some(peer)=observed {
+        ed.delays.observed(ed.version,&ed.base,&rendered,Some((autosave_path,&peer)));
+    } else {ed.delays.cancel();}
     ed.profile = next;
     ed.base = rendered.clone();
     ed.saved = rendered;
+    // These are snapshots of a different external revision, not a local save.
+    ed.history.clear();
+    ed.redo.clear();
     ed.edited_at = None;
     ed.version = crate::version();
     Ok(true)
 }
-fn preferred_in(dir: &Path) -> Option<PathBuf> {
+fn preferred_in(dir: &Path, game: bool) -> Option<PathBuf> {
     // On Windows DirEntry has the modification time from directory enumeration.
     // Walk newest first, falling through only when the candidate isn't a layout.
     let mut files: Vec<_> = fs::read_dir(dir)
@@ -918,7 +986,9 @@ fn preferred_in(dir: &Path) -> Option<PathBuf> {
         .into_iter()
         .rev()
         .map(|(_, path)| path)
-        .find(|path| read_mapping(path).is_ok())
+        .find(|path| read_mapping(path).is_ok_and(|doc| {
+            !game || !blank_game_autosave(path, &doc.text)
+        }))
 }
 pub fn template(mode: i32) -> Result<Editor, String> {
     template_for(mode, false)
@@ -1136,9 +1206,9 @@ fn preferred_skips_newer_invalid_files() {
         file.write_all(text.as_bytes()).unwrap();
         file.set_modified(now - Duration::from_secs(age)).unwrap();
     }
-    assert_eq!(preferred_in(&dir), Some(dir.join("best.VDF")));
+    assert_eq!(preferred_in(&dir, true), Some(dir.join("best.VDF")));
     fs::remove_file(dir.join("best.VDF")).unwrap();
-    assert_eq!(preferred_in(&dir), Some(dir.join("old.vdf")));
+    assert_eq!(preferred_in(&dir, true), Some(dir.join("old.vdf")));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1211,6 +1281,8 @@ fn adopt_autosave_merges_steam_edits_into_named_layout_idempotently() {
     fs::write(&user_path, &initial).unwrap();
     let mut ed = Editor::load(&user_path).unwrap();
 
+    ed.remember_revision("earlier document".into());
+    ed.redo.push(crate::Revision{text:"stale redo".into(),rules:Default::default()});
     // Simulate Steam saving an autosave edit on either idx 1 (020bf619a500.vdf) or idx 0 (c1ea054cd4a1.vdf)
     let autosave = dir.join("020bf619a500.vdf");
     let edited_by_steam = initial
@@ -1242,9 +1314,11 @@ fn adopt_autosave_merges_steam_edits_into_named_layout_idempotently() {
     assert_eq!(ed.base, initial);
     assert_eq!(fs::read_to_string(&user_path).unwrap(), initial);
     assert!(!backups.exists());
+    assert_eq!((ed.history.len(), ed.redo.len()), (1, 1));
     fs::remove_file(alias).unwrap();
 
     assert!(adopt_autosave_in(&mut ed, &autosave, 1, false, &backups, |_| true).unwrap());
+    assert!(ed.history.is_empty() && ed.redo.is_empty());
     assert_eq!(fs::read_to_string(&autosave).unwrap(), edited_by_steam);
     let batch = fs::read_dir(&backups).unwrap().next().unwrap().unwrap().path();
     assert!(!batch.join(autosave.file_name().unwrap()).exists());

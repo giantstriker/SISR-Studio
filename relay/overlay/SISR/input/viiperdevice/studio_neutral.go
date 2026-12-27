@@ -13,6 +13,7 @@ import (
 // feedback consumer. Discard queued button/axis updates and start a fresh
 // typed state, including the model's rest position and inactive contacts.
 func (d *Device) Neutralize() {
+	d.SetOutputMapped(false)
 	d.rumble.Store(0)
 	d.effects.Store(nil)
 	if d.IsClosed() {
@@ -34,7 +35,7 @@ func (d *Device) Neutralize() {
 		select {
 		case <-d.stateChan:
 		default:
-			d.QueueStateSend()
+			d.queueState(true)
 			return
 		}
 	}

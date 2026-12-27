@@ -342,7 +342,7 @@ async (app, choice, target = null) => {
             }
         }
         const editorBusy = blocked();
-        return present() ? {connected:true, url:url ?? "", sourceUrl, editorBusy, primaryGuard, mirrorGuard} : missing();
+        return present() ? {connected:true, url:url ?? "", sourceUrl, editorBusy, editorKnown:canDetectEditor(), primaryGuard, mirrorGuard} : missing();
     }
 
     // A first selection can have no Steam configset entry yet. Let Steam create it.

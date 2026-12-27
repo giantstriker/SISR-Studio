@@ -169,6 +169,62 @@ pub(super) fn quick(
         verify(cmd);
         undo();
     }
+    // Exercise the two parameterized actions through the compact mouse page,
+    // including rejected edits, a fresh VDF parse and editing the same row.
+    for (id, input, command, value, caption, image) in [
+        ("mousecoord:0", "1234, 567", "controller_action MOUSE_POSITION 1234 567",
+         "1234, 567", "鼠标定位 (1234, 567)", "quick-mouse-position-test.png"),
+        ("mousecoord:1", "-120， 35", "controller_action mouse_delta -120 35",
+         "-120, 35", "鼠标偏移 (-120, 35)", "quick-mouse-delta-test.png"),
+    ] {
+        open();
+        tap("keys:1");
+        tap(id);
+        assert!(w.get_modal() && w.get_block_sync());
+        assert_eq!(w.get_entry(), "0, 0");
+        w.set_entry("12,".into());
+        tap("ok");
+        assert!(w.get_modal());
+        assert_eq!(state.borrow().profile.text, original);
+        w.set_entry(input.into());
+        tap("ok");
+        verify(command);
+        let saved = state.borrow().profile.text.clone();
+        let parsed = Profile::parse(saved.clone())?;
+        assert_eq!(parsed.command_label(0, 0).0, command);
+        assert_eq!(parsed.sets[0].rows[0].output, caption);
+        tap("keys:1");
+        assert_eq!(tile(w, id).kind, 5);
+        assert!(w.get_tiles().iter().any(|t| t.label.contains(caption)));
+        let callout = if id == "mousecoord:0" { "定位 1234,567" } else { "偏移 -120,35" };
+        assert!(w.get_tiles().iter().any(|t| t.label == callout));
+        shot(image)?;
+        tap(id);
+        assert_eq!(w.get_entry(), value);
+        if id == "mousecoord:1" {
+            shot("quick-mouse-input-test.png")?;
+        }
+        w.set_entry("999, -999".into());
+        tap("cancelentry");
+        assert!(!w.get_modal());
+        assert_eq!(state.borrow().profile.text, saved);
+        undo();
+    }
+    // Add to an unbound trigger without replacing the existing regular press.
+    for press in 1..6 {
+        open();
+        tap(&format!("trig:{press}"));
+        tap("keys:1");
+        let index = press % 2;
+        tap(&format!("mousecoord:{index}"));
+        w.set_entry("-10, 40".into());
+        tap("ok");
+        let cmd = picker::MOUSE_MOTIONS[index as usize].1;
+        verify(&format!("{cmd} -10 40"));
+        assert_eq!(w.get_trigger_index(), press);
+        assert_eq!(state.borrow().profile.command_label(0, 0).0, "xinput_button A");
+        undo();
+    }
     // The same page also remains reachable from an existing macro group.
     // A camera sub-command must not replace the first gamepad binding.
     open();
@@ -205,5 +261,88 @@ pub(super) fn quick(
     act("escape");
     undo();
     open();
+    let prior_status = w.get_status();
+    tap("macro");
+    let normal = w.get_delay();
+    tap("delaybase");
+    w.set_entry("1001".into());
+    act("ok");
+    assert_eq!(w.get_delay(), normal);
+    if w.get_modal() {
+        act("cancelentry");
+    }
+    tap("ma:16");
+    assert!(w.get_status().contains("实验功能"), "{}", w.get_status());
+    tap("delaybase");
+    w.set_entry("60001".into());
+    act("ok");
+    assert_eq!(w.get_delay(), normal);
+    if w.get_modal() {
+        act("cancelentry");
+    }
+    tap("delaybase");
+    w.set_entry("3000".into());
+    act("ok");
+    assert_eq!(w.get_delay(), "3000");
+    w.invoke_drag(0, 0, 0);
+    tap("delayadd");
+    assert_eq!(w.get_blocks().row_data(1).unwrap(), "3000 ms");
+    w.invoke_operate("block:0:1".into(), 2);
+    assert!(w.get_modal());
+    w.set_entry("60000".into());
+    act("ok");
+    assert_eq!(w.get_blocks().row_data(1).unwrap(), "60000 ms");
+    shot("extended-macro-test.png")?;
+    tap("ma:2");
+    assert!(!w.get_timeline(), "{}", w.get_status());
+    assert_eq!(w.get_blocks().row_count(), 0);
+    assert_eq!(w.get_delay(), normal);
+    let saved = state.borrow().profile.text.clone();
+    assert!(saved.contains(r#""delay_end" "60000""#));
+    assert!(state.borrow().delays.has_rules());
+    act("undo");
+    assert_eq!(state.borrow().profile.text, original);
+    assert!(!state.borrow().delays.has_rules());
+    act("redo");
+    assert_eq!(state.borrow().profile.text, saved);
+    open();
+    tap("macro");
+    assert_eq!(w.get_blocks().row_data(1).unwrap(), "60000 ms");
+    tap("delaybase");
+    assert!(
+        w.get_tiles()
+            .iter()
+            .any(|t| t.label.contains("60000 ms") && t.label.contains("范围"))
+    );
+    act("cancelentry");
+    act("escape");
+    // Simulate an external clamp in memory. Never touch a user's Steam layout.
+    let clipped = saved.replace(r#""delay_end" "60000""#, r#""delay_end" "1000""#);
+    state.borrow_mut().profile = Profile::parse(clipped.clone())?;
+    state.borrow().draw(w, 0);
+    open();
+    tap("macro");
+    assert_eq!(w.get_blocks().row_data(1).unwrap(), "1000 ms");
+    shot("extended-recovery-test.png")?;
+    tap("ma:17");
+    assert_eq!(w.get_blocks().row_data(1).unwrap(), "60000 ms");
+    act("escape");
+    assert_eq!(state.borrow().profile.text, clipped);
+    state.borrow_mut().profile = Profile::parse(saved)?;
+    undo();
+    open();
+    // Invalidate an open picker as soon as an external revision replaces the rows.
+    act("picker");
+    assert!(w.get_modal());
+    state.borrow().draw_external(w, 0);
+    assert!(w.get_stale_mapping());
+    act("key:0");
+    assert_eq!(state.borrow().profile.text, original);
+    assert!(!w.get_modal() && w.get_selected() == -1);
+    assert!(w.get_status().contains("布局已由外部更新"));
+    open();
+    // This test leaves the original mapping active. Keep its deliberately
+    // injected stale-edit warning out of unrelated visual fixtures.
+    w.set_status(prior_status);
     Ok(())
 }

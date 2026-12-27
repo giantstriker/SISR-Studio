@@ -417,6 +417,13 @@ impl Profile {
                 return change(self, edits);
             }
         }
+        if matches!(k, "delay_start" | "delay_end") && let Some(o) = e.get("settings")
+            && (e.all("settings").count() != 1 || o.value.is_some()
+                || o.all(k).chain(o.all(alias(k))).count() > 1
+                || o.all(k).chain(o.all(alias(k))).any(|entry| entry.value.is_none()))
+        {
+            return Err("延迟字段重复或格式异常，未覆盖原设置".into());
+        }
         let edit = if let Some(o) = e.get("settings") {
             set(
                 o,

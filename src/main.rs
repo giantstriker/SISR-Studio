@@ -1,12 +1,18 @@
 #![windows_subsystem = "windows"]
+// Track content-only source changes even when a copied file retains an older
+// mtime. Cargo records the value in its dep-info without a runtime check.
+const _: Option<&str> = option_env!("SISR_BUILD_INPUT_SHA256");
 mod advanced;
 mod catalog;
 mod cli;
 mod desktop;
 mod diagnostic;
 mod edit;
+mod editor_files;
 mod engine;
+mod exit_guard;
 mod hid;
+mod i18n;
 mod isolation;
 mod live_rows;
 mod mode_switch;
@@ -42,20 +48,24 @@ use ui::{Mapping, Studio};
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 
 // Display only. The Steam shortcut name and existing layout directories are separate identities.
+const WINDOW_TITLE: &str = concat!(
+    "SISR Studio ", env!("CARGO_PKG_VERSION_MAJOR"), ".",
+    env!("CARGO_PKG_VERSION_MINOR"), ".", env!("CARGO_PKG_VERSION_PATCH"), " Alpha"
+);
 const PRODUCT_NAME: &str = "SISR Studio";
 
 fn dialog_title(action: &str) -> Vec<u16> {
     let title = if action.is_empty() {
         PRODUCT_NAME.to_owned()
     } else {
-        format!("{action} · {PRODUCT_NAME}")
+        format!("{} · {PRODUCT_NAME}", i18n::tr(action))
     };
     title.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn choose() -> Option<PathBuf> {
     let mut path = [0u16; 32768];
-    let filter: Vec<_> = "Steam 手柄布局文件 (*.vdf)\0*.vdf\0\0"
+    let filter: Vec<_> = format!("{} (*.vdf)\0*.vdf\0\0", i18n::tr("Steam 手柄布局文件"))
         .encode_utf16()
         .collect();
     let title = dialog_title("打开手柄布局");
@@ -143,7 +153,7 @@ fn load_mode(
         let doc = Editor::load(&path)?;
         catalog::for_output(&doc, mode, game)?.0
     } else if game && id != 0 && catalog::target(true).is_some() {
-        let (doc, created) = catalog::ensure_default_game_vdf(mode)?;
+        let (doc, created) = catalog::ensure_default_game_vdf(id, mode)?;
         auto_created = created;
         doc
     } else {
@@ -199,13 +209,18 @@ fn version() -> u64 {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
+struct Revision {
+    text:String,
+    rules:timeline::protection::Rules,
+}
 struct Editor {
+    delays: timeline::protection::Guard,
     edited_at: Option<std::time::SystemTime>,
     version: u64,
-    redo: Vec<String>,
+    redo: Vec<Revision>,
     profile: Profile,
     file: String,
-    history: Vec<String>,
+    history: Vec<Revision>,
     saved: String,
     base: String,
     path: Option<PathBuf>,
@@ -229,6 +244,7 @@ impl Editor {
         };
         let profile = Profile::parse(text.clone())?;
         Ok(Self {
+            delays: timeline::protection::Guard::load(p),
             profile,
             file: p.file_name().unwrap_or_default().to_string_lossy().into(),
             history: vec![],
@@ -242,11 +258,67 @@ impl Editor {
             saved: text,
         })
     }
+    fn remember_revision(&mut self,text:String) {
+        let rules = self.delays.rules.clone();
+        self.delays.cancel();
+        self.delays.rules.retain_after_edit(&text,&self.profile.text);
+        self.history.push(Revision{text,rules});
+    }
+
+    // Parse before moving either stack. The delay rules belong to the same
+    // revision as the VDF, including when the next layer no longer exists.
+    fn restore_revision(&mut self, redo: bool) -> Result<bool, String> {
+        let (source, destination) = if redo {
+            (&mut self.redo, &mut self.history)
+        } else {
+            (&mut self.history, &mut self.redo)
+        };
+        let Some(revision) = source.last() else { return Ok(false) };
+        let mut text = revision.text.clone();
+        if motion_ms::enabled()
+            && let Ok((converted, true)) = motion_ms::enforce_vdf_lossless_base(&text)
+        {
+            text = converted;
+        }
+        let profile = Profile::parse_selected(text.clone(), self.profile.layer.as_deref())
+            .or_else(|_| Profile::parse(text))?;
+        let Some(revision) = source.pop() else { return Ok(false) };
+        self.delays.cancel();
+        destination.push(Revision {
+            text: std::mem::replace(&mut self.profile, profile).text,
+            rules: std::mem::replace(&mut self.delays.rules, revision.rules),
+        });
+        self.version = version();
+        self.edited_at = Some(std::time::SystemTime::now());
+        Ok(true)
+    }
+
+    fn persist_delays(&mut self, w: &Studio) -> bool {
+        if !self.delays.changed() || self.base != self.profile.text || self.sync_blocked {
+            return true;
+        }
+        if let Some(path) = self.path.as_deref().filter(|p| catalog::is_current_layout(p, w.get_game_mode()))
+            && let Err(reason) = self.delays.persist(path, &self.base)
+        {
+            notify(w, -1, format!("布局已保存，延长保护未登记 · {reason}"));
+            return false;
+        }
+        true
+    }
+
+    fn draw_external(&self, w: &Studio, set: usize) {
+        // Never restore a numeric row across a document replacement. A menu can
+        // still point at that row even after the binding itself was deleted.
+        if w.get_modal() || !w.get_input_name().is_empty() {
+            w.set_stale_mapping(true);
+        }
+        self.draw(w, set);
+    }
     fn draw(&self, w: &Studio, set: usize) {
         if w.get_file().as_str() != self.file || (w.get_sync_result() == -2 && !self.sync_blocked) {
             w.set_sync_result(0);
         }
-        let set = set.min(self.profile.sets.len() - 1);
+        let set = self.profile.visible_set(set);
         let mut targets = vec![
             SharedString::from("无"),
             SharedString::from("上一操作集"),
@@ -340,8 +412,8 @@ impl Editor {
                 if self.history.len() >= 32 {
                     self.history.remove(0);
                 }
-                self.history
-                    .push(std::mem::replace(&mut self.profile, new).text);
+                let old = std::mem::replace(&mut self.profile,new).text;
+                self.remember_revision(old);
                 self.draw(w, set);
                 w.set_status(msg.into());
             }
@@ -407,6 +479,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() == 1 && args[0] == "--fill-library-art" {
         shortcut::art::install()?;
         return Ok(());
+    }
+    if args.len() == 1 && args[0]=="--setup-steam" {
+        std::process::exit(shortcut::setup());
     }
     if args.len() == 1 && args[0] == "--register-steam" {
         let gid = shortcut::register_offline()?;
@@ -482,6 +557,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let w = Studio::new()?;
+    w.set_window_caption(WINDOW_TITLE.into());
+    if !exit_guard::install() {
+        eprintln!("未检测到可保护的窗口事件队列，仍可通过主窗口正常退出。");
+    }
     if let Ok(icon) = slint::Image::load_from_path(&root().join("assets/app.png")) {
         w.set_brand(icon);
     }
@@ -489,6 +568,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let regular = args.is_empty() || args.iter().any(|a| a == "--studio-relay" || a == "--engine");
     if regular { ps::observe(&hid::pads()); ps::commit(ps::wanted(1)); }
     let preferences = desktop::prefs();
+    i18n::install(&w, &preferences, args.first().is_some_and(|s|s=="--smoke"));
     if regular {
         let _ = motion_ms::enabled();
     }
@@ -528,6 +608,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let text = include_str!("../examples/demo.vdf").to_string();
             w.set_status("当前为示例布局。请从左上角选择布局，或导入本地 VDF。".into());
             Editor {
+                delays: Default::default(),
                 profile: Profile::parse(text.clone())?,
                 file: "示例 · PS4".into(),
                 history: vec![],
@@ -571,6 +652,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut vibration = rumble::Mixer::default();
     let mut signals = signal_row::Monitor::default();
     let mut suspended=false;
+    let mut retry_pads=std::time::Instant::now()+std::time::Duration::from_millis(500);
+    let mut retry_ms=500u64;
     let mut pads = match pads::Pads::new() {
         Ok(p) => Some(p),
         Err(e) => {
@@ -587,15 +670,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(w) = weak.upgrade() {
                 eng.borrow_mut().tick(&w);
                 if hid::switcher::suspend_hid(){
-                    drop(pads.take());suspended=true;hid::switcher::released();
-                }else if suspended{
-                    pads=pads::Pads::new().ok();suspended=pads.is_none();
+                    if !suspended {
+                        drop(pads.take());
+                        pads::clear_source(&w);
+                        w.set_device("正在切换手柄访问方式".into());
+                        suspended=true;
+                    }
+                    hid::switcher::released();
+                }else if pads.is_none() && (suspended||std::time::Instant::now()>=retry_pads) {
+                    suspended=false;
+                    match pads::Pads::new(){
+                        Ok(p)=>{pads=Some(p);retry_ms=500;}
+                        Err(error)=>{
+                            w.set_device(error.into());
+                            retry_ms=(retry_ms*2).min(8000);
+                            retry_pads=std::time::Instant::now()+std::time::Duration::from_millis(retry_ms);
+                        }
+                    }
                 }
+                let reports=signals.reports(&w);
                 if let Some(p) = &mut pads {
-                    p.poll(&w);
+                    p.poll_with_output(&w,reports.as_ref().map(|batch|batch.last.model));
                     if w.get_startup_check().is_empty() && (regular || w.get_page()==5) { vibration.tick(&w,p); }
                 }
-                signals.tick(&w, pads.as_ref());
+                signals.tick(&w, pads.as_ref(),reports.as_ref());
                 live_rows::tick(&w);
             }
         },
@@ -675,6 +773,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
             if sync_handle.borrow().editing_in_steam() {
+                ed.delays.cancel();
                 // Probe only. Neither heal the file nor publish a local draft during a native edit.
                 sync_handle.borrow_mut().tick(&w,&mut ed);
                 return;
@@ -696,21 +795,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(sync::Change::No) => {}
                 Ok(sync::Change::Read) => {
                     w.set_sync_result(0);
-                    let keep = w.get_modal().then(|| {
-                        (w.get_selected(), w.get_input_name(), w.get_trigger_index())
-                    });
-                    ed.draw(&w, w.get_set_index() as usize);
-                    if let Some((sel, input, trig)) = keep {
-                        w.set_selected(sel);
-                        w.set_input_name(input);
-                        w.set_trigger_index(trig);
-                    }
+                    if !w.get_syncing() { ed.delays.cancel(); }
+                    ed.draw_external(&w, w.get_set_index() as usize);
                     w.set_status("已加载其他应用对布局的更改".into());
                     // A file notification is not an instruction to re-select Steam's layout.
                     sync_handle.borrow_mut().cancel();
                     w.set_dirty(false);
                 }
                 Ok(sync::Change::Written) => {
+                    ed.persist_delays(&w);
                     if w.get_file().as_str() != ed.file {
                         let keep = w.get_modal().then(|| {
                             (w.get_selected(), w.get_input_name(), w.get_trigger_index())
@@ -744,6 +837,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pause_handle = live.clone();
     bind!(on_sync_toggle, |ui, ed| {
         if ui.get_syncing() {
+            ed.delays.cancel();
             ui.set_syncing(false);
             pause_handle.borrow_mut().pause_auto(&ui);
             ui.set_status("实时同步已关闭，后续更改需手动保存".into());
@@ -751,9 +845,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
-        let msg: Vec<_> = "是否为所有布局开启实时同步？切换布局、切换游戏或重启后仍然有效。当前和后续的布局更改将自动保存，首次写入前会备份原文件。示例和备份预览不会写回。\0"
-            .encode_utf16()
-            .collect();
+        let msg = i18n::wide("是否为所有布局开启实时同步？切换布局、切换游戏或重启后仍然有效。当前和后续的布局更改将自动保存，首次写入前会备份原文件。示例和备份预览不会写回。");
         let ttl = dialog_title("开启实时同步");
         if unsafe {
             MessageBoxW(
@@ -766,6 +858,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             ed.sync_blocked = false;
             ui.set_sync_result(0);
+            // A pending observation from a manual save while paused must
+            // never become a new permission to repair when syncing resumes.
+            ed.delays.cancel();
             ui.set_syncing(true);
 
             ui.set_status("实时同步已开启".into());
@@ -786,8 +881,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let id = catalog::selected_game().unwrap_or(0) as i32;
                 let phys_changed = pads::detected_physical_mode(&w).is_some_and(|m| m != w.get_mode());
-                if (w.get_layout_game_id() != id || phys_changed)
-                    && let Ok(mut e) = game_editor.try_borrow_mut()
+                if let Ok(mut e) = game_editor.try_borrow_mut()
+                    && (w.get_layout_game_id() != id || phys_changed
+                        // The account / target can become available after a template was drawn.
+                        || (id > 0 && e.path.is_none() && !e.sync_blocked && catalog::target(true).is_some()))
                     && let Ok(mut sync) = mode_live.try_borrow_mut()
                     && let Err(err) = load_mode(&w, &mut e, &mut sync, true)
                 {
@@ -931,17 +1028,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ed.apply(&ui, ui.get_set_index() as usize, next, "已更新光标切换规则");
     });
     bind!(on_change_set, |ui, ed, i| {
-        if ed.profile.layer.is_some() && i as usize + 1 < ed.profile.sets.len() {
-            ed.profile = Profile::parse(ed.profile.text.clone()).expect("valid layout");
+        let Ok(index) = usize::try_from(i) else { return };
+        if index >= ed.profile.sets.len() { return; }
+        if ed.profile.layer.is_some() && index < ed.profile.sets.len().saturating_sub(1) {
+            match Profile::parse(ed.profile.text.clone()) {
+                Ok(base) => ed.profile = base,
+                Err(reason) => {
+                    ui.set_status(reason.into());
+                    return;
+                }
+            }
         }
-        if (i as usize) < ed.profile.sets.len() {
-            ed.draw(&ui, i as usize);
-        }
+        ed.draw(&ui, index);
     });
     bind!(on_select_row, |ui, ed, i| {
-        if let Some(row) = ed.profile.sets[ui.get_set_index() as usize]
-            .rows
-            .get(i as usize)
+        if let Some(row) = ed.profile.sets.get(ui.get_set_index() as usize)
+            .and_then(|s| s.rows.get(i as usize))
         {
             ui.set_input_name(row.source.as_str().into());
             ui.set_trigger_index(
@@ -960,9 +1062,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui.set_status("请先选择手柄按键".into());
             return;
         }
-        let label = edit::LABELS[i as usize];
+        let (Some(&label), Some(set)) = (edit::LABELS.get(i as usize),
+            ed.profile.sets.get(ui.get_set_index() as usize)) else { return };
         ui.set_trigger_index(i);
-        let idx = ed.profile.sets[ui.get_set_index() as usize]
+        let idx = set
             .rows
             .iter()
             .position(|r| r.source == name.as_str() && r.trigger == label);
@@ -991,16 +1094,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let macros = draft.clone();
     let timeline_ref = draft.clone();
     bind!(on_macro_action, |ui, ed, op, value| {
-        match macros.borrow_mut().action(&ui, op, value, &ed.profile) {
-            Ok(Some(next)) => ed.apply(
-                &ui,
-                ui.get_set_index() as usize,
-                Ok(next),
-                "宏已添加至当前布局",
-            ),
+        let mut draft = macros.borrow_mut();
+        match draft.action(&ui, op, value, &ed.profile, &ed.delays.rules) {
+            Ok(Some((next,mut rules))) => {
+                let before=ed.version;
+                ed.apply(&ui,ui.get_set_index() as usize,Ok(next),"宏已添加至当前布局");
+                if ed.version!=before {
+                    rules.retain_after_edit(ed.history.last().map_or("",|r|r.text.as_str()),&ed.profile.text);
+                    ed.delays.rules=rules;
+                    ed.persist_delays(&ui);
+                } else {
+                    ui.set_timeline(true);
+                }
+            }
             Ok(None) => {}
             Err(e) => ui.set_status(e.into()),
         }
+        if !ui.get_timeline() { draft.close(&ui); }
     });
     bind!(on_assign, |ui, ed, i| {
         if ui.get_timeline() {
@@ -1041,18 +1151,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ed.version = version();
                 ed.edited_at = Some(std::time::SystemTime::now());
                 ed.redo.clear();
-                ed.history.push(old.text);
+                ed.remember_revision(old.text);
                 ed.draw(&ui, set);
-                ui.set_input_name(
-                    ed.profile.sets[set].rows[row as usize]
-                        .source
-                        .as_str()
-                        .into(),
-                );
+                let Some(binding) = ed.profile.sets.get(set).and_then(|s| s.rows.get(row as usize)) else {
+                    ui.set_selected(-1);
+                    ui.set_input_name("".into());
+                    ui.set_trigger_index(-1);
+                    return;
+                };
+                ui.set_input_name(binding.source.as_str().into());
                 ui.set_trigger_index(
                     edit::LABELS
                         .iter()
-                        .position(|t| *t == ed.profile.sets[set].rows[row as usize].trigger)
+                        .position(|t| *t == binding.trigger)
                         .map_or(-1, |i| i as i32),
                 );
                 ui.set_selected(row);
@@ -1064,20 +1175,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     bind!(on_undo, |ui, ed| {
-        if let Some(mut text) = ed.history.pop() {
-            if motion_ms::enabled()
-                && let Ok((converted, true)) = motion_ms::enforce_vdf_lossless_base(&text)
-            {
-                text = converted;
+        match ed.restore_revision(false) {
+            Ok(true) => {
+                ed.persist_delays(&ui);
+                ed.draw(&ui, ui.get_set_index() as usize);
+                ui.set_status("已撤销上一步".into());
             }
-            ed.redo.push(ed.profile.text.clone());
-            ed.version = version();
-                ed.edited_at = Some(std::time::SystemTime::now());
-            ed.profile = Profile::parse_selected(text.clone(), ed.profile.layer.as_deref())
-                .or_else(|_| Profile::parse(text))
-                .expect("validated history");
-            ed.draw(&ui, ui.get_set_index() as usize);
-            ui.set_status("已撤销上一步".into())
+            Ok(false) => {}
+            Err(reason) => ui.set_status(reason.into()),
         }
     });
     bind!(on_save, |ui, ed| {
@@ -1121,9 +1226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-            let question: Vec<_> = "当前布局有未保存的更改。是否放弃更改并关闭？\0"
-                .encode_utf16()
-                .collect();
+            let question = i18n::wide("当前布局有未保存的更改。是否放弃更改并关闭？");
             let title = dialog_title("");
             // Synchronous Windows prompt, both strings are NUL terminated.
             let choice = unsafe {
@@ -1161,7 +1264,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         slint::CloseRequestResponse::HideWindow
     });
     if args.first().is_some_and(|a| a == "--smoke") {
-        return smoke::run(w, &args, desk, state, files, destinations);
+        // QA switches modes in the fixture. Never auto-create a layout in a real game.
+        game_timer.stop();
+        file_timer.stop();
+        let result = smoke::run(w, &args, desk, state, files, destinations);
+        i18n::finish_audit();
+        return result;
+    }
+    // Only normal interactive starts may resume a requested Steam console setting.
+    // QA, registration and command-line probes must leave the client untouched.
+    if boot || args.first().is_some_and(|s| !s.to_string_lossy().starts_with("--")) {
+        desk.borrow_mut().polling.init(&preferences);
     }
     if let Some(e) = gyro_error {
         notify(&w, -1, format!("本次启动已暂停 MS 进阶曲线 · {e}"));

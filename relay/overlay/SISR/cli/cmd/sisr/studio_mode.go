@@ -3,6 +3,7 @@ package sisr
 import (
 	"context"
 	"github.com/Alia5/SISR/cmd"
+	"github.com/Alia5/SISR/event/handler/gamepadupdated"
 	"github.com/Alia5/SISR/input"
 	"github.com/Alia5/SISR/input/viiperdevice"
 	"log/slog"
@@ -35,6 +36,39 @@ func EffectsPacket() [32]byte {
 		return d.EffectsPacket()
 	}
 	return [32]byte{}
+}
+
+const OutputBufferSize = viiperdevice.OutputBufferSize
+
+func ReadOutput(dst []byte, cursor uint64) int {
+	d := feedbackOwner.Load()
+	if d == nil || !outputActive.Load() {
+		return 0
+	}
+	n := d.ReadOutput(dst, cursor)
+	if feedbackOwner.Load() != d || !outputActive.Load() || d.IsClosed() {
+		return 0
+	}
+	return n
+}
+
+// The USB worker only submits a bounded bitmask. SDL validates the live
+// pairing again before any output. No SDL pointers cross this API.
+func PostBridgePaddles(epoch uint64, keys uint8) bool {
+	d := feedbackOwner.Load()
+	return d != nil && outputActive.Load() && d.PostBridgePaddles(epoch, keys)
+}
+
+func (o *outputSession) flushPaddles() {
+	if o.output == nil || o.output.Pad == nil || !o.output.Pad.HasBridgeWork() || o.owner == nil {
+		return
+	}
+	d := o.owner
+	d.Lock()
+	defer d.Unlock()
+	if d.ViiperDevice == o.output.Pad && d.CheckOutputSource() && d.BridgeSource() {
+		d.ViiperDevice.FlushBridgePaddles()
+	}
 }
 
 func OutputStage() int32 { return outputStage.Load() }
@@ -96,6 +130,7 @@ type outputSession struct {
 }
 
 func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
+	o.flushPaddles()
 	now := time.Now()
 	if now.Before(o.next) {
 		return
@@ -169,7 +204,8 @@ func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 		if hasSource {
 			d := o.owner
 			d.Lock()
-			if o.output.Bind(d) {
+			fresh := d.ViiperDevice == nil
+			if o.output.Bind(d) && (!fresh || gamepadupdated.PrimeOutput(c, d)) {
 				feedback = o.output.Pad
 			}
 			d.Unlock()
@@ -185,7 +221,8 @@ func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 	}
 	ready := feedback != nil && o.usbModel() == mode
 	o.focus.poll(ctx, c, physical != nil, now)
-	// Only report a matched mapping when the live source verification passed.
+	// Stage 4 is USB readiness, including an idle controller in a keyboard-only
+	// layout. ReadOutput reports mapping authorization for each output generation.
 	var stage int32 = 1
 	if hasSource {
 		stage = 3

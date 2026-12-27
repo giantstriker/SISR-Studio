@@ -1,5 +1,7 @@
 //! Local interpretation only. No DS4 report leaves this process.
 use super::{layout::Layout, switcher};
+mod preview;
+pub(crate) use preview::standalone_reports;
 use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, Read, Write},
@@ -618,9 +620,12 @@ impl Stream {
     fn new(layout: Layout) -> Res<Self> {
         require_idle()?;
         let exe = crate::engine::verified("GIH.Mapped.exe")?;
+        let generation=preview::next_id();
+        let output_model=layout.model+1;
         let detach = Detach::Standalone(states());
         let (child, pipe, mut rx, _) = spawn_owned(
             Command::new(exe)
+                .env("SISR_STUDIO_OUTPUT_GENERATION",generation.to_string())
                 .args(match layout.model {
                     1 => Some("--ps"),
                     2 => Some("--ns"),
@@ -640,10 +645,12 @@ impl Stream {
         };
         s.write([0; 12])?;
         let (tx, out) = std::sync::mpsc::channel();
-        thread::spawn(move || {
+        preview::begin(generation, output_model);
+        thread::Builder::new().name("local-output-preview".into()).spawn(move || {
             let mut ack = [0; 6];
-            let _ = tx.send(rx.read_exact(&mut ack).is_ok() && ack == *b"READY\n");
-        });
+            let ready=rx.read_exact(&mut ack).is_ok() && ack == *b"READY\n";
+            if tx.send(ready).is_ok() && ready { preview::consume(generation,rx); }
+        }).map_err(|e|e.to_string())?;
         if wait_ready(&out, Duration::from_secs(9)) != Some(true) {
             return Err("虚拟手柄启动失败，检查 USB/IP 及输出占用".into());
         }
@@ -785,6 +792,7 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         ACTIVE.store(false, SeqCst);
+        if !self.raw_source {preview::stop();}
         if self.raw_source {
             *SOURCE_HID_ID.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }

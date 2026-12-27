@@ -26,7 +26,7 @@ func testPad(t *testing.T) *Device {
 
 func TestEdgeFinalReleaseSurvivesBackpressure(t *testing.T) {
 	d := testPad(t)
-	d.stateChan = make(chan []byte, 2)
+	d.stateChan = make(chan queuedState, 2)
 	s := dualsense.NewInputState()
 	d.state = s
 	s.Buttons = dualsense.ButtonEdgeL4
@@ -40,7 +40,7 @@ func TestEdgeFinalReleaseSurvivesBackpressure(t *testing.T) {
 	}
 	for _, want := range []uint32{dualsense.ButtonEdgeL4 | dualsense.ButtonEdgeRFn, 0} {
 		var got dualsense.InputState
-		if err := got.UnmarshalBinary(<-d.stateChan); err != nil || got.Buttons != want {
+		if err := got.UnmarshalBinary((<-d.stateChan).data); err != nil || got.Buttons != want {
 			t.Fatalf("pending Edge report = %x, want %x: %v", got.Buttons, want, err)
 		}
 	}

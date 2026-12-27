@@ -136,3 +136,115 @@ fn circle_binding_preserves_all_three_states_of_each_flag_on_retarget() {
         }
     }
 }
+
+#[test]
+fn new_long_press_inherits_current_threshold_and_legacy_timing_only() {
+    let raw = layout().replace("hold_time", "long_press_time");
+    let p = Profile::parse(raw).unwrap();
+    let mut m = Timeline::open_input(
+        &p,
+        0,
+        "下方键",
+        crate::edit::LABELS
+            .iter()
+            .position(|s| *s == "长按")
+            .unwrap(),
+    )
+    .unwrap();
+    m.add("G".into(), "key_press G".into()).unwrap();
+    let text = m.compile().unwrap().text;
+    assert_eq!(text.matches("long_press_time").count(), 2);
+}
+
+#[test]
+fn never_overwrite_a_nested_or_duplicated_delay_with_a_scalar() {
+    for extra in [
+        "start_delay { vendor 1 }",
+        "delay_start { vendor 1 }",
+        "Delay_start 21",
+    ] {
+        let raw = format!("{{ settings {{ delay_start 20 {extra} }} }}");
+        assert!(update(&raw, 40, 0).is_err(), "{extra}");
+    }
+}
+
+#[test]
+fn extended_delay_boundaries_and_compiled_terms() {
+    use Event::*;
+    let raw = include_str!("../../examples/demo.vdf");
+    let p = Profile::parse(raw.into()).unwrap();
+    let mut d = Timeline::open_input(&p, 0, "下方键", 0).unwrap();
+    assert_eq!(d.delay_ms("0").unwrap(), 0);
+    assert_eq!(d.delay_ms("1000").unwrap(), 1000);
+    assert!(d.delay_ms("1001").is_err());
+    d.lanes[0] = vec![Delay(600), Delay(401), Down(0), Up(0)];
+    assert!(d.compile().is_err());
+    d.extended = true;
+    assert!(d.compile().is_ok());
+    for ms in [1001, 1500, 3000, 5000, 10_000, 30_000, 60_000] {
+        assert_eq!(d.delay_ms(&ms.to_string()).unwrap(), ms);
+        d.lanes[0] = vec![Delay(ms), Down(0), Delay(ms), Up(0)];
+        let saved = d.compile().unwrap();
+        let again = Timeline::open_input(&saved, 0, "下方键", 0).unwrap();
+        assert_eq!(again.times().unwrap(), vec![(0, ms, ms)]);
+        assert_eq!(
+            again.preview_boundaries().unwrap().last(),
+            Some(&(ms * 2 + 160))
+        );
+    }
+    for value in ["-1", "60001", "4294967296", "1000.5", ""] {
+        assert!(d.delay_ms(value).is_err());
+    }
+    d.lanes[0] = vec![Delay(60_000), Delay(1), Down(0), Up(0)];
+    assert!(d.compile().is_err());
+    d.lanes[0] = vec![Down(0), Delay(60_000), Delay(1), Up(0)];
+    assert!(d.compile().is_err());
+    d.lanes[0] = vec![Down(0), Delay(u32::MAX), Delay(2), Up(0)];
+    assert!(d.times().is_err() && d.preview_boundaries().is_err());
+}
+
+#[test]
+fn long_lanes_restore_independently_and_reject_corrupted_cache() {
+    use Event::*;
+    let p = Profile::parse(layout()).unwrap();
+    let mut d = Timeline::open_input(&p, 0, "下方键", 0).unwrap();
+    d.extended = true;
+    d.lanes = vec![
+        vec![Delay(5000), Down(0), Delay(60_000), Up(0)],
+        vec![Down(1), Delay(3000), Up(1)],
+    ];
+    let (id, raw) = d.encode_lanes().unwrap();
+    let saved = d.compile().unwrap();
+    let mut again = Timeline::open_input(&saved, 0, "下方键", 0).unwrap();
+    let terms = again.times().unwrap();
+    again.lanes = vec![vec![]];
+    again.decode_lanes(&id, &raw.replace("[0,60000]", "[0,60001]"), &terms);
+    assert_eq!(again.lanes.len(), 1);
+    again.decode_lanes(&id, &raw, &terms);
+    assert_eq!(again.lanes, d.lanes);
+    assert_eq!(flags(&again, 1), flags(&d, 1));
+    assert!(
+        !again.extended(),
+        "VDF alone must not grant automatic write permission"
+    );
+}
+
+#[test]
+fn lane_cache_failure_preserves_previous_files_and_is_reported() {
+    let root = std::env::temp_dir().join(format!(
+        "sisr-lanes-{}-{}",
+        std::process::id(),
+        crate::version()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let locked = root.join("Macros");
+    std::fs::write(&locked, "keep").unwrap();
+    assert!(Timeline::write_lanes(&locked.join("a.json"), "new").is_err());
+    assert_eq!(std::fs::read_to_string(&locked).unwrap(), "keep");
+    let path = root.join("other/cache.json");
+    Timeline::write_lanes(&path, "before").unwrap();
+    Timeline::write_lanes(&path, "after").unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "after");
+    assert_eq!(std::fs::read_dir(root.join("other")).unwrap().count(), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}

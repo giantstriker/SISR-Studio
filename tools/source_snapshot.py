@@ -9,6 +9,7 @@ FILES = """
 .gitattributes .gitignore .gitmodules Cargo.toml Cargo.lock LICENSE
 README.md README.zh-CN.md build-rust.ps1 build.cmd build.ps1 build.rs
 resources.rc verify-release.ps1 upstream/go.work GIH/tools/bootstrap.ps1
+src/i18n/en-US.json
 """.split()
 TREES = """
 src docs tools relay GIH Switcher installer uninstaller assets
@@ -22,8 +23,12 @@ EXTENSIONS = set("""
 
 
 def sources():
+    # Only the embedded dictionary belongs in source. Never sweep local user JSON.
     for name in FILES:
-        yield ROOT / name
+        path = ROOT / name
+        if path.is_symlink():
+            raise ValueError(path)
+        yield path
     for tree in TREES:
         for folder, dirs, names in os.walk(ROOT / tree):
             base = Path(folder)

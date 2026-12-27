@@ -1,4 +1,4 @@
-//! Explicit template creation. Merely opening a game never creates a VDF.
+//! Named templates and safe provisioning of an empty Steam game.
 use super::{is_link, require_mapping, target};
 use crate::{Editor, profile::Profile, vdf};
 use std::path::Path;
@@ -98,8 +98,16 @@ pub fn create_named(
 /// In Steam Game Mode, automatically creates a named `controller.vdf` in the
 /// active game's layout directory when the game has no named VDF yet, adapting
 /// `controller_type` for all three controller families (Xbox / PS / NS).
-pub fn ensure_default_game_vdf(mode: i32) -> Result<(Editor, bool), String> {
+pub fn ensure_default_game_vdf(id: u32, mode: i32) -> Result<(Editor, bool), String> {
     let dir = target(true).ok_or("请先启动需要映射的 Steam 游戏")?;
+    if id == 0
+        || dir
+            .file_name()
+            .and_then(|s| s.to_str()?.parse::<u32>().ok())
+            != Some(id)
+    {
+        return Err("目标游戏已切换，取消创建布局".into());
+    }
     ensure_default_game_vdf_in(&dir, mode, || target(true).as_ref() == Some(&dir))
 }
 
@@ -108,9 +116,18 @@ fn ensure_default_game_vdf_in(
     mode: i32,
     still_current: impl Fn() -> bool,
 ) -> Result<(Editor, bool), String> {
-    let candidate = dir.join("controller.vdf");
-    if candidate.is_file() && !is_link(&candidate) && still_current() {
-        let doc = Editor::load(&candidate)?;
+    if !still_current() || is_link(dir) || dir.parent().is_none_or(is_link) {
+        return Err("目标游戏、账号或目录已改变，请重新确认。".into());
+    }
+    // Recheck in case Steam wrote a real layout after our first scan.
+    if let Some(candidate) = super::preferred_in(dir, true) {
+        if !still_current() {
+            return Err("目标游戏已切换，取消创建布局".into());
+        }
+        let doc = super::mapped(&candidate)?;
+        if !still_current() || super::blank_game_autosave(&candidate, &doc.profile.text) {
+            return Err("Steam 正在更新布局，请稍后重试".into());
+        }
         let expected = super::output::types(true)
             .get(mode as usize)
             .map(|entry| entry.1)
@@ -121,7 +138,25 @@ fn ensure_default_game_vdf_in(
         let (typed, _) = super::output::for_output(&doc, mode, true)?;
         return Ok((typed, false));
     }
-    create_in(dir, "controller", DEFAULT_GAMEPAD_VDF, mode, still_current)
+    // Even an unreadable or zero-byte file may belong to the user.
+    // Never truncate it, or follow a redirection to another directory.
+    for n in 1..=100 {
+        let name = if n == 1 {
+            "controller".to_owned()
+        } else {
+            format!("controller ({n})")
+        };
+        let path = dir.join(format!("{name}.vdf"));
+        if is_link(&path) {
+            return Err("无效的映射文件".into());
+        }
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            return create_in(dir, &name, DEFAULT_GAMEPAD_VDF, mode, || {
+                still_current() && super::preferred_in(dir, true).is_none_or(|p| p == path)
+            });
+        }
+    }
+    Err("已有同名布局，请直接打开或换一个名称".into())
 }
 
 fn create_in(
@@ -147,11 +182,27 @@ mod tests {
     #[test]
     fn custom_title_preserves_template_contents_and_denies_unsafe_names() {
         assert_eq!(stem(" 自用布局.VDF ").unwrap(), "自用布局");
-        assert_eq!(stem("_studio_virtual_自用.vdf").unwrap(), "_studio_virtual_自用");
+        assert_eq!(
+            stem("_studio_virtual_自用.vdf").unwrap(),
+            "_studio_virtual_自用"
+        );
         for name in [
-            "", ".vdf", "..", "foo.", r"..\bad", "bad/name", "CON", "Lpt1.foo", "NUL.vdf", "b:alt",
-            "a\nb", "_studio_physical", "_STUDIO_PHYSICAL.vdf", "_studio_virtual",
-            "_studio_virtual_1798161248_3.vdf", "_studio_physical_1798161248_4",
+            "",
+            ".vdf",
+            "..",
+            "foo.",
+            r"..\bad",
+            "bad/name",
+            "CON",
+            "Lpt1.foo",
+            "NUL.vdf",
+            "b:alt",
+            "a\nb",
+            "_studio_physical",
+            "_STUDIO_PHYSICAL.vdf",
+            "_studio_virtual",
+            "_studio_virtual_1798161248_3.vdf",
+            "_studio_physical_1798161248_4",
         ] {
             assert!(stem(name).is_err(), "{name}");
         }
@@ -197,6 +248,75 @@ mod tests {
         fs::remove_file(custom.path.unwrap()).unwrap();
         fs::remove_dir(dir).unwrap();
         fs::remove_dir(parent).unwrap();
+    }
+
+    #[test]
+    fn real_steam_placeholder_falls_through_without_touching_autosave() {
+        use super::super::{placeholder::EMPTY, preferred_in};
+        let parent = std::env::temp_dir().join(format!(
+            "studio-empty-game-{}-{}",
+            std::process::id(),
+            crate::version()
+        ));
+        for (mode, kind) in [
+            (0, "controller_xbox360"),
+            (1, "controller_ps5"),
+            (2, "controller_switch_pro"),
+        ] {
+            let dir = parent.join((730 + mode).to_string());
+            fs::create_dir_all(&dir).unwrap();
+            let p = dir.join(format!("{kind}.vdf"));
+            let raw = EMPTY.replace("controller_ps5", kind);
+            fs::write(&p, &raw).unwrap();
+            assert_eq!(
+                preferred_in(&dir, false),
+                Some(p.clone()),
+                "ordinary mapping enumeration is unaffected"
+            );
+            assert_eq!(preferred_in(&dir, true), None);
+            assert!(ensure_default_game_vdf_in(&dir, mode, || false).is_err());
+            assert!(!dir.join("controller.vdf").exists());
+            let (doc, created) = ensure_default_game_vdf_in(&dir, mode, || true).unwrap();
+            assert!(created);
+            assert!(doc.profile.text.matches("\"binding\"").count() >= 12);
+            assert_eq!(
+                vdf::read(&doc.profile.text).unwrap().text("url"),
+                format!("usercloud://{}/controller", 730 + mode)
+            );
+            assert_eq!(fs::read_to_string(&p).unwrap(), raw);
+            fs::write(&p, &raw).unwrap();
+            assert_eq!(preferred_in(&dir, true), doc.path);
+            let (same, again) = ensure_default_game_vdf_in(&dir, mode, || true).unwrap();
+            assert!(!again);
+            assert_eq!(same.path, doc.path);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        }
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn empty_game_never_replaces_an_existing_file_or_a_live_custom_layout() {
+        let dir = std::env::temp_dir()
+            .join(format!(
+                "studio-occupied-{}-{}",
+                std::process::id(),
+                crate::version()
+            ))
+            .join("730");
+        fs::create_dir_all(&dir).unwrap();
+        let occupied = dir.join("controller.vdf");
+        fs::write(&occupied, b"").unwrap();
+        let (doc, created) = ensure_default_game_vdf_in(&dir, 0, || true).unwrap();
+        assert!(created);
+        assert_eq!(doc.file, "controller (2).vdf");
+        assert_eq!(fs::read(&occupied).unwrap(), b"");
+        let real = dir.join("controller_xbox360.vdf");
+        fs::rename(doc.path.unwrap(), &real).unwrap();
+        let (layout, created) = ensure_default_game_vdf_in(&dir, 0, || true).unwrap();
+        assert!(!created);
+        assert_eq!(layout.path, Some(real));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     #[test]

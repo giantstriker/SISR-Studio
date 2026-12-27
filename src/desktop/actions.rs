@@ -16,6 +16,9 @@ impl Desk {
             return Ok(());
         }
         let (k, v) = id.split_once(':').unwrap_or((id, ""));
+        if u.get_timeline() && !matches!(k, "preview" | "lane" | "block" | "delaybase") {
+            self.preview = None;
+        }
         let n = v.parse::<i32>().unwrap_or_default();
         let j = n as usize;
         let row = u.get_selected() as usize;
@@ -329,6 +332,9 @@ impl Desk {
                     u.invoke_refresh();
                     self.snapshots()
                 }
+                if n == 3 {
+                    self.polling.refresh();
+                }
                 if n == 4 {
                     self.detect()
                 }
@@ -457,22 +463,27 @@ impl Desk {
             "redo" => {
                 if !u.get_timeline() {
                     let mut e = state.borrow_mut();
-                    if let Some(text) = e.redo.pop() {
-                        let stack = std::mem::take(&mut e.redo);
-                        e.apply(u, i, Profile::parse(text), "已重做");
-                        e.redo = stack
+                    if e.restore_revision(true)? {
+                        e.persist_delays(u);
+                        e.draw(u, i);
+                        u.set_status("已重做".into());
                     }
                 }
             }
             "retrylayout" => {
-                let ed = state.borrow();
-                let path = ed.path.as_ref().ok_or("请先选择布局")?;
+                let mut ed = state.borrow_mut();
+                let path = ed.path.clone().ok_or("请先选择布局")?;
                 if ed.profile.text != ed.base
-                    || std::fs::read_to_string(path).ok().as_ref() != Some(&ed.base)
+                    || !catalog::is_current_layout(&path, u.get_game_mode())
+                    || std::fs::read_to_string(&path).ok().as_ref() != Some(&ed.base)
                 {
                     return Err("布局已改变，请先检查并保存当前配置".into());
                 }
-                self.live.borrow_mut().send(u, path, ed.version);
+                if self.live.borrow().editing_in_steam() {
+                    return Err("请先在 Steam 完成编辑".into());
+                }
+                ed.sync_blocked = false;
+                self.live.borrow_mut().send(u, &path, ed.version);
             }
             "sync" => u.invoke_sync_toggle(),
             "open" => u.invoke_open_file(),
@@ -560,8 +571,10 @@ impl Desk {
                             u.get_mode(),
                             &self.settings.backup().join("session"),
                         )?;
+                        let protected = e.persist_delays(u);
                         u.invoke_refresh();
                         if matches!(change, crate::sync::Change::Read) {
+                            if !u.get_syncing() { e.delays.cancel(); }
                             self.live.borrow_mut().cancel();
                             u.set_sync_result(0);
                             u.set_status("已加载磁盘上的更新版本，未向 Steam 回写".into());
@@ -574,9 +587,13 @@ impl Desk {
                             self.live.borrow_mut().cancel();
                             u.set_sync_result(0);
                             u.set_status("已保存到本地，未向 Steam 请求应用".into());
-                            notify(u, 1, "已保存改动");
+                            if protected { notify(u, 1, "已保存改动"); }
                         }
-                        e.draw(u, i);
+                        if matches!(change, crate::sync::Change::Read) {
+                            e.draw_external(u,i);
+                        } else {
+                            e.draw(u,i);
+                        }
                     }
                 }
             }
@@ -625,6 +642,8 @@ impl Desk {
                                 u.get_mode(),
                                 &self.settings.backup().join("session"),
                             )?;
+                            ed.delays.cancel();
+                            ed.persist_delays(u);
                             ed.draw(u, i);
                         }
                         ed.path
@@ -747,12 +766,18 @@ impl Desk {
                     .ok_or("无效指令")?;
                 self.assign(u, state, &label, &cmd)?
             }
+            "mousecoord" if !u.get_timeline() && u.get_category() == 1 => {
+                let &(label, cmd, ..) = picker::MOUSE_MOTIONS.get(j).ok_or("无效鼠标指令")?;
+                self.prompt_mouse(u, state, label, cmd);
+            }
             "special" => {
                 let &(label, cmd, ..) = picker::TABS.get(self.sub)
                     .and_then(|tab| tab.get(j))
                     .ok_or("无效指令")?;
                 match (self.sub, j) {
-                    (3, 7 | 8) => self.prompt(u, cmd, "坐标 X, Y", "0, 0"),
+                    (3, _) if matches!(cmd, picker::MOUSE_POSITION | picker::MOUSE_DELTA) => {
+                        self.prompt_mouse(u, state, label, cmd)
+                    }
                     (4, 0..=3) => {
                         let target = state
                             .borrow()
@@ -1040,7 +1065,10 @@ impl Desk {
                 }
             }
             "lane" => u.invoke_macro_action(7, n),
-            "preview" => self.preview = Some(Instant::now()),
+            "preview" => {
+                self.preview = if self.preview.is_some() { None }
+                    else { Some(macro_view::Preview::start(&self.timeline.borrow())?) };
+            }
             "block" if mouse == 2 => {
                 if let Some(s) = u.get_blocks().row_data(u.get_block() as usize) {
                     if let Some(ms) = s.strip_suffix(" ms") {
@@ -1197,8 +1225,26 @@ impl Desk {
                 u.invoke_manage(n);
                 self.settings.log = u.get_status().to_string()
             }
+            "languages" if u.get_page()==3 => {
+                crate::i18n::reload(u);
+                if old!="languages" { menu="languages".into(); }
+            }
+            "uilang" if old=="languages" && u.get_page()==3 => {
+                crate::i18n::select(u,v)?;
+                u.set_status("语言已切换".into());
+            }
+            "langdir" if u.get_page()==3 => {
+                open(&crate::i18n::prepare_folder()?)?;
+            }
+            "steam_polling" if u.get_page() == 3 => {
+                self.polling.toggle()?;
+            }
+            "steam_polling_retry" if u.get_page() == 3 => {
+                self.polling.retry();
+            }
             "saveprefs" => {
                 self.settings.save()?;
+                self.polling.refresh();
                 self.detect();
                 u.invoke_refresh();
                 match catalog::snapshot::enforce_retention(
@@ -1247,6 +1293,9 @@ impl Desk {
             "confirm" => self.settings.confirm = !self.settings.confirm,
             "kbm_toggle" => {
                 let next = !kbm_enabled();
+                if next && !crate::engine::USB_KBM_CAPABLE {
+                    return Err("当前内嵌引擎不提供 USB 键鼠接管，Steam 键鼠映射可直接使用。".into());
+                }
                 if next && kbm_block_real_enabled() {
                     crate::hid::kbm_guard::start_120s()?;
                     u.set_status(
@@ -1266,7 +1315,16 @@ impl Desk {
                 set_kbm_enabled(next);
             }
             "kbm_block_toggle" => {
+                if crate::hid::kbm_guard::recovery_pending() {
+                    crate::hid::kbm_guard::stop()?;
+                    set_kbm_block_real_enabled(false);
+                    u.set_status("已恢复真实键鼠".into());
+                    return Ok(());
+                }
                 let next = !kbm_block_real_enabled();
+                if next && !crate::engine::USB_KBM_CAPABLE {
+                    return Err("没有可用的 USB 键鼠接管通道，已保留实体键鼠输入。".into());
+                }
                 if next && kbm_enabled() {
                     crate::hid::kbm_guard::start_120s()?;
                     u.set_status("已开启 120 秒真实键鼠屏蔽，倒计时结束后自动恢复".into());
@@ -1406,13 +1464,8 @@ impl Desk {
                         .ok_or("请输入非负整数")
                 };
                 match cmd {
-                    "controller_action MOUSE_POSITION" | "controller_action mouse_delta" => {
-                        let (a, b) = value
-                            .split_once(',')
-                            .ok_or("请用英文逗号分隔 X 和 Y 坐标")?;
-                        let x = a.trim().parse::<i32>().map_err(|_| "请输入有效的 X 坐标")?;
-                        let y = b.trim().parse::<i32>().map_err(|_| "请输入有效的 Y 坐标")?;
-                        u.set_entry("".into());
+                    picker::MOUSE_POSITION | picker::MOUSE_DELTA => {
+                        let (x, y) = picker::mouse_pair(value)?;
                         self.assign(u, state, "鼠标移动", &format!("{cmd} {x} {y}"))?
                     }
                     "rename" => apply_change(u, state, i, |p| p.manage_set(i, 0, value))?,
@@ -1462,14 +1515,11 @@ impl Desk {
                         self.scroll = 0
                     }
                     "ms" | "delaybase" => {
-                        let t = num()?;
-                        if t > 1000 {
-                            return Err("请输入 0–1000 毫秒".into());
-                        }
+                        let t = self.timeline.borrow().delay_ms(value)? as i32;
                         if cmd == "ms" {
                             u.invoke_macro_action(9, t)
                         } else {
-                            u.set_delay(value.into())
+                            u.set_delay(t.to_string().into())
                         }
                     }
                     "qnew" => self.quick_menu(u, state, i, value)?,

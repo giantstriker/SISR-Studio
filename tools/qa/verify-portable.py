@@ -17,6 +17,24 @@ ui = runpy.run_path(str(scripts/'compare-ui.py'))
 release_checks = runpy.run_path(str(scripts/'verify-release.py'))
 
 
+def check_face_glyphs(frame, model):
+    # The PS prefix and colored background can both render while a glyph
+    # itself is blank. Check ink inside each face position, excluding borders
+    # and the prefix, in the fixed 1400 x 880 packaged renderer fixture.
+    assert model in range(1, 7)
+    def mark(x, y):
+        cells = frame.crop((x, y, x+18, y+16)).convert('RGB')
+        return sum(min(p) >= 130 for p in cells.getdata()) >= 5
+
+    if model in (1,3,6):
+        assert mark(472 if model == 1 else 437,825), f'Missing Xbox/NS output glyph, model {model}'
+        return
+    for i in range(4 if model == 2 else 1):
+        assert mark(442+82*i,825), f'Missing PS output glyph {i}, model {model}'
+        if model == 2:
+            assert mark(341+58*i,789), f'Missing PS physical glyph {i}'
+
+
 def stick_results(stick):
     # A repeated test must not be counted as coverage of a different controller,
     # zoom, game, or draft state. Check each run's matching analog pass too.
@@ -34,9 +52,12 @@ def stick_results(stick):
     assert 'Steam native layout entry PASS' in lines
     assert lines.count('System/camera 19 commands + six activators + four mapping panels + byte-exact undo PASS') == 1, 'Missing mapping UI checks'
     assert 'VDF 8 directional bindings + byte-exact undo PASS' in lines
+    assert lines.count('Extended delays + limits + manual recovery + undo + stale selection PASS') == 1, 'Missing extended macro checks'
+    assert lines.count('SDL queue + KBM-only + Steam slot + quick PASS') == 1, 'Missing per-route checks'
+    assert lines.count('Output replay 6 models x 3 physical skins + short tap + keyboard + mouse PASS') == 1, 'Missing virtual output replay'
     assert 'All 8 bindings active and undo PASS' in lines
     assert lines.count('gyro unavailable -> available -> disconnected: 3 skins PASS') == 3
-    return {'system_camera_commands': 19, 'quick_press_types': 6, 'mapping_panels': 4,
+    return {'output_replays': 18, 'sdl_queue': True, 'kbm_only': True, 'steam_slot_replay': True, 'extended_macro_checks': True, 'system_camera_commands': 19, 'quick_press_types': 6, 'mapping_panels': 4,
             'stick_combinations': len(runs), 'analog_samples': len(runs)*10,
             'stick_pointer_clicks': len(runs)*60+16, 'stick_rejected': len(runs)*28,
             'stick_color_samples': len(runs)*30}
@@ -65,7 +86,12 @@ def verify(dist, out, rendered, reference):
                 assert sha256(z.read(name)).hexdigest() == entry['sha256'], name
             z.extractall(folder)
         exe=folder/'SISR Studio.exe'
-        assert sha256(exe.read_bytes()).hexdigest()==files[exe.name]['sha256']
+        expected_exe = files[exe.name]['sha256']
+        assert sha256(exe.read_bytes()).hexdigest() == expected_exe
+        # Never run background QA under a live Studio / lease-owner name.
+        # The read-only shortcut probe also expects a recognized title.
+        exe = exe.rename(folder / 'Steam Input Studio Rust.exe')
+        assert sha256(exe.read_bytes()).hexdigest() == expected_exe
         # Read-only discovery must leave existing preferences unchanged.
         legacy = {
             folder/'Data'/'controller-access.json': b'["HID\\\\LEGACY_TEST_ONLY"]',
@@ -105,6 +131,8 @@ def verify(dist, out, rendered, reference):
             if panic.exists(): raise RuntimeError(panic.read_text(encoding='utf-8'))
             if ret.returncode: print(ret.stderr[-400:],ret.stdout[-300:],sorted([(x.stat().st_mtime,x.name) for x in folder.rglob("*.png")])[-3:])
             ret.check_returncode()
+        assert sha256(exe.read_bytes()).hexdigest() == expected_exe
+        results['isolated_qa_process'] = True
         for path, payload in legacy.items():
             assert path.read_bytes() == payload, path.name
         for layout in snapshot_files:
@@ -125,15 +153,47 @@ def verify(dist, out, rendered, reference):
         for item in ('signal-row.png', 'access-minimum.png', 'stick-ready.png', 'stick-analog.png',
                      'minimum-dpi-test.png', 'minimum-dialog-test.png', 'stick-check.txt',
                      'minimum-system-test.png', 'minimum-macro-test.png',
+                     'extended-macro-test.png', 'extended-recovery-test.png',
                      'quick-numpad-test.png', 'selected-system-test.png',
+                     'quick-mouse-position-test.png', 'quick-mouse-delta-test.png',
+                     'quick-mouse-input-test.png', 'minimum-mouse-test.png',
                      'stick-test.png', 'quick-gyro-test.png', 'rumble-test.png',
                      'psmodels-test.png', 'nsmodels-test.png', 'macro-test.png'):
             copyfile(folder/item, out/item)
         fresh = folder/'visual-tests'
+        # Include both long-delay states in fresh full-frame comparisons while
+        # retaining compatibility with reference sets predating the feature.
+        for suffix,name in [('macro','macro-extended'),('recovery','macro-recovery')]:
+            copyfile(folder/f'extended-{suffix}-test.png', fresh/f'{name}.png')
         images = ui['check_captures'](fresh)
         # Test the rendered surface, not only the input state. Probe the left,
         # right and whole-pad regions in the 1400x880 portable test fixture.
         from PIL import Image
+        for model in range(1, 7):
+            with Image.open(fresh/f'signals-{model}.png') as sent:
+                colors = set(sent.crop((300, 818, 1390, 848)).convert('RGB').getdata())
+                assert {(74,57,26),(28,69,67),(54,44,87)} <= colors, f'Missing gamepad/keyboard/mouse output for model {model}'
+                physical = set(sent.crop((300, 782, 1390, 812)).convert('RGB').getdata())
+                assert (33,68,99) in physical and (74,57,26) not in physical, 'Physical / virtual presentation mixed'
+                check_face_glyphs(sent,model)
+        results['pad_face_glyphs'] = True
+        for name in ('kbm','quick','steam'):
+            with Image.open(fresh/f'signals-{name}.png') as frame:
+                colors=set(frame.crop((300,818,960 if name=='quick' else 1390,848)).convert('RGB').getdata())
+                kbm={(28,69,67),(54,44,87)}
+                assert (kbm<=colors)==(name!='steam'), f'Wrong keyboard/mouse route: {name}'
+                if name=='kbm':
+                    assert (74,57,26) not in colors, 'Fabricated USB button on keyboard-only route'
+                elif name=='quick':
+                    assert (74,57,26) in colors, 'Quick pane hid controller output'
+                else:
+                    assert not kbm & colors, 'Keyboard/mouse falsely displayed on Steam-only route'
+        with Image.open(fresh/'signals-overflow.png') as more, Image.open(fresh/'signals-quick.png') as quick:
+            from PIL import ImageChops
+            region=(510,500,960,805)
+            changed=ImageChops.difference(more.crop(region).convert('RGB'),quick.crop(region).convert('RGB'))
+            assert sum(max(p)>10 for p in changed.getdata())>8000, 'Incomplete hidden-controls hover'
+            results['signal_overflow_hover']=True
         for state in ('contact', 'click', 'dual'):
             with Image.open(folder/'visual-tests'/f'touch-{state}.png') as frame:
                 def rgb(x,y):

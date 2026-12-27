@@ -1,5 +1,6 @@
 //! Install missing library images for this exact shortcut only.
 use super::*;
+use std::fs;
 use std::os::windows::fs::MetadataExt;
 
 const ART: [(&str, &str); 4] = [
@@ -16,15 +17,14 @@ fn exact_id(data: &[u8], exe: &Path) -> Option<u32> {
     if fields.next().is_some() || info.app < 0x80000000 {
         return None;
     }
-    let target = PathBuf::from(raw.trim().trim_matches('"').replace('/', "\\"));
-    if !target.is_absolute() || !target.as_os_str().eq_ignore_ascii_case(exe.as_os_str()) {
+    if !exe.is_absolute() || !equivalent(raw, exe) {
         return None;
     }
     Some(info.app)
 }
 
 fn fill(grid: &Path, assets: &Path, id: u32) -> std::io::Result<usize> {
-    fs::create_dir_all(grid)?;
+    let _pins = catalog::pin_directories(grid, true)?;
     if fs::symlink_metadata(grid)?.file_attributes() & 0x400 != 0 {
         return Err(std::io::Error::other("Steam 图片目录是重解析点，已跳过"));
     }
@@ -78,7 +78,15 @@ pub(crate) fn install() -> std::io::Result<usize> {
         return Ok(0);
     }
     let exe = std::env::current_exe()?;
-    let Some(id) = exact_id(&fs::read(&file)?, &exe) else {
+    install_at(&file, &exe)
+}
+pub(super) fn install_at(file: &Path, exe: &Path) -> std::io::Result<usize> {
+    let _pins = catalog::pin_directories(
+        file.parent()
+            .ok_or_else(|| std::io::Error::other("快捷方式目录不存在"))?,
+        false,
+    )?;
+    let Some(id) = exact_id(&registration::read_library(file)?, exe) else {
         return Ok(0);
     };
     fill(&file.with_file_name("grid"), &root().join("assets"), id)

@@ -1,9 +1,11 @@
 //! Preserve the existing Steam shortcut identity and all unedited binary fields.
 pub(crate) mod art;
+mod registration;
+mod status;
 use crate::{catalog, desktop, root, ui::Studio};
+pub use registration::{register_offline, setup};
 use slint::ComponentHandle;
 use std::{
-    fs,
     io::Write,
     ops::Range,
     path::{Path, PathBuf},
@@ -26,20 +28,19 @@ fn token<'a>(s: &'a [u8], pos: &mut usize) -> Res<&'a [u8]> {
     *pos = start + n + 1;
     Ok(&s[start..start + n])
 }
+const TITLES: &[&str] = &[
+    "SISR Studio",
+    "SISRStudio",
+    "SISR-Studio",
+    "SteamInput Studio",
+    "SteamInputStudio",
+    "Steam Input Studio Rust",
+    "SteamInput Studio Rust",
+    "Steam Input Studio",
+    "steam-input-studio",
+];
 pub fn studio_title(title: &str) -> bool {
-    [
-        "SISR Studio",
-        "SISRStudio",
-        "SISR-Studio",
-        "SteamInput Studio",
-        "SteamInputStudio",
-        "Steam Input Studio Rust",
-        "SteamInput Studio Rust",
-        "Steam Input Studio",
-        "steam-input-studio",
-    ]
-    .iter()
-    .any(|n| title.eq_ignore_ascii_case(n))
+    TITLES.iter().any(|n| title.eq_ignore_ascii_case(n))
 }
 fn studio_executable(value: &[u8]) -> bool {
     let path = String::from_utf8_lossy(value);
@@ -58,11 +59,21 @@ fn studio_executable(value: &[u8]) -> bool {
                 .and_then(|s| s.to_str())
                 .is_some_and(studio_title))
 }
-fn scan(s: &[u8], pos: &mut usize, depth: usize, items: &mut Vec<Slot>) -> Res<()> {
+// The legacy lookup remains tolerant. Automatic registration has stricter
+// requirements because appending needs a complete, unambiguous inventory.
+#[derive(Default)]
+struct Library {
+    strict: bool,
+    rows: std::collections::HashSet<u32>,
+    ids: std::collections::HashSet<u32>,
+    items: Vec<Slot>,
+}
+fn scan(s: &[u8], pos: &mut usize, depth: usize, lib: &mut Library) -> Res<()> {
     if depth > 12 {
         return Err("快捷方式嵌套太深".into());
     }
     let mut item = Slot::default();
+    let mut keys = std::collections::HashSet::new();
     loop {
         let kind = *s.get(*pos).ok_or("快捷方式内容不完整")?;
         *pos += 1;
@@ -71,8 +82,38 @@ fn scan(s: &[u8], pos: &mut usize, depth: usize, items: &mut Vec<Slot>) -> Res<(
         }
         let key = String::from_utf8_lossy(token(s, pos)?).to_ascii_lowercase();
         let start = *pos;
+        if lib.strict {
+            match depth {
+                0 => {
+                    if kind != 0 || key != "shortcuts" || !keys.insert(key.clone()) {
+                        return Err("Steam 快捷方式根节点异常".into());
+                    }
+                }
+                1 => {
+                    let index = key.parse::<u32>().map_err(|_| "快捷方式序号非数字")?;
+                    if kind != 0
+                        || key != index.to_string()
+                        || !lib.rows.insert(index)
+                        || lib.rows.len() > 65536
+                    {
+                        return Err("快捷方式序号异常或重复".into());
+                    }
+                }
+                2 => {
+                    if matches!(
+                        key.as_str(),
+                        "appid" | "appname" | "exe" | "startdir" | "launchoptions"
+                    ) && (kind != if key == "appid" { 2 } else { 1 }
+                        || !keys.insert(key.clone()))
+                    {
+                        return Err("快捷方式关键字段异常或重复".into());
+                    }
+                }
+                _ => {}
+            }
+        }
         match kind {
-            0 => scan(s, pos, depth + 1, items)?,
+            0 => scan(s, pos, depth + 1, lib)?,
             1 => {
                 let data = token(s, pos)?;
                 if depth == 2 {
@@ -88,11 +129,28 @@ fn scan(s: &[u8], pos: &mut usize, depth: usize, items: &mut Vec<Slot>) -> Res<(
                 *pos += if kind == 2 { 4 } else { 8 };
                 let data = s.get(start..*pos).ok_or("编号不完整")?;
                 if depth == 2 && key == "appid" && kind == 2 {
-                    item.app = u32::from_le_bytes(data.try_into().unwrap())
+                    item.app =
+                        u32::from_le_bytes(data.try_into().map_err(|_| "无效的快捷方式编号")?)
                 }
             }
             _ => return Err("不支持此 Steam 快捷方式格式".into()),
         }
+    }
+    if lib.strict {
+        if depth == 0 && keys.is_empty() {
+            return Err("Steam 快捷方式根节点缺失".into());
+        }
+        if depth == 2 {
+            if item.app == 0
+                || !lib.ids.insert(item.app)
+                || item.title.is_empty()
+                || !keys.contains("exe")
+            {
+                return Err("Steam 快捷方式编号冲突或缺少名称、程序".into());
+            }
+            lib.items.push(item);
+        }
+        return Ok(());
     }
     // Steam uses the executable stem as its default title for a manually re-added shortcut.
     // Only accept alternate names for this app's executable, never a similarly named game.
@@ -104,19 +162,73 @@ fn scan(s: &[u8], pos: &mut usize, depth: usize, items: &mut Vec<Slot>) -> Res<(
                     .iter()
                     .any(|(key, range)| key == "exe" && studio_executable(&s[range.clone()]))))
     {
-        items.push(item)
+        lib.items.push(item)
     }
     Ok(())
 }
 fn slot(s: &[u8]) -> Res<Slot> {
-    let mut items = vec![];
+    let mut lib = Library::default();
     let mut pos = 0;
-    scan(s, &mut pos, 0, &mut items)?;
+    scan(s, &mut pos, 0, &mut lib)?;
+    let mut items = lib.items;
     if items.len() != 1 || items[0].app == 0 || pos != s.len() {
         return Err("请检查 Steam 库，确保仅保留一个 SISR Studio 快捷方式（可沿用旧名称）".into());
     }
-    Ok(items.pop().unwrap())
+    items.pop().ok_or_else(|| "未找到 SISR Studio 入口".into())
 }
+fn field<'a>(row: &Slot, source: &'a [u8], name: &str) -> Res<&'a str> {
+    let mut fields = row.fields.iter().filter(|item| item.0 == name);
+    let span = fields.next().ok_or("快捷方式缺少启动字段")?;
+    if fields.next().is_some() {
+        return Err("快捷方式字段重复".into());
+    }
+    let value = source.get(span.1.clone()).ok_or("快捷方式字段范围无效")?;
+    std::str::from_utf8(value).map_err(|_| "入口字段不是有效文本".into())
+}
+fn unquote(raw: &str) -> Option<&str> {
+    let text = raw.trim();
+    let value = if let Some(open) = text.strip_prefix('"') {
+        open.strip_suffix('"')?
+    } else {
+        text
+    };
+    (!value.contains(['"', '\0', '\r', '\n'])).then_some(value)
+}
+fn exe_value(raw: &str) -> Option<&str> {
+    let text = unquote(raw)?;
+    (!text.ends_with(['\\', '/']) && Path::new(text).is_absolute()).then_some(text)
+}
+fn equivalent(raw: &str, path: &Path) -> bool {
+    exe_value(raw).is_some_and(|s| {
+        s.replace('/', "\\")
+            .eq_ignore_ascii_case(&path.to_string_lossy().replace('/', "\\"))
+    })
+}
+fn same_directory(raw: &str, path: &Path) -> bool {
+    unquote(raw).is_some_and(|s| {
+        Path::new(s).is_absolute()
+            && s.replace('/', "\\")
+                .trim_end_matches('\\')
+                .eq_ignore_ascii_case(
+                    path.to_string_lossy()
+                        .replace('/', "\\")
+                        .trim_end_matches('\\'),
+                )
+    })
+}
+
+const OPTIONS: &str = "--engine --studio-relay";
+
+fn launch_id(source: &[u8], exe: &Path) -> Res<u32> {
+    let info = slot(source)?;
+    if !equivalent(field(&info, source, "exe")?, exe)
+        || !matches!(field(&info, source, "launchoptions")?.trim(), "" | OPTIONS)
+    {
+        return Err("请先在界面更新 Steam 快捷方式".into());
+    }
+    Ok(info.app)
+}
+
 fn update(s: &[u8], exe: &Path) -> Res<(u32, Vec<u8>)> {
     let info = slot(s)?;
     let folder = exe
@@ -129,11 +241,17 @@ fn update(s: &[u8], exe: &Path) -> Res<(u32, Vec<u8>)> {
             return Err("快捷方式缺少必要字段或存在重复项".into());
         }
     }
+    if equivalent(field(&info, s, "exe")?, exe)
+        && same_directory(field(&info, s, "startdir")?, Path::new(folder))
+        && field(&info, s, "launchoptions")?.trim() == OPTIONS
+    {
+        return Ok((info.app, next));
+    }
     for (key, range) in info.fields.into_iter().rev() {
         let value = match key.as_str() {
             "exe" => format!("\"{}\"", exe.display()),
             "startdir" => format!("{}\\", folder.trim_end_matches('\\')),
-            _ => "--engine --studio-relay".to_owned(),
+            _ => OPTIONS.to_owned(),
         };
         next.splice(range, value.bytes());
     }
@@ -155,7 +273,7 @@ pub fn path() -> Option<PathBuf> {
     )
 }
 pub fn identity() -> Option<(u32, String)> {
-    let item = slot(&fs::read(path()?).ok()?).ok()?;
+    let item = slot(&registration::read_library(path()?).ok()?).ok()?;
     Some((item.app, item.title.to_ascii_lowercase()))
 }
 pub fn id() -> Option<u32> {
@@ -170,7 +288,7 @@ pub fn layout_folder() -> String {
         .unwrap_or_else(|| DEFAULT_FOLDER.into())
 }
 pub fn verify() -> Res<String> {
-    let s = fs::read(path().ok_or("Steam 未登录")?).map_err(|e| e.to_string())?;
+    let s = registration::read_library(path().ok_or("Steam 未登录")?).map_err(|e| e.to_string())?;
     let (id, buf) = update(&s, &std::env::current_exe().map_err(|e| e.to_string())?)?;
     Ok(format!(
         "快捷方式编号 {} 保持不变 · 是否需要更新 {} · 尚未保存",
@@ -215,61 +333,18 @@ fn running() -> bool {
                 result = true;
                 break;
             }
-            present = Process32NextW(h, &mut p) != 0
+            present = Process32NextW(h, &mut p) != 0;
+            if !present && std::io::Error::last_os_error().raw_os_error() != Some(18) {
+                // Only ERROR_NO_MORE_FILES establishes that the scan completed.
+                result = true;
+            }
         }
         close_snapshot(h as *mut _);
         result
     }
 }
 fn install(file: &Path, exe: &Path, expected: &(u32, String)) -> Res<()> {
-    if file.is_symlink() || running() {
-        return Err("Steam 仍在运行，快捷方式未更改".into());
-    }
-    let before = fs::read(file).map_err(|e| e.to_string())?;
-    let (check, next) = update(&before, exe)?;
-    if check != expected.0 || slot(&before)?.title != expected.1 {
-        return Err("Steam 快捷方式已更改，请重新尝试".into());
-    }
-    if before == next {
-        return Ok(());
-    }
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let dir = root().join("Data/ShortcutBackups");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let backup = dir.join(format!("shortcuts-{ts}.vdf"));
-    let temp = file.with_extension(format!("studio-{ts}.tmp"));
-    let write = |p: &Path, b: &[u8]| -> Res<()> {
-        fs::File::create_new(p)
-            .and_then(|mut f| {
-                f.write_all(b)?;
-                f.sync_all()
-            })
-            .map_err(|e| e.to_string())?;
-        if fs::read(p).map_err(|e| e.to_string())? != b {
-            return Err("快捷方式写入校验失败".into());
-        }
-        Ok(())
-    };
-    write(&backup, &before)?;
-    write(&temp, &next)?;
-    if running() || fs::read(file).map_err(|e| e.to_string())? != before {
-        let _ = fs::remove_file(temp);
-        return Err("其他应用已修改快捷方式，本次操作已取消".into());
-    }
-    fs::rename(temp, file).map_err(|e| e.to_string())
-}
-pub fn register_offline() -> Res<u64> {
-    let file = path().ok_or("请先登录 Steam")?;
-    let source = fs::read(&file).map_err(|e| format!("无法读取 Steam 快捷方式 · {e}"))?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let (id, _) = update(&source, &exe)?;
-    let title = slot(&source)?.title;
-    let _ = install(&file, &exe, &(id, title));
-    let _ = art::install();
-    Ok(((id as u64) << 32) | (2 << 24))
+    registration::update_existing(file, exe, expected)
 }
 
 pub fn start(u: &Studio) -> Res<()> {
@@ -277,7 +352,7 @@ pub fn start(u: &Studio) -> Res<()> {
         return Err("请先保存更改并停止当前输出".into());
     }
     let file = path().ok_or("请先登录 Steam")?;
-    let source = fs::read(&file)
+    let source = registration::read_library(&file)
         .map_err(|_| "无法读取 Steam 快捷方式，请确认库中已有 SISR Studio 或旧版入口")?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let (id, after) = update(&source, &exe)?;
@@ -296,7 +371,7 @@ pub fn start(u: &Studio) -> Res<()> {
     }
     let title = slot(&source)?.title;
     if !desktop::ask(&format!(
-        "是否将 Steam 库中的「{title}」指向当前 SISR Studio？\n\nSteam 将重启一次。本应用会先备份快捷方式，保留原名称、编号和布局目录。"
+        "是否将 Steam 库中的「{title}」指向当前 SISR Studio？\n\nSteam 将重启一次。本应用会先备份快捷方式，再更新目标、工作目录和启动参数，保留原名称、编号和布局目录。"
     )) {
         return Ok(());
     }
@@ -328,7 +403,7 @@ pub fn start(u: &Studio) -> Res<()> {
         }
         u.set_busy(false);
         match install(&file, &exe, &expected).and_then(|_| {
-            let _ = art::install();
+            let _ = art::install_at(&file, &exe);
             desktop::launch(&uri)
         }) {
             Ok(()) => {
@@ -468,21 +543,14 @@ mod branding_tests {
     }
 }
 
-pub(crate) fn launch_registered()->Res<u32>{
- let source=fs::read(path().ok_or("请先登录 Steam")?).map_err(|e|e.to_string())?;
- let exe=std::env::current_exe().map_err(|e|e.to_string())?;
- let info=slot(&source)?;
- let id=info.app;
- let field=|key:&str|->Res<&str>{
-    let mut matches=info.fields.iter().filter(|(k,_)|k==key);
-    let range=matches.next().ok_or("快捷方式缺少字段")?.1.clone();
-    if matches.next().is_some(){return Err("快捷方式字段重复".into())}
-    std::str::from_utf8(&source[range]).map_err(|e|e.to_string())
- };
- if !field("exe")?.trim_matches('"').eq_ignore_ascii_case(&exe.to_string_lossy())
-    || !matches!(field("launchoptions")?.trim(),""|"--engine --studio-relay"){
-    return Err("请先在界面更新 Steam 快捷方式".into())
- }
- desktop::launch(&PathBuf::from(format!("steam://rungameid/{}",((id as u64)<<32)|(2<<24))))?;
- Ok(id)
+pub(crate) fn launch_registered() -> Res<u32> {
+    let source =
+        registration::read_library(path().ok_or("请先登录 Steam")?).map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let id = launch_id(&source, &exe)?;
+    desktop::launch(&PathBuf::from(format!(
+        "steam://rungameid/{}",
+        ((id as u64) << 32) | (2 << 24)
+    )))?;
+    Ok(id)
 }

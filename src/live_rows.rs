@@ -75,7 +75,7 @@ impl Sampler {
         if bytes >= 4 * 1024 * 1024 {
             return None;
         }
-        writeln!(file, "# start ms=elapsed mode=0:Xbox/1:PS/2:NS btn=pressed-bitmask stick=tenths rows=revision:chips V=virtual-readback P=pad-preview K=keyboard-preview M=mouse-preview +=held -=released").ok()?;
+        writeln!(file, "# start ms=elapsed mode=0:Xbox/1:PS/2:NS btn=pressed-bitmask stick=tenths rows=revision:chips V=pad-output P=physical-input K=observed-keyboard M=observed-mouse +=held -=released").ok()?;
         let start = Instant::now();
         Some(Self {
             file,

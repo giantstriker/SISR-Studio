@@ -1,5 +1,12 @@
 // Native target key locations in the 940 × 640 command dialog.
 pub type Key = (&'static str, &'static str, i32, i32, i32, i32);
+pub const MOUSE_POSITION: &str = "controller_action MOUSE_POSITION";
+pub const MOUSE_DELTA: &str = "controller_action mouse_delta";
+pub const MOUSE_MOTIONS: [Key; 2] = [
+    ("移动至指定位置 (X, Y)", MOUSE_POSITION, 569, 399, 244, 49),
+    ("按像素量移动 (ΔX, ΔY)", MOUSE_DELTA, 569, 462, 244, 50),
+];
+
 pub const TABS: [&[Key]; 5] = [
     &[],
     &[
@@ -125,22 +132,8 @@ pub const TABS: [&[Key]; 5] = [
         ("鼠标后退键 (侧键1)", "mouse_button BACK", 51, 462, 225, 50),
         ("鼠标滚轮上", "mouse_wheel SCROLL_UP", 569, 225, 244, 50),
         ("鼠标滚轮下", "mouse_wheel SCROLL_DOWN", 569, 288, 244, 49),
-        (
-            "移动至指定位置 (X, Y)",
-            "controller_action MOUSE_POSITION",
-            569,
-            399,
-            244,
-            49,
-        ),
-        (
-            "按像素量移动 (ΔX, ΔY)",
-            "controller_action mouse_delta",
-            569,
-            462,
-            244,
-            50,
-        ),
+        MOUSE_MOTIONS[0],
+        MOUSE_MOTIONS[1],
     ],
     &[
         (
@@ -232,9 +225,76 @@ pub const SYSTEM: [(&str, &str); 16] = [
 ];
 pub const CAMERA: [(&str, &str); 3] = [
     ("重置视角", "controller_action camera_reset"),
-    ("转动视角 360°", "controller_action dots_per_360_calibration_spin"),
+    (
+        "转动视角 360°",
+        "controller_action dots_per_360_calibration_spin",
+    ),
     ("朝着输入方向", "controller_action turn_to_face_direction"),
 ];
+
+/// Steam saves the command and both signed coordinates before the VDF
+/// binding's comma-separated name and metadata.
+pub fn mouse_motion(command: &str) -> Option<(&'static str, i32, i32)> {
+    let mut fields = command.split_whitespace();
+    let kind = fields.next()?;
+    let action = fields.next()?;
+    let &(_, cmd, ..) = MOUSE_MOTIONS.iter().find(|(_, candidate, ..)| {
+        candidate
+            .split_once(' ')
+            .is_some_and(|(k, a)| k.eq_ignore_ascii_case(kind) && a.eq_ignore_ascii_case(action))
+    })?;
+    let (x, y) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
+    fields.next().is_none().then_some((cmd, x, y))
+}
+
+pub fn mouse_caption(command: &str) -> Option<String> {
+    let (cmd, x, y) = mouse_motion(command)?;
+    let name = if cmd == MOUSE_POSITION {
+        "鼠标定位"
+    } else {
+        "鼠标偏移"
+    };
+    Some(format!("{name} ({x}, {y})"))
+}
+
+pub fn mouse_pair(value: &str) -> Result<(i32, i32), &'static str> {
+    let (x, y) = value
+        .split_once([',', '，'])
+        .ok_or("请用逗号分隔两个坐标")?;
+    let x = x
+        .trim()
+        .parse::<i32>()
+        .map_err(|_| "请输入有效的 X 整数坐标")?;
+    let y = y
+        .trim()
+        .parse::<i32>()
+        .map_err(|_| "请输入有效的 Y 整数坐标")?;
+    Ok((x, y))
+}
+
+#[test]
+fn mouse_coordinates_round_trip_in_both_modes_without_accepting_partial_input() {
+    let original = include_str!("../examples/demo.vdf");
+    for (raw, command, caption) in [
+        ("-280, 900", MOUSE_POSITION, "鼠标定位 (-280, 900)"),
+        ("-280，+900", MOUSE_DELTA, "鼠标偏移 (-280, 900)"),
+    ] {
+        let (x, y) = mouse_pair(raw).unwrap();
+        let target = format!("{command} {x} {y}");
+        let p = crate::profile::Profile::parse(original.into())
+            .unwrap()
+            .replace(0, 0, &target)
+            .unwrap();
+        let loaded = crate::profile::Profile::parse(p.text).unwrap();
+        assert_eq!(loaded.command_label(0, 0).0, target);
+        assert_eq!(loaded.sets[0].rows[0].output, caption);
+        assert_eq!(mouse_motion(&target.to_lowercase()), Some((command, x, y)));
+        assert_eq!(mouse_motion(&format!("{target} more")), None);
+    }
+    for invalid in ["0", "", "1,", ",2", "3,4,5", "1.1,2", "a,2", "2147483648,0"] {
+        assert!(mouse_pair(invalid).is_err());
+    }
+}
 
 pub fn system_view() -> impl Iterator<Item = (&'static str, &'static str)> {
     SYSTEM.into_iter().chain(CAMERA)

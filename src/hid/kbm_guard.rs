@@ -210,6 +210,11 @@ impl Drop for OnExit {
 }
 
 pub fn start_120s() -> Result<(), String> {
+    // A low-level hook cannot tell real USB devices from non-injected
+    // virtual USB controllers. Never take input away without a working path.
+    if !crate::engine::USB_KBM_CAPABLE {
+        return Err("当前引擎未提供可独立接管的虚拟键鼠，未屏蔽实体键鼠".into());
+    }
     if recovery_pending() {
         stop()?;
     }

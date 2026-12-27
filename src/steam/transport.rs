@@ -91,6 +91,21 @@ pub(super) fn request_input(
     gate: Option<Value>,
     target: Option<i32>,
 ) -> Res<Value> {
+    dispatch(app, revision, label, gate, target, None)
+}
+
+pub(super) fn request_rate(call: polling::Call) -> Res<Value> {
+    dispatch(0, None, None, None, None, Some(call))
+}
+
+fn dispatch(
+    app: u32,
+    revision: Option<Layout<'_>>,
+    label: Option<i32>,
+    gate: Option<Value>,
+    target: Option<i32>,
+    rate: Option<polling::Call>,
+) -> Res<Value> {
     let file = revision.map(|layout| layout.path);
     let stale = || revision.is_some_and(|layout| !layout.current());
     if stale() {
@@ -99,7 +114,8 @@ pub(super) fn request_input(
     // Editor actions require a live selected game. A per-app preference also
     // needs to be restored after that game exits, using its explicit ID.
     let is_mirror = gate.as_ref().is_some_and(|v| v["physicalMirror"] == true);
-    let game_request = !is_mirror
+    let game_request = rate.is_none()
+        && !is_mirror
         && target.is_none()
         && label.is_none()
         && (file.is_some()
@@ -107,6 +123,16 @@ pub(super) fn request_input(
                 .as_ref()
                 .is_none_or(|v| v["openEditor"] == true || v["gameInput"] == true));
     let guard_game = || -> Res<()> {
+        if let Some(call) = &rate {
+            return call.guard_session();
+        }
+        if gate
+            .as_ref()
+            .is_some_and(|v| v.get("studioShortcut").is_some())
+            && (app == 0 || catalog::input_account() != app || catalog::active() != 0)
+        {
+            return Err("Steam 账号已切换或有游戏正在运行".into());
+        }
         if game_request
             && (!catalog::still_selected(app)
                 || file.is_some_and(|path| !catalog::is_current_layout(path, true)))
@@ -117,7 +143,7 @@ pub(super) fn request_input(
     };
     guard_game()?;
     let dir = catalog::steam().ok_or("Steam 未找到")?;
-    if !dir.join(".cef-enable-remote-debugging").is_file() || app == 0 {
+    if !dir.join(".cef-enable-remote-debugging").is_file() || (app == 0 && rate.is_none()) {
         return Err("请在「组件管理」中启用 Steam 布局同步，并重启 Steam".into());
     }
     let choice = if let Some(g) = gate.as_ref().filter(|_| file.is_none()) {
@@ -175,11 +201,15 @@ pub(super) fn request_input(
         });
         if is_mirror {
             obj["physicalMirror"] = json!(true);
-            obj["mirrorGuard"] = gate.as_ref().map_or(Value::Null, |v| v["mirrorGuard"].clone());
+            obj["mirrorGuard"] = gate
+                .as_ref()
+                .map_or(Value::Null, |v| v["mirrorGuard"].clone());
         } else {
             // Never drop the prior selection when constructing the second
             // Runtime.evaluate call. JS rejects a missing or malformed guard.
-            obj["primaryGuard"] = gate.as_ref().map_or(Value::Null, |v| v["primaryGuard"].clone());
+            obj["primaryGuard"] = gate
+                .as_ref()
+                .map_or(Value::Null, |v| v["primaryGuard"].clone());
         }
         obj
     } else {
@@ -204,10 +234,22 @@ pub(super) fn request_input(
             8080,
             0,
         ))?;
+        let started = Instant::now();
+        let within_budget = || -> Res<()> {
+            if rate.is_some() && started.elapsed() >= Duration::from_secs(4) {
+                return Err("Steam 未响应".into());
+            }
+            if choice.get("studioShortcut").is_some() && started.elapsed() >= Duration::from_secs(8)
+            {
+                return Err("Steam 快捷方式请求超时".into());
+            }
+            Ok(())
+        };
         let r = request(&conn, "/json/list", false)?;
         let mut data = vec![];
         loop {
             let mut n = 0;
+            within_budget()?;
             if WinHttpReadData(r.0, buf.as_mut_ptr(), buf.len() as u32, &mut n) == 0
                 || data.len() > 1024 * 1024
             {
@@ -244,8 +286,15 @@ pub(super) fn request_input(
         let offset = file
             .and_then(|_| std::fs::metadata(&log).ok())
             .map(|m| m.len());
-        let code = include_str!("../steam_input.js");
-        let expr = format!("({code})({app},{choice},{})", json!(target));
+        let expr = if let Some(call) = &rate {
+            call.expression()
+        } else if let Some(registration) = choice.get("studioShortcut") {
+            let code = include_str!("../shortcut/registration/online.js");
+            format!("({code})({registration})")
+        } else {
+            let code = include_str!("../steam_input.js");
+            format!("({code})({app},{choice},{})", json!(target))
+        };
         let payload=json!({"id":1,"method":"Runtime.evaluate","params":{"expression":expr,"returnByValue":true,"awaitPromise":true}}).to_string();
         // Connecting to Steam may have taken seconds. Revalidate before
         // dispatch, never retarget the queued operation to a newer game.
@@ -253,11 +302,13 @@ pub(super) fn request_input(
         if stale() {
             return Ok(obsolete());
         }
+        within_budget()?;
         if WinHttpWebSocketSend(ws.0, 2, payload.as_ptr(), payload.len() as u32) != 0 {
             return Err("Steam 布局请求失败".into());
         }
         data.clear();
         for _ in 0..48 {
+            within_budget()?;
             let (mut n, mut ty) = (0, 0);
             if WinHttpWebSocketReceive(ws.0, buf.as_mut_ptr(), buf.len() as u32, &mut n, &mut ty)
                 != 0
@@ -279,6 +330,10 @@ pub(super) fn request_input(
                 return Err("Steam 内部接口调用异常，未确认布局同步，请检查客户端版本".into());
             }
             let v = &answer["result"]["result"]["value"];
+            if let Some(call) = &rate {
+                call.guard_session()?;
+                return Ok(v.clone());
+            }
             if let Some(api) = v["incompatible"].as_str() {
                 return Err(format!(
                     "Steam 接口不可用（{api}），请检查客户端版本和调试设置"

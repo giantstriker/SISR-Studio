@@ -45,7 +45,10 @@ type Device struct {
 	effects       atomic.Pointer[Effects]
 
 	state     encoding.BinaryMarshaler
-	stateChan chan []byte
+	stateChan chan queuedState
+	paddles   paddleStream
+	release   atomic.Pointer[queuedState]
+	reports   reportHistory
 	done      chan struct{}
 }
 
@@ -54,7 +57,7 @@ func New(
 	deviceInfo *viiperclient.Device,
 	closeFunc func() error,
 ) *Device {
-	stateChan := make(chan []byte, stateBufferSize)
+	stateChan := make(chan queuedState, stateBufferSize)
 	deviceCtx, cancel := context.WithCancel(context.Background())
 
 	decodeFeedback := readUnknownFeedback
@@ -84,6 +87,7 @@ func New(
 		FeedbackErrCh:   errCh,
 		done:            make(chan struct{}),
 	}
+	d.SetOutputMapped(false)
 	go d.handleState()
 	return d
 }
@@ -120,6 +124,12 @@ func (d *Device) State() *encoding.BinaryMarshaler {
 // }
 
 func (d *Device) QueueStateSend() {
+	if !d.FlushBridgePaddles() {
+		d.queueState(false)
+	}
+}
+
+func (d *Device) queueState(release bool) {
 	if d.state == nil {
 		slog.Warn("No VIIPER state available to marshal", "device_type", d.deviceInfo.Type)
 		return
@@ -130,17 +140,23 @@ func (d *Device) QueueStateSend() {
 		return
 	}
 
-	data, err := d.state.MarshalBinary()
+	data, err := d.marshalState()
 	if err != nil {
 		slog.Error("Failed to marshal VIIPER device state", "error", err)
 		return
 	}
 
+	packet := queuedState{data: data, generation: d.reports.generation.Load(), release: release}
+	if release {
+		// A saturated queue may evict even the neutral barrier. Keep one
+		// independent copy until the sole stream writer consumes it.
+		d.release.Store(&queuedState{data: data, generation: packet.generation, release: true})
+	}
 	select {
 	case <-d.done:
 		slog.Warn("Attempted to update VIIPER device after it was closed")
 		return
-	case d.stateChan <- data:
+	case d.stateChan <- packet:
 		return
 	default:
 		// Never lose a final paddle release when USB/IP is briefly busy.
@@ -152,7 +168,7 @@ func (d *Device) QueueStateSend() {
 		}
 		select {
 		case <-d.done:
-		case d.stateChan <- data:
+		case d.stateChan <- packet:
 		}
 	}
 }
@@ -164,11 +180,8 @@ func (d *Device) handleState() {
 		select {
 		case <-d.done:
 			return
-		case data := <-d.stateChan:
-			n, err := stream.Write(data)
-			if err == nil && n != len(data) {
-				err = fmt.Errorf("short write: wrote %d of %d bytes", n, len(data))
-			}
+		case packet := <-d.stateChan:
+			err := d.writeState(stream, packet)
 			if err != nil {
 				if d.IsClosed() {
 					return
@@ -183,6 +196,39 @@ func (d *Device) handleState() {
 			}
 		}
 	}
+}
+
+func (d *Device) writeState(stream io.Writer, packet queuedState) error {
+	// Retired input that has not yet entered the stream must not cross
+	// an SDL slot change. A queued release is still required before the
+	// first frame of the newly paired device. In-flight writes cannot be
+	// withdrawn, and publish independently checks their generation.
+	if d.IsClosed() || (!packet.release && packet.generation != d.reports.generation.Load()) {
+		return nil
+	}
+	if neutral := d.release.Swap(nil); neutral != nil {
+		if err := d.completeWrite(stream, *neutral); err != nil {
+			return err
+		}
+	}
+	if packet.release || d.IsClosed() || packet.generation != d.reports.generation.Load() {
+		return nil
+	}
+	return d.completeWrite(stream, packet)
+}
+
+func (d *Device) completeWrite(stream io.Writer, packet queuedState) error {
+	n, err := stream.Write(packet.data)
+	if err != nil {
+		return err
+	}
+	if n != len(packet.data) {
+		return fmt.Errorf("short write: wrote %d of %d bytes", n, len(packet.data))
+	}
+	if p, ok := decodeReport(d.Type(), packet.data); ok {
+		d.reports.publish(packet.generation, p)
+	}
+	return nil
 }
 
 func (d *Device) IsClosed() bool {

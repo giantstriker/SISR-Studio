@@ -13,7 +13,11 @@ use std::{
     time::{Duration, Instant},
 };
 const SDL: &str = "8B2FA39BB73EB72431AFE9DD3599D1E36CCB95973CDB9DBBA8450464CC6DA9D1";
-const CORE: &str = "1D93805D725BC5830B543BB55A77F74E5A4975452836E54B92AFC7EACBC77763";
+const CORE: &str = "A412C5E2CD698F2A24F72350C77ECB9971057C2111651C82F185BAEDAB94B7B7";
+pub(crate) mod output;
+// The embedded endpoint admits exactly one gamepad and rejects both HID
+// keyboard and mouse. Native Steam keyboard and mouse output is independent.
+pub(crate) const USB_KBM_CAPABLE: bool = false;
 const MODES: [&str; 6] = ["xbox360", "dualshock4", "ns2pro", "dualsense", "dualsenseedge", "ns1pro"];
 #[link(name = "crypt32")]
 unsafe extern "system" {
@@ -124,6 +128,8 @@ struct Api {
     effects: unsafe extern "C" fn(*mut u8,i32)->i32,
     rumble: unsafe extern "C" fn()->u64,
     snapshot: unsafe extern "C" fn(*mut u8, i32) -> i32,
+    read_output: unsafe extern "C" fn(*mut u8, i32, u64) -> i32,
+    bridge_paddles: unsafe extern "C" fn(u64,u8)->i32,
 }
 fn writable_engine_log() -> PathBuf {
     let candidates = [
@@ -147,8 +153,16 @@ pub fn effects()->[u8;32]{
     if let Ok(api)=load() && unsafe{(api.effects)(bytes.as_mut_ptr(),32)}==1 {bytes} else {[0;32]}
 }
 pub fn rumble() -> u64 { load().map(|a|unsafe{(a.rumble)()}).unwrap_or(0) }
+static API: OnceLock<Result<Api, String>> = OnceLock::new();
+
+// Do not load or initialize Go on an input worker. The paired DLL accepts
+// scalar masks only for its current, verified Edge / Switch 2 Pro bridge.
+pub(crate) fn bridge_paddles(epoch:u64,keys:u8) {
+    if let Some(Ok(api))=API.get(){
+        unsafe { (api.bridge_paddles)(epoch,keys); }
+    }
+}
 fn load() -> Result<&'static Api, String> {
-    static API: OnceLock<Result<Api, String>> = OnceLock::new();
     API.get_or_init(|| {
         library("Engine/SDL3.dll")?;
         let lib = library("Engine/sisrcore.dll")?;
@@ -165,6 +179,8 @@ fn load() -> Result<&'static Api, String> {
                 effects: *lib.get(b"StudioEffects").map_err(|e|e.to_string())?,
                 rumble: *lib.get(b"StudioRumble").map_err(|e|e.to_string())?,
                 snapshot: *lib.get(b"SisrSnapshot").map_err(|e| e.to_string())?,
+                bridge_paddles:*lib.get(b"StudioBridgePaddles").map_err(|e|e.to_string())?,
+                read_output: *lib.get(b"StudioReadOutput").map_err(|e| e.to_string())?,
             })
         }
     })
@@ -177,6 +193,7 @@ pub fn probe() -> Result<(), String> {
     let api = load()?;
     if unsafe {
         (api.active)() != 0
+            || (api.read_output)(std::ptr::null_mut(), 0, 0) != 0
             || (api.switch)(c"keyboard".as_ptr()) != -1
             || (api.switch)(c"mouse".as_ptr()) != -1
     } {
@@ -874,7 +891,7 @@ impl Engine {
                     if standby {
                         w.set_status("预备屏蔽与虚拟手柄已就绪，等待插入实体手柄".into());
                     } else {
-                        w.set_status("已连接实体手柄，正在转发 Steam 映射".into());
+                        w.set_status("虚拟手柄已连接，映射状态见简易布局下方".into());
                     }
                 } else if !self.stopping && self.switch.is_none() {
                     w.set_status("已暂停输出，正在等待 Steam 手柄映射".into());
@@ -882,8 +899,8 @@ impl Engine {
             } else if active && crate::hid::mapped::source_bridge() {
                 let cur = w.get_status();
                 if !standby && cur == "预备屏蔽与虚拟手柄已就绪，等待插入实体手柄" {
-                    w.set_status("已连接实体手柄，正在转发 Steam 映射".into());
-                } else if standby && cur == "已连接实体手柄，正在转发 Steam 映射" {
+                    w.set_status("虚拟手柄已连接，映射状态见简易布局下方".into());
+                } else if standby && cur == "虚拟手柄已连接，映射状态见简易布局下方" {
                     w.set_status("预备屏蔽与虚拟手柄已就绪，等待插入实体手柄".into());
                 }
             }

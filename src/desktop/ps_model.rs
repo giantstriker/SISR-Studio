@@ -31,6 +31,18 @@ pub(super) fn ns_choice() -> i32 {
     NS_CHOICE.load(Ordering::Relaxed)
 }
 
+// --smoke only. Switch the presentation for a single capture without
+// modifying preferences or asking the engine to attach any USB controller.
+pub(crate) fn with_replay_model<T>(id:u8, capture:impl FnOnce()->T)->T{
+    let (ps,ns)=(choice(),ns_choice());
+    CHOICE.store(match id {4=>2,5=>3,_=>1},Ordering::Relaxed);
+    NS_CHOICE.store(if id==3 {2}else{1},Ordering::Relaxed);
+    let result=capture();
+    CHOICE.store(ps,Ordering::Relaxed);
+    NS_CHOICE.store(ns,Ordering::Relaxed);
+    result
+}
+
 pub(super) fn ns_name(model: i32) -> &'static str {
     match model {
         2 => "Switch 2 Pro（二代）",

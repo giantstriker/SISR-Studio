@@ -8,7 +8,21 @@ pub(super) const QUICK_TABS: [(i32, &str); 4] =
 
 type Rect = (i32, i32, i32, i32);
 
-pub(super) fn draw(f: &mut Frame, mode: i32, tab: i32, area: Rect, selected: &str, art: Image) {
+pub(super) enum Surface {
+    Quick,
+    Macro,
+}
+
+pub(super) fn draw(
+    f: &mut Frame,
+    mode: i32,
+    tab: i32,
+    area: Rect,
+    selected: &str,
+    art: Image,
+    surface: Surface,
+) {
+    let quick = matches!(surface, Surface::Quick);
     let (x, y, w, h) = area;
     let mut deck = (w, h);
     match tab {
@@ -29,6 +43,7 @@ pub(super) fn draw(f: &mut Frame, mode: i32, tab: i32, area: Rect, selected: &st
     }
     let (dw, dh) = deck;
     let origin = (x + (w - dw) / 2, y + (h - dh) / 2);
+    let binding = selected;
     let selected = selected.split_once(' ').map(|(kind, key)| {
         (
             kind,
@@ -48,7 +63,7 @@ pub(super) fn draw(f: &mut Frame, mode: i32, tab: i32, area: Rect, selected: &st
         for (row, names) in rows.split('|').enumerate() {
             for (slot, key) in names.split_whitespace().enumerate() {
                 let (dx, dy, kw, kh) = match tab {
-                    1 => mouse(deck, key),
+                    1 => mouse(deck, key, quick),
                     2 => gamepad(deck, index, mode),
                     3 => numpad(deck, key),
                     _ => keyboard(deck, key, row as i32, slot as i32),
@@ -103,6 +118,9 @@ pub(super) fn draw(f: &mut Frame, mode: i32, tab: i32, area: Rect, selected: &st
                 index += 1;
             }
         }
+    }
+    if tab == 1 && quick {
+        mouse_motions(f, area, binding);
     }
 }
 
@@ -284,15 +302,47 @@ pub(super) fn mouse_art(f: &mut Frame, x: i32, y: i32, w: i32) {
     f.tile(x, y, w, w * 180 / 100, 0).kind = 16;
 }
 
-fn mouse((w, h): (i32, i32), key: &str) -> Rect {
+// Coordinate actions need a parameter dialog, so they must not be appended
+// to BANK (its numeric indices are also used for recording and macro keys).
+fn mouse_motions(f: &mut Frame, (x, y, w, h): Rect, current: &str) {
+    let selected = picker::mouse_motion(current).map(|(cmd, ..)| cmd);
+    for (i, &(name, cmd, ..)) in picker::MOUSE_MOTIONS.iter().enumerate() {
+        let (width, height) = mouse_button_size(w, h);
+        let on = selected == Some(cmd);
+        let button = f.btn(
+            x + w - width,
+            y + (3 + i as i32) * (h - height) / 4,
+            width,
+            height,
+            name,
+            format!("mousecoord:{i}"),
+            if on { BLUE } else { 0x252b35 },
+        );
+        button.font = 12;
+        button.bold = true;
+        button.edge = col(if on { 0x97dfff } else { 0x465361 });
+    }
+}
+
+fn mouse_button_size(w: i32, h: i32) -> (i32, i32) {
+    (
+        (w - (w / 3).min(h * 100 / 180)) / 2 - 5,
+        (h / 5 - 4).min(36),
+    )
+}
+
+fn mouse((w, h): (i32, i32), key: &str, quick: bool) -> Rect {
     let idx = picker::TABS[3]
         .iter()
         .position(|item| item.1.split_whitespace().last() == Some(key))
         .unwrap();
-    let width = (w - (w / 3).min(h * 100 / 180)) / 2 - 5;
-    let height = (h / 5 - 4).min(36);
+    let (width, height) = mouse_button_size(w, h);
     if idx < 5 {
         (0, idx as i32 * (h - height) / 4, width, height)
+    } else if quick {
+        // Centre the wheel targets around the wheel in the top half.
+        let row = (idx as i32 - 5) * 2 + 1;
+        (w - width, row * (h - height) / 8, width, height)
     } else {
         (
             w - width,
@@ -318,6 +368,11 @@ mod tests {
             (17, 39, w, h),
             selected,
             Image::default(),
+            if w == 406 {
+                Surface::Quick
+            } else {
+                Surface::Macro
+            },
         );
         let mut buttons = BTreeMap::<String, Tile>::new();
         for t in f.v {
@@ -385,6 +440,59 @@ mod tests {
                 for (i, (_, cmd)) in commands.iter().enumerate() {
                     assert_eq!(seen[cmd].action.as_str(), format!("key:{i}"));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_mouse_keeps_nine_separate_targets_and_one_matching_command() {
+        for height in 140..=208 {
+            for (selected, command) in [
+                "controller_action MOUSE_POSITION 120 60",
+                "controller_action MOUSE_DELTA -28 0",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let mut f = Frame::default();
+                let area = (7, 11, 406, height);
+                draw(
+                    &mut f,
+                    1,
+                    1,
+                    area,
+                    command,
+                    Image::default(),
+                    Surface::Quick,
+                );
+                let mut buttons = Vec::<&Tile>::new();
+                for t in &f.v {
+                    if t.action.is_empty() {
+                        continue;
+                    }
+                    assert!(t.x >= 7 && t.x + t.w <= 413 && t.y >= 11 && t.y + t.h <= 11 + height);
+                    assert_eq!(
+                        t.bg == col(BLUE),
+                        t.action == format!("mousecoord:{selected}")
+                    );
+                    for a in &buttons {
+                        assert!(
+                            a.x + a.w < t.x
+                                || t.x + t.w < a.x
+                                || a.y + a.h < t.y
+                                || t.y + t.h < a.y,
+                            "mouse buttons {} and {} overlap at {height}",
+                            a.label,
+                            t.label
+                        );
+                    }
+                    buttons.push(t);
+                }
+                assert_eq!(buttons.len(), 9);
+                let wheel = buttons.iter().find(|b| b.label == "滚轮 ↓").unwrap();
+                assert!(wheel.y + wheel.h < buttons[7].y && buttons[7].y < buttons[8].y);
+                assert_eq!(buttons[7].x, wheel.x);
+                assert_eq!(buttons[8].w, wheel.w);
             }
         }
     }

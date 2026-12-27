@@ -7,6 +7,7 @@ import struct
 import re
 import subprocess
 import zipfile
+import tempfile
 
 root = Path(__file__).resolve().parents[2]
 dist = root / "releases" / "rust"
@@ -52,8 +53,13 @@ def digest(data):
 def check_access_client(exe):
     # Optimized comparisons need not contain the complete flag as a string.
     # A non-numeric PID is rejected before opening any process or driver.
-    p = subprocess.run([str(exe), '--gih-broker', 'invalid-pid'],
-                       capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+    with tempfile.TemporaryDirectory(prefix='SISR-broker-check-') as tmp:
+        image = Path(tmp)/'SISR.Studio.QA.exe'
+        expected = digest(exe.read_bytes())
+        image.write_bytes(exe.read_bytes())
+        assert digest(image.read_bytes()) == expected
+        p = subprocess.run([str(image), '--gih-broker', 'invalid-pid'], cwd=tmp,
+                           capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
     assert p.returncode == 1 and '无效进程'.encode() in p.stderr, 'GIH broker did not reject invalid PID'
 
 # The shipping bundle differs from releases/rust (the CLI development tree).

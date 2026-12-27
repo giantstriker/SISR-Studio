@@ -225,6 +225,20 @@ impl Desk {
         self.edit = title.into();
         u.set_entry(value.into())
     }
+    pub(super) fn prompt_mouse(&mut self, u: &Studio, state: &State, label: &str, cmd: &str) {
+        // The active mapping is independent of the command dialog's last tab.
+        // Never borrow coordinates from another action or an unrelated macro.
+        let current = if !u.get_timeline() && self.key_mode != 3 && u.get_selected() >= 0 {
+            let profile = &state.borrow().profile;
+            let (raw, _) = profile.command_label(u.get_set_index() as usize, u.get_selected() as usize);
+            picker::mouse_motion(&raw).filter(|(kind, ..)| *kind == cmd)
+        } else {
+            None
+        };
+        let (x, y) = current.map(|(_, x, y)| (x, y)).unwrap_or_default();
+        self.listen = false;
+        self.prompt(u, cmd, label, &format!("{x}, {y}"));
+    }
     pub(super) fn assign(
         &mut self,
         u: &Studio,
@@ -252,7 +266,7 @@ impl Desk {
             }
         } else {
             let display = u.get_entry().to_string();
-            let rename = self.popup == "picker" && !display.trim().is_empty();
+            let rename = self.popup == "picker" && self.edit.is_empty() && !display.trim().is_empty();
             let mut idx = row;
             apply_change(u, state, set, |p| {
                 let next = if row >= 0 {

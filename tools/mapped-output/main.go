@@ -1,4 +1,5 @@
-// GIH.Mapped accepts only already-mapped XInput state from the parent's pipe.
+// Studio sends canonical 64-byte DS4 reports to its private relay. Legacy
+// output helpers still receive the already-mapped 12-byte state.
 package main
 
 import (
@@ -18,9 +19,23 @@ import (
 	"github.com/Alia5/VIIPER/device/ns2pro"
 	"github.com/Alia5/VIIPER/device/xbox360"
 	"github.com/Alia5/VIIPER/embedded"
+	"github.com/Alia5/VIIPER/viiperclient"
 )
 
-const sourceDS4Serial = "1111C1EA054CD4A1"
+const sourceDS4Serial = dualshock4.MappedSourceSerial
+
+func sourceDS4Options() *device.CreateOptions {
+	return &device.CreateOptions{DeviceSpecific: fmt.Sprintf(`{"serial_number":%q}`, sourceDS4Serial)}
+}
+
+func sourceDS4Writer(stream *viiperclient.DeviceStream) func(*dualshock4.InputState) error {
+	return func(d *dualshock4.InputState) error {
+		if err := stream.SetWriteDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
+			return err
+		}
+		return stream.WriteBinary(d)
+	}
+}
 
 type state = xbox360.InputState
 
@@ -262,9 +277,7 @@ func run() (err error) {
 		model = "dualshock4"
 	}
 	if sourceDs4 {
-		opts = &device.CreateOptions{
-			DeviceSpecific: fmt.Sprintf(`{"serial_number":%q}`, sourceDS4Serial),
-		}
+		opts = sourceDS4Options()
 	}
 	if ns {
 		model = "ns2pro"
@@ -337,12 +350,7 @@ func run() (err error) {
 	}
 	lost := make(chan error, 1)
 	if sourceDs4 {
-		sendRaw := func(d *dualshock4.InputState) error {
-			if err := stream.SetWriteDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
-				return err
-			}
-			return stream.WriteBinary(d)
-		}
+		sendRaw := sourceDS4Writer(stream)
 		if err = sendRaw(dualshock4.NewInputState()); err != nil {
 			return err
 		}
@@ -372,23 +380,28 @@ func run() (err error) {
 		return pumpRaw(ctx, rawPackets(ctx, os.Stdin), lost, sendRaw, 500*time.Millisecond, 45*time.Second)
 	}
 	go func() { _, err := io.Copy(io.Discard, stream); lost <- err }()
+	var monitor *observer
 	send := func(p state) error {
 		if err := stream.SetWriteDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
 			return err
 		}
 		if ns {
-			return stream.WriteBinary(nsFrame(p))
+			return monitor.submit(stream, nsFrame(p))
 		}
 		if ps {
-			return stream.WriteBinary(psFrame(p))
+			return monitor.submit(stream, psFrame(p))
 		}
-		return stream.WriteBinary(&p)
+		return monitor.submit(stream, &p)
 	}
 	if err = send(state{}); err != nil {
 		return err
 	}
 	if _, err = fmt.Fprintln(os.Stdout, "READY"); err != nil {
 		return err
+	}
+	monitor = startObserver(os.Stdout, model, os.Getenv("SISR_STUDIO_OUTPUT_GENERATION"))
+	if monitor != nil {
+		defer close(monitor.pending)
 	}
 	return pump(ctx, packets(ctx, os.Stdin), lost, send, 500*time.Millisecond, 2*time.Second)
 }
