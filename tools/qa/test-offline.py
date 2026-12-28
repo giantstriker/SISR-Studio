@@ -101,7 +101,7 @@ def relay_race(out, rounds):
                              './device/xbox360', './device/dualsense', './embedded']),
         ('relay', stage/'SISR', ['./input', './input/viiperdevice', './cli/cmd/sisr',
                                  './cmd/sisrcore', './event/handler/gamepadupdated',
-                                 './event/handler/touchpadupdated']),
+                                 './event/handler/touchpadupdated', './event/handler/sensorupdated']),
         ('mapped', helper, ['.']),
     ]
     go_root = BUILD/'tools/go'
