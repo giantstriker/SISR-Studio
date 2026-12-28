@@ -32,7 +32,7 @@ type NS2Pro struct {
 	reportCounter32   uint32
 	reportCounter8    uint8
 	motionStart       time.Time
-	lastMotionTS      uint32
+	lastMotionMicros  int64
 	bulkInQueue       [][]byte
 }
 
@@ -90,7 +90,9 @@ func New(o *device.CreateOptions) (*NS2Pro, error) {
 }
 
 func (d *NS2Pro) SetOutputCallback(f func(OutputState)) func() {
-	return d.feedback.Bind(f)
+	return d.feedback.BindWithExpiry(f, func(v OutputState) (OutputState, bool) {
+		return OutputState{Flags: OutputFlagRumble}, v.Flags&OutputFlagRumble != 0
+	})
 }
 
 func (d *NS2Pro) UpdateInputState(state InputState) {
@@ -235,8 +237,7 @@ func (d *NS2Pro) inputReportForID(reportID uint8) []byte {
 		d.reportCounter32++
 		var motionTS uint32
 		if features&FeatureIMU != 0 {
-			motionTS = uint32(time.Since(d.motionStart).Microseconds())
-			d.lastMotionTS = motionTS
+			motionTS = d.nextMotionTime(time.Since(d.motionStart))
 		}
 		report = st.buildCommonReport(d.reportCounter32, motionTS, features, meta)
 	default:
@@ -305,4 +306,16 @@ func (d *NS2Pro) popBulkIn() []byte {
 
 func commandHeader(cmd, seq, sub uint8) []byte {
 	return []byte{cmd, 0x01, seq, sub, 0x10, 0x78, 0x00, 0x00}
+}
+
+// Caller holds protoMu. The wire uses microseconds and reserves zero for
+// inactive sensors. Keep a full-width clock across 32-bit wraps, and separate
+// multiple reports in the same clock tick by the smallest possible increment.
+func (d *NS2Pro) nextMotionTime(elapsed time.Duration) uint32 {
+	us := max(elapsed.Microseconds(), d.lastMotionMicros+1)
+	if uint32(us) == 0 {
+		us++
+	}
+	d.lastMotionMicros = us
+	return uint32(us)
 }

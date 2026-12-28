@@ -51,6 +51,9 @@ def validate(folder, output):
     captions = json.loads((folder / 'qa-ui-strings.json').read_bytes())
     translations = dict(row.split('\t', 1) for row in captions)
     assert translations['应用设置'] == 'Settings'
+    assert translations['鸣谢'] == 'Credits'
+    assert translations['查看源码 ↗'] == 'Source ↗'
+    assert translations['打开许可文件夹'] == 'Open licenses'
     assert translations['解锁 Steam 轮询率（实验性）'] == 'Unlock Steam polling rate (experimental)'
     assert translations['语言包目录'] == 'Language folder'
     assert translations['手柄'] == 'Gamepad'
@@ -64,6 +67,8 @@ def validate(folder, output):
     assert len(screens) >= 80 and len(translations) >= 600
     for name in ('settings-zh', 'settings-en', 'settings-custom', 'settings-menu-custom', 'settings-minimum',
                  'quick-mouse-position-test', 'quick-mouse-delta-test', 'quick-mouse-input-test',
+                 'motion-test', 'motion-sampling', 'motion-stopped', 'motion-minimum',
+                 'credits-test', 'credits-minimum',
                  'minimum-macro-test', 'access-minimum', 'visual-tests/gyro-mouse'):
         shutil.copyfile(folder / f'{name}.png', output / f'{Path(name).name}.png')
     images = [(output / f'settings-{language}.png').read_bytes() for language in ['zh', 'en', 'custom']]

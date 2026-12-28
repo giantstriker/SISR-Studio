@@ -29,31 +29,69 @@ struct OpenPad {
     physical_fingers: Option<i32>,
 }
 
-// A feedback destination is an SDL connection, never a player index, name,
-// VID/PID or merged preview. The OS inventory also counts HID-only controllers
-// which may not be visible in SDL when Steam is running.
+// An SDL fallback destination is an open connection, never a player index,
+// name, VID/PID or merged preview. Steam can hide physical devices from SDL.
 struct RumbleTarget {
     id: u32,
     path: String,
+    hid: bool,
 }
 
 impl RumbleTarget {
+    fn sdl_only_path(path: &str, verified_slot: bool, no_usbip: impl FnOnce() -> bool) -> Option<String> {
+        let valid = if preview::anonymous_slot(path) {
+            verified_slot
+        } else {
+            // A non-HID Xbox/GameInput device may have a native Windows
+            // interface path. Do not guess its origin while USB/IP is live.
+            crate::hid::interface_id(path).is_none()
+                && crate::hid::verified_source(path)
+                && no_usbip()
+        };
+        valid.then(|| path.to_owned())
+    }
+
     fn discover(
         devices: &[OpenPad],
-        inventory: impl FnOnce() -> Vec<(String, String)>,
+        inventory: &[(String, String)],
+        sdl_only: impl FnOnce(&OpenPad) -> Option<String>,
     ) -> Option<Self> {
         let mut physical = devices.iter().filter(|d| d.physical);
         let dev = physical.next()?;
         if dev.id == 0 || physical.next().is_some() {
             return None;
         }
-        let mut pads = inventory().into_iter();
-        let (_, path) = pads.next()?;
-        (pads.next().is_none() && !path.is_empty()).then_some(Self { id: dev.id, path })
+        let (path, hid) = match inventory {
+            [(_, path)] if !path.is_empty() => (path.clone(), true),
+            [] => (sdl_only(dev)?, false),
+            // Steam can expose a single SDL handle while multiple physical
+            // controllers are present. Never fall through to that handle.
+            _ => return None,
+        };
+        Some(Self { id: dev.id, path, hid })
     }
 
-    fn matches(&self, id: u32, path: &str, serial: &str) -> bool {
-        self.id == id && self.path.eq_ignore_ascii_case(path) && studio_mode(serial).is_none()
+    fn matches(&self, id: u32, path: &str, serial: &str, verified_slot: bool) -> bool {
+        self.id == id
+            && studio_mode(serial).is_none()
+            && if preview::anonymous_slot(path) {
+                verified_slot && (self.hid || self.path.eq_ignore_ascii_case(path))
+            } else {
+                self.path.eq_ignore_ascii_case(path)
+            }
+    }
+}
+
+struct DirectRetry {
+    pulse: u64,
+    epoch: u64,
+    sdl_id: u32,
+}
+
+impl DirectRetry {
+    fn allowed(&self, pulse: u64, epoch: Option<u64>, receipt: Option<bool>, mapped: bool) -> bool {
+        !mapped && pulse >> 63 == 1 && self.pulse == pulse
+            && epoch == Some(self.epoch) && receipt == Some(false)
     }
 }
 
@@ -64,6 +102,17 @@ fn rumble_pulse(left: u16, right: u16, ms: u32) -> (u16, u16, u32) {
     } else {
         (left, right, ms.min(250))
     }
+}
+
+fn unshielded_rumble_session(
+    direct_epoch: Option<u64>,
+    sdl_id: impl FnOnce() -> Option<u32>,
+) -> Option<(u32, bool, u64)> {
+    // The verified HID attachment outlives Steam/SDL slot changes. Only look
+    // up a fallback handle if there is no supported direct attachment.
+    direct_epoch
+        .map(|epoch| (0, false, epoch))
+        .or_else(|| sdl_id().filter(|&id| id != 0).map(|id| (id, false, 0)))
 }
 
 // Raw Sony reports may describe the same pad SDL has already opened. The HID
@@ -331,8 +380,8 @@ pub struct Pads {
     product: unsafe extern "C" fn(Pad) -> u16,
     pub(crate) physical_reports:Vec<crate::hid::RawSample>,
     pub(crate) extra_buttons:u32,
-    wired: Option<String>,
-    pulse: Option<std::sync::mpsc::Sender<()>>,
+    direct: crate::hid::DirectMotors,
+    direct_retry: Option<DirectRetry>,
     rumble: unsafe extern "C" fn(Pad, u16, u16, u32) -> bool,
     effect: unsafe extern "C" fn(Pad, *const c_void, i32) -> bool,
     sent: Option<(u32, [u8; 32])>,
@@ -358,6 +407,7 @@ pub struct Pads {
     output: crate::hid::OutputPreview,
     preview_source: Option<PreviewSource>,
     pub source_epoch: u64,
+    pub(crate) resume_scan: bool,
     xinput: Option<crate::hid::XInputTopology>,
     ticks: u32,
     old: stick::State,
@@ -399,8 +449,8 @@ impl Pads {
                 product:sym!("GetGamepadProduct"),
                 physical_reports:Vec::new(),
                 extra_buttons:0,
-                wired: None,
-                pulse: None,
+                direct: Default::default(),
+                direct_retry: None,
                 rumble: sym!("RumbleGamepad"),
                 effect: sym!("SendGamepadEffect"),
                 sent: None,
@@ -432,6 +482,7 @@ impl Pads {
                 output: Default::default(),
                 preview_source: None,
                 source_epoch:0,
+                resume_scan:false,
                 xinput:None,
                 ticks: 0,
                 old: [false; stick::COUNT],
@@ -446,46 +497,17 @@ impl Pads {
     // Revalidate the live handle on both lookup and send. A disconnect drops
     // the session, even if its replacement uses the same USB path or serial.
     fn rumble_pad(&self) -> Option<&OpenPad> {
-        if let Some(target) = self.rumble_target.as_ref() {
-            let dev = self
-                .devices
-                .iter()
-                .find(|d| d.physical && d.id == target.id)?;
-            let p = dev.handle;
-            unsafe {
-                if !(self.connected)(p) || (self.is_virtual)(dev.id) {
-                    return None;
-                }
-                let serial = (self.serial)(p);
-                let serial = if serial.is_null() {
-                    ""
-                } else {
-                    CStr::from_ptr(serial).to_str().ok()?
-                };
-                let path = (self.path)(p);
-                if path.is_null() {
-                    return ((self.instance)(p) == target.id && studio_mode(serial).is_none())
-                        .then_some(dev);
-                }
-                return target
-                    .matches(
-                        (self.instance)(p),
-                        CStr::from_ptr(path).to_str().ok()?,
-                        serial,
-                    )
-                    .then_some(dev);
-            }
-        }
-        // Fallback when SDL_GetGamepadPath is NULL (e.g. XInput-only physical pad)
-        // and exactly one physical SDL gamepad is open.
+        let target = self.rumble_target.as_ref()?;
         let mut physical = self.devices.iter().filter(|d| d.physical);
         let dev = physical.next()?;
-        if physical.next().is_some() {
+        if dev.id == 0 || physical.next().is_some() {
             return None;
         }
         let p = dev.handle;
         unsafe {
-            if !(self.connected)(p) || (self.is_virtual)(dev.id) {
+            if !(self.connected)(p) || (self.instance)(p) != dev.id
+                || (self.is_virtual)(dev.id) || (self.steam_handle)(p) != 0
+            {
                 return None;
             }
             let serial = (self.serial)(p);
@@ -500,47 +522,15 @@ impl Pads {
             } else {
                 CStr::from_ptr(path).to_str().ok()?
             };
-            (!is_virtual_bus_path(path_str) && studio_mode(serial).is_none()).then_some(dev)
-        }
-    }
-
-    // Steam can expose the physical DS4 through HID but only virtual slots through SDL.
-    // Only touch the two motor bytes of a verified Sony USB device. Never use a Bluetooth report here.
-    pub(crate) fn wired_pulse(&mut self, left: u16, right: u16, ms: u32) -> Result<(), String> {
-        use std::{io::Write, os::windows::fs::OpenOptionsExt};
-        let path = self.wired.as_deref().ok_or("没有可用的实体手柄振动通道")?;
-        let (l, r, ms) = rumble_pulse(left, right, ms);
-        if ms == 0 {
-            self.pulse.take();
-            return Ok(());
-        }
-        if !crate::hid::wired_ds4(path) {
-            return Err("实体手柄连接已变化".into());
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .share_mode(3)
-            .open(path)
-            .map_err(|e| format!("无法打开实体 PS4 振动通道 · {e}"))?;
-        let mut report = [0u8; 32];
-        report[..6].copy_from_slice(&[5, 1, 0, 0, (r >> 8) as u8, (l >> 8) as u8]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        file.write_all(&report)
-            .map_err(|e| format!("实体 PS4 振动写入失败 · {e}"))?;
-        if let Some(old) = self.pulse.take() {
-            let _ = old.send(());
-        }
-        self.pulse = Some(tx);
-        std::thread::spawn(move || {
-            if rx
-                .recv_timeout(std::time::Duration::from_millis(ms as u64))
-                .is_err()
+            if is_virtual_bus_path(path_str) || is_gih_source(path_str, serial)
+                || preview::steam_slot(path_str, 0, (self.vendor)(p), (self.product)(p))
             {
-                report[4..6].fill(0);
-                let _ = file.write_all(&report);
+                return None;
             }
-        });
-        Ok(())
+            // SDL may report a slot or GameInput ID instead of the HID path.
+            // Such a connection must have passed the physical topology check.
+            target.matches(dev.id, path_str, serial, dev.verified_slot).then_some(dev)
+        }
     }
 
     pub fn triggers(&mut self, frame: [u8; 32]) -> bool {
@@ -550,7 +540,7 @@ impl Pads {
         if !self
             .rumble_target
             .as_ref()
-            .is_some_and(|t| crate::hid::ps5_path(&t.path))
+            .is_some_and(|t| t.hid && crate::hid::ps5_path(&t.path))
         {
             return true;
         }
@@ -569,36 +559,74 @@ impl Pads {
         self.sent = next;
         true
     }
-    pub fn rumble_id(&self) -> Option<u32> {
+    pub(crate) fn rumble_session(&self) -> Option<(u32, bool, u64)> {
         if crate::hid::mapped::motor_route() {
-            return (crate::hid::winusb::physical_connected() && !crate::hid::switcher::restoring()).then_some(0);
+            if !crate::hid::winusb::physical_connected() || crate::hid::switcher::restoring() {
+                return None;
+            }
+            let epoch = crate::hid::winusb::source_epoch();
+            return (epoch != 0).then_some((0, true, epoch));
         }
-        self.rumble_pad()
-            .map(|dev| dev.id)
-            .or_else(|| self.wired.as_ref().map(|_| 0))
+        unshielded_rumble_session(self.direct.session(), || self.rumble_pad().map(|dev| dev.id))
+    }
+
+    pub fn rumble_id(&self) -> Option<u32> {
+        self.rumble_session().map(|(id, _, _)| id)
+    }
+
+    pub(crate) fn stop_motor_test(&mut self, pulse: u64) -> Option<u64> {
+        // SDL effects already carry a duration. Never redirect an asynchronous
+        // stop to an SDL slot that may now belong to a different game or pad.
+        if crate::hid::mapped::motor_route() {
+            crate::hid::mapped::stop_test(pulse)
+        } else {
+            self.direct.stop_test(pulse)
+        }
     }
 
     pub fn rumble_physical(&mut self, left: u16, right: u16, ms: u32) -> Result<Option<u64>, String> {
+        self.direct_retry = None;
         let (left, right, ms) = rumble_pulse(left, right, ms);
         if crate::hid::mapped::motor_route() {
-            if self.rumble_id()!=Some(0) {return Err("实体手柄已断开".into());}
+            if !matches!(self.rumble_session(), Some((0, true, _))) {
+                return Err("实体手柄已断开".into());
+            }
             return Ok(Some(crate::hid::mapped::push_rumble((left >> 8) as u8, (right >> 8) as u8)));
         }
-        let mut any_ok = false;
-        // Send only to open physical SDL gamepad handles so virtual pads are never rumbled.
-        for dev in self.devices.iter().filter(|d| d.physical) {
-            if unsafe { (self.rumble)(dev.handle, left, right, ms) } {
-                any_ok = true;
+        if let Some(seq) = self.direct.send((left >> 8) as u8, (right >> 8) as u8) {
+            if ms > 0 && let Some(epoch) = self.direct.session()
+                && let Some(target) = self.rumble_target.as_ref().filter(|t| t.hid)
+            {
+                self.direct_retry = Some(DirectRetry { pulse: seq, epoch, sdl_id: target.id });
             }
+            return Ok(Some(seq));
         }
-        // Always also send directly over raw USB HID to the physical DS4/DualSense
-        // in case SDL_RumbleGamepad returned true without driving the physical motors.
-        let wired = self.wired_pulse(left, right, ms);
-        if wired.is_ok() || any_ok {
+        if self.rumble_pad().is_some_and(|dev| unsafe {
+            (self.rumble)(dev.handle, left, right, ms)
+        }) {
             Ok(None)
         } else {
-            wired.map(|_|None)
+            Err("没有可用的实体手柄振动通道".into())
         }
+    }
+
+    // Only the initial, explicitly rejected native test may switch to SDL.
+    // The caller must treat a successful SDL pulse as self-terminating.
+    pub(crate) fn retry_motor_test(&mut self, pulse: u64, left: u16, right: u16, ms: u32) -> bool {
+        let Some(retry) = self.direct_retry.take() else { return false };
+        let (left, right, ms) = rumble_pulse(left, right, ms);
+        ms > 0 && retry.allowed(
+            pulse,
+            self.direct.session(),
+            crate::hid::mapped::written(pulse),
+            crate::hid::mapped::motor_route() || crate::hid::switcher::restoring(),
+        ) && self.rumble_pad().is_some_and(|dev| {
+            dev.id == retry.sdl_id && unsafe { (self.rumble)(dev.handle, left, right, ms) }
+        })
+    }
+
+    pub fn direct_motors(&self) -> bool {
+        !crate::hid::mapped::motor_route() && self.direct.available()
     }
 
     /// Read-only diagnostics for the entire input-to-preview path. Store
@@ -687,6 +715,7 @@ impl Pads {
         self.physical_reports.clear();
         self.extra_buttons=0;
         unsafe {
+            crate::ui_watch::mark(crate::ui_watch::Phase::SdlUpdate);
             (self.update)();
             self.events.collect(self.peep,self.flush,crate::signal_row::visible(w));
             let raw_period = if crate::hid::switcher::taking() && !crate::hid::winusb::output_ready() {
@@ -700,7 +729,7 @@ impl Pads {
             let epoch=crate::hid::winusb::source_epoch();
             let evidence=crate::hid::xinput_topology();
             let xinput=evidence.map(|(_,info)|info);
-            let rescan = self.ticks % 45 == 0 || epoch!=self.source_epoch || self.xinput!=xinput || self.events.rescan;
+            let rescan = std::mem::take(&mut self.resume_scan) || self.ticks % 45 == 0 || epoch!=self.source_epoch || self.xinput!=xinput || self.events.rescan;
             self.xinput=xinput;
             self.source_epoch=epoch;
             let mut enumerated = false;
@@ -711,10 +740,12 @@ impl Pads {
             );
             if rescan {
                 let mut n = 0;
+                crate::ui_watch::mark(crate::ui_watch::Phase::SdlEnumerate);
                 let ptr = (self.get)(&mut n);
                 if !ptr.is_null() {
                     enumerated = true;
                     let ids = std::slice::from_raw_parts(ptr, n.max(0) as usize);
+                    crate::ui_watch::mark(crate::ui_watch::Phase::SdlClose);
                     self.devices.retain(|dev| {
                         if ids.contains(&dev.id) {
                             true
@@ -763,8 +794,10 @@ impl Pads {
                                     continue;
                                 }
                             }
+                            crate::ui_watch::mark(crate::ui_watch::Phase::SdlOpen);
                             let p = (self.open)(id);
                             if !p.is_null() {
+                                crate::ui_watch::mark(crate::ui_watch::Phase::PadState);
                                 self.devices.push(OpenPad {
                                     id,
                                     handle: p,
@@ -779,6 +812,7 @@ impl Pads {
                     (self.free)(ptr.cast());
                 }
             }
+            crate::ui_watch::mark(crate::ui_watch::Phase::PadState);
             self.ticks = self.ticks.wrapping_add(1);
             let mut down = [false; stick::COUNT];
             let mut travel = [0; 4];
@@ -950,19 +984,19 @@ impl Pads {
             if w.get_virtual_model() != virtual_model {
                 w.set_virtual_model(virtual_model);
             }
+            crate::ui_watch::mark(crate::ui_watch::Phase::Inventory);
             let inventory = rescan.then(crate::hid::pads);
             if let Some(inventory) = inventory.as_ref() {
                 crate::ps::observe(inventory);
-                let wired = match inventory.as_slice() {
-                    [(_, path)] if crate::hid::wired_ds4(path) => Some(path.clone()),
-                    _ => None,
-                };
-                if wired != self.wired {
-                    self.pulse.take();
-                    self.wired = wired;
-                }
-                self.rumble_target = if enumerated {
-                    RumbleTarget::discover(&self.devices, || inventory.clone())
+                self.direct.scan(inventory);
+                self.rumble_target = if enumerated && !crate::hid::mapped::motor_route() {
+                    RumbleTarget::discover(&self.devices, inventory, |dev| {
+                        let path = (self.path)(dev.handle);
+                        let path = if path.is_null() { "" } else { CStr::from_ptr(path).to_str().ok()? };
+                        RumbleTarget::sdl_only_path(path, dev.verified_slot, || {
+                            crate::hid::windows_release_candidates(0x3f).is_some_and(|v| v.is_empty())
+                        })
+                    })
                 } else {
                     None
                 };
@@ -1316,25 +1350,72 @@ fn rumble_requires_one_sdl_pad_and_one_matching_physical_hid_interface() {
         physical_gyro: false,
         physical_fingers: None,
     };
-    let one = || vec![("HID-A".to_owned(), "path-a".to_owned())];
+    let one = vec![("HID-A".to_owned(), "path-a".to_owned())];
     let pads = [dev(8, false), dev(9, true)];
-    assert!(RumbleTarget::discover(&[], one).is_none());
-    assert!(RumbleTarget::discover(&pads[..1], one).is_none());
-    assert!(RumbleTarget::discover(&[dev(0, true)], one).is_none());
-    assert!(RumbleTarget::discover(&[dev(1, true), dev(2, true)], one).is_none());
-    assert!(RumbleTarget::discover(&pads, Vec::new).is_none());
-    let mut two = one();
+    let no_sdl = |_: &OpenPad| None;
+    assert!(RumbleTarget::discover(&[], &one, no_sdl).is_none());
+    assert!(RumbleTarget::discover(&pads[..1], &one, no_sdl).is_none());
+    assert!(RumbleTarget::discover(&[dev(0, true)], &one, no_sdl).is_none());
+    assert!(RumbleTarget::discover(&[dev(1, true), dev(2, true)], &one, no_sdl).is_none());
+    assert!(RumbleTarget::discover(&pads, &[], no_sdl).is_none());
+    let mut two = one.clone();
     two.push(("HID-B".to_owned(), "path-b".to_owned()));
-    assert!(RumbleTarget::discover(&pads, || two).is_none());
+    assert!(RumbleTarget::discover(&pads, &two, |_| panic!("ambiguous inventory")).is_none());
 
-    let target = RumbleTarget::discover(&pads, one).unwrap();
-    assert!(target.matches(9, "PATH-A", "physical"));
-    assert!(!target.matches(9, "path-b", "physical"));
-    assert!(!target.matches(10, "path-a", "physical")); // unplug/reconnect at same path
-    assert!(!target.matches(8, "path-a", ""));
-    for serial in ["VIIPER-NS2PRO-00", "02-0B-F6-19-A5-00", "296013F"] {
-        assert!(!target.matches(9, "path-a", serial));
+    let target = RumbleTarget::discover(&pads, &one, no_sdl).unwrap();
+    assert!(target.matches(9, "PATH-A", "physical", false));
+    assert!(!target.matches(9, "path-b", "physical", true));
+    assert!(!target.matches(10, "path-a", "physical", false)); // unplug/reconnect at same path
+    assert!(!target.matches(8, "path-a", "", false));
+    for path in ["", "XInput#1", &"A".repeat(64)] {
+        assert!(target.matches(9, path, "", true));
+        assert!(!target.matches(9, path, "", false));
+        assert!(!target.matches(10, path, "", true));
+        assert!(!target.matches(9, path, "296013F", true));
     }
+    for serial in ["VIIPER-NS2PRO-00", "02-0B-F6-19-A5-00", "296013F"] {
+        assert!(!target.matches(9, "path-a", serial, false));
+    }
+
+    // An anonymous SDL-only connection needs independent topology evidence.
+    // It loses authorization as soon as the slot or SDL instance changes.
+    let anonymous = |verified| RumbleTarget::discover(&pads, &[], |_| {
+        RumbleTarget::sdl_only_path("XInput#1", verified, || panic!())
+    });
+    assert!(anonymous(false).is_none());
+    let slot = anonymous(true).unwrap();
+    assert!(!slot.hid);
+    assert!(slot.matches(9, "XInput#1", "", true));
+    assert!(!slot.matches(9, "XInput#1", "", false));
+    assert!(!slot.matches(9, "XInput#2", "", true));
+    assert!(!slot.matches(10, "XInput#1", "", true));
+    assert!(!slot.matches(9, "XInput#1", "296013F", true));
+    assert!(RumbleTarget::sdl_only_path(r"\\?\HID#VID_045E&PID_028E#PAD#{GUID}", true, || true).is_none());
+    assert!(RumbleTarget::sdl_only_path(r"\\?\XBOXGIP#PAD#{GUID}", false, || false).is_none());
+}
+
+#[test]
+fn only_a_rejected_direct_pulse_on_the_same_attachment_can_retry_via_sdl() {
+    let pulse = (1u64 << 63) | 8;
+    let retry = DirectRetry { pulse, epoch: 56, sdl_id: 9 };
+    assert!(retry.allowed(pulse, Some(56), Some(false), false));
+    assert!(!retry.allowed(pulse + 1, Some(56), Some(false), false));
+    assert!(!retry.allowed(pulse, Some(57), Some(false), false));
+    assert!(!retry.allowed(pulse, None, Some(false), false));
+    assert!(!retry.allowed(pulse, Some(56), Some(false), true));
+    assert!(!retry.allowed(pulse, Some(56), Some(true), false));
+    assert!(!retry.allowed(pulse, Some(56), None, false));
+    let mapped = DirectRetry { pulse: 8, ..retry };
+    assert!(!mapped.allowed(8, Some(56), Some(false), false));
+}
+
+#[test]
+fn direct_rumble_session_ignores_sdl_renumbering_and_disappearance() {
+    for id in [Some(7), None, Some(11)] {
+        assert_eq!(unshielded_rumble_session(Some(32), || id), Some((0, false, 32)));
+        assert_eq!(unshielded_rumble_session(None, || id), id.map(|n| (n, false, 0)));
+    }
+    assert_eq!(unshielded_rumble_session(None, || Some(0)), None);
 }
 
 #[test]

@@ -103,10 +103,10 @@ const DPadMask uint8 = 0x0F
 // Gyro/Accel scale factors matching the USB report domain.
 //
 //	Gyro: BMI323 ±2000 dps passthrough = 16.384 LSB/dps
-//	Accel: BMI323 4096 LSB/g × ScaleAccel(×2) = 8192 LSB/g = 835.07 LSB/(m/s²)
+//	Accel: BMI323 4096 LSB/g × ScaleAccel(×2) = 8192 LSB/g
 const (
 	GyroCountsPerDps  = 16.384
-	AccelCountsPerMS2 = 835.07 // 8192 / 9.81
+	AccelCountsPerMS2 = 8192.0 / 9.80665 // SDL_STANDARD_GRAVITY
 )
 
 const (

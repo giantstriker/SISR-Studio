@@ -141,7 +141,9 @@ func (d *DualSense) SetMetaState(meta MetaState) {
 }
 
 func (d *DualSense) SetOutputCallback(f func(OutputState)) {
-	d.feedback.Bind(f)
+	d.feedback.BindWithExpiry(f, func(v OutputState) (OutputState, bool) {
+		return OutputState{UpdateFlags: UpdateFlagRumble}, v.UpdateFlags&UpdateFlagRumble != 0
+	})
 }
 
 func (d *DualSense) UpdateInputState(state *InputState) {

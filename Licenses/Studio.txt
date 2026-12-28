@@ -15,3 +15,48 @@ Source and change notices
 https://github.com/giantstriker/SISR-Studio
 https://github.com/Alia5/SISR
 https://github.com/Alia5/VIIPER
+
+HidHide and Gamepad HidHide v2
+https://github.com/nefarius/HidHide
+https://github.com/giantstriker/SISR-Studio/tree/main/vendor/gamepad-hidhide
+
+Studio uses the Rust client code from Gamepad HidHide v2, a project based
+on HidHide. The optional Gamepad HidHide driver is not bundled.
+
+MIT License
+
+Copyright (c) 2020 Eric Korff de Gidts
+Copyright (c) 2021-2023 Benjamin Höglinger-Stelzer
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+Gamepad HidHide
+
+This independent project adapts the Windows KMDF device-add, control-device
+and per-collection open/forward design and code from HidHide 1.5.230.0.
+Upstream: https://github.com/nefarius/HidHide/tree/v1.5.230.0
+Source archive root: HidHide-1.5.230.0/
+Local source archive SHA-256:
+4D5984D96BA856542A7E067F738A3D57D7FB2DC0999281DC095CE0AC4EAC5891
+
+Copyright (c) 2020 Eric Korff de Gidts
+Copyright (c) 2021-2023 Benjamin Höglinger-Stelzer
+
+The original MIT license and copyright notices are reproduced in LICENSE.
+Adapted driver files are MIT-licensed. Upstream references include
+HidHide/src/Driver.c, Device.c, ControlDevice.c and Logic.c. The new driver
+uses a separate service, device name, per-model extension INF, admin-only
+control endpoint, explicit per-pad policy and a different in-memory ABI.
+No upstream installer, signed driver, certificate or catalog is included.
+This project is independent of the upstream developers.
+
+Driver build dependencies are Microsoft's Windows SDK, Windows Driver Kit
+(WDK), KMDF headers and libraries, MSVC and the WDK build tools, under
+their respective Microsoft terms. Windows provides the kernel and KMDF
+runtime. No third-party kernel library or .NET runtime is required by the
+driver. Local tool caches and generated build output are not part of the
+source distribution.
+

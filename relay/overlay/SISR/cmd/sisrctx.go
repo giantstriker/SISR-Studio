@@ -19,6 +19,7 @@ var ErrUnexpectedType = errors.New("window dispatcher returned unexpected result
 
 type SISRContext struct {
 	SingleOutput     bool
+	MotionOnly       input.MotionOnly // SDL event thread only
 	WindowDispatcher WindowDispatcher[any]
 	DeviceStore      input.DeviceStore
 	ViiperBridge     input.ViiperBridge

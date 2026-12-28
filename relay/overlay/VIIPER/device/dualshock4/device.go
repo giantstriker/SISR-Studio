@@ -108,7 +108,9 @@ func (d *DualShock4) SetMetaState(meta MetaState) {
 }
 
 func (d *DualShock4) SetOutputCallback(f func(OutputState)) {
-	d.feedback.Bind(f)
+	d.feedback.BindWithExpiry(f, func(v OutputState) (OutputState, bool) {
+		return OutputState{UpdateFlags: UpdateFlagRumble}, v.UpdateFlags&UpdateFlagRumble != 0
+	})
 }
 
 func (d *DualShock4) deliverOutput(data []byte) {

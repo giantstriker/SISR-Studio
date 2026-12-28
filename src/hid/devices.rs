@@ -86,6 +86,41 @@ pub(super) fn product_id(upper: &str) -> Option<(u16, u16)> {
     Some((field("VID")?, field("PID")?))
 }
 
+// Windows can renumber the IG_nn HID collection when the cable or the
+// virtual controller is reattached. Its suffix is not an XInput player slot.
+pub(super) fn xinput_collection(upper: &str) -> bool {
+    if !upper.starts_with("HID\\")
+        || !matches!(product_id(upper), Some((vid, _)) if vid != 0 && vid != 0x28de)
+    {
+        return false;
+    }
+    upper.split('\\').nth(1).is_some_and(|hardware| {
+        hardware.split('&').any(|field| {
+            field.strip_prefix("IG_").is_some_and(|index| {
+                index.len() == 2 && index.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        })
+    })
+}
+
+#[test]
+fn xbox_collection_is_a_hardware_field_not_a_player_number() {
+    for n in 0..=255 {
+        assert!(xinput_collection(&format!(r"HID\VID_4131&PID_3519&IG_{n:02X}\DEV")));
+    }
+    for id in [
+        r"HID\VID_4131&PID_3519\SERIAL&IG_01",
+        r"HID\VID_4131&PID_3519&IG_0\DEV",
+        r"HID\VID_4131&PID_3519&IG_001\DEV",
+        r"HID\VID_4131&PID_3519&IG_XX\DEV",
+        r"HID\VID_4131&PID_3519&MI_02&COL01\DEV",
+        r"HID\VID_28DE&PID_11FF&IG_02\DEV",
+        r"USB\VID_4131&PID_3519&IG_01\DEV",
+    ] {
+        assert!(!xinput_collection(id), "{id}");
+    }
+}
+
 // Common generic Windows names such as "Wireless Controller" do not distinguish
 // DualShock and DualSense. IDs match the SDL usb_ids.h bundled in this project.
 pub(super) fn model(id: Option<(u16, u16)>) -> &'static str {

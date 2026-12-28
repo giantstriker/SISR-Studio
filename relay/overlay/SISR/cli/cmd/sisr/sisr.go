@@ -17,6 +17,7 @@ import (
 	"github.com/Alia5/SISR/cmd"
 	"github.com/Alia5/SISR/config"
 	"github.com/Alia5/SISR/event"
+	"github.com/Alia5/SISR/event/handler/sensorupdated"
 	"github.com/Alia5/SISR/helper"
 	"github.com/Alia5/SISR/input"
 	"github.com/Alia5/SISR/input/steaminputbindings"
@@ -346,8 +347,7 @@ func (s *SISR) run(
 			return nil
 		}
 		if ev != nil {
-			router.RouteEvent(ctx, ev)
-			drainEvents(ctx, router)
+			sensorupdated.DrainEvents(ctx, ev, sdl.PollEvent, router.RouteEvent)
 		}
 		dispatcher.Dispatch(window, wv)
 		if webview.HasUI && (time.Since(s.lastRenderTime) >= s.targetFrameDuration || ev == nil) {
@@ -365,17 +365,6 @@ func (s *SISR) run(
 			}
 		}
 
-	}
-}
-
-func drainEvents(ctx context.Context, router event.Router) {
-	// A continuously replenished SDL queue must not starve stop requests.
-	for ctx.Err() == nil {
-		ev, _ := sdl.PollEvent()
-		if ev == nil {
-			break
-		}
-		router.RouteEvent(ctx, ev)
 	}
 }
 

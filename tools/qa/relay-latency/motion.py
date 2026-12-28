@@ -1,4 +1,6 @@
 """Run only the explicitly selected Rust motion replay with the QA worker."""
+import json
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -16,6 +18,13 @@ def main():
         suite["copy_test_program"](out, log, False)
         # Force crate::root() to use an empty, private settings tree.
         (out / "Engine").mkdir()
+        # Keep the original filtered benchmark separate from MS enabled
+        # with a neutral profile and from the fully disabled direct path.
+        if os.environ.get("SISR_QA_REPLAY_DIRECT", "0") == "0":
+            (out / "Data").mkdir()
+            (out / "Data/ms_gyro.json").write_text(json.dumps({
+                "auto_calibrate": True, "smoothing": 2, "fast_multiplier": 1.6,
+            }), encoding="utf-8")
         shutil.copyfile(worker, out / "relay-worker.test.exe")
         response = suite["run"](
             out / "motion.log", out / "studio-tests.exe",

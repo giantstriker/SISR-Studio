@@ -7,6 +7,8 @@ mod devices;
 mod usb_transport;
 pub(crate) mod motors;
 mod native_hid;
+mod xbox_motors;
+pub(crate) use native_hid::DirectMotors;
 pub(crate) mod mapped;
 pub(crate) mod steam_map;
 pub(crate) mod kbm_guard;
@@ -15,6 +17,7 @@ pub(crate) mod winusb;
 pub(crate) mod switcher;
 pub(crate) fn product(id:&str)->Option<(u16,u16)>{devices::product_id(id)}
 mod output;
+pub(crate) mod motion;
 mod touch;
 pub(crate) use output::{OutputPreview,XInputTopology,xinput_topology};
 pub(crate) use touch::Touch;
@@ -534,6 +537,7 @@ pub(crate) fn physical_name(id: &str, path: &str) -> String {
     match devices::model(devices::product_id(id)) {
         "Nintendo Switch Pro" => "Switch Pro".into(),
         "Nintendo Switch 2 Pro" => "Switch 2 Pro".into(),
+        "实体手柄" if devices::xinput_collection(id) => "Xbox (XInput)".into(),
         "实体手柄" => devices::label(id, path),
         known => known.into(),
     }

@@ -50,6 +50,58 @@ impl Desk {
         {
             return Ok(());
         }
+        if self.ms_calib_open {
+            // The same modal belongs to quick layout, the motion monitor and
+            // MS settings. Closing it must leave the underlying page intact.
+            match id {
+                "escape" | "dismiss" | "cancelentry" | "msbtn:close_calib" => {
+                    return self.ms_extra_action(u, "msbtn", "close_calib");
+                }
+                "msbtn:start_calib" | "msbtn:clear_calib" => return self.ms_extra_action(u, k, v),
+                "min" | "max" | "quit" => {}
+                _ => return Ok(()),
+            }
+        }
+        if self.ms_reset.is_some() {
+            match id {
+                "escape" | "dismiss" | "cancelentry" => {
+                    self.ms_reset = None;
+                    return Ok(());
+                }
+                "msbtn:confirm_defaults" | "min" | "max" | "quit" => {}
+                _ => return Ok(()),
+            }
+        }
+        if id == "msbtn:open_calib" && self.edit.is_empty() && self.popup.is_empty()
+            && (u.get_page() == motion_view::PAGE
+                || (u.get_page() == 0 && u.get_input_name() == "陀螺仪" && !u.get_timeline()))
+        {
+            return self.ms_extra_action(u, k, v);
+        }
+        if k == "credit" && u.get_page() == credits::PAGE && self.popup.is_empty() && self.edit.is_empty() {
+            return credits::activate(v);
+        }
+        if id == "idle_gyro" && u.get_page() == motion_view::PAGE
+            && self.popup.is_empty() && self.edit.is_empty()
+        {
+            let on = !crate::motion_ms::idle_enabled();
+            crate::motion_ms::save_idle_calibration(on)?;
+            let text = if !on {
+                "已关闭闲置校准，保留手动校准"
+            } else if crate::motion_ms::output_bias_active() {
+                "手动校准优先，清除偏移或重新连接后启用闲置校准"
+            } else {
+                "开启中转后，手柄静置 1 分钟自动校准一次，无需开始采样"
+            };
+            notify(u, 1, text);
+            return Ok(());
+        }
+        if k == "scope" && u.get_page() == motion_view::PAGE && self.popup.is_empty() {
+            if let Some(monitor) = &mut self.scope {
+                monitor.action(u, v, self.scope_owner.clone());
+            }
+            return Ok(());
+        }
         if k == "rumb" && u.get_page() == rumble::PAGE && self.popup.is_empty() {
             return self.rumble_action(u, k, v);
         }
@@ -159,6 +211,9 @@ impl Desk {
             "mnav" | "mlist" | "mslide" | "mvalue" | "mselect" if old == "group" => {
                 self.motion_action(u, state, i, k, v)?
             }
+            "msbtn" if old == "group" && matches!(v, "reset_defaults" | "confirm_defaults") => {
+                self.ms_reset_action(u, &state.borrow().profile, v)?;
+            }
             "mscurve" | "msbtn" if old == "group" => self.ms_extra_action(u, k, v)?,
             "pageup" | "pagedown" => {
                 if self.edit.is_empty() && !self.ms_calib_open {
@@ -181,7 +236,12 @@ impl Desk {
                     }
                 }
             }
-            "min" => u.window().set_minimized(true),
+            "min" => {
+                if let Some(monitor) = &mut self.scope {
+                    monitor.stop(u);
+                }
+                u.window().set_minimized(true);
+            }
             "max" => u.window().set_maximized(!u.window().is_maximized()),
             "quit" => unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -197,9 +257,6 @@ impl Desk {
                     u.set_entry("".into())
                 } else if self.listen {
                     self.listen = false
-                } else if self.ms_calib_open {
-                    crate::motion_ms::cancel_manual_calibration();
-                    self.ms_calib_open = false
                 } else if k == "escape" && had_choice {
                     // Closed only the open dropdown menu inside group settings.
                 } else if !self.popup.is_empty() {
@@ -1344,8 +1401,7 @@ impl Desk {
                     let previous_version = ed.version;
                     let count = crate::motion_ms::enforce_all_catalog_vdfs(Some(&mut ed))
                         .map_err(|e| format!("未开启 MS 进阶曲线 · {e}"))?;
-                    crate::motion_ms::persist_enabled_flag(true);
-                    remember(u, crate::motion_ms::PREF_KEY, true);
+                    let saved = crate::motion_ms::persist_enabled_flag(true);
                     if ed.version != previous_version {
                         ed.draw(u, i);
                     }
@@ -1356,16 +1412,17 @@ impl Desk {
                     {
                         self.live.borrow_mut().select(u, &ed, false);
                     }
+                    saved.map_err(|e| format!("本次选择已生效，但未能保存偏好 · {e}"))?;
                     notify(
                         u,
                         1,
                         format!(
-                            "已开启 MS 进阶曲线：已转换 {count} 份 VDF 为 Steam 无损底座，陀螺仪现直接控制中转手柄"
+                            "已开启 MS 瞄准曲线，已调整 {count} 份布局。默认参数保持六轴 1∶1 直通。"
                         ),
                     );
                 } else {
-                    crate::motion_ms::persist_enabled_flag(false);
-                    remember(u, crate::motion_ms::PREF_KEY, false);
+                    crate::motion_ms::persist_enabled_flag(false)
+                        .map_err(|e| format!("本次选择已生效，但未能保存偏好 · {e}"))?;
                     notify(
                         u,
                         0,

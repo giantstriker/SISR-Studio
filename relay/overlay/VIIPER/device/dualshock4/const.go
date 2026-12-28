@@ -99,9 +99,9 @@ const (
 
 	// AccelCountsPerMS2 is the fixed-point scale factor for m/s².
 	// resolution is ~0.0012 m/s² and range is about +-39 m/s² (+-4 g).
-	AccelCountsPerMS2 = 835.07 // 8192 / 9.81
+	AccelCountsPerMS2 = 8192.0 / StandardGravityMS2
 
-	StandardGravityMS2 = 9.81
+	StandardGravityMS2 = 9.80665 // SDL_STANDARD_GRAVITY
 )
 
 // Default accelerometer raw values for a controller lying flat on a table.

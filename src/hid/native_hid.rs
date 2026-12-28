@@ -3,9 +3,10 @@
 //! real controller directly without replacing system drivers with WinUSB, while
 //! `steam.exe` and games remain cloaked from the physical HID device.
 
-use super::winusb::feedback::{Feedback, Output};
+use super::winusb::feedback::{Feedback, Output, Timing};
 use super::usb_transport::{
-    PhysicalPacket, ReportWatch, SonyImuCalib, encode_ns2_hd_rumble, translate_dualsense,
+    PhysicalPacket, ReportWatch, SonyImuCalib, encode_ns2_hd_rumble, has_motion,
+    normalize_sony_imu, translate_dualsense,
     translate_switch_pro_with_subframes, translate_switch2_pro,
 };
 use std::{
@@ -223,7 +224,7 @@ fn classify_pad(id: &str) -> (NativeKind, bool) {
         Some((0x057E, 0x2009)) => NativeKind::SwitchPro,
         Some((0x057E, 0x2069)) => NativeKind::Switch2Pro,
         Some((0x045E, _)) => NativeKind::Xbox,
-        _ if up.contains("IG_00") => NativeKind::Xbox,
+        _ if super::devices::xinput_collection(&up) => NativeKind::Xbox,
         _ => NativeKind::GenericHid,
     };
     (kind, is_bt)
@@ -401,6 +402,12 @@ impl NativeReader {
             read_pending: false,
         };
         reader.init_device();
+        // The reader may have only read access. A separate output handle is
+        // preferable to reporting a successful read as evidence of writability.
+        let output = if !reader.output.writable && kind != NativeKind::Xbox {
+            DirectMotors::open(path, None)
+        } else { None };
+        reader.feedback.bind(output.unwrap_or_else(|| NativeMotors::for_reader(&reader.output, id)));
         Ok(reader)
     }
 
@@ -408,7 +415,11 @@ impl NativeReader {
         match self.output.kind {
             NativeKind::Ds4 => 1,
             NativeKind::SwitchPro => 2,
-            NativeKind::Xbox => 4,
+            NativeKind::Xbox => match self.output.product {
+                Some((0x045e, 0x028e)) => 3,
+                Some((0x045e, _)) => 4,
+                _ => 9, // XInput-compatible pad, generation not known.
+            },
             NativeKind::GenericHid => 5,
             NativeKind::DualSense => 6,
             NativeKind::DualSenseEdge => 7,
@@ -455,10 +466,6 @@ impl NativeReader {
             }
             _ => {}
         }
-    }
-
-    pub(super) fn poll_feedback(&mut self) {
-        self.feedback.poll(|| Arc::clone(&self.output));
     }
 
     pub(super) fn read_packet(&mut self) -> Result<PhysicalPacket, String> {
@@ -557,9 +564,7 @@ impl NativeReader {
                 if data[0] == 0x01 && data.len() >= SIZE {
                     let mut frame = [0u8; SIZE];
                     frame.copy_from_slice(&data[..SIZE]);
-                    if let Some(ref cal) = self.imu_calib {
-                        cal.apply(&mut frame);
-                    }
+                    let has_imu = normalize_sony_imu(&mut frame, self.imu_calib.as_ref(), false);
                     let ts = u16::from_le_bytes([frame[10], frame[11]]) as u32;
                     let dt = self
                         .last_hw_ts
@@ -573,7 +578,7 @@ impl NativeReader {
                         native_buttons: 0,
                         ns1_subframes: None,
                         dt_sec: dt,
-                        has_imu: true,
+                        has_imu,
                     })
                 } else if data[0] == 0x11 && data.len() >= 45 {
                     // Bluetooth DS4 extended report 0x11: bytes [3..65] shift to USB [1..63]
@@ -582,9 +587,7 @@ impl NativeReader {
                     let copy_end = data.len().min(65);
                     let dst_len = copy_end - 3;
                     frame[1..1 + dst_len].copy_from_slice(&data[3..copy_end]);
-                    if let Some(ref cal) = self.imu_calib {
-                        cal.apply(&mut frame);
-                    }
+                    let has_imu = normalize_sony_imu(&mut frame, self.imu_calib.as_ref(), false);
                     let ts = u16::from_le_bytes([frame[10], frame[11]]) as u32;
                     let dt = self
                         .last_hw_ts
@@ -598,7 +601,7 @@ impl NativeReader {
                         native_buttons: 0,
                         ns1_subframes: None,
                         dt_sec: dt,
-                        has_imu: true,
+                        has_imu,
                     })
                 } else if data[0] == 0x01 && data.len() >= 10 {
                     let mut frame = [0u8; SIZE];
@@ -640,17 +643,14 @@ impl NativeReader {
                         .filter(|&d| (0.0001..=0.050).contains(&d))
                         .or(wall_dt);
                     self.last_hw_ts = Some(ts32);
-                    let mut frame = translate_dualsense(&raw);
-                    if let Some(ref cal) = self.imu_calib {
-                        cal.apply(&mut frame);
-                    }
+                    let frame = translate_dualsense(&raw, self.imu_calib.as_ref());
                     self.last_frame = frame;
                     Some(PhysicalPacket {
                         frame,
                         native_buttons: super::preview::extra_buttons(self.kind_code(), data),
                         ns1_subframes: None,
                         dt_sec: dt,
-                        has_imu: true,
+                        has_imu: has_motion(&raw[16..28]),
                     })
                 } else if data[0] == 0x01 && data.len() >= 10 {
                     // Basic BT DualSense report before 0x31 switch
@@ -690,12 +690,12 @@ impl NativeReader {
                         native_buttons: super::preview::extra_buttons(self.kind_code(), data),
                         ns1_subframes: Some(subframes),
                         dt_sec: Some(wall_dt.unwrap_or(0.015).clamp(0.003, 0.035)),
-                        has_imu: true,
+                        has_imu: has_motion(&raw[13..49]),
                     })
                 } else if data[0] == 0x3F && data.len() >= 12 {
                     if self.ns1_nudge_count < 6 {
                         self.ns1_nudge_count += 1;
-                        self.feedback.nudge(|| Arc::clone(&self.output));
+                        self.feedback.nudge(|| NativeMotors::hid(&self.output));
                     }
                     let frame = decode_switch1_simple_0x3f(data);
                     self.last_frame = frame;
@@ -715,7 +715,7 @@ impl NativeReader {
                 let n = data.len().min(SIZE);
                 raw[..n].copy_from_slice(&data[..n]);
                 let frame = translate_switch2_pro(&raw, data.len() as u32)?;
-                let has_imu = data[0] == 0x05 && data.len() >= 0x3D && frame[19..25] != [0; 6];
+                let has_imu = data[0] == 0x05 && data.len() >= 0x3D && has_motion(&data[0x31..0x3d]);
                 let dt_sec = if has_imu {
                     let ts_us = u32::from_le_bytes([
                         data[0x2B],
@@ -846,7 +846,7 @@ impl NativeReader {
         if let Some(v) = read_axis(0x01, 0x31) {
             out[2] = norm_u8(v);
         }
-        // Standard Windows Xbox HID (`IG_00`): Rx=0x33, Ry=0x34, Z=0x32 (triggers or L2), Rz=0x35 (R2)
+        // Standard Windows Xbox HID (`IG_nn`): Rx=0x33, Ry=0x34, Z=0x32 (triggers or L2), Rz=0x35 (R2)
         let has_rx_ry = read_axis(0x01, 0x33).is_some() && read_axis(0x01, 0x34).is_some();
         if has_rx_ry {
             if let Some(v) = read_axis(0x01, 0x33) {
@@ -1054,7 +1054,7 @@ impl Output for Arc<NativeOutput> {
                 rpt[17..23].copy_from_slice(&side);
                 self.write_report(&rpt)
             }
-            NativeKind::Xbox => self.product.is_some_and(|id|super::motors::xbox(id,large,small,false)),
+            NativeKind::Xbox => self.product.is_some_and(|id| super::motors::xbox(id, large, small)),
             NativeKind::GenericHid => false,
         }
     }
@@ -1204,4 +1204,385 @@ pub(super) fn output_size(f:&std::fs::File)->Option<usize>{
 
 pub(super) fn control_output(f:&std::fs::File,report:&[u8])->bool {
     unsafe { HidD_SetOutputReport(f.as_raw_handle(),report.as_ptr().cast(),report.len() as u32)!=0 }
+}
+
+
+// A wired Xbox has an input HID collection but its motors use XInput.
+// Never require a writable HID report descriptor for that family.
+#[derive(Clone)]
+enum NativeMotors {
+    Xbox(super::xbox_motors::Xbox),
+    Hid { device: Arc<NativeOutput>, enabled: bool, sequence: u8 },
+    #[cfg(test)]
+    Probe(std::sync::mpsc::Sender<(u8, u8)>),
+}
+
+fn switch_enable(seq: u8) -> [u8; 12] {
+    let mut report = [0u8; 12];
+    report[0] = 1;
+    report[1] = seq & 15;
+    super::motors::switch_bands(&mut report[2..10], 0, 0);
+    report[10..].copy_from_slice(&[0x48, 1]);
+    report
+}
+
+fn switch_pulse(enabled: &mut bool, seq: &mut u8, large: u8, small: u8,
+                mut write: impl FnMut(&[u8]) -> bool) -> bool {
+    if !*enabled && (large, small) != (0, 0) {
+        // Enable vibration only. Leave the input mode, IMU and LEDs to Steam.
+        if !write(&switch_enable(*seq)) { return false; }
+        *enabled = true;
+        *seq = (*seq + 1) & 15;
+    }
+    let mut report = [0u8; 10];
+    report[0] = 0x10;
+    report[1] = *seq;
+    *seq = (*seq + 1) & 15;
+    super::motors::switch_bands(&mut report[2..], large, small);
+    let ok = write(&report);
+    if !ok || (large, small) == (0, 0) { *enabled = false; }
+    ok
+}
+
+impl NativeMotors {
+    fn for_reader(device: &Arc<NativeOutput>, id: &str) -> Self {
+        if device.kind == NativeKind::Xbox && let Some(xbox) = super::xbox_motors::Xbox::new(id) {
+            return Self::Xbox(xbox);
+        }
+        Self::hid(device)
+    }
+    fn hid(device: &Arc<NativeOutput>) -> Self {
+        Self::Hid { device: device.clone(), enabled: false, sequence: 0 }
+    }
+}
+
+impl Output for NativeMotors {
+    fn timing(&self) -> Timing {
+        match self {
+            Self::Hid { device, .. } if device.kind == NativeKind::SwitchPro => Timing::Switch,
+            Self::Hid { device, .. } if device.kind == NativeKind::Switch2Pro => Timing::Switch2,
+            _ => Timing::Latched,
+        }
+    }
+
+    fn prepare(&mut self) {
+        if let Self::Xbox(xbox) = self { xbox.prepare(); }
+    }
+
+    fn nudge(&mut self) {
+        if let Self::Hid { device, enabled, .. } = self
+            && device.kind == NativeKind::SwitchPro {
+            device.send_switch1_init();
+            *enabled = false;
+        }
+    }
+
+    fn rumble(&mut self, large: u8, small: u8) -> bool {
+        match self {
+            #[cfg(test)]
+            Self::Probe(tx) => tx.send((large, small)).is_ok(),
+            Self::Xbox(xbox) => xbox.send(large, small),
+            Self::Hid { device, enabled, sequence } if device.kind == NativeKind::SwitchPro =>
+                switch_pulse(enabled, sequence, large, small, |data| device.write_report(data)),
+            Self::Hid { device, .. } => device.rumble(large, small),
+        }
+    }
+}
+
+// Output only. Do not start a second input reader or change the input report
+// mode on a controller shared with Steam.
+#[derive(Default)]
+pub(crate) struct DirectMotors {
+    path: Option<String>,
+    arrival: Option<u64>,
+    epoch: u64,
+    writer: Feedback,
+    output: Option<NativeMotors>,
+    last: Option<u64>,
+    failed: bool,
+}
+
+// A fast unplug/replug can reuse the same interface path between scans.
+// This cached PnP property is optional and is never queried on a frame tick.
+fn last_arrival(id: &str) -> Option<u64> {
+    use windows_sys::{Win32::Foundation::DEVPROPKEY, core::GUID};
+    const LAST_ARRIVAL: DEVPROPKEY = DEVPROPKEY {
+        fmtid: GUID::from_u128(0x83da6326_97a6_4088_9453_a1923f573b29),
+        pid: 102,
+    };
+    const DEVPROP_TYPE_FILETIME: u32 = 16;
+    #[link(name = "cfgmgr32")]
+    unsafe extern "system" {
+        fn CM_Get_DevNode_PropertyW(
+            node: u32, key: *const DEVPROPKEY, kind: *mut u32,
+            buffer: *mut u8, size: *mut u32, flags: u32,
+        ) -> u32;
+    }
+    let mut node = 0;
+    let mut kind = 0;
+    let mut stamp = 0u64;
+    let mut size = size_of_val(&stamp) as u32;
+    let ok = unsafe {
+        super::CM_Locate_DevNodeW(&mut node, super::wide(id).as_ptr(), 0) == 0
+            && CM_Get_DevNode_PropertyW(
+                node, &LAST_ARRIVAL, &mut kind, (&raw mut stamp).cast(), &mut size, 0,
+            ) == 0
+    };
+    (ok && kind == DEVPROP_TYPE_FILETIME && size == 8 && stamp != 0).then_some(stamp)
+}
+
+fn direct_kind(id: &str, parents: &[String]) -> Option<(NativeKind, bool)> {
+    if !super::physical(parents) || is_virtual_relay_id(id) {
+        return None;
+    }
+    let (kind, bt) = classify_pad(id);
+    if kind == NativeKind::GenericHid {
+        return None;
+    }
+    if kind == NativeKind::Xbox && (bt || parents.iter().any(|p| p.starts_with("BTH"))) {
+        return None; // Keep the existing SDL route for Bluetooth.
+    }
+    Some((kind, bt || parents.iter().any(|p| p.starts_with("BTH"))))
+}
+
+impl DirectMotors {
+    pub(crate) fn scan(&mut self, inventory: &[(String, String)]) {
+        let candidate = match inventory {
+            [(id, path)] if !super::mapped::motor_route()
+                && super::interface_id(path).is_some_and(|p| p.eq_ignore_ascii_case(id))
+                && super::inspect(id).and_then(|parents| direct_kind(id, &parents)).is_some() =>
+                Some((path.as_str(), last_arrival(id))),
+            _ => None,
+        };
+        self.select(candidate);
+    }
+
+    fn select(&mut self, candidate: Option<(&str, Option<u64>)>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+        let Some((path, arrival)) = candidate else {
+            *self = Self::default();
+            return;
+        };
+        let same_path = self.path.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(path));
+        let replugged = self.arrival.zip(arrival).is_some_and(|(a, b)| a != b);
+        if !same_path || replugged {
+            // Dropping the old writer drains it before any new command can be posted.
+            *self = Self {
+                path: Some(path.to_owned()),
+                arrival,
+                epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
+                ..Default::default()
+            };
+        } else {
+            self.arrival = arrival.or(self.arrival);
+            if self.failed || self.rejected() {
+                self.reset_writer();
+                self.failed = false;
+            }
+        }
+    }
+
+    // A failed write changes the transport used to retry, not the physical
+    // attachment. In particular, keep an in-flight probe and its receipts.
+    pub(crate) fn session(&self) -> Option<u64> {
+        self.path.as_ref().map(|_| self.epoch)
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        self.path.is_some() && !self.failed
+    }
+
+    fn rejected(&self) -> bool {
+        self.last.is_some_and(|seq| super::mapped::written(seq) == Some(false))
+    }
+
+    fn reset_writer(&mut self) {
+        self.writer.close();
+        self.output = None;
+        self.last = None;
+    }
+
+    fn open(path: &str, arrival: Option<u64>) -> Option<NativeMotors> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let id = super::interface_id(path)?;
+        let (kind, is_bt) = direct_kind(&id, &super::inspect(&id)?)?;
+        if let Some(expected) = arrival
+            && last_arrival(&id).is_some_and(|stamp| stamp != expected)
+        {
+            return None;
+        }
+        if kind == NativeKind::Xbox {
+            return Some(NativeMotors::Xbox(super::xbox_motors::Xbox::new(&id)?));
+        }
+        let file = std::fs::OpenOptions::new().write(true).share_mode(FILE_SHARE_RW)
+            .custom_flags(FILE_FLAG_OVERLAPPED).open(path).ok()?;
+        let out_len = output_size(&file)?;
+        if out_len > MAX_REPORT { return None; }
+        let event = unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) };
+        if event.is_null() { return None; }
+        Some(NativeMotors::Hid { device: Arc::new(NativeOutput {
+            product: super::product(&id), handle: file.into(),
+            write_event: unsafe { OwnedHandle::from_raw_handle(event) },
+            out_len, kind, is_bt, writable: true,
+        }), enabled: false, sequence: 0 })
+    }
+
+    pub(crate) fn send(&mut self, left: u8, right: u8) -> Option<u64> {
+        if self.rejected() {
+            self.reset_writer();
+            self.failed = true;
+        }
+        if self.failed { return None; }
+        if self.output.is_none() {
+            if (left, right) == (0, 0) { return None; }
+            self.output = Self::open(self.path.as_deref()?, self.arrival);
+            self.failed = self.output.is_none();
+        }
+        let output = self.output.as_ref()?;
+        let seq = super::mapped::direct_sequence();
+        self.writer.post(|| output.clone(), Some((seq, left, right, Instant::now())));
+        self.last = Some(seq);
+        Some(seq)
+    }
+
+    pub(crate) fn stop_test(&mut self, pulse: u64) -> Option<u64> {
+        if self.last != Some(pulse) { return None; }
+        self.send(0, 0)
+    }
+}
+
+#[test]
+fn direct_session_survives_rescans_and_output_retries_but_not_replugs() {
+    let mut motors = DirectMotors::default();
+    assert_eq!(motors.session(), None);
+    motors.select(Some(("path-a", Some(50))));
+    let first = motors.session().unwrap();
+    assert_ne!(first, 0);
+    motors.select(Some(("PATH-A", None)));
+    assert_eq!(motors.session(), Some(first));
+    motors.failed = true;
+    assert!(!motors.available());
+    assert_eq!(motors.session(), Some(first));
+    motors.select(Some(("path-a", Some(50))));
+    assert!(motors.available());
+    assert_eq!(motors.session(), Some(first));
+    motors.select(Some(("path-a", Some(51))));
+    let replugged = motors.session().unwrap();
+    assert_ne!(first, replugged);
+    motors.select(None);
+    assert_eq!(motors.session(), None);
+    motors.select(Some(("path-a", None)));
+    let after_gap = motors.session().unwrap();
+    assert_ne!(after_gap, replugged);
+    motors.select(Some(("path-a", Some(52))));
+    assert_eq!(motors.session(), Some(after_gap));
+    motors.select(Some(("path-b", Some(52))));
+    assert_ne!(motors.session(), Some(after_gap));
+}
+
+#[test]
+fn direct_stop_is_bound_to_the_last_pulse_and_its_attachment() {
+    use std::time::Duration;
+    let mut motors = DirectMotors::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let receive = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    motors.select(Some(("path-a", Some(1))));
+    motors.output = Some(NativeMotors::Probe(tx));
+    let first = motors.send(130, 0).unwrap();
+    assert_eq!(receive(), (130, 0));
+    let latest = motors.send(0, 102).unwrap();
+    assert_eq!(receive(), (0, 102));
+    assert_eq!(motors.stop_test(first), None);
+    assert_eq!(motors.last, Some(latest));
+    motors.select(Some(("PATH-A", Some(1))));
+    let stop = motors.stop_test(latest).unwrap();
+    assert_ne!(latest, stop);
+    assert_eq!(receive(), (0, 0));
+    assert_eq!(motors.stop_test(latest), None);
+    let pulse = motors.send(130, 102).unwrap();
+    assert_eq!(receive(), (130, 102));
+    motors.select(Some(("path-a", Some(2))));
+    assert_eq!(motors.last, None);
+    assert!(motors.output.is_none());
+    assert_eq!(motors.stop_test(pulse), None);
+    assert_eq!(receive(), (0, 0)); // Old writer's final stop, before release.
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn direct_motor_routes_reject_virtual_twins_and_keep_transport() {
+    let usb = [r"USB\VID_054C&PID_09CC".into(), r"PCI\HOST".into()];
+    let bus = [r"USB\VID_054C&PID_09CC".into(), r"ROOT\USB\0000".into()];
+    let bt = [r"BTHENUM\PAD".into(), r"PCI\HOST".into()];
+    for (product, kind) in [("054C&PID_09CC",NativeKind::Ds4),("054C&PID_0CE6",NativeKind::DualSense),
+        ("054C&PID_0DF2",NativeKind::DualSenseEdge),("057E&PID_2009",NativeKind::SwitchPro),
+        ("057E&PID_2069",NativeKind::Switch2Pro)] {
+        let id = format!(r"HID\VID_{product}\REAL");
+        assert_eq!(direct_kind(&id, &usb),Some((kind,false)));
+        assert_eq!(direct_kind(&id, &bt),Some((kind,true)));
+        assert_eq!(direct_kind(&id, &bus),None);
+    }
+    for id in [r"HID\VID_045E&PID_028E\REAL", r"HID\VID_045E&PID_0B12&IG_00\REAL",
+               r"HID\VID_1234&PID_0123&IG_00\REAL",
+               r"HID\VID_4131&PID_3519&IG_01\9&19E0622D&0&0000",
+               r"HID\VID_4131&PID_3519&IG_04\REAL"] {
+        assert_eq!(direct_kind(id, &usb),Some((NativeKind::Xbox,false)));
+        assert_eq!(direct_kind(id, &bus),None);
+        assert_eq!(direct_kind(id, &bt),None);
+    }
+}
+
+#[test]
+fn direct_switch_enables_once_per_burst_and_stops_without_reinitializing_input() {
+    let (mut enabled,mut seq) = (false,15);
+    let mut reports = Vec::new();
+    for (l,r) in [(130,0),(0,102),(0,0),(130,102)] {
+        assert!(switch_pulse(&mut enabled,&mut seq,l,r,|data| {
+            reports.push(data.to_vec());
+            true
+        }));
+    }
+    assert_eq!(reports[0], [1,15,0,1,64,64,0,1,64,64,0x48,1]);
+    assert_eq!(reports[1][..2], [16,0]);
+    assert_eq!(reports[2][..2], [16,1]);
+    assert_eq!(reports[3], [16,2,0,1,64,64,0,1,64,64]);
+    assert_eq!(reports[4], switch_enable(3));
+    assert_eq!(reports.len(),6);
+}
+
+/// Live output-only regression. No changes to the driver, Steam, whitelist or inputs.
+/// Requires an explicit VID:PID and one verified physical wired Xbox interface.
+#[test]
+#[ignore = "Requires SISR_TEST_WIRED_XBOX=VID:PID and a connected wired gamepad"]
+fn live_wired_xbox_relay_receipt() {
+    use std::time::Duration;
+    let target = std::env::var("SISR_TEST_WIRED_XBOX").expect("specify the physical device");
+    let (vid, pid) = target.split_once(':').unwrap();
+    let expected = (u16::from_str_radix(vid,16).unwrap(), u16::from_str_radix(pid,16).unwrap());
+    let inventory = super::checked_pads().expect("PnP");
+    let [(id, _)] = inventory.as_slice() else { panic!("expected exactly one physical controller"); };
+    assert_eq!(super::product(id), Some(expected));
+    assert_eq!(direct_kind(id, &super::inspect(id).unwrap()), Some((NativeKind::Xbox, false)));
+    let mut feedback = Feedback::default();
+    feedback.bind(NativeMotors::Xbox(super::xbox_motors::Xbox::new(id).unwrap()));
+    std::thread::sleep(Duration::from_millis(400));
+    // Deliberately no input poll. A successful submission is not an acknowledgement.
+    let seq = super::mapped::push_rumble(130, 102);
+    let start = Instant::now();
+    let result = loop {
+        if let Some(ok) = super::mapped::written(seq) { break Some(ok); }
+        if start.elapsed() > Duration::from_millis(450) { break None; }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    println!("physical={target} relay_ack={result:?} in {:?}",start.elapsed());
+    std::thread::sleep(Duration::from_millis(380));
+    let stop = super::mapped::push_rumble(0, 0);
+    let end = Instant::now() + Duration::from_millis(450);
+    while super::mapped::written(stop).is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    feedback.close();
+    assert_eq!(result, Some(true));
+    assert_eq!(super::mapped::written(stop), Some(true));
 }

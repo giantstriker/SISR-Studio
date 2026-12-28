@@ -259,6 +259,11 @@ export component Studio inherits Window {
     preferred-width:1400px;preferred-height:880px;min-width:1120px;min-height:720px;
     background:#0e141b;default-font-family:"Microsoft YaHei UI";default-font-size:13px;
     in property <[Tile]> tiles;
+    // Motion plots change independently of the tile model, only while sampling.
+    in property <image> scope-gyro;
+    in property <image> scope-accel;
+    in property <image> scope-pose;
+    in property <[string]> scope-text;
     in-out property<string> entry;
     out property<int> frame-w:round(root.width/1px);
     out property<int> frame-h:round(root.height/1px);
@@ -468,6 +473,10 @@ export component Studio inherits Window {
             }
             if t.kind==1: Image {width:100%;height:100%;source:t.photo;image-fit:contain;}
             if t.kind==15: Image {width:100%;height:100%;source:t.photo;image-fit:fill;}
+            if t.kind==17: Image {
+                width:100%;height:100%;image-fit:t.seq==2 ? contain : fill;
+                source:t.seq==0 ? root.scope-gyro : t.seq==1 ? root.scope-accel : root.scope-pose;
+            }
             if t.kind==2: Rectangle {background:@radial-gradient(circle,#10354f77,#0e141b00);}
             if t.kind==10: Rectangle {
                 width:100%; height:100%; clip:true;
@@ -580,14 +589,14 @@ export component Studio inherits Window {
             if t.clock: ClockFace {
                 x:9px; y:(parent.height - self.height)/2; ink:t.ink;
             }
-            if t.label!="":Text {
+            if t.label!="" || t.kind==18:Text {
                 x:t.clock ? 18px : 0px; width:parent.width - self.x; height:100%;
-                text:t.icon || t.verbatim ? t.label : root.display-label(t.label);
+                text:t.kind==18 ? root.scope-text[t.seq] : t.icon || t.verbatim ? t.label : root.display-label(t.label);
                 wrap:root.language-revision!=0 && !t.verbatim && t.h>=t.font*3 ? word-wrap : no-wrap;
                 color:parent.held?#fff:t.ink; overflow:elide;
                 horizontal-alignment:t.align==1?center:t.align==2?right:left;
                 vertical-alignment:center;font-weight:t.bold?700:400;
-                font-family:t.icon?"Segoe MDL2 Assets":"Microsoft YaHei UI";
+                font-family:t.icon?"Segoe MDL2 Assets":t.kind==18 && t.seq>=2 && t.seq<19 ? "Consolas" : "Microsoft YaHei UI";
                 font-size:t.kind==8?12.6px:t.font*1px;
             }
             hit:=TouchArea {width:100%;height:100%;

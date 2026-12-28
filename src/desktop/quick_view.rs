@@ -54,8 +54,17 @@ impl Desk {
         if input == "陀螺仪" {
             let ms_on = crate::motion_ms::enabled();
             f.text(x + 3, 161, 130, 24, "陀螺仪行为", 13, WHITE).bold = true;
-            let (msg, ink) = if ms_on {
-                ("MS 曲线接管中转手柄 · 无损底座", CYAN)
+            let calibrated = crate::motion_ms::output_bias_active();
+            let (msg, ink) = if calibrated && crate::motion_ms::relay_passes_through() {
+                if crate::motion_ms::idle_bias_active() {
+                    ("闲置校准已生效 · 1∶1", GREEN)
+                } else {
+                    ("已校准 · 保持 1∶1 增益", GREEN)
+                }
+            } else if ms_on && crate::motion_ms::relay_passes_through() {
+                ("MS 已开启 · 六轴 1∶1 直通", CYAN)
+            } else if ms_on {
+                ("MS 瞄准中 · 已处理六轴数据", CYAN)
             } else if u.get_gyro_available() {
                 ("实体手柄陀螺仪可用", CYAN)
             } else {
@@ -89,13 +98,20 @@ impl Desk {
             f.text(
                 x + 27,
                 339,
-                380,
+                246,
                 23,
-                "转发传感器数据（PS / NS，下次启动输出时生效）",
+                "转发传感器数据（PS / NS，重启输出生效）",
                 12,
                 DIM,
             )
             .action = "sensor".into();
+            let zero = f.btn(
+                x + 278, 335, 128, 29,
+                if calibrated { "管理输出校准" } else { "静止校准 · 3 秒" },
+                "msbtn:open_calib", KEY,
+            );
+            zero.font = 12;
+            zero.ink = col(if calibrated { GREEN } else { CYAN });
             if u.get_gyro() > 0 {
                 if u.get_gyro() == 6 {
                     f.btn(

@@ -54,7 +54,7 @@ func New(o *device.CreateOptions) (*Xbox360, error) {
 
 // SetRumbleCallback sets a callback that will be invoked when rumble commands arrive.
 func (x *Xbox360) SetRumbleCallback(f func(XRumbleState)) {
-	x.rumble.Bind(f)
+	x.rumble.BindWithExpiry(f, func(XRumbleState) (XRumbleState, bool) { return XRumbleState{}, true })
 }
 
 // UpdateInputState updates the device's current input state (thread-safe).

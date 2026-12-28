@@ -121,6 +121,7 @@ type outputSession struct {
 	armed       bool
 	output      *input.StudioOutput
 	idleAt      time.Time
+	unattended  bool
 	attached    chan *viiperdevice.Device
 	failed      chan error
 	cancel      context.CancelFunc
@@ -158,7 +159,7 @@ func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 		o.next = now.Add(40 * time.Millisecond)
 	}
 	mode := c.Config.DefaultControllerType
-	o.pair.Poll(c.DeviceStore, o.owner, now)
+	o.pair.Poll(c.DeviceStore, o.owner, now, c.MotionOnly.Fresh(now))
 	if o.owner != nil && o.owner.RealGamepad == nil {
 		o.owner = nil
 	}
@@ -200,6 +201,13 @@ func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 		o.maintain(ctx, c.ViiperBridge, mode, now)
 	}
 	var feedback *viiperdevice.Device
+	var motionPad *viiperdevice.Device
+	if !hasSource && o.output != nil && o.usbModel() == mode {
+		motionPad = o.output.Pad
+	}
+	if c.MotionOnly.Select(physical, motionPad, c.SingleOutput && c.Config.GyroPassthrough, len(devices)) {
+		o.idleAt = now.Add(200 * time.Millisecond)
+	}
 	if o.output != nil {
 		if hasSource {
 			d := o.owner
@@ -214,12 +222,26 @@ func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 				feedback = o.output.Pad
 			}
 			if !now.Before(o.idleAt) {
-				o.output.Pad.Neutralize()
+				if feedback == nil {
+					o.output.Pad.Neutralize()
+				} else if !c.MotionOnly.Fresh(now) {
+					o.output.Pad.RefreshNeutralInput()
+				}
 				o.idleAt = now.Add(200 * time.Millisecond)
 			}
 		}
 	}
 	ready := feedback != nil && o.usbModel() == mode
+	// An idle USB controller can outlive a physical disconnection. Do not
+	// replay reports received in that interval onto a new physical pad.
+	if len(devices) == 0 && o.output != nil {
+		o.unattended = true
+	} else if ready && o.unattended {
+		feedback.ClearFeedback()
+		o.unattended = false
+	} else if o.output == nil {
+		o.unattended = false
+	}
 	o.focus.poll(ctx, c, physical != nil, now)
 	// Stage 4 is USB readiness, including an idle controller in a keyboard-only
 	// layout. ReadOutput reports mapping authorization for each output generation.

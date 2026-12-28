@@ -155,6 +155,7 @@ impl Field {
 }
 struct Page {
     title: S,
+    ms_passthrough: Option<bool>,
     rows: Vec<(i32, Field, i32)>,
     height: i32,
 }
@@ -265,6 +266,7 @@ fn page_with_ms(p: &Profile, set: usize, g: &str, ms_pt: usize) -> Option<Page> 
     }
     Some(Page {
         title,
+        ms_passthrough: ms_cfg.as_ref().map(|cfg| cfg.passes_through()),
         rows,
         height,
     })
@@ -318,6 +320,18 @@ impl Desk {
             .filter(|(y, a, _)| matches!(a.kind, Kind::Section) && *y <= scroll + 3)
             .last()
             .map(|r| r.0);
+        if let Some(direct) = page.ms_passthrough {
+            f.tile(14, f.h - 131, left - 28, 1, EDGE);
+            let (caption, ink) = if direct && crate::motion_ms::output_bias_active() {
+                ("已校准 · 保持 1∶1 增益", GREEN)
+            } else if direct {
+                ("六轴 1∶1 直通", CYAN)
+            } else {
+                ("自定义 MS 曲线", WHITE)
+            };
+            f.text(14, f.h - 122, left - 28, 24, caption, 13, ink).align = 1;
+            f.btn(14, f.h - 91, left - 28, 36, "恢复默认设置", "msbtn:reset_defaults", KEY);
+        }
         if page.field("position_x").is_ok() {
             f.btn(14, f.h-122, left-28, 34,
                 if self.guide.enabled { "关闭校正线" } else { "显示校正线" },
@@ -461,7 +475,10 @@ impl Desk {
                     t.h = (t.h + t.y - 44).max(0);
                     t.y = 44;
                 } else {
+                    // The slider thumb and track have fixed-size child items
+                    // in Slint. Height zero alone leaves them on the title bar.
                     t.h = 0;
+                    t.kind = 0;
                     t.action = "".into();
                     t.label = "".into();
                 }
@@ -505,8 +522,8 @@ impl Desk {
                 item.edge = col(0x303844);
             }
         }
-        if self.ms_calib_open {
-            ms_gyro_ui::draw_calib_modal(f, f.w, f.h);
+        if let Some(target) = &self.ms_reset {
+            ms_gyro_ui::draw_reset_modal(f, target);
         }
         true
     }
@@ -575,6 +592,36 @@ impl Desk {
         })
     }
 
+    pub(super) fn ms_reset_action(&mut self, u: &Studio, profile: &Profile, op: &str) -> Result<(), String> {
+        if self.ms_calib_open || !self.edit.is_empty() || self.group != "gyro"
+            || !matches!(u.get_gyro(), 1 | 2 | 3 | 5)
+            || page_with_ms(profile, u.get_set_index() as usize, "gyro", self.ms_selected_pt)
+                .is_none_or(|page| page.ms_passthrough.is_none())
+        {
+            self.ms_reset = None;
+            return Err("当前行为已改变".into());
+        }
+        if op == "reset_defaults" {
+            self.ms_reset = Some(crate::motion_ms::reset_target());
+            return Ok(());
+        }
+        let target = self.ms_reset.take().ok_or("布局或曲线已变动，请重新确认")?;
+        crate::motion_ms::restore_defaults(&target)?;
+        self.ms_selected_pt = 0;
+        self.motion_choice.clear();
+        // Show the two 1x MS controls right away. The Steam mouse/stick
+        // conversion section above them intentionally keeps its own values.
+        self.menu_scroll = page_with_ms(profile, u.get_set_index() as usize, "gyro", 0)
+            .and_then(|page| {
+                let heading = page.rows.iter().take_while(|(_, field, _)| field.key != "ms_space")
+                    .filter(|(_, field, _)| matches!(field.kind, Kind::Section)).last()?;
+                Some(heading.0.min(page.max(u.get_frame_h())))
+            })
+            .unwrap_or(0);
+        notify(u, 1, "已恢复默认设置，当前曲线为六轴 1∶1 直通");
+        Ok(())
+    }
+
     pub(super) fn ms_extra_action(&mut self, u: &Studio, k: &str, v: &str) -> Result<(), String> {
         if k == "mscurve" {
             let mut parts = v.split(':');
@@ -599,7 +646,7 @@ impl Desk {
             }
             "open_calib" => {
                 self.ms_calib_open = true;
-                crate::motion_ms::start_manual_calibration(3.0);
+                crate::motion_ms::open_manual_calibration();
             }
             "start_calib" => {
                 crate::motion_ms::start_manual_calibration(3.0);

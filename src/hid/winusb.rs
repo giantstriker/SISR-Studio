@@ -134,8 +134,12 @@ pub(crate) fn source_epoch() -> u64 {
     } else {0}
 }
 
+pub(super) fn physical_kind() -> u8 {
+    PHYSICAL_KIND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn physical_label() -> Option<&'static str> {
-    match PHYSICAL_KIND.load(std::sync::atomic::Ordering::Relaxed) {
+    match physical_kind() {
         1 => Some("DualShock 4"),
         2 => Some("Switch Pro"),
         3 => Some("Xbox 360"),
@@ -144,6 +148,7 @@ pub fn physical_label() -> Option<&'static str> {
         6 => Some("DualSense"),
         7 => Some("DualSense Edge"),
         8 => Some("Switch 2 Pro"),
+        9 => Some("Xbox (XInput)"),
         _ => None,
     }
 }
@@ -506,6 +511,7 @@ mod paddles;
 struct PhysicalGuard;
 impl Drop for PhysicalGuard {
     fn drop(&mut self) {
+        crate::motion_ms::end_sensor_session();
         PHYSICAL_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
         PHYSICAL_KIND.store(0, std::sync::atomic::Ordering::Relaxed);
         OUTPUT_READY_CACHE.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -672,7 +678,6 @@ fn consume(
             continue;
         }
         let Some(active) = reader.as_mut() else { continue };
-        active.poll_feedback();
         let pkt = match active.read_packet() {
             Ok(p) => p,
             Err(_) if output.is_some() && super::mapped::source_bridge() => {
@@ -702,6 +707,7 @@ fn consume(
         if !live() || (output.is_some() && !super::switcher::taking()) { break; }
         let mut frame = decode(&pkt.frame, &prior, &mut gyro).ok_or("DS4 报告无效")?;
         frame.preview_buttons=pkt.native_buttons;
+        let scope = super::motion::observation();
         let Some(s) = sink.upgrade() else { break };
         if let Some(ref mut stream) = output {
             if !super::mapped::source_bridge() && verified.elapsed().as_millis() >= 100 {
@@ -709,17 +715,23 @@ fn consume(
                 verified = Instant::now();
             }
             let relay_bytes = if super::mapped::source_bridge() {
-                ms_proc.process(
+                ms_proc.process_input(
                     &pkt.frame,
                     pkt.ns1_subframes.as_ref(),
                     pkt.dt_sec,
                     pkt.has_imu,
+                    pkt.native_buttons,
                 )
             } else {
                 pkt.frame
             };
             stream.send(&relay_bytes)?;
+            if let Some(at) = scope {
+                super::motion::observe(at, &pkt, Some(&relay_bytes));
+            }
             paddles.submit(pkt.native_buttons);
+        } else if let Some(at) = scope {
+            super::motion::observe(at, &pkt, None);
         }
         prior = frame.buttons;
         s.lock().map_err(|_| "预览已终止")?.publish(Instant::now(),frame);
@@ -806,7 +818,6 @@ fn consume_hidhide(sink: &Weak<Mutex<super::PreviewWindow>>) -> Result<(), Strin
         }
 
         let Some(active) = reader.as_mut() else { continue };
-        active.poll_feedback();
 
         let pkt = match active.read_packet() {
             Ok(p) => p,
@@ -833,16 +844,23 @@ fn consume_hidhide(sink: &Weak<Mutex<super::PreviewWindow>>) -> Result<(), Strin
         if !live() { break; }
         let mut frame = decode(&pkt.frame, &prior, &mut gyro).ok_or("DS4 报告无效")?;
         frame.preview_buttons=pkt.native_buttons;
+        let scope = super::motion::observation();
         let Some(s) = sink.upgrade() else { break };
         if let Some(ref mut stream) = output {
-            let relay_bytes = ms_proc.process(
+            let relay_bytes = ms_proc.process_input(
                 &pkt.frame,
                 pkt.ns1_subframes.as_ref(),
                 pkt.dt_sec,
                 pkt.has_imu,
+                pkt.native_buttons,
             );
             stream.send(&relay_bytes)?;
+            if let Some(at) = scope {
+                super::motion::observe(at, &pkt, Some(&relay_bytes));
+            }
             paddles.submit(pkt.native_buttons);
+        } else if let Some(at) = scope {
+            super::motion::observe(at, &pkt, None);
         }
         prior = frame.buttons;
         s.lock().map_err(|_| "预览已终止")?.publish(Instant::now(),frame);

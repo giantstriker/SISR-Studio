@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 const SDL: &str = "8B2FA39BB73EB72431AFE9DD3599D1E36CCB95973CDB9DBBA8450464CC6DA9D1";
-const CORE: &str = "A412C5E2CD698F2A24F72350C77ECB9971057C2111651C82F185BAEDAB94B7B7";
+const CORE: &str = "E6E9451EEEA4777E5D825FE7A22B61ED4639340985578E07BA44490AFF54DE5A";
 pub(crate) mod output;
 // The embedded endpoint admits exactly one gamepad and rejects both HID
 // keyboard and mouse. Native Steam keyboard and mouse output is independent.
@@ -275,6 +275,7 @@ fn exclusive() {
 pub struct Engine {
     run: Option<JoinHandle<i32>>,
     switch: Option<(i32,i32, JoinHandle<i32>)>,
+    switch_started: Option<Instant>,
     queued_mode: Option<(i32, i32)>,
     stopping: bool,
     switch_failed: bool,
@@ -412,6 +413,7 @@ mod lifecycle_tests {
         Engine {
             run: Some(run),
             switch: None,
+            switch_started: None,
             queued_mode: None,
             stopping: false,
             switch_failed: false,
@@ -424,6 +426,26 @@ mod lifecycle_tests {
             startup_stall: StartupWatchdog::default(),
             restarting: false,
         }
+    }
+
+    #[test]
+    fn switch_deadline_does_not_extend_on_new_clicks_or_discard_a_worker() {
+        let (tx, rx) = mpsc::channel();
+        let mut e = Engine::default();
+        let t = Instant::now();
+        e.switch_started = Some(t);
+        e.switch = Some((1, 1, thread::spawn(move || rx.recv().unwrap())));
+        assert!(!e.switch_overdue(t + Duration::from_millis(14999)));
+        e.queued_mode = Some((2, 5));
+        assert!(e.switch_overdue(t + Duration::from_secs(15)));
+        e.stopping = true;
+        e.cancel_pending();
+        assert!(!e.switch_overdue(t + Duration::from_secs(30)));
+        assert!(e.changing() && e.queued_mode.is_none());
+        tx.send(1).unwrap();
+        finished(&e.switch.as_ref().unwrap().2);
+        assert_eq!(e.take_switch(true), None);
+        assert!(!e.changing() && e.switch_started.is_none());
     }
 
     #[test]
@@ -793,6 +815,7 @@ impl Engine {
             switch_verified(api, arg, device, token)
         })?;
         self.release_candidates |= 1 << device;
+        self.switch_started = Some(Instant::now());
         self.switch = Some((family, device, task));
         Ok(())
     }
@@ -808,6 +831,7 @@ impl Engine {
             return None;
         }
         let (mode, device, task) = self.switch.take()?;
+        self.switch_started = None;
         let result = task.join().unwrap_or(-99);
         if !accept || self.stopping || self.run.as_ref().is_none_or(|t| t.is_finished()) {
             self.queued_mode = None;
@@ -841,7 +865,22 @@ impl Engine {
         Some(code)
     }
 
+    // 2 s queue + 8 s DLL reply + 3 s Windows verification, plus margin.
+    fn switch_overdue(&self, now: Instant) -> bool {
+        !self.stopping
+            && self.switch.as_ref().is_some_and(|(_, _, task)| !task.is_finished())
+            && self.switch_started.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(15))
+    }
+
     pub fn tick(&mut self, w: &Studio) {
+        if self.switch_overdue(Instant::now()) {
+            // Keep the old lease until both threads exit. Never detach a
+            // stuck DLL call and start a second producer against the same bus.
+            self.restarting = false;
+            self.begin_stop(w);
+            log_shutdown("output switch exceeded 15s; requested guarded stop");
+            w.set_status("切换超时，正在安全释放虚拟手柄".into());
+        }
         let exited = self.run.as_ref().is_some_and(|t| t.is_finished());
         if exited && self.switch.is_some() {
             self.cancel_pending();

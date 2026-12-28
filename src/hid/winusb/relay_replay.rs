@@ -141,7 +141,7 @@ fn check_report(actual: &[u8; 64], want: &[u8; 64]) {
     assert_eq!(&actual[35..43], &want[35..43]);
 }
 #[test]
-#[ignore = "Run with tools/qa/test-relay-latency.ps1 -WithMotion"]
+#[ignore = "Run with tools/qa/test-relay-latency.ps1 -WithMotion or -DirectMotion"]
 fn replay_from_normalized_frame() {
     const WARM: usize = 96;
     let n: usize = env::var("SISR_QA_REPLAY_SAMPLES").unwrap().parse().unwrap();
@@ -150,7 +150,20 @@ fn replay_from_normalized_frame() {
         .split(',')
         .map(|x| x.parse().unwrap())
         .collect();
-    let variants = ["no_imu", "single_imu", "three_subframes"];
+    let choice = env::var("SISR_QA_REPLAY_DIRECT").unwrap_or_default();
+    let direct = choice == "1";
+    let neutral = choice == "neutral";
+    let passthrough = direct || neutral;
+    if !direct {
+        assert_eq!(motion_ms::config().passes_through(), neutral, "wrong MS replay profile");
+    }
+    let variants = if neutral {
+        ["no_imu", "neutral_imu", "neutral_subframes"]
+    } else if direct {
+        ["no_imu", "direct_imu", "direct_subframes"]
+    } else {
+        ["no_imu", "single_imu", "three_subframes"]
+    };
     let total = (n + WARM) * variants.len() * hz.len();
     assert!(n >= 16 && total <= 65534 && hz.iter().all(|&x| (100..=1000).contains(&x)));
     let endpoint = env::current_exe()
@@ -182,7 +195,11 @@ fn replay_from_normalized_frame() {
     let mut jobs = Vec::new();
     let mut i = 0;
     let reader = std::thread::spawn(move || collect(host, total));
-    motion_ms::set_enabled_runtime(true);
+    if direct {
+        assert!(!motion_ms::enabled(), "expected raw relay on first use");
+    } else {
+        motion_ms::set_enabled_runtime(true);
+    }
     for (variant, label) in variants.iter().enumerate() {
         for &rate in &hz {
             // Exercise the bypass, single IMU and Switch-style three-subframe paths.
@@ -216,6 +233,9 @@ fn replay_from_normalized_frame() {
                     Some(1. / rate as f32),
                     variant != 0,
                 );
+                if passthrough {
+                    assert_eq!(out, f, "direct mode must preserve all six axes and controls");
+                }
                 let active = out[13..19] != [0; 6] || out != expected[i - 1];
                 assert!(active);
                 let ready = Instant::now();
@@ -230,7 +250,7 @@ fn replay_from_normalized_frame() {
                 prior = decoded.buttons;
                 due = (due + step).max(Instant::now());
             }
-            assert_eq!(changed > 0, variant != 0, "inactive IMU path");
+            assert_eq!(changed > 0, !passthrough && variant != 0, "unexpected IMU processing");
             jobs.push((*label, rate, start, i, changed));
         }
     }

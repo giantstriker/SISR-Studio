@@ -69,7 +69,7 @@ impl Default for AccelParams {
             curve: CurveKind::Linear,
             start_dps: 40.0,
             full_dps: 180.0,
-            fast_multiplier: 1.6,
+            fast_multiplier: 1.0,
             natural_half: 200.0,
             power_ref: 45.0,
             power_exp: 0.65,
@@ -83,10 +83,21 @@ impl Default for AccelParams {
 }
 
 pub fn default_custom_points() -> Vec<[f32; 2]> {
-    vec![[0.0, 1.0], [40.0, 1.0], [180.0, 1.8], [320.0, 2.2]]
+    vec![[0.0, 1.0], [40.0, 1.0], [180.0, 1.0], [320.0, 1.0]]
 }
 
 pub fn default_bezier_points() -> Vec<[f32; 2]> {
+    [0.0, 20.0, 35.0, 50.0, 100.0, 145.0, 220.0]
+        .map(|x| [x, 1.0])
+        .to_vec()
+}
+
+// Older partial presets omitted some parameters and relied on these ramps.
+pub(super) fn legacy_custom_points() -> Vec<[f32; 2]> {
+    vec![[0.0, 1.0], [40.0, 1.0], [180.0, 1.8], [320.0, 2.2]]
+}
+
+pub(super) fn legacy_bezier_points() -> Vec<[f32; 2]> {
     // 2-segment (7-point) smooth S-ramp: flat precision low-end, smooth acceleration to 2.0x
     vec![
         [0.0, 1.0],

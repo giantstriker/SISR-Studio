@@ -179,6 +179,9 @@ func (ds *deviceStore) Devices() []*Device {
 }
 
 func (ds *deviceStore) quit() {
+	ds.mtx.Lock()
+	defer ds.mtx.Unlock()
+	ds.deviceIdxOrder = nil
 	for id, dev := range ds.devices {
 		if dev != nil {
 			dev.Lock()
@@ -187,7 +190,6 @@ func (ds *deviceStore) quit() {
 		}
 		delete(ds.devices, id)
 	}
-
 }
 
 func (ds *deviceStore) Empty() bool {

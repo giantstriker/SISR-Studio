@@ -5,6 +5,7 @@ mod backup_lists;
 mod behavior;
 mod components;
 mod controller_view;
+mod credits;
 mod drawer_view;
 mod flick_fields;
 mod gyro;
@@ -15,6 +16,7 @@ mod mapping_keys;
 mod macro_view;
 mod maintenance_view;
 mod motion;
+mod motion_view;
 mod ms_gyro_ui;
 mod overlay_view;
 mod pad_fields;
@@ -252,6 +254,8 @@ pub(super) enum CopiedLayout {
 
 #[derive(Default)]
 pub struct Desk {
+    scope: Option<Box<motion_view::Monitor>>,
+    scope_owner: std::rc::Weak<RefCell<Desk>>,
     // Render-only fixture label. All backup operations still use settings.backup().
     pub(crate) snapshot_backup_label: Option<PathBuf>,
     pub(crate) snapshot_native_connected: Option<bool>,
@@ -275,6 +279,7 @@ pub struct Desk {
     motion_advanced: bool,
     ms_selected_pt: usize,
     ms_calib_open: bool,
+    ms_reset: Option<crate::motion_ms::ResetTarget>,
     guide: region_guide::Guide,
     menu_scroll: i32,
     popup: String,
@@ -445,10 +450,17 @@ impl Desk {
             v: vec![],
         };
         u.set_show_signals(u.get_page() == 0);
+        if u.get_page() != motion_view::PAGE && self.scope.is_some() {
+            self.leave_motion(u);
+        }
         self.shell(&mut f, u);
         if u.get_page() == 0 {
             self.toolbar(&mut f, u);
             self.overview(&mut f, u, p)
+        } else if u.get_page() == motion_view::PAGE {
+            self.scope.get_or_insert_with(Default::default).panel(&mut f, u);
+        } else if u.get_page() == credits::PAGE {
+            credits::panel(&mut f);
         } else {
             self.maintenance(&mut f, u);
         }
@@ -468,10 +480,20 @@ impl Desk {
         } else {
             self.preview = None;
         }
+        if self.ms_reset.is_some() && (self.popup != "group" || self.group != "gyro"
+            || !matches!(u.get_gyro(), 1 | 2 | 3 | 5) || !crate::motion_ms::enabled())
+        {
+            self.ms_reset = None;
+        }
         self.overlays(&mut f, u, p);
-        u.set_modal(!self.popup.is_empty() || !self.edit.is_empty());
-        u.set_block_sync(popup_blocks_live_sync(&self.popup, &self.edit));
-        if self.popup == "group" && !self.ms_calib_open && self.edit.is_empty()
+        if self.ms_calib_open {
+            let (w, h) = (f.w, f.h);
+            ms_gyro_ui::draw_calib_modal(&mut f, w, h);
+        }
+        u.set_modal(self.ms_calib_open || !self.popup.is_empty() || !self.edit.is_empty());
+        u.set_block_sync(self.ms_calib_open || self.ms_reset.is_some()
+            || popup_blocks_live_sync(&self.popup, &self.edit));
+        if self.popup == "group" && !self.ms_calib_open && self.ms_reset.is_none() && self.edit.is_empty()
             && let Some(max) = self.motion_max(p, u)
             && max > 0
         {
@@ -1351,6 +1373,7 @@ pub fn wire(
     }
     d.paint(w, &state.borrow().profile);
     let desk = Rc::new(RefCell::new(d));
+    desk.borrow_mut().scope_owner = Rc::downgrade(&desk);
     let d = desk.clone();
     let st = state.clone();
     let weak = w.as_weak();
@@ -1368,7 +1391,7 @@ pub fn wire(
         if let Err(e) = desk.action(&u, &st, id.as_str(), mouse) {
             let action = id.split(':').next().unwrap_or_default();
             match action {
-                "savechanges" | "rumb" | "psmodel" | "gyrokey" | "gyrobehavior" => notify(&u, -1, e),
+                "savechanges" | "rumb" | "psmodel" | "gyrokey" | "gyrobehavior" | "msbtn" => notify(&u, -1, e),
                 a if a.starts_with('q') || a.starts_with("access") => {
                     notify(&u, -1, e)
                 }
@@ -1405,7 +1428,7 @@ pub fn wire(
     w.on_vscroll_changed(move |pos| {
         if let Some(u) = weak.upgrade() {
             let mut d = d.borrow_mut();
-            if d.popup == "group" && !d.ms_calib_open && d.edit.is_empty() {
+            if d.popup == "group" && !d.ms_calib_open && d.ms_reset.is_none() && d.edit.is_empty() {
                 let Ok(e) = st.try_borrow() else { return };
                 let max = d.motion_max(&e.profile, &u).unwrap_or(0);
                 let next = pos.clamp(0, max);
@@ -1423,7 +1446,7 @@ pub fn wire(
     w.on_scrolled(move |x, y, dy| {
         if let Some(u) = weak.upgrade() {
             let mut d = d.borrow_mut();
-            if !d.edit.is_empty() || d.ms_calib_open {
+            if !d.edit.is_empty() || d.ms_calib_open || d.ms_reset.is_some() {
                 return;
             }
             if !d.popup.is_empty() {
@@ -1666,6 +1689,15 @@ pub fn wire(
             }
             let mut sig = signature(&u);
             if u.get_page() == rumble::PAGE { sig.push_str(&crate::rumble::status()); }
+            if crate::motion_ms::enabled() &&
+                (u.get_page() == motion_view::PAGE || u.get_page() == 3 || u.get_input_name() == "陀螺仪")
+            {
+                sig.push(if crate::motion_ms::relay_passes_through() { 'D' } else { 'M' });
+            }
+            if u.get_page() == motion_view::PAGE || u.get_input_name() == "陀螺仪" || u.get_page() == 3 {
+                sig.push(if crate::motion_ms::idle_bias_active() { 'A' }
+                    else if crate::motion_ms::output_bias_active() { 'C' } else { '-' });
+            }
             if d.ms_calib_open {
                 sig.push_str(&format!("|mscal:{}", crate::motion_ms::calib_tick()));
             }

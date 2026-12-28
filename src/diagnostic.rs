@@ -349,14 +349,15 @@ pub fn verify_sticks(
         }
     }
     // Simulate availability independently of the gyro mapping and check
-    // the actual face color. Xbox skin gets the icon only for a capable pad.
+    // the actual face color. MS keeps the editor accessible even on an
+    // Xbox skin without a sensor. Only actual sensor availability lights it.
     for mode in [0, 1, 2] {
         w.set_mode(mode);
         for available in [false, true, false] {
             w.set_gyro_available(available);
             redraw();
             let icon = w.get_tiles().iter().find(|t| t.action == "quickgyro");
-            if mode == 0 && !available {
+            if mode == 0 && !available && !crate::motion_ms::enabled() {
                 assert!(icon.is_none());
                 continue;
             }

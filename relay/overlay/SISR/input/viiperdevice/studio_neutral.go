@@ -13,9 +13,22 @@ import (
 // feedback consumer. Discard queued button/axis updates and start a fresh
 // typed state, including the model's rest position and inactive contacts.
 func (d *Device) Neutralize() {
-	d.SetOutputMapped(false)
+	d.ClearFeedback()
+	d.RefreshNeutralInput()
+}
+
+// ClearFeedback discards motor/trigger values captured while the host had
+// no controller to send them to. A replacement must start silent.
+func (d *Device) ClearFeedback() {
 	d.rumble.Store(0)
 	d.effects.Store(nil)
+}
+
+// RefreshNeutralInput is an input-only keepalive for layouts without a
+// Steam gamepad slot. USB output reports (including sequenced stops) are
+// independent of the input layout and remain valid until changed.
+func (d *Device) RefreshNeutralInput() {
+	d.SetOutputMapped(false)
 	if d.IsClosed() {
 		return
 	}

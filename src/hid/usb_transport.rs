@@ -1,6 +1,6 @@
 //! Single-owner DS4 interrupt transport. The caller verifies the physical
 //! device ancestry and selects its WinUSB interface before opening it.
-use super::winusb::feedback::{Feedback, Output};
+use super::winusb::feedback::{Feedback, Output, Timing};
 mod xbox;
 use std::{
     sync::Arc,
@@ -399,6 +399,34 @@ fn detect_kind(device: [u8; 18]) -> Option<DeviceKind> {
     }
 }
 
+// Third-party Xbox controllers can share a VID/PID across firmware modes.
+// Keep the existing adaptive input parser and select only the output format.
+fn motor_kind(kind: DeviceKind, interface: &[u8; 9]) -> DeviceKind {
+    match (kind, &interface[5..8]) {
+        (DeviceKind::AutoXbox, [0xff, 0x47, 0xd0]) => DeviceKind::XboxOne,
+        (DeviceKind::AutoXbox, [0xff, 0x5d, 0x01]) => DeviceKind::Xbox360,
+        _ => kind,
+    }
+}
+
+fn xbox_one_rumble(large: u8, small: u8) -> [u8; 13] {
+    // Xbox One grip motors use 0..100, not the 0..255 of an Xbox 360.
+    let grip = |v: u8| (u16::from(v) * 100).div_ceil(255) as u8;
+    [9, 0, 0, 9, 0, 0x0f, large / 3, small / 3, grip(large), grip(small), 0xff, 0, 0]
+}
+
+#[test]
+fn auto_xbox_rumble_uses_the_interface_protocol_and_keeps_motor_bounds() {
+    let mut iface = [0; 9];
+    iface[5..8].copy_from_slice(&[0xff, 0x47, 0xd0]);
+    assert_eq!(motor_kind(DeviceKind::AutoXbox, &iface), DeviceKind::XboxOne);
+    assert_eq!(motor_kind(DeviceKind::DualSense, &iface), DeviceKind::DualSense);
+    iface[5..8].copy_from_slice(&[0xff, 0x5d, 1]);
+    assert_eq!(motor_kind(DeviceKind::AutoXbox, &iface), DeviceKind::Xbox360);
+    assert_eq!(&xbox_one_rumble(255, 1)[6..10], &[85, 0, 100, 1]);
+    assert_eq!(&xbox_one_rumble(0, 0)[6..10], &[0; 4]);
+}
+
 fn valid(device: [u8; 18], config: [u8; 9], iface: [u8; 9]) -> bool {
     let vid = u16::from_le_bytes([device[8], device[9]]);
     let pid = u16::from_le_bytes([device[10], device[11]]);
@@ -465,6 +493,46 @@ fn scale_ds5_touch(src: &[u8]) -> [u8; 4] {
     ]
 }
 
+// Every PhysicalPacket entering the bridge uses the relay DS4's advertised
+// scale, including the three individual Switch samples used by the MS filter.
+pub(super) const DS4_COUNTS_PER_DPS: f32 = 16.0;
+pub(super) const DS5_NS2_COUNTS_PER_DPS: f32 = 16.384;
+pub(super) const NS1_COUNTS_PER_DPS: f32 = 13371.0 / 936.0;
+
+#[inline]
+fn ds4_gyro(raw: i32, source_counts: f32) -> i16 {
+    // Cast after rounding. The cast saturates instead of wrapping on a
+    // full-scale Switch sample, including a negated i16::MIN.
+    (raw as f32 * (DS4_COUNTS_PER_DPS / source_counts)).round() as i16
+}
+
+#[inline]
+pub(super) fn has_motion(bytes: &[u8]) -> bool {
+    // A free-falling controller can rotate with all accelerometer axes zero.
+    bytes.iter().any(|&v| v != 0) && bytes.iter().any(|&v| v != 0xff)
+}
+
+pub(super) fn normalize_sony_imu(
+    frame: &mut [u8; SIZE],
+    calibration: Option<&SonyImuCalib>,
+    dualsense: bool,
+) -> bool {
+    if !has_motion(&frame[13..25]) {
+        frame[13..25].fill(0);
+        return false;
+    }
+    if let Some(cal) = calibration {
+        cal.apply(frame);
+    } else if dualsense {
+        for axis in frame[13..19].chunks_exact_mut(2) {
+            let raw = i16::from_le_bytes([axis[0], axis[1]]);
+            let value = ds4_gyro(i32::from(raw), DS5_NS2_COUNTS_PER_DPS);
+            axis.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    true
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SonyImuCalib {
     bias: [i16; 6],
@@ -489,7 +557,7 @@ impl SonyImuCalib {
         let mut bias = [0i16; 6];
         let mut scale = [1.0f32; 6];
         // Normalize calibrated Sony gyro to 16.0 LSB/(deg/s) to match VIIPER Virtual DS4 Feature 0x02.
-        let num = speed_sum as f32 * 16.0;
+        let num = speed_sum as f32 * DS4_COUNTS_PER_DPS;
         for i in 0..3 {
             let b = i32::from(g_bias[i]);
             let den = (i32::from(g_plus[i]) - b).abs() + (i32::from(g_minus[i]) - b).abs();
@@ -516,6 +584,13 @@ impl SonyImuCalib {
                 return None;
             }
         }
+        // DS4 input reports are already centered. The feature report's three
+        // gyro references belong in the sensitivity calculation above, not
+        // in a second subtraction from every sample. Validate them first.
+        // Leave the separate DualSense format and accelerometer centers intact.
+        if expected_id == 0x02 {
+            bias[..3].fill(0);
+        }
         Some(Self { bias, scale })
     }
 
@@ -524,8 +599,7 @@ impl SonyImuCalib {
             let off = 13 + i * 2;
             let raw = i16::from_le_bytes([ds4[off], ds4[off + 1]]);
             let cal = ((f32::from(raw) - f32::from(self.bias[i])) * self.scale[i])
-                .round()
-                .clamp(-32767.0, 32767.0) as i16;
+                .round() as i16;
             ds4[off..off + 2].copy_from_slice(&cal.to_le_bytes());
         }
     }
@@ -610,7 +684,10 @@ impl ReportWatch {
     }
 }
 
-pub(super) fn translate_dualsense(raw: &[u8; SIZE]) -> [u8; SIZE] {
+pub(super) fn translate_dualsense(
+    raw: &[u8; SIZE],
+    calibration: Option<&SonyImuCalib>,
+) -> [u8; SIZE] {
     let mut out = [0u8; SIZE];
     out[0] = 1;
     out[1..5].copy_from_slice(&raw[1..5]);
@@ -636,6 +713,7 @@ pub(super) fn translate_dualsense(raw: &[u8; SIZE]) -> [u8; SIZE] {
     out[12] = 0x09;
     out[13..19].copy_from_slice(&raw[16..22]);
     out[19..25].copy_from_slice(&raw[22..28]);
+    normalize_sony_imu(&mut out, calibration, true);
     out[30] = 0x1B;
     out[33] = 0x01;
     out[35..39].copy_from_slice(&scale_ds5_touch(&raw[33..37]));
@@ -724,12 +802,12 @@ pub(super) fn translate_switch2_pro(raw: &[u8; SIZE], len: u32) -> Option<[u8; S
             if b1 & (0x20 | 0x40) != 0 { sys |= 0x02; }
             out[7] = sys;
 
-            if len >= 0x3D {
+            if len >= 0x3D && has_motion(&raw[0x31..0x3d]) {
                 let ts_us = u32::from_le_bytes([raw[0x2B], raw[0x2C], raw[0x2D], raw[0x2E]]);
                 let ts16 = ((u64::from(ts_us) * 3) / 16) as u16;
                 out[10..12].copy_from_slice(&ts16.to_le_bytes());
                 // Align Switch 2 Pro IMU axes & scale to DS4 right-handed frame (SDL_hidapi_switch2.c):
-                // SDL gyro  = [+raw_gx, +raw_gz, -raw_gy] (~1994 dps full-scale -> ~1:1 with DS4)
+                // SDL gyro  = [+raw_gx, +raw_gz, -raw_gy], convert 16.384 to 16 counts/dps
                 // SDL accel = [+raw_ax, +raw_az, -raw_ay] (±8g -> *2 to match DS4 8192 LSB/g)
                 let raw_ax = i16::from_le_bytes([raw[0x31], raw[0x32]]);
                 let raw_ay = i16::from_le_bytes([raw[0x33], raw[0x34]]);
@@ -737,9 +815,9 @@ pub(super) fn translate_switch2_pro(raw: &[u8; SIZE], len: u32) -> Option<[u8; S
                 let raw_gx = i16::from_le_bytes([raw[0x37], raw[0x38]]);
                 let raw_gy = i16::from_le_bytes([raw[0x39], raw[0x3A]]);
                 let raw_gz = i16::from_le_bytes([raw[0x3B], raw[0x3C]]);
-                let ds4_gx = raw_gx;
-                let ds4_gy = raw_gz;
-                let ds4_gz = raw_gy.saturating_neg();
+                let ds4_gx = ds4_gyro(i32::from(raw_gx), DS5_NS2_COUNTS_PER_DPS);
+                let ds4_gy = ds4_gyro(i32::from(raw_gz), DS5_NS2_COUNTS_PER_DPS);
+                let ds4_gz = ds4_gyro(-i32::from(raw_gy), DS5_NS2_COUNTS_PER_DPS);
                 let ds4_ax = raw_ax.saturating_mul(2);
                 let ds4_ay = raw_az.saturating_mul(2);
                 let ds4_az = raw_ay.saturating_neg().saturating_mul(2);
@@ -822,6 +900,11 @@ pub(super) fn translate_switch_pro_with_subframes(raw: &[u8; SIZE], stamp: u16) 
     //   ds4_accel = [-ns_ay, +ns_az, -ns_ax] * 2 (±8g -> ±4g 8192 LSB/g)
     let mut subframes = [[0i16; 6]; 3];
     let mut sums = [0i32; 6];
+    if !has_motion(&raw[13..49]) {
+        out[35] = 0x80;
+        out[39] = 0x80;
+        return (out, subframes);
+    }
     for (idx, sub) in subframes.iter_mut().enumerate() {
         let base = 13 + idx * 12;
         let ax = i16::from_le_bytes([raw[base], raw[base + 1]]);
@@ -830,20 +913,27 @@ pub(super) fn translate_switch_pro_with_subframes(raw: &[u8; SIZE], stamp: u16) 
         let gx = i16::from_le_bytes([raw[base + 6], raw[base + 7]]);
         let gy = i16::from_le_bytes([raw[base + 8], raw[base + 9]]);
         let gz = i16::from_le_bytes([raw[base + 10], raw[base + 11]]);
-        *sub = [
-            gy.saturating_neg(),
-            gz,
-            gx.saturating_neg(),
-            ay.saturating_neg().saturating_mul(2),
-            az.saturating_mul(2),
-            ax.saturating_neg().saturating_mul(2),
+        let values = [
+            -i32::from(gy), i32::from(gz), -i32::from(gx),
+            -2 * i32::from(ay), 2 * i32::from(az), -2 * i32::from(ax),
         ];
-        for k in 0..6 {
-            sums[k] += i32::from(sub[k]);
+        for (k, v) in values.into_iter().enumerate() {
+            sums[k] += v;
+            sub[k] = if k < 3 {
+                ds4_gyro(v, NS1_COUNTS_PER_DPS)
+            } else {
+                v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+            };
         }
     }
-    for k in 0..6 {
-        let avg = (sums[k] / 3).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    // DS4 carries a single sample. Average before quantization or clipping,
+    // so opposite peaks do not produce a false turn.
+    for (k, sum) in sums.into_iter().enumerate() {
+        let avg = if k < 3 {
+            ds4_gyro(sum, 3.0 * NS1_COUNTS_PER_DPS)
+        } else {
+            (sum as f32 / 3.0).round() as i16
+        };
         out[13 + k * 2..15 + k * 2].copy_from_slice(&avg.to_le_bytes());
     }
     out[35] = 0x80;
@@ -1044,6 +1134,7 @@ impl Drop for Connection {
 
 struct UsbOutput {
     connection: Arc<Connection>,
+    interface_number: u8,
     kind: DeviceKind,
     out_endpoint: Option<u8>,
 }
@@ -1052,6 +1143,7 @@ pub(super) struct Reader {
     connection: Arc<Connection>,
     feedback: Feedback,
     watch: ReportWatch,
+    interface: [u8; 9],
     kind: DeviceKind,
     hid_layout: Option<HidLayout>,
     imu_calib: Option<SonyImuCalib>,
@@ -1118,6 +1210,7 @@ impl Reader {
             feedback: Feedback::default(),
             watch: ReportWatch::new(super::winusb::instance(path).as_deref()),
             kind: DeviceKind::Ds4,
+            interface: [0; 9],
             hid_layout: None,
             imu_calib: None,
             last_hw_ts: None,
@@ -1139,6 +1232,7 @@ impl Reader {
                 .unwrap()
                 .submit(usb, reader.endpoint)?;
         }
+        reader.bind_feedback();
         Ok(reader)
     }
 
@@ -1157,21 +1251,22 @@ impl Reader {
         Ok(data)
     }
 
-    fn write_out(&self, data: &[u8]) -> bool {
-        // Only used during device initialization, before starting capture.
+    fn output(&self) -> UsbOutput {
         UsbOutput {
             connection: Arc::clone(&self.connection),
-            kind: self.kind,
+            kind: motor_kind(self.kind, &self.interface),
+            interface_number: self.interface[2],
             out_endpoint: self.out_endpoint,
-        }.write_out(data)
+        }
     }
 
-    pub(super) fn poll_feedback(&mut self) {
-        self.feedback.poll(|| UsbOutput {
-            connection: Arc::clone(&self.connection),
-            kind: self.kind,
-            out_endpoint: self.out_endpoint,
-        });
+    fn write_out(&self, data: &[u8]) -> bool {
+        // Only used during device initialization, before starting capture.
+        self.output().write_out(data)
+    }
+
+    fn bind_feedback(&mut self) {
+        self.feedback.bind(self.output());
     }
 
     fn configure(&mut self) -> Result<(), String> {
@@ -1181,6 +1276,7 @@ impl Reader {
                 WinUsb_QueryInterfaceSettings(self.connection.usb, 0, iface.as_mut_ptr()),
                 "Interface",
             )?;
+            self.interface = iface;
             let dev_desc = self.descriptor(1)?;
             self.kind = detect_kind(dev_desc).ok_or("WinUSB 设备不是受支持的实体手柄")?;
             self.xbox = xbox::Controls::new(u16::from_le_bytes([dev_desc[10], dev_desc[11]]));
@@ -1499,9 +1595,7 @@ impl Reader {
                         return Err("WinUSB 无效的 DS4 输入报告".into());
                     }
                     let mut out = data;
-                    if let Some(ref cal) = self.imu_calib {
-                        cal.apply(&mut out);
-                    }
+                    let has_imu = normalize_sony_imu(&mut out, self.imu_calib.as_ref(), false);
                     let ts16 = u16::from_le_bytes([data[10], data[11]]);
                     let dt_sec = self
                         .last_hw_ts
@@ -1515,15 +1609,12 @@ impl Reader {
                         native_buttons: 0,
                         ns1_subframes: None,
                         dt_sec,
-                        has_imu: out[19..25] != [0; 6],
+                        has_imu,
                     }));
                 }
                 DeviceKind::DualSense | DeviceKind::DualSenseEdge => {
                     if len == SIZE as u32 && data[0] == 0x01 {
-                        let mut out = translate_dualsense(&data);
-                        if let Some(ref cal) = self.imu_calib {
-                            cal.apply(&mut out);
-                        }
+                        let out = translate_dualsense(&data, self.imu_calib.as_ref());
                         let ts32 = u32::from_le_bytes([data[28], data[29], data[30], data[31]]);
                         let dt_sec = self
                             .last_hw_ts
@@ -1537,7 +1628,7 @@ impl Reader {
                             native_buttons: super::preview::extra_buttons(self.kind_code(), &data[..(len as usize).min(data.len())]),
                             ns1_subframes: None,
                             dt_sec,
-                            has_imu: out[19..25] != [0; 6],
+                            has_imu: has_motion(&data[16..28]),
                         }));
                     }
                 }
@@ -1551,13 +1642,13 @@ impl Reader {
                             native_buttons: super::preview::extra_buttons(self.kind_code(), &data[..(len as usize).min(data.len())]),
                             ns1_subframes: Some(subs),
                             dt_sec: Some(wall_dt.unwrap_or(0.005).clamp(0.001, 0.025)),
-                            has_imu: true,
+                            has_imu: has_motion(&data[13..49]),
                         }));
                     }
                 }
                 DeviceKind::Switch2Pro => {
                     if let Some(frame) = translate_switch2_pro(&data, len) {
-                        let has_imu = data[0] == 0x05 && len >= 0x3D && frame[19..25] != [0; 6];
+                        let has_imu = data[0] == 0x05 && len >= 0x3D && has_motion(&data[0x31..0x3d]);
                         let dt_sec = if has_imu {
                             let ts_us = u32::from_le_bytes([
                                 data[0x2B],
@@ -1704,7 +1795,7 @@ impl UsbOutput {
             kind: 0x21,
             request: 0x09,
             value,
-            index: 0,
+            index: self.interface_number.into(),
             length: data.len() as u16,
         };
         self.transfer(data.len(), 500, |written, ov| unsafe {
@@ -1753,6 +1844,14 @@ impl UsbOutput {
 }
 
 impl Output for UsbOutput {
+    fn timing(&self) -> Timing {
+        match self.kind {
+            DeviceKind::SwitchPro => Timing::Switch,
+            DeviceKind::Switch2Pro => Timing::Switch2,
+            _ => Timing::Latched,
+        }
+    }
+
     fn rumble(&mut self, large: u8, small: u8) -> bool {
         if self.out_endpoint.is_none()
             && !matches!(
@@ -1788,19 +1887,7 @@ impl Output for UsbOutput {
             DeviceKind::Xbox360 | DeviceKind::AutoXbox => {
                 self.write_out(&[0x00, 0x08, 0x00, large, small, 0x00, 0x00, 0x00])
             }
-            DeviceKind::XboxOne => {
-                // Activate all 4 motors (0x0F): left/right Impulse Triggers + left/right grip motors.
-                let mut report = [0u8; 13];
-                report[0] = 0x09;
-                report[3] = 0x09;
-                report[5] = 0x0F;
-                report[6] = large / 3;
-                report[7] = small / 3;
-                report[8] = large / 2;
-                report[9] = small / 2;
-                report[10] = 0xFF;
-                self.write_out(&report)
-            }
+            DeviceKind::XboxOne => self.write_out(&xbox_one_rumble(large, small)),
             DeviceKind::SwitchPro => {
                 static NS_RUMBLE_SEQ: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
                 let mut report = [0u8; 10];
@@ -2011,7 +2098,7 @@ mod tests {
         raw[36] = (ty >> 4) as u8;
         raw[37] = 0x80; // touch2 inactive
 
-        let ds4 = translate_dualsense(&raw);
+        let ds4 = translate_dualsense(&raw, None);
         assert_eq!(ds4[0], 1);
         assert_eq!(&ds4[1..5], &[10, 240, 200, 30]);
         assert_eq!(ds4[5], 0x22);
@@ -2019,7 +2106,7 @@ mod tests {
         assert_eq!(ds4[7], 0x03);
         assert_eq!((ds4[8], ds4[9]), (180, 45));
         assert_eq!(u16::from_le_bytes([ds4[10], ds4[11]]), 0x1234);
-        assert_eq!(i16::from_le_bytes([ds4[13], ds4[14]]), 1234);
+        assert_eq!(i16::from_le_bytes([ds4[13], ds4[14]]), 1205);
         assert_eq!(i16::from_le_bytes([ds4[19], ds4[20]]), -8192);
         assert_eq!(ds4[35] & 0x80, 0);
         let ds4_x = u16::from(ds4[36]) | (u16::from(ds4[37] & 0x0F) << 8);
@@ -2080,9 +2167,9 @@ mod tests {
         assert_eq!((ds4_common[8], ds4_common[9]), (255, 0));
         assert_eq!(u16::from_le_bytes([ds4_common[10], ds4_common[11]]), 300);
         // DS4 right-handed mapping: [+gx, +gz, -gy] and [+ax*2, +az*2, -ay*2]
-        assert_eq!(i16::from_le_bytes([ds4_common[13], ds4_common[14]]), -512);
-        assert_eq!(i16::from_le_bytes([ds4_common[15], ds4_common[16]]), -160);
-        assert_eq!(i16::from_le_bytes([ds4_common[17], ds4_common[18]]), -240);
+        assert_eq!(i16::from_le_bytes([ds4_common[13], ds4_common[14]]), -500);
+        assert_eq!(i16::from_le_bytes([ds4_common[15], ds4_common[16]]), -156);
+        assert_eq!(i16::from_le_bytes([ds4_common[17], ds4_common[18]]), -234);
         assert_eq!(i16::from_le_bytes([ds4_common[19], ds4_common[20]]), 8192);
         assert_eq!(i16::from_le_bytes([ds4_common[21], ds4_common[22]]), 4096);
         assert_eq!(i16::from_le_bytes([ds4_common[23], ds4_common[24]]), 2048);
@@ -2098,6 +2185,62 @@ mod tests {
             let got_w = (((high * 64 + 32) * 255 + 14500) / 29000).min(255) as u8;
             assert_eq!((got_s, got_w), (strong, weak));
         }
+    }
+
+    #[test]
+    fn six_axis_zero_g_and_full_scale_do_not_wrap_or_disappear() {
+        let mut b = [0; SIZE];
+        b[17..19].copy_from_slice(&i16::MIN.to_le_bytes());
+        let input = b;
+        assert!(normalize_sony_imu(&mut b, None, false));
+        assert_eq!(b, input);
+        b[13..25].fill(0xff);
+        assert!(!normalize_sony_imu(&mut b, None, false));
+        assert_eq!(b[13..25], [0; 12]);
+
+        let mut ns = [0; SIZE];
+        ns[0] = 0x30;
+        for (i, value) in [i16::MIN, i16::MAX, -299].into_iter().enumerate() {
+            ns[21 + i * 12..23 + i * 12].copy_from_slice(&value.to_le_bytes());
+        }
+        let (frame, samples) = translate_switch_pro_with_subframes(&ns, 0);
+        assert_eq!([samples[0][0], samples[1][0]], [i16::MAX, i16::MIN]);
+        assert_eq!(i16::from_le_bytes([frame[13], frame[14]]), 112);
+        assert_eq!(&frame[19..25], &[0; 6]);
+    }
+
+    #[test]
+    fn ds4_factory_reference_scales_rates_without_shifting_rest() {
+        // DS4 v2 USB 0x02. The former double subtraction turned (0, 0, 0)
+        // into (-6, 9, 6), a steady mouse command on a zero-deadzone layout.
+        let mut feature = [0; 37];
+        feature[0] = 2;
+        for (dst, v) in feature[1..35].chunks_exact_mut(2).zip([
+            6i16, -9, -6, 8715, -8723, 8812, -8819, 9125, -9125,
+            540, 540, 8102, -8102, 8313, -8312, 8140, -8140,
+        ]) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        let cal = SonyImuCalib::parse_usb(&feature, 2).unwrap();
+        let mut frame = [0x52; SIZE];
+        frame[13..25].fill(0);
+        frame[21..23].copy_from_slice(&8313i16.to_le_bytes());
+        let mut expected = frame;
+        expected[21..23].copy_from_slice(&8192i16.to_le_bytes());
+        assert!(normalize_sony_imu(&mut frame, Some(&cal), false));
+        assert_eq!(frame, expected);
+        for sign in [-1i16, 1] {
+            for (i, span) in [17438i16, 17631, 18250].into_iter().enumerate() {
+                let start = 13 + i * 2;
+                frame[start..start + 2].copy_from_slice(&(sign * span).to_le_bytes());
+            }
+            cal.apply(&mut frame);
+            for v in frame[13..19].chunks_exact(2) {
+                assert_eq!(i16::from_le_bytes([v[0], v[1]]), sign * 17280);
+            }
+        }
+        feature[1..3].copy_from_slice(&i16::MIN.to_le_bytes());
+        assert!(SonyImuCalib::parse_usb(&feature, 2).is_none());
     }
 
     #[test]
@@ -2128,6 +2271,19 @@ mod tests {
         assert_eq!(i16::from_le_bytes([ds4[15], ds4[16]]), -320);
         assert_eq!(i16::from_le_bytes([ds4[21], ds4[22]]), 8192);
 
+        // The fallback 16.384 scale must not be applied a second time when
+        // a real factory calibration is present.
+        let mut raw = [0u8; SIZE];
+        put(&mut raw, 16, 170);
+        put(&mut raw, 18, -340);
+        put(&mut raw, 24, 8202);
+        let corrected = translate_dualsense(&raw, Some(&cal));
+        assert_eq!(&corrected[13..25], &ds4[13..25]);
+        for fill in [0, 0xff] {
+            raw[16..28].fill(fill);
+            assert_eq!(&translate_dualsense(&raw, Some(&cal))[13..25], &[0; 12]);
+        }
+
         // Out-of-bounds bias (>1024) must be rejected cleanly like SDL3
         put(&mut cal_pkt, 1, 2000);
         assert!(SonyImuCalib::parse_usb(&cal_pkt, 0x05).is_none());
@@ -2143,16 +2299,16 @@ mod tests {
         for (idx, gz_val) in [100i16, 200, 300].into_iter().enumerate() {
             let o = 13 + idx * 12;
             put(&mut ns1, o + 4, 4096); // az = +1g flat face-up
-            put(&mut ns1, o + 8, -90);  // gy = -90 -> ds4_gx = +90
-            put(&mut ns1, o + 10, gz_val); // gz -> ds4_gy = avg(100,200,300) = 200
+            put(&mut ns1, o + 8, -90);  // -(−90) Switch counts -> +101 DS4 counts
+            put(&mut ns1, o + 10, gz_val); // mean 200 Switch counts -> 224 DS4 counts
         }
         let (ns1_ds4, subs) = translate_switch_pro_with_subframes(&ns1, 1876);
         assert_eq!(u16::from_le_bytes([ns1_ds4[10], ns1_ds4[11]]), 1876);
-        assert_eq!(subs[0][1], 100);
-        assert_eq!(subs[1][1], 200);
-        assert_eq!(subs[2][1], 300);
-        assert_eq!(i16::from_le_bytes([ns1_ds4[13], ns1_ds4[14]]), 90);
-        assert_eq!(i16::from_le_bytes([ns1_ds4[15], ns1_ds4[16]]), 200);
+        assert_eq!(subs[0][1], 112);
+        assert_eq!(subs[1][1], 224);
+        assert_eq!(subs[2][1], 336);
+        assert_eq!(i16::from_le_bytes([ns1_ds4[13], ns1_ds4[14]]), 101);
+        assert_eq!(i16::from_le_bytes([ns1_ds4[15], ns1_ds4[16]]), 224);
         assert_eq!(i16::from_le_bytes([ns1_ds4[21], ns1_ds4[22]]), 8192);
     }
 }

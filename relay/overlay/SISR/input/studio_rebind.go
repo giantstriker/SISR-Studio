@@ -56,6 +56,15 @@ func (p *SteamPair) xinputRescanDue(now time.Time) bool {
 	return true
 }
 
+// A missing, failed or inconclusive capability probe falls back to the
+// previous recovery path. This check never selects an input source.
+func (p *SteamPair) restartDue(now time.Time, empty, unpaired, motionLive bool, absent func() bool) bool {
+	if (!empty && !unpaired) || !p.xinputRescanDue(now) {
+		return false
+	}
+	return empty || !motionLive || !absent()
+}
+
 // SDL3 clears its Steam slot table on joystick shutdown without resetting its
 // static SteamVirtualGamepadInfo mtime cache. Advance the file mtime so the
 // next InitSubSystem reloads [slot 0/1] alongside XINPUT_JoystickDetect().
@@ -120,7 +129,7 @@ func (p *SteamPair) reportScan(ds *deviceStore, ids []sdl.GamepadID, err error) 
 }
 
 // Poll is called only from the SDL event thread. The store lock always precedes the device lock.
-func (p *SteamPair) Poll(store DeviceStore, owner *Device, now time.Time) {
+func (p *SteamPair) Poll(store DeviceStore, owner *Device, now time.Time, motionLive bool) {
 	if p.owner != owner {
 		*p = SteamPair{owner: owner}
 	}
@@ -169,7 +178,10 @@ func (p *SteamPair) Poll(store DeviceStore, owner *Device, now time.Time) {
 	for _, id := range skipped {
 		_, _ = ds.OpenGamePad(id)
 	}
-	if (ds.hasUnpairedPhysical() || ds.Empty()) && p.xinputRescanDue(now) {
+	// A keyboard-only layout can remain unpaired indefinitely. Do not
+	// tear down an active sensor stream to look for an absent XInput
+	// slot. Normal SDL discovery and Steam handle checks above still run.
+	if p.restartDue(now, ds.Empty(), ds.hasUnpairedPhysical(), motionLive, noXInputSlots) {
 		ds.quit()
 		sdl.QuitSubSystem(sdl.InitFlagGamepad | sdl.InitFlagJoystick)
 		BumpSteamVirtualGamepadInfo(now)

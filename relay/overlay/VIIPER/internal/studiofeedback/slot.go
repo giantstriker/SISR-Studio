@@ -22,6 +22,12 @@ type Slot[T any] struct {
 const maxAge = 300 * time.Millisecond
 
 func (s *Slot[T]) Bind(f func(T)) func() {
+	return s.BindWithExpiry(f, nil)
+}
+
+// BindWithExpiry may replace a delayed motor update with a safe stop.
+// Never replay an expired first packet or cross a stream generation.
+func (s *Slot[T]) BindWithExpiry(f func(T), expire func(T) (T, bool)) func() {
 	s.mu.Lock()
 	s.generation++
 	version := s.generation
@@ -35,7 +41,7 @@ func (s *Slot[T]) Bind(f func(T)) func() {
 	// A net.Pipe has no write buffer. The peer may send its initial input
 	// before reading feedback, so this cannot block the stream reader.
 	if flush {
-		go s.flush(version)
+		go s.flush(version, expire)
 	}
 	return func() {
 		s.mu.Lock()
@@ -63,14 +69,16 @@ func (s *Slot[T]) Emit(value T) {
 	}
 }
 
-func (s *Slot[T]) flush(version uint64) {
+func (s *Slot[T]) flush(version uint64, expire func(T) (T, bool)) {
+	delivered := false
 	for {
 		s.mu.Lock()
 		if s.generation != version || !s.flushing {
 			s.mu.Unlock()
 			return
 		}
-		if s.at.IsZero() || time.Since(s.at) > maxAge {
+		stale := !s.at.IsZero() && time.Since(s.at) > maxAge
+		if s.at.IsZero() || (stale && (!delivered || expire == nil)) {
 			s.at = time.Time{}
 			s.flushing = false
 			s.mu.Unlock()
@@ -79,6 +87,14 @@ func (s *Slot[T]) flush(version uint64) {
 		f, value := s.send, s.pending
 		s.at = time.Time{}
 		s.mu.Unlock()
+		if stale {
+			var ok bool
+			value, ok = expire(value)
+			if !ok {
+				continue
+			}
+		}
 		f(value)
+		delivered = true
 	}
 }

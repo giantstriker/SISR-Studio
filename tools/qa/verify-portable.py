@@ -158,6 +158,8 @@ def verify(dist, out, rendered, reference):
                      'quick-mouse-position-test.png', 'quick-mouse-delta-test.png',
                      'quick-mouse-input-test.png', 'minimum-mouse-test.png',
                      'stick-test.png', 'quick-gyro-test.png', 'rumble-test.png',
+                     'motion-test.png', 'motion-sampling.png', 'motion-stopped.png', 'motion-minimum.png',
+                     'credits-test.png', 'credits-minimum.png',
                      'psmodels-test.png', 'nsmodels-test.png', 'macro-test.png'):
             copyfile(folder/item, out/item)
         fresh = folder/'visual-tests'
@@ -169,6 +171,35 @@ def verify(dist, out, rendered, reference):
         # Test the rendered surface, not only the input state. Probe the left,
         # right and whole-pad regions in the 1400x880 portable test fixture.
         from PIL import Image
+        # Crops exclude legends, axes and the changing control bar. Stopping
+        # must freeze the rendered traces. Idle must never invent a signal.
+        traces = {(255, 99, 117), (54, 219, 165), (87, 158, 255)}
+        with Image.open(out/'motion-test.png') as idle, Image.open(out/'motion-sampling.png') as active, Image.open(out/'motion-stopped.png') as stopped:
+            for rect in [(272, 207, 1048, 452), (272, 551, 1048, 794)]:
+                frame = active.crop(rect).convert('RGB')
+                assert traces <= set(frame.getdata()), 'Missing motion axis'
+                assert not traces & set(idle.crop(rect).convert('RGB').getdata()), 'Fabricated idle motion'
+                assert stopped.crop(rect).convert('RGB').tobytes() == frame.tobytes(), 'Stop changed the sampled trace'
+            assert active.convert('RGB').getpixel((600, 845)) == (14, 20, 27), 'Motion graph overlaps footer'
+            assert active.convert('RGB').getpixel((1150, 845)) == (14, 20, 27), 'Report rate overlaps footer'
+            assert sum(min(c)>155 for c in active.crop((1100,260,1370,510)).convert('RGB').getdata()) > 3000, 'Missing controller preview'
+        results['motion_monitor'] = True
+        # One source button per project. Both scales must have the active
+        # sidebar marker and all five distinct, visible source buttons.
+        for filename, scale in [('credits-test.png', 1.0), ('credits-minimum.png', 1.25)]:
+            with Image.open(out/filename) as credits:
+                page = credits.convert('RGB')
+                assert page.getpixel((round(2*scale), round(407*scale))) == (26, 159, 255)
+                source_color = (38, 61, 80)
+                # A vertical scan through the padding avoids the translated labels.
+                # The two upstream projects share a row. Three more links follow.
+                mid = (page.width / scale + 189) / 2
+                right = mid + min(1000, page.width / scale - 229) / 2
+                for x, expected in [(mid - 28, 1), (right - 22, 4)]:
+                    rows = [page.getpixel((round(x*scale), y)) == source_color
+                            for y in range(round(115*scale), page.height-round(29*scale))]
+                    assert sum(on and not prev for prev, on in zip([False]+rows, rows)) == expected, filename
+        results['credits'] = True
         for model in range(1, 7):
             with Image.open(fresh/f'signals-{model}.png') as sent:
                 colors = set(sent.crop((300, 818, 1390, 848)).convert('RGB').getdata())

@@ -113,6 +113,31 @@ struct Reader {
     worker: super::reader_task::ReaderTask,
 }
 
+pub(super) fn read_motion_calibration(file: &std::fs::File, model: Sony) -> Option<super::usb_transport::SonyImuCalib> {
+    let mut buf = [0u8; 41];
+    let (id, len) = if model == Sony::Ps4 { (0x02, 37) } else { (0x05, 41) };
+    buf[0] = id;
+    // SAFETY: both the open device and the entire feature buffer live across this call.
+    if unsafe { HidD_GetFeature(file.as_raw_handle(), buf.as_mut_ptr(), len) } == 0 {
+        return None;
+    }
+    super::usb_transport::SonyImuCalib::parse_usb(&buf[..len as usize], id)
+}
+
+/// Reuse the same output identity check for the opt-in motion reader.
+pub(super) fn matches_studio_output(file: &std::fs::File, model: Sony) -> bool {
+    let mut feature = [0u8; 64];
+    feature[0] = if model == Sony::Ps4 { 0x12 } else { 0x09 };
+    // SAFETY: the open file and 64-byte receive buffer outlive this synchronous query.
+    if unsafe { HidD_GetFeature(file.as_raw_handle(), feature.as_mut_ptr(), feature.len() as u32) } == 0 {
+        return false;
+    }
+    match model {
+        Sony::Ps4 => studio_ds4(&feature),
+        Sony::Ps5 => matches!(&feature[..7], [9, 0x00..=0x0f, 0x92, 0xcf, 0x9c, 0xfa | 0xfe, 0xa5]),
+    }
+}
+
 impl Reader {
     fn start(path: String) -> Option<Self> {
         let sample = Arc::new(Mutex::new(None));
@@ -133,23 +158,7 @@ impl Reader {
             let Ok(mut file) = OpenOptions::new().read(true).share_mode(3).open(device) else {
                 return;
             };
-            let mut feature = [0u8; 64];
-            feature[0] = if model == Sony::Ps4 { 0x12 } else { 0x09 };
-            if unsafe {
-                HidD_GetFeature(
-                    file.as_raw_handle(),
-                    feature.as_mut_ptr(),
-                    feature.len() as u32,
-                )
-            } == 0
-                || !match model {
-                    Sony::Ps4 => studio_ds4(&feature),
-                    Sony::Ps5 => matches!(
-                        &feature[..7],
-                        [9, 0x00..=0x0f, 0x92, 0xcf, 0x9c, 0xfa | 0xfe, 0xa5]
-                    ),
-                }
-            {
+            if !matches_studio_output(&file, model) {
                 return;
             }
             // A feature serial proves identity only. Wait for a real input report.

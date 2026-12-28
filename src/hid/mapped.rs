@@ -40,17 +40,22 @@ const ACK_HISTORY: usize = 16;
 #[derive(Default)]
 struct Motors {
     seq: u64,
-    pending: Option<(u8, u8, Instant)>,
     receipts: VecDeque<(u64, bool)>,
 }
 impl Motors {
-    fn take(&mut self, now: Instant) -> Option<(u64, u8, u8, Instant)> {
-        let (large, small, at) = self.pending.take()?;
-        if (large, small) != (0, 0) && now.saturating_duration_since(at) > RUMBLE_MAX_AGE {
+    fn submit(&mut self, large: u8, small: u8) -> u64 {
+        // Keep the sequence assignment and the single-slot post in order.
+        // The worker releases its mailbox lock before acknowledging.
+        self.seq = self.seq.wrapping_add(1).max(1);
+        if !super::winusb::feedback::submit(self.seq, large, small) {
             self.acknowledge(self.seq, false);
-            return Some((self.seq, 0, 0, at));
         }
-        Some((self.seq, large, small, at))
+        self.seq
+    }
+
+    fn stop_test(&mut self, pulse: u64) -> Option<u64> {
+        if pulse == 0 || pulse != self.seq { return None; }
+        Some(self.submit(0, 0))
     }
 
     fn acknowledge(&mut self, seq: u64, ok: bool) {
@@ -66,20 +71,21 @@ impl Motors {
 }
 static MOTORS: Mutex<Motors> = Mutex::new(Motors {
     seq: 0,
-    pending: None,
     receipts: VecDeque::new(),
 });
 fn motors() -> std::sync::MutexGuard<'static,Motors> {
     MOTORS.lock().unwrap_or_else(|e|e.into_inner())
 }
-pub(super) fn take_rumble() -> Option<(u64, u8, u8, Instant)> {
-    motors().take(Instant::now())
+// Direct writers and relay submissions use distinct sequence spaces.
+pub(super) fn direct_sequence() -> u64 {
+    static DIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 63);
+    DIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
-pub(crate) fn push_rumble(large:u8,small:u8)->u64 {
-    let mut m=motors();
-    m.seq=m.seq.wrapping_add(1).max(1);
-    m.pending=Some((large,small,std::time::Instant::now()));
-    m.seq
+pub(crate) fn push_rumble(large: u8, small: u8) -> u64 {
+    motors().submit(large, small)
+}
+pub(crate) fn stop_test(pulse: u64) -> Option<u64> {
+    motors().stop_test(pulse)
 }
 pub(super) fn acknowledge(seq: u64, ok: bool) {
     motors().acknowledge(seq, ok);
@@ -89,27 +95,19 @@ pub(crate) fn written(seq: u64) -> Option<bool> {
 }
 
 #[test]
-fn rumble_age_includes_both_queues_and_expired_pulse_becomes_stop() {
-    let at = Instant::now();
-    let mut m = Motors {
-        seq: 11,
-        pending: Some((9, 7, at)),
-        ..Default::default()
-    };
-    let first_poll = at + Duration::from_millis(230);
-    let pulse = m.take(first_poll).unwrap();
-    assert_eq!(pulse, (11, 9, 7, at));
-    let writer_ready = first_poll + Duration::from_millis(180);
-    assert!(writer_ready.duration_since(pulse.3) > RUMBLE_MAX_AGE);
-    assert_eq!(m.take(writer_ready), None);
-    m.seq = 12;
-    m.pending = Some((9, 7, at));
-    assert_eq!(m.take(writer_ready), Some((12, 0, 0, at)));
-    assert_eq!(m.written(12), Some(false));
-    m.seq = 13;
-    m.pending = Some((0, 0, at));
-    assert_eq!(m.take(writer_ready), Some((13, 0, 0, at)));
-    assert_eq!(m.written(13), None);
+fn game_test_never_stops_another_effect() {
+    let mut m = Motors { seq: 10, ..Default::default() };
+    assert_eq!(m.stop_test(9), None);
+    assert_eq!(m.stop_test(1 << 63), None);
+    assert_eq!(m.seq, 10);
+    assert_eq!(m.stop_test(10), Some(11));
+    assert_eq!(m.stop_test(10), None);
+}
+
+#[test]
+fn unbound_rumble_is_rejected_instead_of_replayed_on_reconnect() {
+    let seq = push_rumble(9, 7);
+    assert_eq!(written(seq), Some(false));
 }
 
 #[test]
@@ -223,7 +221,6 @@ pub(crate) fn scrub_runtime(clear_disk_cache: bool) {
     SESSION_ID.fetch_add(1, SeqCst);
     NEXT.store(-1, SeqCst);
     COUNT.store(0, SeqCst);
-    motors().pending=None;
     *SOURCE_HID_ID.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *EXPECTED_CLOAK_ID.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -969,7 +966,6 @@ fn scrub_runtime_clears_all_in_memory_and_disk_source_state() {
     *SOURCE_HID_ID.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(r"HID\VID_054C&PID_09CC\TEST".into());
     COUNT.store(42, SeqCst);
-    push_rumble(120, 80);
     scrub_runtime(true);
     assert!(cached_source_hid_id().is_none());
     assert!(!source_bridge());
@@ -977,7 +973,6 @@ fn scrub_runtime_clears_all_in_memory_and_disk_source_state() {
     assert!(source_hid_id().is_none());
     assert!(EXPECTED_CLOAK_ID.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     assert_eq!(reports(), 0);
-    assert_eq!(take_rumble(), None);
     assert!(release_result().is_ok());
 }
 

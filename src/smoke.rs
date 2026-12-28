@@ -2,6 +2,7 @@
 use super::*;
 mod mapping;
 mod signals;
+mod gyro_zero;
 
 type LayoutList = Rc<RefCell<Vec<(String, PathBuf)>>>;
 
@@ -16,8 +17,16 @@ const SAMPLE_LAYOUTS: [(&str, &str); 2] = [
 
 impl TestCatalog {
     pub(super) fn new() -> std::io::Result<Self> {
-        let path = std::env::temp_dir().join(format!("sisr-qa-{}-{}", std::process::id(), version()));
-        fs::create_dir(&path)?;
+        // Windows may reuse a process ID after an interrupted test. Reserve
+        // a new name atomically and never reuse or delete the old directory.
+        let path = loop {
+            let path = std::env::temp_dir().join(format!("sisr-qa-{}-{}", std::process::id(), version()));
+            match fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
         let fixture = Self(path);
         let folder = fixture.0.join(PRODUCT_NAME);
         fs::create_dir(&folder)?;
@@ -64,6 +73,11 @@ pub(super) fn run(
     files: LayoutList,
     destinations: LayoutList,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // The fixture exercises editing Steam's gyro sliders and byte-exact
+    // undo. Keep it independent of the user's MS setting and never convert
+    // the supplied VDF. Restore the actual launch mode for the UI probes.
+    let launch_ms = motion_ms::enabled();
+    motion_ms::set_enabled_runtime(false);
     // A random sandbox path should not change a pixel comparison. Only the
     // label passed to the real renderer is fixed, never a filesystem path.
     desk.borrow_mut().snapshot_backup_label = Some(PathBuf::from(r"C:\SISR Studio QA\Backups"));
@@ -148,6 +162,80 @@ pub(super) fn run(
             assert_eq!(w.get_category(), tab, "quick palette tab {tab}");
         }
         let act = |id: &str| w.invoke_operate(id.into(), 0);
+        // Opt-in pointer replay only in a disposable copy of the application.
+        // An ordinary --smoke run must never save a curve or change a user file.
+        if let Some(dir) = std::env::var_os("SISR_QA_MS_RESET") {
+            use slint::Model;
+            let folder = root();
+            let fixture = folder.join("controller-test.vdf");
+            assert_eq!(folder, PathBuf::from(dir));
+            assert!(folder.file_name().unwrap().to_string_lossy().starts_with("sisr-curve-qa-"));
+            assert_eq!(state.borrow().path.as_deref(), Some(fixture.as_path()));
+            let key = motion_ms::profiles::vdf_profile_key(&fixture);
+            let file = motion_ms::profiles::sidecar_path_for(&folder, &key);
+            let initial = motion_ms::config();
+            let reloaded = file.is_file();
+            assert_eq!(initial.passes_through(), reloaded);
+            let tap = |id: &str| {
+                redraw();
+                let b = w.get_tiles().iter().find(|t| t.action == id && t.h > 0).unwrap();
+                click((b.x + b.w / 2) as f32, (b.y + b.h / 2) as f32);
+                redraw();
+            };
+            let untouched = state.borrow().profile.text.clone();
+            gyro_zero::check(&w, &act, &tap, &shot)?;
+            assert_eq!(state.borrow().profile.text, untouched);
+            assert_eq!(motion_ms::config(), initial);
+            for mode in [1, 2, 3, 5] {
+                act("quickgyro");
+                act(&format!("gmode:{mode}"));
+                assert_eq!(w.get_gyro(), mode);
+                let original = state.borrow().profile.text.clone();
+                motion_ms::set_enabled_runtime(true);
+                act("advanced:gyro");
+                if mode == 5 {
+                    w.window().set_size(slint::LogicalSize::new(1120., 720.));
+                    redraw();
+                    let end = w.get_tiles().iter().filter(|t| t.action.starts_with("mnav:")).last().unwrap();
+                    act(end.action.as_str());
+                    assert!(w.get_vscroll_pos() > 0);
+                }
+                shot(&format!("curve-{mode}.png"))?;
+                tap("msbtn:reset_defaults");
+                assert!(w.get_block_sync());
+                shot(&format!("confirm-{mode}.png"))?;
+                // The overlay must block both background edits and shortcuts.
+                act("mslide:ms_sens:8000");
+                if mode == 2 {
+                    let cancel = w.get_tiles().iter().find(|t| t.action == "dismiss" && t.label == "取消").unwrap();
+                    click((cancel.x + cancel.w / 2) as f32, (cancel.y + cancel.h / 2) as f32);
+                    redraw();
+                } else {
+                    act("escape");
+                }
+                assert!(!w.get_block_sync());
+                assert_eq!(motion_ms::config(), initial);
+                assert_eq!(file.is_file(), reloaded);
+                if mode == 5 && !reloaded {
+                    tap("msbtn:reset_defaults");
+                    tap("msbtn:confirm_defaults");
+                    assert!(motion_ms::enabled() && !w.get_block_sync());
+                    assert_eq!(motion_ms::config(), motion_ms::MsGyroConfig::default());
+                    assert!(file.is_file() && w.get_vscroll_pos() > 0);
+                    assert!(!w.get_tiles().iter().any(|t| t.kind == 14 && t.y < 44));
+                    shot("restored.png")?;
+                    let curve = w.get_tiles().iter().find(|t| t.action.starts_with("mnav:") && t.label.trim() == "体感响应曲线").unwrap();
+                    act(curve.action.as_str());
+                    shot("unity-curve.png")?;
+                }
+                assert_eq!(state.borrow().profile.text, original);
+                act("dismiss");
+                motion_ms::set_enabled_runtime(false);
+                act("undo");
+            }
+            w.hide()?;
+            return Ok(());
+        }
         for live in [true, false] {
             use slint::Model;
             w.set_syncing(live);
@@ -938,6 +1026,7 @@ pub(super) fn run(
         assert!(!w.get_dirty());
         assert!(!w.get_timeline());
     }
+    motion_ms::set_enabled_runtime(launch_ms);
     preview(2);
     shot("switch-test.png")?;
     preview(0);
@@ -953,6 +1042,8 @@ pub(super) fn run(
         ("nav:2", "backup"),
         ("nav:3", "settings"),
         ("nav:5", "rumble"),
+        ("nav:6", "motion"),
+        ("nav:7", "credits"),
         ("nav:4", "install"),
         ("nav:0", "main"),
         ("view:0", "quick"),
@@ -1007,6 +1098,62 @@ pub(super) fn run(
                 );
             }
             w.invoke_operate("dismiss".into(), 0);
+        }
+        if id == "nav:6" {
+            use slint::Model;
+            assert_eq!(w.get_page(), 6);
+            assert!(!desk.borrow().motion_running());
+            let policy = if launch_ms && !motion_ms::relay_passes_through() {
+                "中转设置 · MS 空间与曲线"
+            } else {
+                "中转设置 · 六轴 1∶1 直通"
+            };
+            assert!(w.get_tiles().iter().any(|t| t.label == policy));
+            for key in ["start", "physical", "relay", "output", "top", "side", "auto", "12"] {
+                assert!(w.get_tiles().iter().any(|t| t.action == format!("scope:{key}").as_str()));
+            }
+            let before = state.borrow().profile.text.clone();
+            for key in ["relay", "output", "physical", "12", "6", "3", "top", "side", "front"] {
+                w.invoke_operate(format!("scope:{key}").into(), 0);
+                assert!(!desk.borrow().motion_running());
+                assert_eq!(motion_ms::enabled(), launch_ms);
+                assert!(w.get_tiles().iter().any(|t| t.label == policy));
+            }
+            w.invoke_operate("scope:start".into(), 0);
+            assert!(desk.borrow().motion_running());
+            desk.borrow_mut().motion_fixture(&w);
+            shot("motion-sampling.png")?;
+            assert_eq!(w.get_scope_text().row_data(2).unwrap().as_str(), "1000");
+            w.invoke_operate("scope:stop".into(), 0);
+            assert!(!desk.borrow().motion_running());
+            assert_eq!(w.get_scope_text().row_data(2).unwrap().as_str(), "1000");
+            shot("motion-stopped.png")?;
+            w.invoke_operate("scope:reset".into(), 0);
+            assert_eq!(w.get_scope_text().row_data(2).unwrap().as_str(), "—");
+            w.invoke_operate("scope:start".into(), 0);
+            w.invoke_operate("nav:5".into(), 0);
+            assert!(!desk.borrow().motion_running());
+            assert_eq!(w.get_scope_text().row_count(), 0);
+            assert_eq!(w.get_scope_pose().size().width, 0);
+            assert_eq!(w.get_scope_gyro().size().width, 0);
+            assert_eq!(w.get_scope_accel().size().width, 0);
+            assert_eq!(state.borrow().profile.text, before);
+        }
+        if id == "nav:7" {
+            use slint::Model;
+            assert_eq!(w.get_page(), 7);
+            let tiles = w.get_tiles();
+            let nav = tiles.iter().find(|t| t.action == "nav:7").unwrap();
+            assert!(tiles.iter().filter(|t| t.action.starts_with("nav:") && t.x == 0)
+                .all(|t| t.y <= nav.y));
+            let keys = ["sisr", "viiper", "motionstudio", "sdl", "hidhide", "licenses"];
+            assert_eq!(tiles.iter().filter(|t| t.action.starts_with("credit:")).count(), keys.len());
+            for key in keys {
+                let action = format!("credit:{key}");
+                assert_eq!(tiles.iter().filter(|t| t.action == action.as_str()).count(), 1, "{action}");
+            }
+            assert!(tiles.iter().all(|t| !t.action.starts_with("scope:")));
+            assert!(!desk.borrow().motion_running());
         }
         if id == "nav:5" {
             use slint::Model;
@@ -1101,6 +1248,17 @@ pub(super) fn run(
     assert!(!w.get_timeline());
     w.invoke_operate("nav:1".into(), 0);
     shot("access-minimum.png")?;
+    w.invoke_operate("nav:6".into(), 0);
+    assert!(!desk.borrow().motion_running());
+    w.invoke_operate("scope:start".into(), 0);
+    desk.borrow_mut().motion_fixture(&w);
+    shot("motion-minimum.png")?;
+    let before_credits = state.borrow().profile.text.clone();
+    w.invoke_operate("nav:7".into(), 0);
+    shot("credits-minimum.png")?;
+    assert!(!desk.borrow().motion_running());
+    assert_eq!(w.get_scope_gyro().size().width, 0);
+    assert_eq!(state.borrow().profile.text, before_credits);
     w.invoke_operate("nav:3".into(), 0);
     shot("settings-minimum.png")?;
     {

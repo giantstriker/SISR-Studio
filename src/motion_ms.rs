@@ -3,11 +3,16 @@
 pub mod curves;
 pub mod math;
 pub mod profiles;
+mod zero;
+mod idle;
+#[cfg(test)]
+mod idle_tests;
+use zero::{Stillness, Update as ZeroUpdate, Zero};
 
 use crate::vdf::{quote, read};
 use curves::{
     AccelParams, Brake, ClickStabilityGate, CurveKind, Decay, OneEuro, angle_snap, bezier_validate,
-    default_bezier_points, default_custom_points, eval_gain,
+    eval_gain,
 };
 use math::{Quat, Vec2, Vec3};
 use profiles::{RuntimeSetTracker, SetSwitchRule, VdfMsProfile};
@@ -19,11 +24,15 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
 };
 
-pub const PREF_KEY: &str = "MsGyroCurve";
+// Curve profiles and pre-upgrade "enabled" flags contain tuning, not an
+// explicit choice of what should go over the six-axis relay.
+const ROUTE_KEY: &str = "RelayMotionMode";
+const MS_AIM: &str = "ms_aim";
+const DIRECT: &str = "direct";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -227,9 +236,9 @@ impl Default for MsGyroConfig {
             roll_contribution: 0.0,
             hold_angles: [0.0; 3],
             neutral_button: 0,
-            auto_calibrate: true,
+            auto_calibrate: false,
 
-            smoothing: SmoothingKind::OneEuro,
+            smoothing: SmoothingKind::Ema,
             smooth_axis: AxisMask::Both,
             smoothing_ms: 0.0,
             decay_threshold: 60.0,
@@ -264,6 +273,29 @@ impl Default for MsGyroConfig {
 }
 
 impl MsGyroConfig {
+    // Unit gain alone cannot undo a 3D-to-2D projection. In the neutral
+    // profile the relay must not enter the projector or synthesize gravity.
+    // Only parameters with an effect count (e.g. a disabled brake has a
+    // nonzero threshold). This predicate runs on profile changes, not samples.
+    pub fn passes_through(&self) -> bool {
+        self.space == SpaceKind::LocalYaw
+            && self.sensitivity == 1.0
+            && self.vertical_ratio == 1.0
+            && !self.invert_x && !self.invert_y
+            && self.roll_contribution == 0.0
+            && self.hold_angles == [0.0; 3]
+            && !self.auto_calibrate
+            && self.smoothing == SmoothingKind::Ema && self.smoothing_ms == 0.0
+            && self.noise_threshold == 0.0 && self.cutoff_dps == 0.0
+            && self.brake_strength == 0.0 && self.angle_snap == 0.0
+            && !self.stability_enabled
+            && match self.accel.curve {
+                CurveKind::Custom => self.accel.custom_points.iter().all(|p| p[1] == 1.0),
+                CurveKind::Bezier => self.accel.bezier_points.iter().all(|p| p[1] == 1.0),
+                _ => self.accel.fast_multiplier == 1.0,
+            }
+    }
+
     pub fn to_json(&self) -> Value {
         let mut m = serde_json::Map::with_capacity(48);
         m.insert("space".into(), json!(self.space as i32));
@@ -315,7 +347,20 @@ impl MsGyroConfig {
     }
 
     pub fn from_json(j: &Value) -> Self {
-        let d = Self::default();
+        let mut d = Self::default();
+        // Keep prior partial curve profiles usable. A missing config, an
+        // empty object or an old enable flag alone is not a tuning profile.
+        if j.as_object().is_some_and(|map| {
+            map.keys().any(|k| matches!(k.as_str(),
+                "space" | "sensitivity" | "vertical_ratio" | "smoothing" |
+                "curve" | "fast_multiplier" | "custom_points" | "bezier_points"))
+        }) {
+            d.auto_calibrate = true;
+            d.smoothing = SmoothingKind::OneEuro;
+            d.accel.fast_multiplier = 1.6;
+            d.accel.custom_points = curves::legacy_custom_points();
+            d.accel.bezier_points = curves::legacy_bezier_points();
+        }
         let f = |k: &str, def: f32, lo: f32, hi: f32| {
             j[k].as_f64()
                 .map(|v| v as f32)
@@ -343,11 +388,11 @@ impl MsGyroConfig {
 
         let custom_points = parse_pts("custom_points")
             .filter(|pts| (2..=32).contains(&pts.len()) && pts.windows(2).all(|w| w[1][0] > w[0][0]))
-            .unwrap_or_else(default_custom_points);
+            .unwrap_or(d.accel.custom_points);
 
         let bezier_points = parse_pts("bezier_points")
             .filter(|pts| bezier_validate(pts).is_ok())
-            .unwrap_or_else(default_bezier_points);
+            .unwrap_or(d.accel.bezier_points);
 
         let start_dps = f("start_dps", d.accel.start_dps, 0.0, 1000.0);
         let full_dps = f("full_dps", d.accel.full_dps, (start_dps + 1.0).min(2000.0), 2000.0);
@@ -425,10 +470,69 @@ impl MsGyroConfig {
 
 // ── Global State, Atomic Telemetry & Persistence ──────────────────────────────
 
-static MS_ENABLED_STATE: AtomicU8 = AtomicU8::new(0); // 0 = uninit, 1 = off, 2 = on
+// Bit 0 selects MS aiming. Upper bits change with each switch, including
+// a rapid off/on pair between reports. Zero is reserved for first use.
+static MS_ROUTE: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_STORE: OnceLock<Mutex<ActiveMsState>> = OnceLock::new();
 static CONFIG_GEN: AtomicU64 = AtomicU64::new(1);
-static CALIB_STORE: OnceLock<Mutex<CalibState>> = OnceLock::new();
+static CALIB_STORE: OnceLock<CalibStore> = OnceLock::new();
+
+#[derive(Default)]
+struct CalibStore {
+    state: Mutex<CalibState>,
+    // An inactive direct path needs no mutex. These flags are
+    // published by the UI and the single physical reader under state.
+    open: AtomicBool,
+    applied: AtomicU32,
+    generation: AtomicU64,
+}
+
+pub(crate) fn bias_generation() -> u64 {
+    CALIB_STORE.get().map_or(0, |s| s.generation.load(Ordering::Acquire))
+}
+
+const NO_ZERO: u32 = 0;
+const IDLE_ZERO: u32 = 1;
+const MANUAL_ZERO: u32 = 2;
+
+pub fn output_bias_active() -> bool {
+    CALIB_STORE.get().is_some_and(|s| s.applied.load(Ordering::Acquire) != NO_ZERO)
+}
+
+pub fn idle_bias_active() -> bool {
+    CALIB_STORE.get().is_some_and(|s| s.applied.load(Ordering::Acquire) == IDLE_ZERO)
+}
+
+// The upper bits invalidate an in-progress minute even if the option was
+// disabled and re-enabled between two reports. No disk I/O in the reader.
+const IDLE_KEY: &str = "IdleGyroCalibration";
+static IDLE_POLICY: AtomicU64 = AtomicU64::new(0);
+
+pub fn init_idle_calibration(preferences: &Value) {
+    if preferences[IDLE_KEY].as_bool() == Some(true) {
+        IDLE_POLICY.store(1, Ordering::Release);
+    }
+}
+
+pub fn idle_enabled() -> bool {
+    IDLE_POLICY.load(Ordering::Acquire) & 1 != 0
+}
+
+pub fn save_idle_calibration(on: bool) -> Result<(), String> {
+    crate::desktop::update_setting(&crate::root().join("Data"), IDLE_KEY, on.into())?;
+    set_idle_calibration(on);
+    Ok(())
+}
+
+fn set_idle_calibration(on: bool) {
+    let store = calib_store();
+    let mut st = store.state.lock().unwrap_or_else(|e| e.into_inner());
+    let policy = IDLE_POLICY.load(Ordering::Relaxed);
+    IDLE_POLICY.store((policy & !1).wrapping_add(2) | u64::from(on), Ordering::Release);
+    if !on && store.applied.load(Ordering::Relaxed) == IDLE_ZERO {
+        clear_bias_locked(store, &mut st);
+    }
+}
 static CALIB_TICK: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
@@ -449,7 +553,8 @@ struct ActiveMsState {
     profile: VdfMsProfile,
     editor_set_id: String,
     editor_set_title: String,
-    live_runtime_set_id: String,
+    live_tracker: RuntimeSetTracker,
+    context_generation: u64,
     set_titles: BTreeMap<String, String>,
     switch_rules: Vec<SetSwitchRule>,
 }
@@ -470,7 +575,8 @@ impl ActiveMsState {
             vdf_label: "全局默认".into(),
             editor_set_id: "0".into(),
             editor_set_title: "默认操作集".into(),
-            live_runtime_set_id: "0".into(),
+            live_tracker: RuntimeSetTracker::default(),
+            context_generation: 1,
             set_titles,
             switch_rules: Vec::new(),
         }
@@ -479,7 +585,7 @@ impl ActiveMsState {
 
 const CALIB_WAVEFORM_LEN: usize = 180;
 const CALIB_WAVEFORM_DT: f32 = 1.0 / 60.0;
-const CALIB_SHAKE_LIMIT_DPS: f32 = 3.5;
+const CALIB_SHAKE_LIMIT_DPS: f32 = 1.8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CalibUiPhase {
@@ -513,6 +619,7 @@ enum CalibPhase {
         min: [f32; 3],
         max: [f32; 3],
         shake_resets: u32,
+        stillness: Stillness,
     },
     Completed {
         spread_dps: f32,
@@ -525,7 +632,7 @@ struct CalibState {
     latest_raw_dps: [f32; 3],
     bias_dps: [f32; 3],
     bias_locked: bool,
-    pending_bias_override: Option<([f32; 3], bool)>,
+    pending_bias_override: Option<ZeroUpdate>,
     phase: CalibPhase,
     has_signal: bool,
 }
@@ -545,17 +652,59 @@ impl Default for CalibState {
     }
 }
 
-fn calib_store() -> &'static Mutex<CalibState> {
-    CALIB_STORE.get_or_init(|| Mutex::new(CalibState::default()))
+fn calib_store() -> &'static CalibStore {
+    CALIB_STORE.get_or_init(CalibStore::default)
+}
+
+impl CalibState {
+    // A calibration requested before the first sample still belongs to the
+    // next controller. A window with samples can only belong to the old one.
+    fn end_session(&mut self) -> bool {
+        if !self.has_signal && !self.bias_locked && self.samples.is_empty() {
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+}
+
+// Called at disconnection or worker exit, while the reader lock is held.
+// No additional mutex is taken on the per-report path.
+pub(crate) fn end_sensor_session() {
+    let mut st = calib_store().state.lock().unwrap_or_else(|e| e.into_inner());
+    if calib_store().applied.swap(NO_ZERO, Ordering::Release) != NO_ZERO {
+        calib_store().generation.fetch_add(1, Ordering::Release);
+    }
+    if st.end_session() {
+        CALIB_TICK.fetch_add(1, Ordering::Relaxed);
+    }
+    TELEM_SPEED_BITS.store(0, Ordering::Relaxed);
+    TELEM_GAIN_BITS.store(0, Ordering::Relaxed);
+    TELEM_OUT_BITS.store(0, Ordering::Relaxed);
+    TELEM_CALIBRATED.store(false, Ordering::Relaxed);
 }
 
 pub fn calib_tick() -> u64 {
     CALIB_TICK.load(Ordering::Relaxed)
 }
 
+pub fn open_manual_calibration() {
+    if output_bias_active() {
+        // Reopening an already calibrated controller is not a new measurement.
+        calib_store().open.store(true, Ordering::Release);
+    } else {
+        start_manual_calibration(3.0);
+    }
+}
+
 pub fn start_manual_calibration(duration_s: f32) {
+    start_manual_calibration_in(calib_store(), duration_s)
+}
+
+fn start_manual_calibration_in(store: &CalibStore, duration_s: f32) {
     let dur = duration_s.clamp(1.0, 10.0);
-    let mut st = calib_store().lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = store.state.lock().unwrap_or_else(|e| e.into_inner());
+    store.open.store(true, Ordering::Release);
     st.phase = CalibPhase::Running {
         elapsed_s: 0.0,
         duration_s: dur,
@@ -564,12 +713,14 @@ pub fn start_manual_calibration(duration_s: f32) {
         min: [f32::INFINITY; 3],
         max: [f32::NEG_INFINITY; 3],
         shake_resets: 0,
+        stillness: Stillness::default(),
     };
     CALIB_TICK.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn cancel_manual_calibration() {
-    let mut st = calib_store().lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = calib_store().state.lock().unwrap_or_else(|e| e.into_inner());
+    calib_store().open.store(false, Ordering::Release);
     if matches!(st.phase, CalibPhase::Running { .. }) {
         st.phase = CalibPhase::Idle;
         CALIB_TICK.fetch_add(1, Ordering::Relaxed);
@@ -577,17 +728,38 @@ pub fn cancel_manual_calibration() {
 }
 
 pub fn clear_zero_bias() {
-    let mut st = calib_store().lock().unwrap_or_else(|e| e.into_inner());
+    let store = calib_store();
+    let mut st = store.state.lock().unwrap_or_else(|e| e.into_inner());
+    // Invalidate even a complete candidate waiting on this same state lock.
+    // Otherwise the next input report could undo an explicit clear.
+    IDLE_POLICY.fetch_add(2, Ordering::Release);
+    clear_bias_locked(store, &mut st);
+}
+
+#[cfg(test)]
+fn clear_zero_bias_in(store: &CalibStore) {
+    let mut st = store.state.lock().unwrap_or_else(|e| e.into_inner());
+    clear_bias_locked(store, &mut st);
+}
+
+fn clear_bias_locked(store: &CalibStore, st: &mut CalibState) {
     st.bias_dps = [0.0; 3];
     st.bias_locked = false;
-    st.pending_bias_override = Some(([0.0; 3], false));
+    if store.applied.swap(NO_ZERO, Ordering::Release) != NO_ZERO {
+        store.generation.fetch_add(1, Ordering::Release);
+    }
+    st.pending_bias_override = Some(ZeroUpdate::Clear);
     st.phase = CalibPhase::Idle;
     TELEM_CALIBRATED.store(false, Ordering::Relaxed);
     CALIB_TICK.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn calib_snapshot() -> CalibSnapshot {
-    let st = calib_store().lock().unwrap_or_else(|e| e.into_inner());
+    calib_snapshot_in(calib_store())
+}
+
+fn calib_snapshot_in(store: &CalibStore) -> CalibSnapshot {
+    let st = store.state.lock().unwrap_or_else(|e| e.into_inner());
     let (phase, remaining_s, progress, spread_dps, shake_resets) = match st.phase {
         CalibPhase::Idle => {
             let spread = if st.samples.len() >= 2 {
@@ -645,8 +817,34 @@ pub fn calib_snapshot() -> CalibSnapshot {
     }
 }
 
-fn observe_live_calib(raw_dps: [f32; 3], dt: f32) -> Option<([f32; 3], bool)> {
-    let Ok(mut st) = calib_store().try_lock() else {
+fn observe_live_calib(
+    raw_dps: [f32; 3],
+    accel_g: [f32; 3],
+    dt: f32,
+) -> Option<ZeroUpdate> {
+    observe_calibration(calib_store(), raw_dps, accel_g, dt, || {
+        crate::hid::winusb::physical_connected().then(std::time::Instant::now)
+    })
+}
+
+#[cfg(test)]
+fn observe_live_calib_in(
+    store: &CalibStore,
+    raw_dps: [f32; 3],
+    accel_g: [f32; 3],
+    dt: f32,
+) -> Option<ZeroUpdate> {
+    observe_calibration(store, raw_dps, accel_g, dt, || None)
+}
+
+fn observe_calibration(
+    store: &CalibStore,
+    raw_dps: [f32; 3],
+    accel_g: [f32; 3],
+    dt: f32,
+    clock: impl FnOnce() -> Option<std::time::Instant>,
+) -> Option<ZeroUpdate> {
+    let Ok(mut st) = store.state.try_lock() else {
         return None;
     };
     st.has_signal = true;
@@ -669,6 +867,7 @@ fn observe_live_calib(raw_dps: [f32; 3], dt: f32) -> Option<([f32; 3], bool)> {
         min,
         max,
         shake_resets,
+        stillness,
     } = &mut st.phase
     {
         for k in 0..3 {
@@ -677,10 +876,22 @@ fn observe_live_calib(raw_dps: [f32; 3], dt: f32) -> Option<([f32; 3], bool)> {
             sum[k] += f64::from(raw_dps[k]);
         }
         *count += 1;
-        *elapsed_s += dt;
+        // The live reader supplies a physical connection. Offline replay
+        // supplies the recorded intervals instead of the CPU replay time.
+        let continuous = if let Some(now) = clock() {
+            if let Some(t) = stillness.elapsed(now) {
+                *elapsed_s = t;
+                true
+            } else {
+                false
+            }
+        } else {
+            *elapsed_s += dt;
+            true
+        };
         let spread = (0..3).fold(0.0f32, |m, k| m.max(max[k] - min[k]));
-        let mean_too_large = *count >= 4 && (0..3).any(|k| (sum[k] / f64::from(*count)).abs() > 25.0);
-        if spread > CALIB_SHAKE_LIMIT_DPS || mean_too_large {
+        if !continuous || spread > CALIB_SHAKE_LIMIT_DPS || stillness.moving(accel_g, raw_dps) {
+            *stillness = Stillness::default();
             *elapsed_s = 0.0;
             *sum = [0.0; 3];
             *count = 0;
@@ -695,9 +906,12 @@ fn observe_live_calib(raw_dps: [f32; 3], dt: f32) -> Option<([f32; 3], bool)> {
                 (sum[1] / n) as f32,
                 (sum[2] / n) as f32,
             ];
+            let zero = Zero::measured(bias, *min, *max);
             st.bias_dps = bias;
             st.bias_locked = true;
-            st.pending_bias_override = Some((bias, true));
+            st.pending_bias_override = Some(ZeroUpdate::Lock(zero));
+            store.applied.store(MANUAL_ZERO, Ordering::Release);
+            store.generation.fetch_add(1, Ordering::Release);
             st.phase = CalibPhase::Completed { spread_dps: spread };
             CALIB_TICK.fetch_add(1, Ordering::Relaxed);
         }
@@ -707,7 +921,10 @@ fn observe_live_calib(raw_dps: [f32; 3], dt: f32) -> Option<([f32; 3], bool)> {
 }
 
 fn sync_calib_bias_display(bias_dps: [f32; 3], locked: bool) {
-    if let Ok(mut st) = calib_store().try_lock() {
+    if let Ok(mut st) = calib_store().state.try_lock()
+        && calib_store().applied.load(Ordering::Relaxed) == NO_ZERO
+        && st.pending_bias_override.is_none()
+    {
         st.bias_dps = bias_dps;
         st.bias_locked = locked;
     }
@@ -743,12 +960,12 @@ fn active_store() -> &'static Mutex<ActiveMsState> {
     ACTIVE_STORE.get_or_init(|| Mutex::new(ActiveMsState::load_initial()))
 }
 
-fn write_global_default_json(cfg: &MsGyroConfig) -> Result<(), String> {
+fn write_global_default_json(root: &Path, cfg: &MsGyroConfig) -> Result<(), String> {
     let mut json_val = cfg.to_json();
     if let Some(obj) = json_val.as_object_mut() {
         obj.insert("enabled".into(), json!(enabled()));
     }
-    let dir = crate::root().join("Data");
+    let dir = root.join("Data");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = dir.join("ms_gyro.tmp");
     let text = serde_json::to_string_pretty(&json_val).map_err(|e| e.to_string())?;
@@ -757,44 +974,50 @@ fn write_global_default_json(cfg: &MsGyroConfig) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-pub fn enabled() -> bool {
-    match MS_ENABLED_STATE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            #[cfg(test)]
-            {
-                return false;
-            }
-            #[cfg(not(test))]
-            {
-                let pref_val = crate::desktop::prefs()[PREF_KEY].as_bool();
-                let on = pref_val.unwrap_or_else(|| {
-                    fs::read_to_string(config_path())
-                        .ok()
-                        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
-                        .and_then(|j| j["enabled"].as_bool())
-                        .unwrap_or(false)
-                });
-                MS_ENABLED_STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-                on
-            }
-        }
+fn opted_in(prefs: &Value) -> bool {
+    prefs[ROUTE_KEY].as_str() == Some(MS_AIM)
+}
+
+fn record_route(prefs: &mut Value, on: bool) {
+    prefs[ROUTE_KEY] = json!(if on { MS_AIM } else { DIRECT });
+    // Keep older Studio builds in sync when the user explicitly changes mode.
+    prefs["MsGyroCurve"] = json!(on);
+}
+
+fn route_state() -> u64 {
+    let state = MS_ROUTE.load(Ordering::Acquire);
+    if state != 0 {
+        return state;
+    }
+    #[cfg(test)]
+    let on = opted_in(&Value::Null);
+    #[cfg(not(test))]
+    let on = opted_in(&crate::desktop::prefs());
+    let initial = 2 | u64::from(on);
+    // A late first reader must never undo a concurrent settings change.
+    match MS_ROUTE.compare_exchange(0, initial, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => initial,
+        Err(current) => current,
     }
 }
 
-pub fn set_enabled_runtime(on: bool) {
-    MS_ENABLED_STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+pub fn enabled() -> bool {
+    route_state() & 1 != 0
 }
 
-pub fn persist_enabled_flag(on: bool) {
+pub fn set_enabled_runtime(on: bool) {
+    let _ = MS_ROUTE.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        if old != 0 && (old & 1 != 0) == on {
+            None
+        } else {
+            Some(((old & !1).wrapping_add(2)).max(2) | u64::from(on))
+        }
+    });
+}
+
+pub fn persist_enabled_flag(on: bool) -> Result<(), String> {
     set_enabled_runtime(on);
-    let global_cfg = active_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .global_default
-        .clone();
-    let _ = write_global_default_json(&global_cfg);
+    crate::desktop::update_settings(&crate::root().join("Data"), |prefs| record_route(prefs, on))
 }
 
 /// Sync the active VDF layout path, parsed Action Sets, and edited set index with the MS engine.
@@ -848,8 +1071,7 @@ pub fn sync_active_vdf(
         .unwrap_or_else(|| ("0".into(), "默认操作集".into()));
 
     if st.editor_set_id != new_set_id {
-        st.editor_set_id = new_set_id.clone();
-        st.live_runtime_set_id = new_set_id;
+        st.editor_set_id = new_set_id;
         changed = true;
     }
     st.editor_set_title = new_set_title;
@@ -861,7 +1083,10 @@ pub fn sync_active_vdf(
     }
 
     if changed {
-        CONFIG_GEN.fetch_add(1, Ordering::Relaxed);
+        let id = st.editor_set_id.clone();
+        st.live_tracker.reset(&id);
+        st.context_generation = st.context_generation.wrapping_add(1);
+        CONFIG_GEN.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -872,21 +1097,22 @@ pub fn reload_active_sidecar() {
         && let Some(loaded) = profiles::load_sidecar_at(&crate::root(), key)
     {
         st.profile = loaded;
-        CONFIG_GEN.fetch_add(1, Ordering::Relaxed);
+        CONFIG_GEN.fetch_add(1, Ordering::Release);
     }
 }
 
 pub fn active_context() -> ActiveContext {
     let st = active_store().lock().unwrap_or_else(|e| e.into_inner());
+    let live_id = st.live_tracker.active_set_id();
     let live_title = st
         .set_titles
-        .get(&st.live_runtime_set_id)
+        .get(live_id)
         .cloned()
         .unwrap_or_else(|| {
-            if st.live_runtime_set_id == "0" {
+            if live_id == "0" {
                 "默认操作集".into()
             } else {
-                format!("操作集 #{}", st.live_runtime_set_id)
+                format!("操作集 #{live_id}")
             }
         });
     ActiveContext {
@@ -906,7 +1132,97 @@ pub fn config() -> MsGyroConfig {
 }
 
 pub fn config_generation() -> u64 {
-    CONFIG_GEN.load(Ordering::Relaxed)
+    CONFIG_GEN.load(Ordering::Acquire)
+}
+
+/// The layer actually driving the relay can differ from the one being edited.
+pub fn relay_passes_through() -> bool {
+    if !enabled() {
+        return true;
+    }
+    let st = active_store().lock().unwrap_or_else(|e| e.into_inner());
+    st.profile.resolve_layered(&st.live_tracker.base_set_id, &st.live_tracker.active_layers)
+        .passes_through()
+}
+
+#[derive(Clone, Debug)]
+pub struct ResetTarget {
+    generation: u64,
+    route: u64,
+    key: Option<String>,
+    set_id: String,
+    pub label: String,
+    pub set_title: String,
+    pub scope: &'static str,
+}
+
+impl ResetTarget {
+    pub fn current(&self) -> bool {
+        self.generation == config_generation() && self.route == route_state() && self.route & 1 != 0
+    }
+}
+
+impl ActiveMsState {
+    fn reset_target(&self) -> ResetTarget {
+        let base = self.editor_set_id == "0";
+        let scope = match (self.vdf_key.is_some(), base) {
+            (true, true) => "当前布局的基础曲线和继承它的操作集将恢复默认。独立曲线保留。",
+            (true, false) => "仅重置当前操作集，并将它保存为独立曲线。",
+            (false, true) => "将重置全局默认曲线。已单独保存的布局不受影响。",
+            (false, false) => "仅重置当前操作集。保存布局后才会保留这条独立曲线。",
+        };
+        ResetTarget {
+            generation: config_generation(),
+            route: route_state(),
+            key: self.vdf_key.clone(),
+            set_id: self.editor_set_id.clone(),
+            label: self.vdf_label.clone(),
+            set_title: self.editor_set_title.clone(),
+            scope,
+        }
+    }
+
+    // Persist a copy first. If saving fails, never change the live profile.
+    // Ordinary edits of the base curve also seed other layouts; an explicit
+    // reset of a saved layout must never replace that shared preference.
+    fn reset_at(&mut self, target: &ResetTarget, root: &Path) -> Result<(), String> {
+        if target.key != self.vdf_key || target.set_id != self.editor_set_id
+            || target.generation != config_generation()
+        {
+            return Err("布局或曲线已变动，请重新确认".into());
+        }
+        let mut next = self.profile.clone();
+        if self.editor_set_id == "0" {
+            next.default = MsGyroConfig::default();
+        } else {
+            next.sets.insert(self.editor_set_id.clone(), MsGyroConfig::default());
+        }
+        if let Some(key) = &self.vdf_key {
+            profiles::save_sidecar_at(root, key, &next)?;
+        } else if self.editor_set_id == "0" {
+            write_global_default_json(root, &next.default)?;
+            self.global_default = next.default.clone();
+        }
+        self.profile = next;
+        Ok(())
+    }
+}
+
+pub fn reset_target() -> ResetTarget {
+    active_store().lock().unwrap_or_else(|e| e.into_inner()).reset_target()
+}
+
+pub fn restore_defaults(target: &ResetTarget) -> Result<(), String> {
+    let mut st = active_store().lock().unwrap_or_else(|e| e.into_inner());
+    if !target.current() {
+        return Err("布局或曲线已变动，请重新确认".into());
+    }
+    st.reset_at(target, &crate::root())?;
+    if output_bias_active() {
+        clear_zero_bias();
+    }
+    CONFIG_GEN.fetch_add(1, Ordering::Release);
+    Ok(())
 }
 
 pub fn set_current_set_override(enable: bool) -> Result<(), String> {
@@ -922,7 +1238,7 @@ pub fn set_current_set_override(enable: bool) -> Result<(), String> {
         } else {
             st.profile.sets.remove(&id);
         }
-        CONFIG_GEN.fetch_add(1, Ordering::Relaxed);
+        CONFIG_GEN.fetch_add(1, Ordering::Release);
         (st.vdf_key.clone(), st.profile.clone())
     };
     if let Some(key) = vdf_key {
@@ -944,7 +1260,7 @@ pub fn update_config(mutate: impl FnOnce(&mut MsGyroConfig) -> Result<(), String
             let entry = st.profile.sets.entry(id).or_insert(def);
             mutate(entry)?;
         }
-        CONFIG_GEN.fetch_add(1, Ordering::Relaxed);
+        CONFIG_GEN.fetch_add(1, Ordering::Release);
         (
             st.vdf_key.clone(),
             st.profile.clone(),
@@ -955,7 +1271,7 @@ pub fn update_config(mutate: impl FnOnce(&mut MsGyroConfig) -> Result<(), String
         profiles::save_sidecar_at(&crate::root(), &key, &profile_snapshot)?;
     }
     if let Some(global_cfg) = write_global {
-        write_global_default_json(&global_cfg)?;
+        write_global_default_json(&crate::root(), &global_cfg)?;
     }
     Ok(())
 }
@@ -1025,22 +1341,38 @@ struct StationaryBias {
     window: VecDeque<(f32, [f32; 3], f32)>,
     bias_dps: [f32; 3],
     locked: bool,
+    output_zero: Option<Zero>,
 }
 
 impl StationaryBias {
+    fn update(&mut self, event: ZeroUpdate) {
+        self.window.clear();
+        self.output_zero = match event {
+            ZeroUpdate::Lock(zero) => Some(zero),
+            ZeroUpdate::Clear => None,
+        };
+        self.locked = self.output_zero.is_some();
+        self.bias_dps = self.output_zero.map_or([0.0; 3], |z| z.bias);
+    }
+
     fn observe(
         &mut self,
         raw_dps: [f32; 3],
         accel_norm_g: f32,
         dt: f32,
         auto: bool,
-        manual_override: Option<([f32; 3], bool)>,
+        manual_override: Option<ZeroUpdate>,
     ) -> [f32; 3] {
-        if let Some((bias, locked)) = manual_override {
-            self.bias_dps = bias;
-            self.locked = locked;
-            self.window.clear();
-        } else if auto {
+        if let Some(event) = manual_override {
+            self.update(event);
+        }
+        if let Some(zero) = self.output_zero {
+            // Do not learn a second bias from the corrected stream. Only an
+            // explicit or qualified idle measurement may replace this zero.
+            TELEM_CALIBRATED.store(true, Ordering::Relaxed);
+            return zero.correct(raw_dps);
+        }
+        if auto && manual_override.is_none() {
             self.window.push_back((dt, raw_dps, accel_norm_g));
             let mut span_s: f32 = self.window.iter().map(|(t, _, _)| *t).sum();
             while span_s > 0.70 && self.window.len() > 2 {
@@ -1142,7 +1474,12 @@ pub struct Processor {
     cached_rules: Vec<SetSwitchRule>,
     set_tracker: RuntimeSetTracker,
     cached_gen: u64,
+    context_generation: u64,
+    passthrough: bool,
+    publish_tracker: bool,
+    route: u64,
     calibrator: StationaryBias,
+    idle: idle::Tracker,
     gravity: FusedGravity,
     smoothing: AimSmoothing,
     brake: Brake,
@@ -1155,24 +1492,31 @@ pub struct Processor {
 
 impl Default for Processor {
     fn default() -> Self {
-        let (profile, rules, set_id) = {
+        let (profile, rules, set_id, cached_gen, context_generation) = {
             let st = active_store().lock().unwrap_or_else(|e| e.into_inner());
             (
                 st.profile.clone(),
                 st.switch_rules.clone(),
                 st.editor_set_id.clone(),
+                config_generation(),
+                st.context_generation,
             )
         };
         let mut tracker = RuntimeSetTracker::default();
         tracker.reset(&set_id);
         let cfg = profile.resolve(&set_id).clone();
         Self {
+            passthrough: cfg.passes_through(),
             cached_cfg: cfg,
             cached_profile: profile,
             cached_rules: rules,
             set_tracker: tracker,
-            cached_gen: config_generation(),
+            cached_gen,
+            context_generation,
+            publish_tracker: true,
+            route: route_state(),
             calibrator: StationaryBias::default(),
+            idle: idle::Tracker::default(),
             gravity: FusedGravity::default(),
             smoothing: AimSmoothing::default(),
             brake: Brake::default(),
@@ -1187,7 +1531,17 @@ impl Default for Processor {
 
 impl Processor {
     pub fn reset_device(&mut self) {
+        end_sensor_session();
+        self.idle.reset();
         self.calibrator = StationaryBias::default();
+        // There may never be a release event for a button held at unplug.
+        // Resolve the editor set again before the new device's first sample.
+        self.cached_gen = 0;
+        self.reset_transform();
+    }
+
+    fn reset_transform(&mut self) {
+        self.calibrator.window.clear();
         self.gravity.reset();
         self.smoothing.reset();
         self.brake.reset();
@@ -1196,29 +1550,39 @@ impl Processor {
         self.rem_gx = 0.0;
         self.rem_gy = 0.0;
         self.q_virt = Quat::IDENTITY;
-        self.set_tracker.prev_mask = 0;
+    }
+
+    fn resolve_config(&mut self) {
+        self.cached_cfg = self.cached_profile
+            .resolve_layered(&self.set_tracker.base_set_id, &self.set_tracker.active_layers)
+            .clone();
+        let direct = self.cached_cfg.passes_through();
+        if direct != self.passthrough {
+            // Do not resume an old virtual orientation or fractional output
+            // after editing a curve or entering/leaving a passthrough layer.
+            self.reset_transform();
+            self.passthrough = direct;
+        }
     }
 
     fn sync_config(&mut self) {
-        let g = config_generation();
-        if g != self.cached_gen {
-            let (profile, rules, set_id) = {
-                let st = active_store().lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    st.profile.clone(),
-                    st.switch_rules.clone(),
-                    st.editor_set_id.clone(),
-                )
-            };
-            self.cached_profile = profile;
-            self.cached_rules = rules;
-            self.set_tracker.reset(&set_id);
-            self.cached_cfg = self
-                .cached_profile
-                .resolve_layered(&self.set_tracker.base_set_id, &self.set_tracker.active_layers)
-                .clone();
-            self.cached_gen = g;
+        if config_generation() == self.cached_gen {
+            return;
         }
+        {
+            let st = active_store().lock().unwrap_or_else(|e| e.into_inner());
+            // Editing or restoring a curve is not a controller button edge.
+            // Preserve the running set and held layers in the same layout.
+            if self.cached_gen == 0 || st.context_generation != self.context_generation {
+                self.set_tracker.reset(&st.editor_set_id);
+                self.publish_tracker = true;
+                self.context_generation = st.context_generation;
+                self.cached_rules.clone_from(&st.switch_rules);
+            }
+            self.cached_profile.clone_from(&st.profile);
+            self.cached_gen = config_generation();
+        }
+        self.resolve_config();
     }
 
     /// Process one DS4-normalized physical report (plus optional Switch 1 Pro 3× subframes).
@@ -1230,11 +1594,152 @@ impl Processor {
         dt_sec: Option<f32>,
         has_imu: bool,
     ) -> [u8; 64] {
-        if !enabled() || !has_imu {
+        self.process_input(frame, ns1_subframes, dt_sec, has_imu, 0)
+    }
+
+    pub fn process_input(
+        &mut self,
+        frame: &[u8; 64],
+        ns1_subframes: Option<&[[i16; 6]; 3]>,
+        dt_sec: Option<f32>,
+        has_imu: bool,
+        extra_buttons: u32,
+    ) -> [u8; 64] {
+        self.process_at(frame, ns1_subframes, dt_sec, has_imu, extra_buttons, std::time::Instant::now)
+    }
+
+    fn process_at(
+        &mut self,
+        frame: &[u8; 64],
+        ns1_subframes: Option<&[[i16; 6]; 3]>,
+        dt_sec: Option<f32>,
+        has_imu: bool,
+        extra_buttons: u32,
+        clock: impl FnOnce() -> std::time::Instant,
+    ) -> [u8; 64] {
+        let route = route_state();
+        if route != self.route {
+            // Drop all MS state on a route change. An explicit sensor zero
+            // belongs to the same connected device, not the selected curve.
+            if output_bias_active() && self.calibrator.output_zero.is_some() {
+                self.reset_transform();
+                self.cached_gen = 0;
+            } else {
+                self.reset_device();
+            }
+            self.route = route;
+        }
+        if !has_imu {
+            self.idle.reset();
+            return *frame;
+        }
+        let policy = IDLE_POLICY.load(Ordering::Acquire);
+        if policy & 1 != 0 {
+            self.observe_idle(clock(), policy, frame, ns1_subframes, extra_buttons);
+        }
+        if route & 1 == 0 {
+            // With the modal closed, forwarding never takes a lock, runs the
+            // curve engine, or collects a waveform, even after calibration.
+            if let Some(store) = CALIB_STORE.get() {
+                if store.open.load(Ordering::Acquire) {
+                    return self.process_direct(frame, dt_sec);
+                }
+                if let Some(zero) = self.calibrator.output_zero
+                    && store.applied.load(Ordering::Acquire) != NO_ZERO
+                {
+                    return zero.apply(frame);
+                }
+            }
             return *frame;
         }
         self.sync_config();
+        self.process_ms(frame, ns1_subframes, dt_sec)
+    }
+
+    fn observe_idle(
+        &mut self,
+        now: std::time::Instant,
+        policy: u64,
+        frame: &[u8; 64],
+        subs: Option<&[[i16; 6]; 3]>,
+        extra_buttons: u32,
+    ) {
+        let store = calib_store();
+        // Manual requests take precedence for the current sensor session.
+        if store.open.load(Ordering::Acquire) || store.applied.load(Ordering::Acquire) == MANUAL_ZERO {
+            self.idle.reset();
+            return;
+        }
+        let Some(candidate) = self.idle.observe(now, policy, frame, subs, extra_buttons) else {
+            return;
+        };
+        // Do not block the reader on a UI snapshot. Recheck after locking so
+        // a concurrent clear, manual calibration or toggle always wins.
+        let Ok(mut st) = store.state.try_lock() else { return };
+        if policy != IDLE_POLICY.load(Ordering::Acquire)
+            || store.open.load(Ordering::Relaxed)
+            || store.applied.load(Ordering::Relaxed) == MANUAL_ZERO
+        {
+            self.idle.reset();
+            return;
+        }
+        self.idle.committed();
+        self.calibrator.update(ZeroUpdate::Lock(candidate.zero));
+        st.has_signal = true;
+        st.latest_raw_dps = candidate.last;
+        st.bias_dps = candidate.zero.bias;
+        st.bias_locked = true;
+        st.pending_bias_override = None;
+        st.phase = CalibPhase::Completed { spread_dps: candidate.spread };
+        store.applied.store(IDLE_ZERO, Ordering::Release);
+        store.generation.fetch_add(1, Ordering::Release);
+        CALIB_TICK.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn process_ms(
+        &mut self,
+        frame: &[u8; 64],
+        ns1_subframes: Option<&[[i16; 6]; 3]>,
+        dt_sec: Option<f32>,
+    ) -> [u8; 64] {
+        if !self.cached_rules.is_empty()
+            && self.set_tracker.update(profiles::extended_buttons_mask(frame), &self.cached_rules)
+        {
+            self.resolve_config();
+            self.publish_tracker = true;
+        }
+        if self.publish_tracker && let Ok(mut st) = active_store().try_lock() {
+            if self.context_generation == st.context_generation {
+                st.live_tracker.clone_from(&self.set_tracker);
+            }
+            self.publish_tracker = false;
+        }
+        if self.passthrough {
+            return self.process_direct(frame, dt_sec);
+        }
         self.process_active(frame, ns1_subframes, dt_sec)
+    }
+
+    fn process_direct(&mut self, frame: &[u8; 64], dt_sec: Option<f32>) -> [u8; 64] {
+        let dt = dt_sec.unwrap_or(0.004).clamp(0.0002, 0.050);
+        let read = |i: usize| f32::from(i16::from_le_bytes([frame[i], frame[i + 1]]));
+        let raw = [13, 15, 17].map(|i| read(i) / 16.0);
+        let accel = [19, 21, 23].map(|i| read(i) / 8192.0);
+        if let Some(event) = observe_live_calib(raw, accel, dt) {
+            self.calibrator.update(event);
+        }
+
+        // An MS auto-calibration (or a previous aim layer) must never alter
+        // passthrough. Only an opted-in correction on this connection may do so.
+        let correction = self.calibrator.output_zero.filter(|_| output_bias_active());
+        let rate = correction.map_or(raw, |zero| zero.correct(raw));
+        let out = if correction.is_some() { Zero::encode(frame, rate) } else { *frame };
+        let speed = |g: [f32; 3]| Vec3::new(g[0], g[1], g[2]).length().to_bits();
+        TELEM_SPEED_BITS.store(speed(raw), Ordering::Relaxed);
+        TELEM_GAIN_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+        TELEM_OUT_BITS.store(speed(rate), Ordering::Relaxed);
+        TELEM_CALIBRATED.store(correction.is_some(), Ordering::Relaxed);
+        out
     }
 
     fn process_active(
@@ -1245,22 +1750,6 @@ impl Processor {
     ) -> [u8; 64] {
         let total_dt = dt_sec.unwrap_or(0.004).clamp(0.0002, 0.050);
         let btn_mask = physical_buttons_mask(frame);
-        if !self.cached_rules.is_empty() {
-            let ext_mask = profiles::extended_buttons_mask(frame);
-            if self.set_tracker.update(ext_mask, &self.cached_rules) {
-                self.cached_cfg = self
-                    .cached_profile
-                    .resolve_layered(
-                        &self.set_tracker.base_set_id,
-                        &self.set_tracker.active_layers,
-                    )
-                    .clone();
-                if let Ok(mut st) = active_store().try_lock() {
-                    st.live_runtime_set_id = self.set_tracker.active_set_id().to_owned();
-                }
-            }
-        }
-
         let (out_yaw_right, out_pitch_up) = if let Some(subs) = ns1_subframes {
             let sub_dt = total_dt / 3.0;
             let mut sum = Vec2::ZERO;
@@ -1344,7 +1833,7 @@ impl Processor {
             f32::from(ds4_imu[4]) / 8192.0,
             f32::from(ds4_imu[5]) / 8192.0,
         ];
-        let manual_override = observe_live_calib(raw_ds4_dps, dt);
+        let manual_override = observe_live_calib(raw_ds4_dps, ds4_g, dt);
         // Canonical frame (HidReading):
         //   cg = (roll=+right-down, pitch=+nose-up, yaw=+turn-right)
         //   ca = (fwd=+nose-up, side=+right-down, vert=+flat-up)
@@ -1354,7 +1843,7 @@ impl Processor {
             raw_ds4_dps,
             accel_norm,
             dt,
-            self.cached_cfg.auto_calibrate,
+            self.cached_cfg.auto_calibrate && !idle_enabled(),
             manual_override,
         );
         let cg = Vec3::new(-cal_ds4_dps[2], cal_ds4_dps[0], -cal_ds4_dps[1]);
@@ -1814,9 +2303,90 @@ fn convert_catalog(
 }
 
 #[cfg(test)]
+mod reset_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use curves::bezier_split;
+
+    #[test]
+    fn only_an_explicit_relay_choice_enables_aiming() {
+        for mut prefs in [
+            json!({}),
+            json!({"MsGyroCurve":true,"enabled":true,"sensitivity":5.0,"vertical_ratio":1.31}),
+            json!({"RelayMotionMode":"unknown","MsGyroCurve":true}),
+            json!({"RelayMotionMode":true}),
+        ] {
+            let original = prefs.clone();
+            assert!(!opted_in(&prefs));
+            record_route(&mut prefs, true);
+            let mut saved: Value = serde_json::from_str(&prefs.to_string()).unwrap();
+            assert!(opted_in(&saved));
+            record_route(&mut saved, false);
+            assert!(!opted_in(&saved));
+            for k in ["sensitivity", "vertical_ratio", "enabled"] {
+                assert_eq!(saved[k], original[k]);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_ds4_keeps_the_entire_report_even_with_aim_profiles() {
+        let mut proc = Processor::default();
+        proc.cached_cfg.sensitivity = 5.0;
+        proc.cached_cfg.vertical_ratio = 1.31;
+        proc.cached_cfg.invert_x = true;
+        let mut frame = [0u8; 64];
+        frame[0] = 1;
+        for n in 0..4096i32 {
+            for i in 1..64 {
+                frame[i] = (n * 37 + (i * 41) as i32) as u8;
+            }
+            frame[13..15].copy_from_slice(&((n * 16 - 32768) as i16).to_le_bytes());
+            assert_eq!(proc.process(&frame, None, Some(0.001), true), frame);
+            assert_eq!(proc.process(&frame, None, None, false), frame);
+        }
+        assert_eq!(proc.rem_gx, 0.);
+        assert_eq!(proc.rem_gy, 0.);
+    }
+
+    #[test]
+    fn calibration_samples_cannot_span_device_sessions() {
+        let mut st = CalibState::default();
+        st.phase = CalibPhase::Running {
+            elapsed_s: 0.0,
+            duration_s: 3.0,
+            sum: [0.0; 3],
+            count: 0,
+            min: [f32::INFINITY; 3],
+            max: [f32::NEG_INFINITY; 3],
+            shake_resets: 0,
+            stillness: Stillness::default(),
+        };
+        assert!(!st.end_session());
+        assert!(matches!(st.phase, CalibPhase::Running { .. }));
+        st.has_signal = true;
+        st.samples.push_back([1.0, 0.0, 0.0]);
+        st.latest_raw_dps = [1.0, 0.0, 0.0];
+        if let CalibPhase::Running { count, sum, .. } = &mut st.phase {
+            *count = 1;
+            sum[0] = 1.0;
+        }
+        assert!(st.end_session());
+        assert!(matches!(st.phase, CalibPhase::Idle));
+        assert!(st.samples.is_empty() && !st.has_signal);
+        assert_eq!(st.latest_raw_dps, [0.0; 3]);
+        st.bias_dps[0] = -1.0;
+        st.bias_locked = true;
+        st.pending_bias_override = Some(ZeroUpdate::Lock(Zero::measured(st.bias_dps, [0.; 3], [0.; 3])));
+        st.phase = CalibPhase::Completed { spread_dps: 0.01 };
+        assert!(st.end_session());
+        assert!(!st.bias_locked && st.pending_bias_override.is_none());
+        assert_eq!(st.bias_dps, [0.0; 3]);
+        assert!(matches!(st.phase, CalibPhase::Idle));
+        assert!(!st.end_session());
+    }
 
     #[test]
     fn all_eight_ms_curves_and_bezier_subdivision_are_exact() {
@@ -1869,7 +2439,7 @@ mod tests {
 
         // 8. Bezier + de Casteljau split preserves exact curve values
         a.curve = CurveKind::Bezier;
-        let orig = default_bezier_points();
+        let orig = curves::legacy_bezier_points();
         let (split_pts, _) = bezier_split(orig.clone(), 95.0).unwrap();
         for dps in [0.0, 15.0, 50.0, 95.0, 130.0, 220.0, 300.0] {
             let mut a1 = a.clone();
@@ -2075,16 +2645,20 @@ mod tests {
 
     #[test]
     fn manual_calibration_countdown_resets_on_shake_and_locks_stationary_bias() {
-        clear_zero_bias();
+        // Other tests replay arbitrary IMU frames in parallel. Only this
+        // countdown's own samples may reach its bias estimator.
+        let store = CalibStore::default();
+        let gravity = [0., 1., 0.];
+        clear_zero_bias_in(&store);
         // Drain the clear-bias override first
-        assert_eq!(observe_live_calib([0.0, 0.0, 0.0], 0.02), Some(([0.0; 3], false)));
-        start_manual_calibration(1.5);
+        assert_eq!(observe_live_calib_in(&store, [0.0, 0.0, 0.0], gravity, 0.02), Some(ZeroUpdate::Clear));
+        start_manual_calibration_in(&store, 1.5);
         // Feed 0.5s stationary then a 10 dps shake -> must reset countdown & count shake
         for _ in 0..25 {
-            assert!(observe_live_calib([1.5, -0.8, 0.4], 0.02).is_none());
+            assert!(observe_live_calib_in(&store, [1.5, -0.8, 0.4], gravity, 0.02).is_none());
         }
-        assert!(observe_live_calib([12.0, -0.8, 0.4], 0.02).is_none());
-        let mid = calib_snapshot();
+        assert!(observe_live_calib_in(&store, [12.0, -0.8, 0.4], gravity, 0.02).is_none());
+        let mid = calib_snapshot_in(&store);
         assert_eq!(mid.phase, CalibUiPhase::Running);
         assert!(mid.shake_resets >= 1);
         assert!(mid.remaining_s > 1.4);
@@ -2092,19 +2666,73 @@ mod tests {
         // Now hold stationary at [1.5, -0.8, 0.4] for 1.6s -> must complete & emit bias override
         let mut locked = None;
         for _ in 0..85 {
-            if let Some(ov) = observe_live_calib([1.5, -0.8, 0.4], 0.02) {
+            if let Some(ov) = observe_live_calib_in(&store, [1.5, -0.8, 0.4], gravity, 0.02) {
                 locked = Some(ov);
             }
         }
-        let (bias, ok) = locked.expect("countdown should complete and lock bias");
-        assert!(ok);
+        let Some(ZeroUpdate::Lock(zero)) = locked else {
+            panic!("countdown should complete and lock bias");
+        };
+        let bias = zero.bias;
         assert!((bias[0] - 1.5).abs() < 0.05);
         assert!((bias[1] + 0.8).abs() < 0.05);
         assert!((bias[2] - 0.4).abs() < 0.05);
-        let done = calib_snapshot();
+        let done = calib_snapshot_in(&store);
         assert_eq!(done.phase, CalibUiPhase::Completed);
         assert!(!done.samples.is_empty());
-        clear_zero_bias();
+        clear_zero_bias_in(&store);
+    }
+
+    #[test]
+    fn biased_device_clock_and_gaps_cannot_shorten_the_three_second_window() {
+        use std::time::{Duration, Instant};
+        let store = CalibStore::default();
+        let start = Instant::now();
+        let step = |ms| {
+            observe_calibration(&store, [-0.375, 0.5625, 0.375], [0., 0.49, 0.],
+                0.001067, || Some(start + Duration::from_millis(ms)))
+        };
+        start_manual_calibration_in(&store, 3.);
+        for i in 0..3000 {
+            assert_eq!(step(i), None);
+        }
+        assert!(step(3140).is_none());
+        assert_eq!(calib_snapshot_in(&store).shake_resets, 1);
+        for i in 3141..6141 {
+            assert_eq!(step(i), None);
+        }
+        assert!(matches!(step(6141), Some(ZeroUpdate::Lock(_))));
+        assert_eq!(store.applied.load(Ordering::Acquire), MANUAL_ZERO);
+    }
+
+    #[test]
+    fn explicit_zero_overrides_auto_and_does_not_accumulate_on_recalibration() {
+        let store = CalibStore::default();
+        let mut correction = StationaryBias::default();
+        let gravity = [0.0, 0.49, 0.0];
+        for sample in [[-0.375, 0.5625, 0.375], [0.125, 0.0, -0.1875]] {
+            start_manual_calibration_in(&store, 3.);
+            for _ in 0..1500 {
+                assert!(observe_live_calib_in(&store, sample, gravity, 0.001).is_none());
+            }
+            assert!(observe_live_calib_in(&store, sample, [0., 0., 0.49], 0.001).is_none());
+            assert!(calib_snapshot_in(&store).remaining_s > 2.99);
+            for _ in 0..3002 {
+                let update = observe_live_calib_in(&store, sample, gravity, 0.001);
+                correction.observe(sample, 0.49, 0.001, true, update);
+            }
+            assert_eq!(correction.observe(sample, 0.49, 0.001, true, None), [0.; 3]);
+            assert_eq!(store.applied.load(Ordering::Acquire), MANUAL_ZERO);
+            let moving = [sample[0] + 1., sample[1] - 0.0625, sample[2]];
+            for _ in 0..2000 {
+                assert_eq!(correction.observe(moving, 1., 0.001, true, None), [1., -0.0625, 0.]);
+            }
+            assert_eq!(correction.bias_dps, sample);
+        }
+        clear_zero_bias_in(&store);
+        let clear = observe_live_calib_in(&store, [1.; 3], gravity, 0.001);
+        assert_eq!(correction.observe([1.; 3], 0.49, 0.001, false, clear), [1.; 3]);
+        assert!(!correction.locked && correction.output_zero.is_none());
     }
 
     struct GyroFixture(PathBuf);

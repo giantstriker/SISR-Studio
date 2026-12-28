@@ -137,3 +137,76 @@ fn physical_reports_keep_wire_layout_during_pending_read() {
         assert!(r.read_pending);
     }
 }
+
+// Exercise the same async writer as HidHide, with an OVERLAPPED input read
+// still outstanding. A successful enqueue alone must not satisfy this test.
+#[test]
+fn relay_pulses_and_stops_reach_sony_and_nintendo_handles_without_input() {
+    use std::io::Read;
+    use std::time::Duration;
+    for (kind, size, motor) in [
+        (NativeKind::Ds4, 32, Some(4)),
+        (NativeKind::DualSense, 48, Some(3)),
+        (NativeKind::DualSenseEdge, 48, Some(3)),
+        (NativeKind::SwitchPro, 64, None),
+        (NativeKind::Switch2Pro, 64, None),
+    ] {
+        let (mut r, mut client) = reader();
+        r.read_packet().unwrap();
+        assert!(r.read_pending);
+        let output = Arc::get_mut(&mut r.output).unwrap();
+        output.kind = kind;
+        output.out_len = size;
+        output.writable = true;
+        // Drain the simulated device while the production refresh thread is
+        // active. A delayed test thread must not fill the 256-byte pipe before
+        // it requests a stop. Keep the input read pending on the server.
+        let sink = std::thread::spawn(move || {
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).unwrap();
+            wire
+        });
+        let mut send = |l, rgt| {
+            let seq = super::super::mapped::direct_sequence();
+            r.feedback.post(
+                || NativeMotors::hid(&r.output),
+                Some((seq, l, rgt, Instant::now())),
+            );
+            let end = Instant::now() + Duration::from_secs(2);
+            while super::super::mapped::written(seq).is_none() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                super::super::mapped::written(seq),
+                Some(true),
+                "{kind:?} motors=({l}, {rgt}) seq={seq}",
+            );
+        };
+        send(130, 102);
+        send(0, 0);
+        assert!(r.read_pending);
+        drop(r);
+        let wire = sink.join().unwrap();
+        assert_eq!(wire.len() % size, 0);
+        assert!(wire.len() >= 2 * size);
+        let first = &wire[..size];
+        let stop = &wire[wire.len() - size..];
+        if let Some(offset) = motor {
+            assert_eq!(&first[offset..offset + 2], &[102, 130]);
+            assert_eq!(&stop[offset..offset + 2], &[0, 0]);
+        } else if kind == NativeKind::SwitchPro {
+            assert_eq!(&first[10..12], &[0x48, 1]);
+            assert!(wire.len() >= 3 * size);
+            let mut expected = [0u8; 8];
+            super::super::motors::switch_bands(&mut expected, 130, 102);
+            assert_eq!(&wire[size + 2..size + 10], &expected);
+            assert_eq!(&stop[2..10], &[0, 1, 64, 64, 0, 1, 64, 64]);
+        } else {
+            for (report, l, rgt) in [(first, 130, 102), (stop, 0, 0)] {
+                let side = encode_ns2_hd_rumble(report[1] & 15, l, rgt);
+                assert_eq!(&report[1..7], &side);
+                assert_eq!(&report[17..23], &side);
+            }
+        }
+    }
+}

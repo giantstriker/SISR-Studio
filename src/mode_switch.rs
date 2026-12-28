@@ -5,6 +5,41 @@ use std::{
     cell::Cell,
     time::{Duration, Instant},
 };
+// Coalesce clicks before detaching USB, and leave a settling interval
+// after a superseded attach. Neither delay runs on the input thread.
+fn dispatch_ready(quiet: Duration, since_attach: Option<Duration>) -> bool {
+    quiet >= Duration::from_millis(200)
+        && since_attach.is_none_or(|d| d >= Duration::from_millis(350))
+}
+
+// Even a matching reply can be an intermediate target of an A-B-A burst.
+fn completion_ready(attached: &mut Option<Instant>, now: Instant, quiet: Duration) -> bool {
+    attached.get_or_insert(now);
+    dispatch_ready(quiet, None)
+}
+
+#[test]
+fn a_matching_reply_during_a_burst_keeps_its_original_attach_time() {
+    let now = Instant::now();
+    let mut attached = None;
+    for t in 0..10 {
+        assert!(!completion_ready(&mut attached, now + Duration::from_millis(20*t), Duration::ZERO));
+    }
+    assert!(completion_ready(&mut attached, now + Duration::from_millis(380), Duration::from_millis(200)));
+    assert_eq!(attached, Some(now));
+}
+
+#[test]
+fn burst_waits_for_the_last_click_and_previous_usb_attach() {
+    let ms = Duration::from_millis;
+    for n in 0..200 {
+        assert!(!dispatch_ready(ms(n), None));
+    }
+    assert!(dispatch_ready(ms(200), None));
+    assert!(!dispatch_ready(ms(800), Some(ms(349))));
+    assert!(dispatch_ready(ms(800), Some(ms(350))));
+}
+
 type Request = Rc<Cell<Option<(i32, u64)>>>;
 fn current(job: (i32, u64, bool), desired: (i32, u64, bool)) -> bool {
     job == desired
@@ -55,6 +90,7 @@ pub fn wire(
     let smoke_preview = !regular && std::env::args_os().nth(1).is_some_and(|s| s == "--smoke");
     w.on_change_mode(move |mode| {
         if !(0..=2).contains(&mode) { return; }
+        crate::ui_watch::mark(crate::ui_watch::Phase::Selection);
         local.stop();
         let Some(ui) = weak.upgrade() else { return };
         if !crate::hid::mapped::source_bridge()
@@ -83,7 +119,8 @@ pub fn wire(
                         timer.stop();
                         notify(&ui, -1, "未确认虚拟手柄切换，请检查输出");
                     }
-                    LocalAction::Request => { mapped::request(mode); }
+                    LocalAction::Request if dispatch_ready(since.elapsed(), None) => { mapped::request(mode); }
+                    LocalAction::Request => (),
                     LocalAction::Wait => (),
                 }
             });
@@ -127,7 +164,9 @@ pub fn wire(
         sync.borrow_mut().cancel();
         queue.set(Some((mode, ed.version)));
         clock.set(Instant::now());
-        ui.set_mode(mode);
+        // display_mode() previews target_mode during debounce. Keep the
+        // confirmed family if a layout edit cancels before dispatch, so
+        // selecting the same target again still reaches the engine.
         ui.set_target_mode(mode);
         ui.set_sync_result(0);
         ui.set_status(format!("正在切换至 {}…", ["Xbox", "PS", "NS"][mode as usize]).into());
@@ -137,6 +176,7 @@ pub fn wire(
     let mut last_ps = crate::ps::wanted(1);
     let mut last_ns = crate::ps::wanted(2);
     let mut dispatched = None;
+    let mut attached: Option<Instant> = None;
     let mut followup_sync: Vec<Instant> = Vec::new();
     timer.start(
         slint::TimerMode::Repeated,
@@ -203,6 +243,12 @@ pub fn wire(
             };
             followup_sync.clear();
             let game = ui.get_game_mode();
+            if ui.get_stopping() {
+                dispatched = None;
+                request.set(None);
+                ui.set_target_mode(-1);
+                return;
+            }
             if engine.borrow().changing() {
                 return;
             }
@@ -228,6 +274,13 @@ pub fn wire(
                 fail("布局或输出状态已改变，已取消待应用的切换".into());
                 return;
             }
+            if dispatched.is_some() {
+                // A -> B -> A can momentarily match the completion of the
+                // first A. Do not submit a Steam layout during a click burst.
+                if !completion_ready(&mut attached, Instant::now(), last.get().elapsed()) {
+                    return;
+                }
+            }
             if let Some(target) = dispatched.take() {
                 if !current(target, (mode, version, game)) {
                     return;
@@ -237,7 +290,7 @@ pub fn wire(
                     return;
                 }
             } else {
-                if last.get().elapsed() < Duration::from_millis(15) {
+                if !dispatch_ready(last.get().elapsed(), attached.map(|t| t.elapsed())) {
                     return;
                 }
                 if let Err(e) = engine.borrow_mut().mode(&ui, mode) {
@@ -245,6 +298,7 @@ pub fn wire(
                     return;
                 }
                 if engine.borrow().changing() {
+                    attached = None;
                     dispatched = Some((mode, version, game));
                     return;
                 }
@@ -265,6 +319,7 @@ pub fn wire(
             }
             // Commit only once the final requested device has actually switched.
             if ed.path.is_some() {
+                crate::ui_watch::mark(crate::ui_watch::Phase::Layout);
                 let (doc, _) = match catalog::for_output(&ed, mode, game) {
                     Ok(pair) => pair,
                     Err(e) => {
@@ -279,6 +334,7 @@ pub fn wire(
                     *ed = doc;
                     ed.draw(&ui, ui.get_set_index() as usize);
                 }
+                crate::ui_watch::mark(crate::ui_watch::Phase::SteamSync);
                 live.borrow_mut().select(&ui, &ed, false);
             } else {
                 ui.set_status("已选择手柄类型，等待选择布局".into());

@@ -9,8 +9,12 @@ param(
     [switch]$WaitForAck,
     [switch]$PacedHost,
     [switch]$WithMotion,
-    [string]$CargoLog
+    [string]$CargoLog,
+    [switch]$DirectMotion,
+    [switch]$NeutralMotion
 )
+if ($DirectMotion -and $NeutralMotion) { throw 'Select either MS off or the neutral MS profile.' }
+if ($DirectMotion -or $NeutralMotion) { $WithMotion = $true }
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'Run the relay replay on Windows.' }
 $buildLogs = @()
@@ -50,7 +54,7 @@ $map = Join-Path $build ("buildtemp\relay-replay-" + [Guid]::NewGuid().ToString(
 $worker = [IO.Path]::ChangeExtension($map, 'test.exe')
 $old = @{}
 foreach ($k in 'PATH','GOROOT','GOPATH','GOCACHE','GOMODCACHE','GOWORK','GOPROXY','GOENV','GOTOOLCHAIN','GOFLAGS','CGO_ENABLED','TEMP','TMP',
-                'SISR_QA_REPLAY_CHILD','SISR_QA_REPLAY_READS','SISR_QA_REPLAY_SAMPLES','SISR_QA_REPLAY_RATES','SISR_QA_REPLAY_RESULT','SISR_QA_REPLAY_WAIT','SISR_QA_REPLAY_PACED_HOST') {
+                'SISR_QA_REPLAY_CHILD','SISR_QA_REPLAY_READS','SISR_QA_REPLAY_SAMPLES','SISR_QA_REPLAY_RATES','SISR_QA_REPLAY_RESULT','SISR_QA_REPLAY_WAIT','SISR_QA_REPLAY_PACED_HOST','SISR_QA_REPLAY_DIRECT') {
     $old[$k] = [Environment]::GetEnvironmentVariable($k,'Process')
 }
 [IO.Directory]::CreateDirectory((Split-Path -Parent $outFile)) | Out-Null
@@ -68,6 +72,7 @@ try {
     $env:GOFLAGS = '-buildvcs=false'
     $env:CGO_ENABLED = '0'
     $env:SISR_QA_REPLAY_CHILD = $null
+    $env:SISR_QA_REPLAY_DIRECT = if ($DirectMotion) { '1' } elseif ($NeutralMotion) { 'neutral' } else { '0' }
     $env:SISR_QA_REPLAY_READS = [string]$PendingReads
     $env:SISR_QA_REPLAY_RESULT = $outFile
     $env:SISR_QA_REPLAY_SAMPLES = [string]$Samples

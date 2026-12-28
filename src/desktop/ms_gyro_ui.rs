@@ -405,7 +405,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
             "补偿平时握持手柄的左右侧倾角度。玩家/世界空间由重力参考对正，默认留 0°。",
         ),
         Field::ms_grip_toolbar(),
-        toggle("自动校准陀螺仪偏移", "ms_autocal", true),
+        toggle("自动校准陀螺仪偏移", "ms_autocal", false),
     ]);
 
     // 3. MotionStudio Response Curves & Interactive Canvas
@@ -475,7 +475,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                 "ms_fast_mult",
                 100,
                 500,
-                160,
+                100,
                 100.,
                 "×",
                 "快速甩手时达到的最高灵敏度倍率。设为 1.00× 等同于关闭加速。",
@@ -553,7 +553,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
     // 4. Smoothing & Deadzone
     rows.extend([
         section("防抖与死区"),
-        choice("平滑方式", "ms_smoothing", 2, &SmoothingKind::NAMES),
+        choice("平滑方式", "ms_smoothing", 0, &SmoothingKind::NAMES),
         choice("平滑作用轴", "ms_smooth_axis", 0, &AxisMask::NAMES),
     ]);
     match cfg.smoothing {
@@ -964,6 +964,7 @@ pub(super) fn draw_banner(f: &mut Frame, x: i32, y: i32, w: i32) {
     let phys_label = crate::hid::winusb::physical_label();
     let xbox_no_imu = matches!(phys_label, Some("Xbox 360" | "Xbox One"));
     let t = motion_ms::telemetry();
+    let direct = motion_ms::relay_passes_through();
 
     let (dot_col, status_line) = if xbox_no_imu {
         (
@@ -973,6 +974,14 @@ pub(super) fn draw_banner(f: &mut Frame, x: i32, y: i32, w: i32) {
                 phys_label.unwrap_or("Xbox")
             ),
         )
+    } else if direct && shield_on && motion_ms::output_bias_active() {
+        (GREEN, "中转手柄 · 已校准静止零偏，保留 1∶1 增益和原始加速度".into())
+    } else if direct && shield_on {
+        if crate::hid::winusb::physical_connected() {
+            (GREEN, "中转手柄 · 六轴 1∶1 直通，保留三轴角速度和三轴加速度".into())
+        } else {
+            (CYAN, "中转手柄 · 六轴 1∶1 直通，等待连接实体手柄".into())
+        }
     } else if shield_on && crate::hid::winusb::physical_connected() {
         let mode_tag = if crate::hid::switcher::is_hidhide_only() {
             "HIDHIDE 免换驱动"
@@ -1026,10 +1035,14 @@ pub(super) fn draw_banner(f: &mut Frame, x: i32, y: i32, w: i32) {
     f.tile(x + 12, y + 10, 4, 54, dot_col).radius = 2;
     f.text(x + 24, y + 6, w - 36, 22, status_line, 13, WHITE).bold = true;
     f.text(x + 24, y + 28, w - 36, 20, vdf_tag, 12, GREEN);
-    let cal_tag = if t.bias_calibrated {
+    let cal_tag = if motion_ms::output_bias_active() {
+        "零偏已锁定"
+    } else if direct {
+        "直通时不扣除 MS 零偏"
+    } else if t.bias_calibrated {
         "零偏已锁定"
     } else {
-        "平放 0.6s 自动锁零偏"
+        "零偏未锁定"
     };
     f.text(
         x + 24,
@@ -1133,6 +1146,27 @@ fn render_calib_waveform_image(w: usize, h: usize, snap: &CalibSnapshot) -> Imag
     Image::from_rgba8_premultiplied(pixel_buf)
 }
 
+pub(super) fn draw_reset_modal(f: &mut Frame, target: &motion_ms::ResetTarget) {
+    let w = 586.min(f.w - 48);
+    let h = 256;
+    let x = (f.w - w) / 2;
+    let y = 44 + (f.h - 44 - h) / 2;
+    f.tile(0, 44, f.w, f.h - 44, 0xb0080b11).action = "dismiss".into();
+    let card = f.boxy(x, y, w, h, 0x141c26);
+    card.action = "block".into();
+    card.edge = col(0x3a4d62);
+    f.text(x + 24, y + 16, w - 84, 28, "恢复 MS 曲线默认设置？", 19, WHITE).bold = true;
+    f.icon(x + w - 46, y + 14, 32, 28, "\u{e711}", "dismiss", DIM);
+    let name = format!("{}  ·  {}", crate::i18n::tr(&target.label), crate::i18n::set_title(&target.set_title));
+    f.text(x + 24, y + 50, w - 48, 22, name, 13, CYAN).verbatim = true;
+    f.tile(x + 24, y + 84, w - 48, 1, EDGE);
+    f.text(x + 24, y + 95, w - 48, 25, "恢复六轴 1∶1 直通，保留 MS 开关和 Steam 映射。", 14, WHITE);
+    f.text(x + 24, y + 124, w - 48, 24, target.scope, 13, WHITE);
+    f.text(x + 24, y + 151, w - 48, 24, "灵敏度、握持角度、滤波和自定义控制点将恢复默认值。", 13, DIM);
+    f.btn(x + w - 272, y + 198, 102, 36, "取消", "dismiss", KEY);
+    f.btn(x + w - 158, y + 198, 134, 36, "确认恢复", "msbtn:confirm_defaults", BLUE);
+}
+
 pub(super) fn draw_calib_modal(f: &mut Frame, w: i32, h: i32) {
     let snap = motion_ms::calib_snapshot();
     let mw = 684.min(w - 40);
@@ -1149,6 +1183,7 @@ pub(super) fn draw_calib_modal(f: &mut Frame, w: i32, h: i32) {
     // Header
     f.text(mx + 20, my + 12, 340, 28, "陀螺仪静止校准", 18, WHITE).bold = true;
     let (pill_txt, pill_bg, pill_ink) = match snap.phase {
+        CalibUiPhase::Running if !snap.has_signal => ("等待实体手柄数据".into(), ROW, MUTED),
         CalibUiPhase::Running if snap.shake_resets > 0 => (
             format!("晃动已重置 · {:.1}s", snap.remaining_s),
             0x3f2d14,
@@ -1159,6 +1194,8 @@ pub(super) fn draw_calib_modal(f: &mut Frame, w: i32, h: i32) {
             0x143852,
             CYAN,
         ),
+        CalibUiPhase::Completed if motion_ms::idle_bias_active() =>
+            ("闲置校准已生效".into(), 0x1b3a24, GREEN),
         CalibUiPhase::Completed => ("校准完成 · 零偏已锁定".into(), 0x1b3a24, GREEN),
         CalibUiPhase::Idle if !snap.has_signal => ("等待实体手柄数据".into(), ROW, MUTED),
         CalibUiPhase::Idle if snap.calibrated => ("已校准 · 实时波形监测中".into(), 0x1b3a24, GREEN),
@@ -1176,7 +1213,7 @@ pub(super) fn draw_calib_modal(f: &mut Frame, w: i32, h: i32) {
         my + 42,
         mw - 40,
         20,
-        "请将手柄平放在稳固桌面并保持静止；系统将实时绘制三轴陀螺仪波形并在 3 秒静止后自动锁定零偏。",
+        "将实体手柄平放 3 秒。校准用于中转和虚拟输出，断开手柄或停止中转后失效。",
         12,
         DIM,
     );
@@ -1218,7 +1255,7 @@ pub(super) fn draw_calib_modal(f: &mut Frame, w: i32, h: i32) {
             cw - 16,
             20,
             format!(
-                "实时 {:+.2}°/s  ·  零偏 {:+.2}",
+                "输入 {:+.2}°/s  ·  零偏 {:+.2}",
                 snap.latest_dps[idx], snap.bias_dps[idx]
             ),
             11,
@@ -1253,12 +1290,14 @@ pub(super) fn draw_calib_modal(f: &mut Frame, w: i32, h: i32) {
             "正在静止采样 · 倒计时 {:.1} 秒（当前波动 {:.2} °/s，请勿触碰手柄）",
             snap.remaining_s, snap.spread_dps
         ),
+        CalibUiPhase::Completed if motion_ms::relay_passes_through() =>
+            "静止零偏已应用，保留 1∶1 增益。点击「清除偏移」恢复原样直通。".into(),
         CalibUiPhase::Completed => format!(
             "✓ 校准完成！三轴静止零偏已应用（采样波动 {:.2} °/s）",
             snap.spread_dps
         ),
         CalibUiPhase::Idle => format!(
-            "点击下方「开始 3 秒校准」启动倒计时 · 当前实时波动 {:.2} °/s",
+            "点击下方按钮开始静止校准 · 当前波动 {:.2} °/s",
             snap.spread_dps
         ),
     };

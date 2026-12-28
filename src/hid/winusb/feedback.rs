@@ -3,15 +3,39 @@
 use super::super::mapped;
 use std::{
     os::windows::io::AsRawHandle,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, Weak},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 const AUTO_STOP: Duration = Duration::from_millis(450);
 
+// The bundled SDL drivers space Pro Controller reports at least 30 ms
+// apart and refresh at 50 ms. The Pro 2 consumes a new sample every 12 ms.
+#[derive(Clone, Copy)]
+pub(in crate::hid) enum Timing {
+    Latched,
+    Switch,
+    Switch2,
+}
+
+impl Timing {
+    fn limits(self) -> (Duration, Option<Duration>) {
+        let ms = Duration::from_millis;
+        match self {
+            Self::Latched => (Duration::ZERO, None),
+            Self::Switch => (ms(30), Some(ms(50))),
+            Self::Switch2 => (ms(12), Some(ms(12))),
+        }
+    }
+}
+
 pub(in crate::hid) trait Output: Send + 'static {
+    fn timing(&self) -> Timing {
+        Timing::Latched
+    }
     fn rumble(&mut self, large: u8, small: u8) -> bool;
+    fn prepare(&mut self) {}
     fn nudge(&mut self) {}
     fn acknowledge(&self, seq: u64, ok: bool) {
         mapped::acknowledge(seq, ok);
@@ -21,13 +45,14 @@ pub(in crate::hid) trait Output: Send + 'static {
 #[derive(Default)]
 struct Mailbox {
     latest: Option<(u64, u8, u8, Instant)>,
-    stop: bool,
+    stop: Option<u64>,
     nudge: bool,
     closed: bool,
 }
 enum Action {
     Pulse(u64, u8, u8, Instant),
-    Stop,
+    Stop(u64),
+    Timer,
     Nudge,
     Exit,
 }
@@ -38,15 +63,64 @@ struct Shared {
     wake: Condvar,
 }
 
+// Only a physical reader publishes a mailbox. Producers never own the
+// reader, never touch HID handles and do not wait for the next input packet.
+#[derive(Default)]
+struct Relay(Mutex<Weak<Shared>>);
+static RELAY: Relay = Relay(Mutex::new(Weak::new()));
+
+impl Relay {
+    fn attach(&self, shared: &Arc<Shared>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(shared);
+    }
+
+    fn submit(&self, pulse: (u64, u8, u8, Instant)) -> bool {
+        let writer = self.0.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+        writer.is_some_and(|w| w.enqueue(Some(pulse)))
+    }
+}
+
+pub(in crate::hid) fn submit(seq: u64, left: u8, right: u8) -> bool {
+    RELAY.submit((seq, left, right, Instant::now()))
+}
+
 impl Shared {
-    fn next(&self, deadline: Option<Instant>) -> Action {
+    fn enqueue(&self, pulse: Option<(u64, u8, u8, Instant)>) -> bool {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
+            return false;
+        }
+        match pulse {
+            None => q.nudge = true,
+            Some((seq, 0, 0, _)) => {
+                q.latest = None;
+                q.stop = Some(seq);
+            }
+            Some(pulse) => q.latest = Some(pulse),
+        }
+        drop(q);
+        self.wake.notify_one();
+        true
+    }
+
+    fn next(&self, earliest: Instant, deadline: Option<Instant>) -> Action {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if q.closed {
                 return Action::Exit;
             }
-            if std::mem::take(&mut q.stop) {
-                return Action::Stop;
+            // While rate limited, collect changes in the same one-slot mailbox.
+            // A stop takes priority over every later nonzero command.
+            if let Some(wait) = earliest.checked_duration_since(Instant::now()) {
+                q = self
+                    .wake
+                    .wait_timeout(q, wait)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
+            if let Some(seq) = q.stop.take() {
+                return Action::Stop(seq);
             }
             if let Some((seq, l, r, at)) = q.latest.take() {
                 return Action::Pulse(seq, l, r, at);
@@ -56,7 +130,7 @@ impl Shared {
             }
             q = if let Some(end) = deadline {
                 let Some(wait) = end.checked_duration_since(Instant::now()) else {
-                    return Action::Stop;
+                    return Action::Timer;
                 };
                 self.wake
                     .wait_timeout(q, wait)
@@ -69,9 +143,18 @@ impl Shared {
     }
 
     fn run(&self, mut output: impl Output) {
+        output.prepare();
+        let (minimum, period) = output.timing().limits();
+        let mut earliest = Instant::now();
         let mut deadline = None;
+        let mut refresh = None;
         loop {
-            match self.next(deadline) {
+            let wake = match (deadline, refresh) {
+                (Some(stop), Some((at, _, _))) => Some(std::cmp::min(at, stop)),
+                _ => deadline,
+            };
+            let action = self.next(earliest, wake);
+            match action {
                 Action::Pulse(seq, large, small, at) => {
                     if at.elapsed() > mapped::RUMBLE_MAX_AGE {
                         output.acknowledge(seq, false);
@@ -79,11 +162,27 @@ impl Shared {
                     }
                     let ok = output.rumble(large, small);
                     output.acknowledge(seq, ok);
-                    // Even an unconfirmed transfer may have reached the pad.
+                    // Refreshes do not count as new game input. Only a producer
+                    // can extend this watchdog, even when the UI stops ticking.
                     deadline = Some(at + AUTO_STOP);
+                    refresh = period
+                        .filter(|_| ok)
+                        .map(|p| (Instant::now() + p, large, small));
                 }
-                Action::Stop => {
-                    deadline = if output.rumble(0, 0) {
+                Action::Timer if deadline.is_some_and(|end| Instant::now() < end) => {
+                    if let Some((_, large, small)) = refresh.take()
+                        && output.rumble(large, small)
+                    {
+                        refresh = period.map(|p| (Instant::now() + p, large, small));
+                    }
+                }
+                Action::Stop(_) | Action::Timer => {
+                    refresh = None;
+                    let stopped = output.rumble(0, 0);
+                    if let Action::Stop(seq) = action {
+                        output.acknowledge(seq, stopped);
+                    }
+                    deadline = if stopped {
                         None
                     } else {
                         Some(Instant::now() + AUTO_STOP)
@@ -97,6 +196,7 @@ impl Shared {
                     break;
                 }
             }
+            earliest = Instant::now() + minimum;
         }
     }
 }
@@ -107,46 +207,35 @@ pub(in crate::hid) struct Feedback {
 }
 
 impl Feedback {
-    fn post<O: Output>(
-        &mut self,
-        source: impl FnOnce() -> O,
-        pulse: Option<(u64, u8, u8, Instant)>,
-    ) {
+    fn start<O: Output>(&mut self, source: impl FnOnce() -> O) -> Option<&Arc<Shared>> {
         if self.writer.is_none() {
             let shared = Arc::new(Shared::default());
             let worker = Arc::clone(&shared);
             let output = source();
             let task = thread::Builder::new()
                 .name("controller-feedback".into())
-                .spawn(move || worker.run(output));
-            let Ok(task) = task else {
-                if let Some((seq, _, _, _)) = pulse {
-                    mapped::acknowledge(seq, false);
-                }
-                return;
-            };
+                .spawn(move || worker.run(output))
+                .ok()?;
             self.writer = Some((shared, task));
         }
-        let Some((shared, _)) = &self.writer else {
-            return;
-        };
-        let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        match pulse {
-            None => q.nudge = true,
-            Some((_, 0, 0, _)) => {
-                q.latest = None;
-                q.stop = true;
-            }
-            Some(pulse) => q.latest = Some(pulse),
-        }
-        drop(q);
-        shared.wake.notify_one();
+        self.writer.as_ref().map(|(shared, _)| shared)
     }
 
-    pub(in crate::hid) fn poll<O: Output>(&mut self, source: impl FnOnce() -> O) {
-        if let Some(pulse) = mapped::take_rumble() {
-            // Time spent waiting for a physical report counts toward MAX_AGE.
-            self.post(source, Some(pulse));
+    pub(in crate::hid) fn bind(&mut self, output: impl Output) {
+        if let Some(shared) = self.start(|| output) {
+            RELAY.attach(shared);
+        }
+    }
+
+    pub(in crate::hid) fn post<O: Output>(
+        &mut self,
+        source: impl FnOnce() -> O,
+        pulse: Option<(u64, u8, u8, Instant)>,
+    ) {
+        if !self.start(source).is_some_and(|w| w.enqueue(pulse))
+            && let Some((seq, _, _, _)) = pulse
+        {
+            mapped::acknowledge(seq, false);
         }
     }
 
@@ -215,6 +304,79 @@ mod tests {
         }
     }
 
+    struct Streamed(Sender<Log>, Timing);
+    impl Output for Streamed {
+        fn timing(&self) -> Timing {
+            self.1
+        }
+        fn rumble(&mut self, l: u8, r: u8) -> bool {
+            self.0.send(Log::Write(l, r)).unwrap();
+            true
+        }
+        fn acknowledge(&self, seq: u64, ok: bool) {
+            self.0.send(Log::Ack(seq, ok)).unwrap();
+        }
+    }
+
+    #[test]
+    fn switch_refreshes_keep_the_last_value_but_cannot_extend_the_watchdog() {
+        for timing in [Timing::Switch, Timing::Switch2] {
+            let (tx, rx) = channel();
+            let mut f = Feedback::default();
+            let at = Instant::now();
+            f.post(|| Streamed(tx, timing), Some((4, 77, 19, at)));
+            assert_eq!(read(&rx), Log::Write(77, 19));
+            assert_eq!(read(&rx), Log::Ack(4, true));
+            assert_eq!(read(&rx), Log::Write(77, 19));
+            assert!(at.elapsed() >= timing.limits().0);
+            loop {
+                let event = read(&rx);
+                if event == Log::Write(0, 0) {
+                    break;
+                }
+                assert_eq!(event, Log::Write(77, 19));
+                assert!(at.elapsed() < Duration::from_secs(3));
+            }
+            assert!(at.elapsed() >= AUTO_STOP);
+            f.close();
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn switch_stop_cancels_refresh_and_wins_over_a_queued_pulse() {
+        let (tx, rx) = channel();
+        let mut f = Feedback::default();
+        f.post(
+            || Streamed(tx, Timing::Switch),
+            Some((1, 7, 8, Instant::now())),
+        );
+        assert_eq!(read(&rx), Log::Write(7, 8));
+        assert_eq!(read(&rx), Log::Ack(1, true));
+        f.post(never, Some((2, 0, 0, Instant::now())));
+        f.post(never, Some((3, 27, 21, Instant::now())));
+        expect_stop(&rx, Log::Write(7, 8));
+        assert_eq!(read(&rx), Log::Ack(2, true));
+        assert_eq!(read(&rx), Log::Write(27, 21));
+        assert_eq!(read(&rx), Log::Ack(3, true));
+        f.post(never, Some((4, 0, 0, Instant::now())));
+        expect_stop(&rx, Log::Write(27, 21));
+        assert_eq!(read(&rx), Log::Ack(4, true));
+        f.close();
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn expect_stop(rx: &Receiver<Log>, previous: Log) {
+        for _ in 0..128 {
+            let event = read(rx);
+            if event == Log::Write(0, 0) {
+                return;
+            }
+            assert_eq!(event, previous);
+        }
+        panic!("switch refresh did not stop");
+    }
+
     fn read(rx: &Receiver<Log>) -> Log {
         rx.recv_timeout(Duration::from_secs(3)).unwrap()
     }
@@ -239,12 +401,37 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(read(&rx), Log::Ack(1, true));
         assert_eq!(read(&rx), Log::Write(0, 0));
+        assert_eq!(read(&rx), Log::Ack(1002, true));
         assert_eq!(read(&rx), Log::Write(42, 6));
         assert_eq!(read(&rx), Log::Ack(1003, false));
         assert_eq!(read(&rx), Log::Nudge);
         f.close();
         assert_eq!(read(&rx), Log::Write(0, 0)); // even after an uncertain write
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn relay_writes_without_an_input_report_and_never_replays_after_reconnect() {
+        let port = Relay::default();
+        let mut f = Feedback::default();
+        let (tx, rx) = channel();
+        assert!(!port.submit((7, 13, 22, Instant::now())));
+        port.attach(f.start(|| Probe(tx, None)).unwrap());
+        assert!(port.submit((8, 17, 29, Instant::now())));
+        assert_eq!(read(&rx), Log::Write(17, 29));
+        assert_eq!(read(&rx), Log::Ack(8, true));
+        assert!(port.submit((9, 0, 0, Instant::now())));
+        assert_eq!(read(&rx), Log::Write(0, 0));
+        assert_eq!(read(&rx), Log::Ack(9, true));
+        f.close();
+        assert!(!port.submit((10, 13, 22, Instant::now())));
+        let (tx, next) = channel();
+        port.attach(f.start(|| Probe(tx, None)).unwrap());
+        assert!(port.submit((11, 14, 7, Instant::now())));
+        assert_eq!(read(&next), Log::Write(14, 7));
+        assert_eq!(read(&next), Log::Ack(11, true));
+        f.close();
+        assert_eq!(read(&next), Log::Write(0, 0));
     }
 
     #[test]

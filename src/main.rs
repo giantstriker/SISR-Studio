@@ -16,6 +16,7 @@ mod i18n;
 mod isolation;
 mod live_rows;
 mod mode_switch;
+mod ui_watch;
 mod motion_ms;
 mod pads;
 mod picker;
@@ -570,6 +571,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let preferences = desktop::prefs();
     i18n::install(&w, &preferences, args.first().is_some_and(|s|s=="--smoke"));
     if regular {
+        motion_ms::init_idle_calibration(&preferences);
         let _ = motion_ms::enabled();
     }
     let game = regular && preferences["GameMode"].as_bool().unwrap_or(false);
@@ -668,7 +670,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::time::Duration::from_millis(16),
         move || {
             if let Some(w) = weak.upgrade() {
+                crate::ui_watch::mark(crate::ui_watch::Phase::Engine);
                 eng.borrow_mut().tick(&w);
+                crate::ui_watch::mark(crate::ui_watch::Phase::Access);
                 if hid::switcher::suspend_hid(){
                     if !suspended {
                         drop(pads.take());
@@ -688,13 +692,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+                // The relay owns USB detach/attach. Do not pump SDL or open
+                // transient HID interfaces on the window thread in this gap.
+                // The independent engine and capture workers continue running.
+                crate::ui_watch::mark(crate::ui_watch::Phase::Switch);
+                if eng.borrow().changing() {
+                    if let Some(p) = &mut pads {
+                        p.resume_scan = true;
+                        p.physical_reports.clear();
+                    }
+                    return;
+                }
+                crate::ui_watch::mark(crate::ui_watch::Phase::Reports);
                 let reports=signals.reports(&w);
                 if let Some(p) = &mut pads {
                     p.poll_with_output(&w,reports.as_ref().map(|batch|batch.last.model));
+                    crate::ui_watch::mark(crate::ui_watch::Phase::Motors);
                     if w.get_startup_check().is_empty() && (regular || w.get_page()==5) { vibration.tick(&w,p); }
                 }
+                crate::ui_watch::mark(crate::ui_watch::Phase::Preview);
                 signals.tick(&w, pads.as_ref(),reports.as_ref());
                 live_rows::tick(&w);
+                crate::ui_watch::mark(crate::ui_watch::Phase::Events);
             }
         },
     );
@@ -1248,6 +1267,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Ok(mut desk) = desk.try_borrow_mut() else {
                 return slint::CloseRequestResponse::KeepWindowShown;
             };
+            if let Some(w) = weak.upgrade() { desk.leave_motion(&w); }
             if let Err(error) = desk.release_access() {
                 drop(desk);
                 if !desktop::ask(&format!("GIH 释放失败。{error}\n\n退出后授权将在续期停止后超时。是否退出？")) {
@@ -1310,7 +1330,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = slint::quit_event_loop();
         });
     }
+    let watchdog = regular.then(ui_watch::start);
     let result = w.run();
+    drop(watchdog);
+    if let Ok(mut desk) = desk.try_borrow_mut() { desk.leave_motion(&w); }
     // Also cover non-window exits, including event-loop failures.
     if let Err(error) = hid::kbm_guard::stop() {
         eprintln!("{error}");

@@ -1,31 +1,33 @@
+use crate::rumble::MAX_GAIN;
 use super::{BLUE, CYAN, DIM, Desk, EDGE, Frame, INK, KEY, ROW, SURF, Studio, WHITE, col};
 
 pub(super) const PAGE: i32 = 5;
 
 // Slint sliders send a normalized position once on release.
-fn intensity(current: u8, value: &str) -> Result<u8, String> {
+const POSITION_STEP: u32 = 100_000 / MAX_GAIN as u32;
+fn intensity(current: u16, value: &str) -> Result<u16, String> {
     match value {
-        "inc" => Ok(current.saturating_add(1).min(200)),
+        "inc" => Ok(current.saturating_add(1).min(MAX_GAIN)),
         "dec" => Ok(current.saturating_sub(1)),
         _ => value
             .parse::<u32>()
             .ok()
             .filter(|&v| v <= 100_000)
-            .map(|v| ((v + 250) / 500) as u8)
-            .ok_or_else(|| "振动强度应在 0% 到 200% 之间".to_owned()),
+            .map(|v| ((v + POSITION_STEP / 2) / POSITION_STEP) as u16)
+            .ok_or_else(|| "振动强度应在 0% 到 800% 之间".to_owned()),
     }
 }
 
-fn motor(f: &mut Frame, x: i32, y: i32, width: i32, label: &str, channel: &str, level: u8) {
+fn motor(f: &mut Frame, x: i32, y: i32, width: i32, label: &str, channel: &str, level: u16) {
     f.text(x + 17, y, 96, 30, label, 14, INK);
     let action = format!("rumb:{channel}");
     let slider = f.tile(x + 122, y + 1, width - 283, 28, 0);
     slider.kind = 14;
-    slider.seq = i32::from(level) * 500;
+    slider.seq = i32::from(level) * POSITION_STEP as i32;
     slider.action = action.clone().into();
     for (offset, symbol, suffix, enabled) in [
         (width - 136, "−", "dec", level > 0),
-        (width - 45, "+", "inc", level < 200),
+        (width - 45, "+", "inc", level < MAX_GAIN),
     ] {
         let id = if enabled {
             format!("{action}:{suffix}")
@@ -62,7 +64,7 @@ impl Desk {
             68,
             110,
             30,
-            "测试振动",
+            if u.get_game_mode() { "测试实体振动" } else { "测试振动" },
             "rumb:test",
             BLUE,
         );
@@ -126,9 +128,9 @@ impl Desk {
         } else if !cfg.game {
             "全局模式 · 游戏振动回传已关闭"
         } else if !u.get_running() || u.get_paused() || u.get_stopping() {
-            "全局模式 · 输出已暂停，仍可测试实体手柄振动"
+            "全局模式 · 请恢复输出后测试振动"
         } else if u.get_output_stage() != 4 || u.get_virtual_model() == 0 {
-            "全局模式 · 等待虚拟手柄连接，仍可测试实体手柄振动"
+            "全局模式 · 请等待虚拟手柄连接后测试振动"
         } else if u.get_virtual_model() != super::selected_output(u) {
             "全局模式 · 当前虚拟手柄与所选目标不同，请核对左下角的型号"
         } else if !u.get_virtual_readback() {
@@ -137,7 +139,12 @@ impl Desk {
             "全局模式 · 虚拟手柄已连接，游戏需支持振动"
         };
         f.text(left, 590, width, 28, relay, 13, CYAN);
-        f.text(left, 620, width, 24, "从当前虚拟手柄发起测试。写入成功后，请手动确认实体手柄是否振动。", 12, DIM);
+        let test_detail = if u.get_game_mode() {
+            "游戏模式仅测试实体手柄。游戏中的振动由游戏或 Steam 控制。"
+        } else {
+            "从当前虚拟手柄发起测试。写入成功后，请手动确认实体手柄是否振动。"
+        };
+        f.text(left, 620, width, 24, test_detail, 12, DIM);
         let bw = (width - 24) / 3;
         for (i, (label, act)) in [
             ("左马达测试", "rumb:brand_xbox"),
@@ -154,7 +161,7 @@ impl Desk {
             551,
             width,
             23,
-            "0% 关闭该马达，100% 为原始强度，最高可调至 200%。实际强度受手柄限制。",
+            "0% 关闭该马达，100% 为原始强度，最高可调至 800%。实际强度受手柄限制。",
             12,
             DIM,
         );
@@ -176,19 +183,19 @@ impl Desk {
                 cfg.right = 100;
             }
             ("test", "") => {
-                crate::rumble::test();
+                crate::rumble::test(u, 0);
                 return Ok(());
             }
             ("brand_xbox", "") => {
-                crate::rumble::test_brand(1);
+                crate::rumble::test(u, 1);
                 return Ok(());
             }
             ("brand_ps", "") => {
-                crate::rumble::test_brand(2);
+                crate::rumble::test(u, 2);
                 return Ok(());
             }
             ("brand_ns", "") => {
-                crate::rumble::test_brand(3);
+                crate::rumble::test(u, 3);
                 return Ok(());
             }
             _ => return Ok(()),
@@ -201,18 +208,18 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::intensity;
+    use super::{intensity, MAX_GAIN, POSITION_STEP};
 
     #[test]
     fn slider_rounds_to_nearest_percent_and_steps_stay_in_range() {
-        for step in 0..=200u8 {
-            let position = (u32::from(step) * 500).to_string();
+        for step in 0..=MAX_GAIN {
+            let position = (u32::from(step) * POSITION_STEP).to_string();
             assert_eq!(intensity(0, &position).unwrap(), step);
         }
-        assert_eq!(intensity(0, "50249").unwrap(), 100);
-        assert_eq!(intensity(0, "50250").unwrap(), 101);
+        assert_eq!(intensity(0, "12562").unwrap(), 100);
+        assert_eq!(intensity(0, "12563").unwrap(), 101);
         assert_eq!(intensity(0, "dec").unwrap(), 0);
-        assert_eq!(intensity(200, "inc").unwrap(), 200);
+        assert_eq!(intensity(800, "inc").unwrap(), 800);
         assert!(intensity(0, "100001").is_err());
         assert!(intensity(100, "-1").is_err());
     }

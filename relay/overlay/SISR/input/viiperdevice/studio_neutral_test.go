@@ -42,3 +42,28 @@ func TestNeutralOverwritesPendingInputAndEffects(t *testing.T) {
 		})
 	}
 }
+
+func TestIdleRefreshPreservesPulseAndSequencedStop(t *testing.T) {
+	for _, mode := range []Type{DeviceTypeXbox360, DeviceTypeDualShock4, DeviceTypeNS1Pro, DeviceTypeNS2Pro, DeviceTypeDualSense, DeviceTypeDualSenseEdge} {
+		t.Run(string(mode), func(t *testing.T) {
+			d := testPad(t)
+			d.deviceInfo = &viiperclient.Device{Type: string(mode)}
+			d.stateChan = make(chan queuedState, 2)
+			// The decoder stores one common packet for all six USB types.
+			for _, frame := range []*xbox360.XRumbleState{{LeftMotor: 130, RightMotor: 102}, {}} {
+				want := d.CaptureRumble(frame)
+				d.effects.Store(&Effects{1})
+				for i := 0; i < 3; i++ {
+					d.RefreshNeutralInput()
+					if want == 0 || d.RumblePacket() != want || d.EffectsPacket()[0] != 1 || len(d.stateChan) != 1 {
+						t.Fatalf("lost USB feedback after %d refreshes: %x, want %x", i+1, d.RumblePacket(), want)
+					}
+				}
+			}
+			d.ClearFeedback()
+			if d.RumblePacket() != 0 || d.EffectsPacket() != [32]byte{} {
+				t.Fatal("feedback from a detached controller carried over")
+			}
+		})
+	}
+}
