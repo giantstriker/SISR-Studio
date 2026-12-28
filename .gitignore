@@ -46,3 +46,6 @@
 /tools/qa/*.exe
 **/bin/
 **/obj/
+/installer/setup_stub.exe
+/installer/setup_res.o
+/uninstaller/uninstall_res.o

@@ -941,12 +941,6 @@ pub(super) fn translate_switch_pro_with_subframes(raw: &[u8; SIZE], stamp: u16) 
     (out, subframes)
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-fn translate_switch_pro(raw: &[u8; SIZE]) -> [u8; SIZE] {
-    translate_switch_pro_with_subframes(raw, 938).0
-}
-
 fn translate_xbox360(raw: &[u8; SIZE]) -> [u8; SIZE] {
     let mut out = [0u8; SIZE];
     out[0] = 1;

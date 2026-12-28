@@ -18,7 +18,7 @@ Licenses templates examples
 SKIP = {"bin", "obj", "out", "build", "target", "__pycache__", ".git"}
 EXTENSIONS = set("""
 .rs .js .go .mod .work .inc .tmpl .py .mjs .cs .csproj .cpp .c .h
-.inf .manifest .rc .nsi .ps1 .md .txt .vdf .ico .png
+.inf .manifest .rc .ps1 .md .txt .vdf .ico .png
 """.split())
 
 
@@ -29,6 +29,15 @@ def sources():
         if path.is_symlink():
             raise ValueError(path)
         yield path
+    # Standalone workspaces keep Packaging beside Source. Never read outside ROOT.
+    for path in ("Packaging/Build.cmd", "Packaging/Package.ps1", "Packaging/Repack.cmd",
+                 "vendor/gamepad-hidhide/LICENSE", "vendor/gamepad-hidhide/NOTICE",
+                 "vendor/gamepad-hidhide/README.md"):
+        source = ROOT / path
+        if source.is_symlink():
+            raise ValueError(source)
+        if source.is_file():
+            yield source
     for tree in TREES:
         for folder, dirs, names in os.walk(ROOT / tree):
             base = Path(folder)
