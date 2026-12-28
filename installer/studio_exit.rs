@@ -678,21 +678,40 @@ mod tests {
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         let start = Instant::now();
         let mut received = None;
+        // Pin the vetoing window until the parent actually observed the result.
+        // If the parent exits, its stdin pipe closes and the child fails promptly.
+        let release = veto.then(|| {
+            std::thread::spawn(|| {
+                let mut byte = [0u8];
+                std::io::Read::read_exact(&mut std::io::stdin(), &mut byte).unwrap();
+                assert_eq!(byte, [1]);
+            })
+        });
         loop {
             if unsafe { PeekMessageW(&mut msg, window, WM_CLOSE, WM_CLOSE, 1) } != 0 {
                 assert_eq!(msg.message, WM_CLOSE);
                 assert!(received.is_none(), "duplicate close request");
                 received = Some(Instant::now());
             }
-            if received.is_some_and(|t| !veto || t.elapsed() >= Duration::from_millis(1100)) {
+            if received.is_some()
+                && release.as_ref().is_none_or(|signal| signal.is_finished())
+            {
                 break;
             }
             assert!(
                 start.elapsed() < Duration::from_secs(10),
-                "never received WM_CLOSE"
+                "child timed out waiting for WM_CLOSE or test release"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        if let Some(signal) = release {
+            signal.join().unwrap();
+        }
+        assert_eq!(
+            unsafe { PeekMessageW(&mut msg, window, WM_CLOSE, WM_CLOSE, 1) },
+            0,
+            "duplicate close request"
+        );
         unsafe {
             DestroyWindow(window);
         }
@@ -715,6 +734,7 @@ mod tests {
                     "studio_exit::tests::real_hidden_window_exits_once_and_veto_is_respected",
                 ])
                 .env(MODE, mode)
+                .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
@@ -779,6 +799,8 @@ mod tests {
                 assert_eq!(result.unwrap(), None);
             } else {
                 assert!(result.unwrap_err().contains(&format!("PID {}", child.id())));
+                assert!(child.try_wait().unwrap().is_none());
+                std::io::Write::write_all(&mut child.stdin.take().unwrap(), &[1]).unwrap();
             }
             assert!(child.wait().unwrap().success());
             if let Some(mut next) = late {
