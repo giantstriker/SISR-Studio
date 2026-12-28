@@ -812,7 +812,7 @@ fn register_uninstall(install_dir: &Path, exe_path: &Path, uninst_exe: &Path) ->
     }
     let version = include_str!("../Cargo.toml").lines()
         .find_map(|s| s.strip_prefix("version = \"").and_then(|v| v.strip_suffix('"')))
-        .unwrap_or("0.2.2-alpha");
+        .unwrap_or("0.2.3-alpha");
     let written = [
         set_reg_sz(hkey, "InstallLocation", &install_dir.to_string_lossy()),
         set_reg_sz(hkey, "UninstallString", &format!("\"{}\"", uninst_exe.display())),
