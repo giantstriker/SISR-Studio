@@ -376,7 +376,7 @@ impl Desk {
             let k = a.key;
             match a.kind {
                 Kind::Picker => {
-                    gyro::draw(f, p, set, u.get_mode(), x + 12, y + 6, w - 24);
+                    gyro::draw(f, p, set, gyro::source(u), x + 12, y + 6, w - 24);
                     gyro::draw_behavior(f, p, set, x + 12, y + 214, w - 24);
                     if gyro::current(p, set).is_ok_and(|v| v.count_ones() >= 2) {
                         let all = p
@@ -491,20 +491,20 @@ impl Desk {
         f.text(
             x,
             f.h - 32,
-            (f.w - 368 - x).max(120),
+            (f.w - 512 - x).max(60),
             32,
             "拖动滑块调整，单击数值可精确输入",
             12,
             DIM,
         );
         let (label, action) = super::shell_view::sync_badge(u);
-        let badge = f.btn(f.w - 356, f.h - 29, 84, 25, label, action, ROW);
+        let badge = f.btn(f.w - 491, f.h - 29, 116, 25, if document::copy_only(u) {"仅预览"} else {label}, action, ROW);
         badge.radius = 12;
         badge.font = 11;
-        f.toggle(f.w - 264, f.h - 26, u.get_syncing(), "sync");
-        f.text(f.w - 218, f.h - 32, 56, 32, "实时同步", 12, WHITE);
-        f.btn(f.w - 154, f.h - 29, 66, 25, "保存改动", "savechanges", KEY).font = 12;
-        f.btn(f.w - 82, f.h - 29, 68, 25, "应用改动", "apply", BLUE).font = 12;
+        f.toggle(f.w - 365, f.h - 26, u.get_syncing(), "sync");
+        f.text(f.w - 318, f.h - 32, 70, 32, "实时同步", 12, WHITE);
+        if !document::copy_only(u) { f.btn(f.w - 248, f.h - 29, 108, 25, "仅保存到文件", "savechanges", KEY).font = 12; }
+        f.btn(f.w - 132, f.h - 29, 120, 25, document::shortcut(u), "apply", BLUE).font = 12;
         if let Some((key, items, y, v)) = popup {
             f.tile(0, 44, f.w, f.h - 44, 0x44000000).action = "mlist:".into();
             let start = (y + 42).min(f.h - 40 - items.len() as i32 * 36).max(48);

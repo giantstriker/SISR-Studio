@@ -72,11 +72,7 @@ func New(o *device.CreateOptions) (*NS2Pro, error) {
 		featureFlags: FeatureButtons | FeatureSticks,
 		motionStart:  time.Now(),
 	}
-	serialEnding := DefaultSerialEnding
-	if len(metaState.SerialNumber) >= 2 {
-		serialEnding = metaState.SerialNumber[len(metaState.SerialNumber)-2:]
-	}
-	d.descriptor.Strings[3] = serialEnding
+	d.descriptor.Strings[3] = usbSerial(metaState.SerialNumber)
 
 	if o != nil {
 		if o.IDVendor != nil {
@@ -105,16 +101,22 @@ func (d *NS2Pro) UpdateInputState(state InputState) {
 	}
 }
 
+func usbSerial(serial string) string {
+	if serial == device.StudioRelaySerial {
+		return serial
+	}
+	if len(serial) < 2 {
+		return DefaultSerialEnding
+	}
+	return serial[len(serial)-2:]
+}
+
 func (d *NS2Pro) SetMetaState(meta MetaState) {
 	d.stateMu.Lock()
 	defer d.stateMu.Unlock()
 	d.metaState = &meta
 	if d.descriptor.Strings != nil {
-		serialEnding := DefaultSerialEnding
-		if len(meta.SerialNumber) >= 2 {
-			serialEnding = meta.SerialNumber[len(meta.SerialNumber)-2:]
-		}
-		d.descriptor.Strings[3] = serialEnding
+		d.descriptor.Strings[3] = usbSerial(meta.SerialNumber)
 	}
 }
 

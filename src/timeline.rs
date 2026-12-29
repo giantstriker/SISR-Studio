@@ -40,6 +40,16 @@ impl Step {
             return Ok("未设");
         };
         let node = read(&format!("controller_mappings {raw}"))?;
+        Self::read_flag(&node, key)
+    }
+    fn flags(&self) -> [&'static str; FLAGS.len()] {
+        let Some(raw) = &self.raw else { return ["未设"; FLAGS.len()] };
+        let Ok(node) = read(&format!("controller_mappings {raw}")) else {
+            return ["未知"; FLAGS.len()];
+        };
+        FLAGS.map(|(_, key)| Self::read_flag(&node, key).unwrap_or("未知"))
+    }
+    fn read_flag(node: &Entry, key: &str) -> Result<&'static str, String> {
         let Some(settings) = node.get("settings") else {
             return Ok("未设");
         };
@@ -278,6 +288,23 @@ impl Timeline {
                 Event::Down(i) => Some(*i),
                 _ => None,
             })
+    }
+    // Drawing a lane needs all four values. Parse each native activator
+    // once without storing a second copy of its settings across edits.
+    pub fn lane_flags(&self, lane: usize) -> [&'static str; FLAGS.len()] {
+        let mut items = self.lane_steps(lane).map(|i| self.steps[i].flags());
+        let Some(mut row) = items.next() else {
+            return ["空"; FLAGS.len()];
+        };
+        for flags in items {
+            for (value, flag) in row.iter_mut().zip(flags) {
+                if *value != flag {
+                    *value = "混合";
+                }
+            }
+            if row.iter().all(|&s| s == "混合") { break; }
+        }
+        row
     }
     pub fn lane_flag(&self, lane: usize, key: &str) -> &'static str {
         let mut values = self
@@ -654,6 +681,9 @@ impl Timeline {
             .flatten()
             .filter(|e| matches!(e, Event::Down(_)))
             .count()
+    }
+    pub fn long_delay(&self, row: usize, col: usize) -> bool {
+        matches!(self.lanes.get(row).and_then(|lane| lane.get(col)), Some(Event::Delay(ms)) if *ms > NORMAL_DELAY)
     }
     pub fn view(&self) -> Vec<(u32, Vec<(String, u32)>)> {
         self.lanes

@@ -16,7 +16,57 @@ fn layout() -> String {
 }
 
 fn flags(m: &Timeline, lane: usize) -> [&'static str; 4] {
-    FLAGS.map(|(_, key)| m.lane_flag(lane, key))
+    let reference = FLAGS.map(|(_, key)| m.lane_flag(lane, key));
+    assert_eq!(m.lane_flags(lane), reference);
+    reference
+}
+
+#[test]
+fn paint_flags_follow_each_edit_and_preserve_unset_or_invalid_settings() {
+    let profile = Profile::parse(layout()).unwrap();
+    let mut t = Timeline::open_input(&profile, 0, "下方键", 0).unwrap();
+    assert_eq!(flags(&t, usize::MAX), ["空"; 4]);
+    assert_eq!(flags(&t, 0)[0], "混合");
+    t.toggle_lane_flag(0, "cycle:1").unwrap();
+    assert_eq!(flags(&t, 0)[0], "开");
+    for raw in [None, Some("{"), Some(r#"{ settings "bad" }"#),
+        Some(r#"{ settings { invert 1 toggle x } }"#)] {
+        for step in &mut t.steps { step.raw = raw.map(str::to_owned); }
+        flags(&t, 0);
+    }
+}
+
+#[test]
+fn large_lane_paint_matches_independent_switch_queries() {
+    let profile = Profile::parse(layout()).unwrap();
+    let mut t = Timeline::open_input(&profile, 0, "下方键", 0).unwrap();
+    let measure = std::env::var("SISR_QA_MACRO_TIMING").is_ok_and(|v| v == "1");
+    let size = if measure { 1024 } else { 64 };
+    t.steps = vec![t.steps[0].clone(); size];
+    t.lanes = vec![(0..size).flat_map(|i| [Event::Down(i), Event::Up(i)]).collect()];
+    let expected = flags(&t, 0);
+    if !measure { return; }
+    let time = |batch| {
+        let start = std::time::Instant::now();
+        let timeline = std::hint::black_box(&t);
+        let result = if batch {
+            timeline.lane_flags(0)
+        } else {
+            FLAGS.map(|(_, key)| timeline.lane_flag(0, key))
+        };
+        let us = start.elapsed().as_micros();
+        assert_eq!(result, expected);
+        us
+    };
+    for i in 0..31 {
+        let (old, new) = if i % 2 == 0 {
+            (time(false), time(true))
+        } else {
+            let new = time(true);
+            (time(false), new)
+        };
+        println!("SISR_LANE {size} {old} {new}");
+    }
 }
 
 fn reopen(m: &Timeline) -> Timeline {

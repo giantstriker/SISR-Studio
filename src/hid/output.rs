@@ -37,65 +37,88 @@ pub(crate) fn xinput_topology() -> Option<(Instant, XInputTopology)> {
     (at.elapsed() < std::time::Duration::from_secs(2)).then_some((at, topology))
 }
 
-// Share the hardware monitor's HID enumeration. Do not scan PnP from the
-// rendering thread for each anonymous XInput slot.
-fn scan_interfaces() -> (Option<String>, Option<XInputTopology>) {
-    let Some(paths) = checked_interfaces(std::ptr::null()) else {
-        return (None, None);
-    };
-    let mut topology = Some(XInputTopology::default());
-    let source_a = super::mapped::source_hid_id();
-    let mut sony = None;
-    let mut multiple = false;
+// One enumeration per monitor tick. Physical input, anonymous XInput
+// attribution and Sony readback must all describe the same device snapshot.
+// Direct I/O and driver operations still independently revalidate their paths.
+#[derive(Default)]
+struct Inventory {
+    pads: Vec<(String, String)>,
+    sony: Option<String>,
+    topology: Option<XInputTopology>,
+}
+
+fn classify(
+    paths: Vec<String>, source: Option<&str>,
+    mut locate: impl FnMut(&str) -> Option<(Vec<String>, bool)>,
+) -> Inventory {
+    let mut inventory=Inventory {topology:Some(XInputTopology::default()),..Default::default()};
+    let mut multiple=false;
     for path in paths {
-        let Some(id) = interface_id(&path) else {
+        let Some(id)=interface_id(&path) else {continue};
+        let pair=devices::product_id(&id);
+        let is_xinput=id.contains("&IG_") || pair==Some((0x045e,0x028e));
+        let Some((parents,bus))=locate(&id) else {
+            if is_xinput {inventory.topology=None;}
             continue;
         };
-        let pair = devices::product_id(&id);
-        if id.contains("&IG_") || pair == Some((0x045e, 0x028e)) {
-            if let Some((parents, bus)) = ancestry(&id) {
-                if let Some(t) = &mut topology {
-                    match origin(&id, &parents, bus) {
-                        Origin::UsbIp(0) => t.usbip += 1,
-                        Origin::Physical => t.physical += 1,
-                        _ => t.other += 1,
-                    }
-                }
-            } else {
-                // The collection changed during the snapshot. Defer anonymous slots.
-                topology = None;
+        let source_type=origin(&id,&parents,bus);
+        if is_xinput && let Some(t)=inventory.topology.as_mut(){
+            match source_type {
+                Origin::UsbIp(0)=>t.usbip+=1,
+                Origin::Physical=>t.physical+=1,
+                _=>t.other+=1,
             }
         }
-        if !matches!(pair, Some((0x054c, 0x09cc | 0x0ce6 | 0x0df2)))
-            || source_a
-                .as_deref()
-                .is_some_and(|src| src.eq_ignore_ascii_case(&id))
-            || ["C1EA054CD4A1", "A1D44C05EAC1", "GIHSRCDS4"]
-                .iter()
-                .any(|tag| id.contains(tag))
-        {
-            continue;
-        }
-        if ancestry(&id)
-            .is_some_and(|(parents, bus)| origin(&id, &parents, bus) == Origin::UsbIp(1))
-        {
-            if sony.is_some() {
-                multiple = true;
-            } else {
-                sony = Some(path);
-            }
+        if source_type==Origin::Physical {
+            inventory.pads.push((id,path));
+        }else if source_type==Origin::UsbIp(1)
+            && !source.is_some_and(|s|s.eq_ignore_ascii_case(&id))
+            && !["C1EA054CD4A1","A1D44C05EAC1","GIHSRCDS4"].iter().any(|tag|id.contains(tag)) {
+            if inventory.sony.is_some(){multiple=true;}
+            else{inventory.sony=Some(path);}
         }
     }
-    (if multiple { None } else { sony }, topology)
+    if multiple {inventory.sony=None;}
+    inventory
 }
 
 static CACHED_UNIQUE_PATH: Mutex<Option<String>> = Mutex::new(None);
 
-pub(super) fn refresh_unique_path() {
-    let start = Instant::now();
-    let (next, topology) = scan_interfaces();
-    *XINPUT.lock().unwrap_or_else(|e| e.into_inner()) = topology.map(|t| (start, t));
-    *CACHED_UNIQUE_PATH.lock().unwrap_or_else(|e| e.into_inner()) = next;
+pub(super) fn scan_inventory()->Option<Vec<(String,String)>>{
+    let start=Instant::now();
+    let list=checked_interfaces(std::ptr::null()).map(|paths|
+        classify(paths,super::mapped::source_hid_id().as_deref(),ancestry));
+    *XINPUT.lock().unwrap_or_else(|e| e.into_inner()) =
+        list.as_ref().and_then(|i|i.topology).map(|t|(start,t));
+    let (sony,pads)=match list{
+        Some(i)=>(i.sony,Some(i.pads)),
+        None=>(None,None)
+    };
+    *CACHED_UNIQUE_PATH.lock().unwrap_or_else(|e| e.into_inner())=sony;
+    pads
+}
+
+#[test]
+fn one_pass_inventory_separates_physical_relay_and_virtual_collections(){
+    let path=|pair:&str,serial:&str|format!(r"\\?\HID#VID_{pair}#{serial}#{{test}}");
+    let real=path("054C&PID_09CC","REAL");
+    let virtual_pad=path("054C&PID_09CC","OUTPUT");
+    let relay=path("054C&PID_09CC","RELAY");
+    let xbox=path("045E&PID_028E&IG_00","XBOX");
+    let mut visits=0;
+    let inv=classify(vec![real.clone(),virtual_pad.clone(),relay.clone(),xbox.clone()],
+        interface_id(&relay).as_deref(),|id|{
+        visits+=1;
+        Some((vec![r"USB\VID_054C".into(),r"PCI\ROOT".into()],!id.ends_with("REAL")))
+    });
+    assert_eq!(visits,4);
+    assert_eq!(inv.pads,vec![(interface_id(&real).unwrap(),real)]);
+    assert_eq!(inv.sony.as_ref(),Some(&virtual_pad));
+    assert_eq!(inv.topology.unwrap().usbip,1);
+    let changed=classify(vec![virtual_pad,relay,xbox],None,|id|{
+        (!id.ends_with("XBOX")).then_some((vec![],true))
+    });
+    assert!(changed.sony.is_none() && changed.topology.is_none() && changed.pads.is_empty());
 }
 
 fn cached_unique_path() -> Option<String> {

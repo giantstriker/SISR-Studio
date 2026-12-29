@@ -164,7 +164,7 @@ pub fn wire(
         sync.borrow_mut().cancel();
         queue.set(Some((mode, ed.version)));
         clock.set(Instant::now());
-        // display_mode() previews target_mode during debounce. Keep the
+        // output_mode() previews target_mode during debounce. Keep the
         // confirmed family if a layout edit cancels before dispatch, so
         // selecting the same target again still reaches the engine.
         ui.set_target_mode(mode);
@@ -177,27 +177,12 @@ pub fn wire(
     let mut last_ns = crate::ps::wanted(2);
     let mut dispatched = None;
     let mut attached: Option<Instant> = None;
-    let mut followup_sync: Vec<Instant> = Vec::new();
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(20),
         move || {
             let Some(ui) = weak.upgrade() else { return };
             let Some((mode, version)) = request.get() else {
-                let now = Instant::now();
-                if !followup_sync.is_empty() && now >= followup_sync[0] {
-                    followup_sync.retain(|t| *t > now);
-                    if !ui.get_modal()
-                        && !ui.get_timeline()
-                        && !ui.get_dirty()
-                        && let Ok(ed) = state.try_borrow()
-                        && !ed.sync_blocked
-                        && let Some(path) = ed.path.clone()
-                        && ed.profile.text == ed.base
-                    {
-                        live.borrow_mut().send(&ui, &path, ed.version);
-                    }
-                }
                 let wanted = crate::ps::target(1, ui.get_game_mode());
                 if regular
                     && last_ps != wanted
@@ -241,7 +226,6 @@ pub fn wire(
                 }
                 return;
             };
-            followup_sync.clear();
             let game = ui.get_game_mode();
             if ui.get_stopping() {
                 dispatched = None;
@@ -304,11 +288,6 @@ pub fn wire(
                 }
             }
             finish();
-            let now = Instant::now();
-            followup_sync = vec![
-                now + Duration::from_millis(900),
-                now + Duration::from_millis(2200),
-            ];
             if !game && ui.get_mode() == mode {
                 let data_dir = root().join("Data");
                 // Persist confirmed requests in UI order; a detached worker could
@@ -335,7 +314,7 @@ pub fn wire(
                     ed.draw(&ui, ui.get_set_index() as usize);
                 }
                 crate::ui_watch::mark(crate::ui_watch::Phase::SteamSync);
-                live.borrow_mut().select(&ui, &ed, false);
+                live.borrow_mut().select_output(&ui, &ed);
             } else {
                 ui.set_status("已选择手柄类型，等待选择布局".into());
             }

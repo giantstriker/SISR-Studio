@@ -4,6 +4,7 @@ package ns1pro
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"sync"
@@ -254,6 +255,15 @@ type NS1Pro struct {
 
 func New(o *device.CreateOptions) (*NS1Pro, error) {
 	serial := DefaultSerial
+	if o != nil && o.DeviceSpecific != "" {
+		var options ns2pro.MetaState
+		if err := json.Unmarshal([]byte(o.DeviceSpecific), &options); err != nil {
+			return nil, err
+		}
+		if options.SerialNumber == device.StudioRelaySerial {
+			serial = options.SerialNumber
+		}
+	}
 	d := &NS1Pro{
 		inputCh:    make(chan struct{}, 1),
 		replyCh:    make(chan []byte, 16),
@@ -261,6 +271,9 @@ func New(o *device.CreateOptions) (*NS1Pro, error) {
 		inputState: ns2pro.NewInputState(),
 		descriptor: makeDescriptor(serial),
 		mac:        [6]byte{0x98, 0xB6, 0xE9, 0x05, 0x7E, 0x09},
+	}
+	if serial == device.StudioRelaySerial {
+		d.mac = [6]byte{0xc1, 0xea, 0x05, 0x4c, 0xd4, 0xa1}
 	}
 	if o != nil {
 		if o.IDVendor != nil {

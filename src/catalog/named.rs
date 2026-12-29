@@ -138,6 +138,26 @@ fn ensure_default_game_vdf_in(
         let (typed, _) = super::output::for_output(&doc, mode, true)?;
         return Ok((typed, false));
     }
+    create_default_game_vdf(dir, mode, still_current)
+}
+
+pub(crate) fn open_foreground(game: super::GameIdentity, mode: i32) -> Result<(Editor, bool), String> {
+    let dir = target(true).ok_or("请先启动需要映射的 Steam 游戏")?;
+    let current = || game.current() && target(true).as_ref() == Some(&dir);
+    if !current() || is_link(&dir) || dir.parent().is_none_or(is_link) {
+        return Err("目标游戏、账号或目录已改变，请重新确认。".into());
+    }
+    if let Some(path) = super::preferred_in(&dir, true) {
+        return super::read_foreground(game, &path).map(|doc| (doc, false));
+    }
+    create_default_game_vdf(&dir, mode, current)
+}
+
+fn create_default_game_vdf(
+    dir: &Path,
+    mode: i32,
+    still_current: impl Fn() -> bool,
+) -> Result<(Editor, bool), String> {
     // Even an unreadable or zero-byte file may belong to the user.
     // Never truncate it, or follow a redirection to another directory.
     for n in 1..=100 {

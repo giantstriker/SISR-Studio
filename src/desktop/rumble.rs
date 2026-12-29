@@ -25,6 +25,10 @@ fn motor(f: &mut Frame, x: i32, y: i32, width: i32, label: &str, channel: &str, 
     slider.kind = 14;
     slider.seq = i32::from(level) * POSITION_STEP as i32;
     slider.action = action.clone().into();
+    // Use the same track inset as the Slint thumb, including at minimum width.
+    let unity = x + 131 + (width - 301) * 100 / i32::from(MAX_GAIN);
+    f.tile(unity, y + 22, 1, 5, CYAN);
+    f.text(unity - 28, y + 27, 56, 15, "100%", 11, DIM).align = 1;
     for (offset, symbol, suffix, enabled) in [
         (width - 136, "−", "dec", level > 0),
         (width - 45, "+", "inc", level < MAX_GAIN),
@@ -58,13 +62,20 @@ impl Desk {
         let left = ((f.w + 189 - 960) / 2).max(209);
         let width = (f.w - left - 20).min(960);
         f.text(left, 58, 370, 30, "手柄振动", 20, WHITE).bold = true;
-        f.text(left, 87, width - 136, 22, crate::rumble::status(), 12, CYAN);
+        let result = crate::rumble::status();
+        f.text(left, 87, width - 210, 22, &result, 12, CYAN);
+        if matches!(result.as_str(), "虚拟反馈已返回，已写入实体手柄，请确认振感" | "振动已写入实体手柄"
+            | "已发送实体手柄测试振动，请确认振感") {
+            f.text(left + width - 480, 54, 134, 28, "感觉到振动了吗？", 12, INK).align = 2;
+            f.btn(left + width - 338, 54, 54, 28, "有", "rumb:felt", KEY);
+            f.btn(left + width - 278, 54, 68, 28, "没有", "rumb:missed", KEY);
+        }
         f.btn(
-            left + width - 110,
-            68,
-            110,
-            30,
-            if u.get_game_mode() { "测试实体振动" } else { "测试振动" },
+            left + width - 196,
+            66,
+            196,
+            34,
+            if u.get_game_mode() { "测试实体手柄" } else { "测试虚拟手柄回传" },
             "rumb:test",
             BLUE,
         );
@@ -181,6 +192,14 @@ impl Desk {
             ("reset", "") => {
                 cfg.left = 100;
                 cfg.right = 100;
+            }
+            ("felt", "") => {
+                u.set_status("已确认本次振感。可分别测试左右马达。".into());
+                return Ok(());
+            }
+            ("missed", "") => {
+                u.set_status("请检查马达强度，再分别测试左右马达。若仍无振感，请只连接一只手柄并重新检测。".into());
+                return Ok(());
             }
             ("test", "") => {
                 crate::rumble::test(u, 0);

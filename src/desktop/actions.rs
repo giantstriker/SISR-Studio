@@ -12,10 +12,32 @@ impl Desk {
         if !u.get_startup_check().is_empty() && !matches!(id, "quit" | "min" | "max") {
             return Ok(());
         }
+        if u.get_panel_recording() && !matches!(id, "panelrecord" | "paneldefault") && !id.starts_with("panelkey:") {
+            u.set_panel_recording(false);
+        }
+        if u.get_panel_app() != 0 {
+            // Any further editing action cancels the optional automatic
+            // return, without cancelling the Steam request itself.
+            self.return_after_apply = None;
+            if id == "stay" { return Ok(()); }
+            if game_panel::prompt_action(u,id) { return Ok(()); }
+            if id.starts_with("nav:") || matches!(id,"game"|"global"|"mode"|"min"|"max"|"quit"|"register"|"open"|"manage:4")
+                || (id.starts_with("selectgame:") && id != format!("selectgame:{}",u.get_panel_app())) {
+                return Ok(());
+            }
+        }
         if u.get_busy() {
             return Ok(());
         }
         let (k, v) = id.split_once(':').unwrap_or((id, ""));
+        // The keyboard callback passes modifier bits instead of a mouse button.
+        if matches!(k, "panelkey" | "paneldefault") && u.get_page() == 3 {
+            if k == "panelkey" && !u.get_panel_recording() { return Ok(()); }
+            u.set_panel_recording(false);
+            game_panel::assign((k == "panelkey").then_some((v, mouse)))?;
+            u.set_panel_conflict(false);
+            return Ok(());
+        }
         if u.get_timeline() && !matches!(k, "preview" | "lane" | "block" | "delaybase") {
             self.preview = None;
         }
@@ -25,7 +47,9 @@ impl Desk {
         if mouse == 2 && !matches!(k, "block" | "layout" | "snapfile") {
             return Ok(());
         }
+        let extra_button = k == "source" && matches!(v, "左背键" | "右背键" | "截屏键");
         if mouse == 1
+            && !extra_button
             && !matches!(
                 k,
                 "livepane"
@@ -188,7 +212,13 @@ impl Desk {
         {
             self.popup.clear()
         }
-        if mouse == 1
+        let submenu=matches!(old.as_str(),"linked"|"linkadd"|"linkremove");
+        if k=="gamegroup" && old=="files" {
+            self.group_scroll=self.menu_scroll;
+        }
+        if (u.get_panel_app()==-1 && matches!(k,"linkadd"|"linkremove")) || k=="gamegroup" || (submenu && matches!(k,"files"|"linkadd"|"linkremove"|"linked"|"bindfile"|"unbindfile")) {
+            // Keep the original toolbar anchor for both columns.
+        } else if mouse == 1
             && matches!(k, "pick" | "layout" | "snapfile" | "livepane" | "snappane")
             && u.get_context_x() >= 0
             && u.get_context_y() >= 0
@@ -267,6 +297,8 @@ impl Desk {
                 } else if u.get_timeline() {
                     u.invoke_macro_action(1, 0);
                     self.scroll = 0
+                } else if u.get_panel_app()!=0 && u.get_input_name().is_empty() {
+                    u.set_panel_return(true);
                 } else {
                     u.set_input_name("".into());
                     u.set_selected(-1);
@@ -379,6 +411,26 @@ impl Desk {
                     u.invoke_change_mode(2);
                 }
             }
+            "help" | "guide" | "guidegame" | "skiphelp" => {
+                return self.guide_action(u, state, k, v);
+            }
+            "duplicatehelp" if u.get_page() == 1 => menu = k.into(),
+            "lastissue" if !u.get_last_issue().is_empty() => {
+                if u.get_notice_kind()<0 {u.set_notice("".into());}
+                menu = k.into();
+            }
+            "clearissue" if old=="lastissue" => u.set_last_issue("".into()),
+            "details" | "syncinfo" => menu = k.into(),
+            "ackconflict" => {
+                let mut ed=state.borrow_mut();
+                ed.conflict = None;
+                ed.describe_conflict(u);
+                menu = "details".into();
+            }
+            "copyinfo" => {
+                self.copy_details(u, v)?;
+                if matches!(old.as_str(), "help" | "details" | "syncinfo" | "lastissue") { menu = old.clone(); }
+            }
             "nav" => {
                 u.set_page(n);
                 self.scroll = 0;
@@ -411,18 +463,27 @@ impl Desk {
                 self.scroll = 0;
                 self.filter.clear()
             }
+            "gamegroup" if old=="files" || submenu => {
+                let path=self.custom_games.get(j).ok_or("当前游戏或布局目录已变化，请重新选择")?;
+                self.group_exe=game_panel::normalized(path);
+                menu="linked".into();
+            }
+            "linked" | "linkadd" | "linkremove" => menu=k.into(),
+            "bindfile" | "unbindfile" | "usegroup" => {
+                self.group_action(u,state,k,j)?;
+                if k!="usegroup" {menu=if u.get_panel_app()==-1 {"files"} else {"linked"}.into();}
+            }
             "files" => {
-                self.running_games = if u.get_game_mode() {
-                    catalog::running_games()
-                } else {
-                    vec![]
-                };
-                u.invoke_refresh();
+                if u.get_panel_app()==-1 { self.group_exe=self.overlay_exe.clone(); }
+                self.request_files(u);
+                // Page indices are keyed by the catalog model and scope.
+                // Only a row drawn in this opening may be activated.
                 self.visible_files.get_mut().rows.clear();
                 menu = k.into()
             }
             "mode" => {
-                self.running_games = catalog::running_games();
+                if self.background_scan {self.request_files(u);}
+                else {self.running_games=catalog::running_games();}
                 menu = k.into();
             }
             "more" | "gyroopts" | "actkind" | "vmbind" | "pair" | "fromset" => menu = k.into(),
@@ -543,7 +604,14 @@ impl Desk {
                 self.live.borrow_mut().send(u, &path, ed.version);
             }
             "sync" => u.invoke_sync_toggle(),
-            "open" => u.invoke_open_file(),
+            "open" => {
+                let version = state.borrow().version;
+                u.invoke_open_file();
+                if state.borrow().version != version {
+                    self.live.borrow_mut().cancel();
+                    u.set_sync_result(0);
+                }
+            }
             "pick" if mouse == 1 => {
                 self.copied = Some(j);
                 menu = "filemenu".into()
@@ -596,8 +664,14 @@ impl Desk {
                 }
             }
             "save" => u.invoke_save(),
-            "savechanges" | "apply" => {
-                let apply = k == "apply";
+            "savechanges" | "apply" | "applyreturn" => {
+                let back = k == "applyreturn";
+                if back && (u.get_panel_app()==0 || u.get_timeline() || document::copy_only(u)
+                    || u.get_target_mode() >= 0 || self.live.borrow().pending_write()
+                    || (u.get_game_mode() && u.get_panel_app()!=u.get_layout_game_id())) {
+                    return Err("请先核对当前布局并等待上一次操作结束".into());
+                }
+                let apply = k != "savechanges";
                 if !apply && self.live.borrow().pending_write() {
                     return Err("正在提交布局，请稍后再保存".into());
                 }
@@ -607,10 +681,10 @@ impl Desk {
                     u.invoke_save()
                 } else {
                     let mut e = state.borrow_mut();
-                    if !self.settings.confirm
+                    if !self.settings.confirm_before_save()
                         || ask(&format!(
                             "是否将更改保存到 {}？首次保存前将自动备份原文件。",
-                            e.file
+                            u.get_file()
                         ))
                     {
                         if u.get_game_mode()
@@ -627,7 +701,7 @@ impl Desk {
                             u.get_game_mode(),
                             u.get_mode(),
                             &self.settings.backup().join("session"),
-                        )?;
+                        ).inspect_err(|_| e.describe(u))?;
                         let protected = e.persist_delays(u);
                         u.invoke_refresh();
                         if matches!(change, crate::sync::Change::Read) {
@@ -636,27 +710,34 @@ impl Desk {
                             u.set_sync_result(0);
                             u.set_status("已加载磁盘上的更新版本，未向 Steam 回写".into());
                         } else if apply {
-                            u.set_status("布局已保存并验证".into());
-                            if let Some(p) = &e.path {
-                                self.live.borrow_mut().send(u, p, e.version)
-                            }
+                            u.set_status("文件已保存，正在请求 Steam 应用布局".into());
                         } else {
                             self.live.borrow_mut().cancel();
                             u.set_sync_result(0);
                             u.set_status("已保存到本地，未向 Steam 请求应用".into());
-                            if protected { notify(u, 1, "已保存改动"); }
+                            if protected { notify(u, 1, format!("{} · {}",
+                                u.get_file(), crate::i18n::tr("文件已保存，本次未提交到 Steam"))); }
                         }
                         if matches!(change, crate::sync::Change::Read) {
                             e.draw_external(u,i);
                         } else {
                             e.draw(u,i);
+                            // Clear the previous target's badge before dispatching.
+                            if apply && let Some(p) = &e.path {
+                                self.live.borrow_mut().send(u, p, e.version);
+                                if back && u.get_sync_result() == 2 {
+                                    self.return_after_apply = Some(game_panel::PendingReturn::new(u, e.version));
+                                }
+                            }
                         }
                     }
                 }
             }
             "reload" | "revert" => {
                 let mut e = state.borrow_mut();
-                if !u.get_dirty() || ask("是否重新加载布局？尚未保存的更改将丢失。")
+                let warning = format!("{} «{}»\n\n{}", crate::i18n::tr("重新载入布局"), u.get_file(),
+                    crate::i18n::tr("当前布局未写回原件的修改将被丢弃。已有的导出副本不受影响。是否继续？"));
+                if !(u.get_dirty() || u.get_document_changed()) || ask(&warning)
                 {
                     if let Some(path) = e.path.as_ref() {
                         *e = Editor::load(path)?
@@ -667,8 +748,10 @@ impl Desk {
                         e.version = version();
                         e.edited_at = Some(std::time::SystemTime::now());
                     }
+                    self.live.borrow_mut().cancel();
                     e.draw(u, i);
-                    u.set_status("已重新加载布局".into());
+                    u.set_sync_result(0);
+                    u.set_status("已重新载入布局，未提交到 Steam".into());
                 }
             }
             "native" => {
@@ -740,6 +823,9 @@ impl Desk {
             }
             "source" | "newcmd" => {
                 u.invoke_hot(v.into());
+                if mouse == 1 && extra_button {
+                    menu = "picker".into();
+                }
                 if k == "newcmd" {
                     u.set_selected(-1);
                     menu = "picker".into()
@@ -755,10 +841,11 @@ impl Desk {
             }
             "chord" => menu = k.into(),
             "modifier" => {
+                let Some(&(button, _)) = CHORD.get(j) else { return Ok(()) };
                 self.modifier = j;
                 if u.get_trigger_index() == 5 && u.get_selected() >= 0 {
                     apply_change(u, state, i, |p| {
-                        p.write_setting(i, row, "", "chord_button", CHORD[j].0)
+                        p.write_setting(i, row, "", "chord_button", button)
                     })?;
                     u.invoke_select_row(row as i32)
                 }
@@ -766,11 +853,8 @@ impl Desk {
             "trig" => {
                 u.invoke_choose_trigger(n);
                 if n == 5 {
-                    self.modifier = state
-                        .borrow()
-                        .profile
-                        .read_setting(i, u.get_selected() as usize, "", "chord_button")
-                        .and_then(|s| CHORD.iter().position(|c| s == c.0))
+                    self.modifier = chord_key(&state.borrow().profile, i, u.get_selected() as usize)
+                        .and_then(|s| CHORD.iter().position(|c| s.eq_ignore_ascii_case(c.0)))
                         .unwrap_or(if u.get_input_name() == "左肩键" {
                             1
                         } else {
@@ -788,7 +872,11 @@ impl Desk {
             "clear" => {
                 let name = u.get_input_name();
                 let trigger = u.get_trigger_index();
+                let version = state.borrow().version;
                 u.invoke_clear();
+                if state.borrow().version != version {
+                    notify(u, 0, "已清除这条绑定。按 Ctrl+Z 可撤销，其他按法不变。");
+                }
                 u.set_input_name(name);
                 u.invoke_choose_trigger(trigger.clamp(0, 5))
             }
@@ -817,7 +905,7 @@ impl Desk {
             }
             "picksearch" | "search" => self.prompt(u, k, "搜索按键或指令", &self.filter.clone()),
             "key" => {
-                let (label, cmd) = all_choices(display_mode(u))
+                let (label, cmd) = all_choices(output_mode(u))
                     .get(j)
                     .cloned()
                     .ok_or("无效指令")?;
@@ -893,7 +981,7 @@ impl Desk {
             {
                 apply_change(u, state, i, |p| {
                     if k == "gyrokey" {
-                        gyro::edit(p, i, u.get_mode(), v)
+                        gyro::edit(p, i, gyro::source(u), v)
                     } else if matches!(v, "0" | "1" | "2") {
                         p.write_setting(i, 0, "gyro", "gyro_button_invert", v)
                     } else {
@@ -973,6 +1061,29 @@ impl Desk {
                     },
                     "",
                 )
+            }
+            "resetpad" | "resetfps" => {
+                let target = if v.is_empty() { i } else { j };
+                let fps = k == "resetfps";
+                let version = {
+                    let ed = state.borrow();
+                    if ed.profile.layer.is_some() {
+                        return Err("请先退出操作集层编辑".into());
+                    }
+                    ed.profile.sets.get(target).ok_or("操作集不存在")?;
+                    ed.version
+                };
+                let msg = if fps {
+                    "将所选操作集重置为标准fps手柄（WASD 移动、鼠标瞄准）？原映射将被替换，可撤销。"
+                } else {
+                    "将所选操作集重置为默认手柄？原映射将被替换，可撤销。"
+                };
+                if ask(msg) {
+                    if state.borrow().version != version {
+                        return Err("布局已变化，请重试".into());
+                    }
+                    apply_change(u, state, target, |p| p.reset_bindings(target, fps))?;
+                }
             }
             "clearset" => {
                 if ask("是否清空当前操作集的所有按键映射？") {
@@ -1086,7 +1197,9 @@ impl Desk {
                 apply_change(u, state, i, |p| {
                     let q = p.update_cmd(i, row, k, v)?;
                     if j == 5 {
-                        q.write_setting(i, row, "", "chord_button", CHORD[self.modifier].0)
+                        let default = if u.get_input_name() == "左肩键" { 1 } else { 0 };
+                        let key = chord_key(p, i, row).unwrap_or(CHORD[default].0);
+                        q.write_setting(i, row, "", "chord_button", key)
                     } else {
                         Ok(q)
                     }
@@ -1180,6 +1293,43 @@ impl Desk {
             "copysnap" => self.copy_snapshot_layout(u)?,
             "pastelive" => self.paste_into_live(u)?,
             "pastesnap" => self.paste_into_snapshot(u)?,
+            "liveoptions" | "snapoptions" if u.get_page() == 2 => {
+                if k == "liveoptions" {
+                    if !self.current_indices(u).contains(&j) { return Err("列表已改变，请重新选择布局".into()); }
+                    self.selected_current = Some(self.layout_path(j)?);
+                    menu = "copy".into();
+                } else {
+                    if !self.snapshot_indices().contains(&j) { return Err("请重新选择快照文件".into()); }
+                    self.selected_backup = Some(self.snapshot_files[j].clone());
+                    menu = "onefile".into();
+                }
+                self.copied = Some(j);
+            }
+            "readbackup" if old == "onefile" && u.get_page() == 2 => {
+                let i = self.copied.ok_or("请选择一份布局")?;
+                self.pick_layout(u, state, LayoutChoice::Snapshot(i))?;
+            }
+            "history" if u.get_page() == 2 => {
+                self.show_history();
+                u.set_status(self.latest_manual_label().into());
+            }
+            "backupcurrent" | "backupone" if u.get_page() == 2 => {
+                let path = if k == "backupone" && old == "copy" {
+                    let i = self.copied.ok_or("请选择一份布局")?;
+                    if !self.current_indices(u).contains(&i) { return Err("列表已改变，请重新选择布局".into()); }
+                    self.layout_path(i)?
+                } else {
+                    if document::copy_only(u) { return Err("请先选择布局".into()); }
+                    PathBuf::from(u.get_document_path().as_str())
+                };
+                if u.get_dirty() && Path::new(u.get_document_path().as_str()) == path
+                    && !ask("备份磁盘上的已保存版本？当前未保存的修改将保留在编辑器中。") {
+                    return Ok(());
+                }
+                let message = catalog::backup_layout(&path)?;
+                self.show_history();
+                u.set_status(message.into());
+            }
             "layout" if mouse != 2 => {
                 self.selected_current = Some(self.layout_path(j)?);
                 if mouse == 1 {
@@ -1229,17 +1379,11 @@ impl Desk {
                     u.set_status("快照已归档".into());
                 }
             }
-            "restore" | "restoreone" => {
-                if !self.snapshot_files.is_empty()
-                    && self.snap >= 0
-                    && ask(if k == "restoreone" {
-                        "是否还原此布局？还原前将备份当前配置。"
-                    } else {
-                        "是否还原所选快照？还原前将备份当前配置，随后覆盖同名布局文件。"
-                    })
-                {
-                    if u.get_dirty() {
-                        return Err("请先保存当前配置".into());
+            "restore" | "restoreone" | "restoreselected" if u.get_page() == 2 => {
+                if !self.snapshot_files.is_empty() && self.snap >= 0 {
+                    if u.get_dirty() || u.get_document_changed() || state.borrow().sync_blocked
+                        || self.live.borrow().pending_write() || self.live.borrow().editing_in_steam() {
+                        return Err("请先完成当前布局的编辑和同步".into());
                     }
                     let snap = self.checked_snapshot()?;
                     let dest = catalog::apps().ok_or("无法识别当前 Steam 账号")?;
@@ -1253,17 +1397,32 @@ impl Desk {
                         return Err("快照不完整或属于其他账号，未还原".into());
                     }
                     // Stage before the pre-restore backup can rotate the selected snapshot into Archive.
-                    let files = if k == "restoreone" {
-                        std::slice::from_ref(
-                            self.snapshot_files
-                                .get(self.copied.ok_or("请选择一份布局")?)
-                                .ok_or("快照已改变")?,
-                        )
+                    let files = if k != "restore" {
+                        let chosen = self.selected_backup.as_deref().ok_or("请重新选择快照文件")?;
+                        let index = self.snapshot_indices().into_iter()
+                            .find(|&i| self.snapshot_files[i] == chosen).ok_or("快照已改变")?;
+                        if k == "restoreone" && (old != "onefile" || self.copied != Some(index)) {
+                            return Err("快照已改变".into());
+                        }
+                        std::slice::from_ref(&self.snapshot_files[index])
                     } else {
                         self.snapshot_files.as_slice()
                     };
                     let batch = catalog::stage_restore(snap, files, &dest)?;
-                    catalog::backup()?;
+                    let tr = crate::i18n::tr;
+                    let (from, to) = if batch.len() == 1 { (files[0].as_path(), batch[0].0.as_path()) }
+                        else { (snap, dest.as_path()) };
+                    let confirm = format!("{}\n\n{}\n{}\n\n{}\n{}\n\n{}  {}\n{}",
+                        tr("从备份恢复布局？"), tr("备份来源"), from.display(), tr("恢复到"), to.display(),
+                        tr("布局数量"), batch.len(), tr("先备份当前配置，再覆盖同名文件。取消可保留现状。"));
+                    if !ask(&confirm) { return Ok(()); }
+                    if catalog::apps().as_deref() != Some(dest.as_path()) || self.checked_snapshot()? != snap {
+                        return Err("快照或账号已改变，未还原".into());
+                    }
+                    catalog::backup_before_restore(&batch)?;
+                    if catalog::apps().as_deref() != Some(dest.as_path()) {
+                        return Err("快照或账号已改变，未还原".into());
+                    }
                     let n = batch.len();
                     for (path, profile) in batch {
                         catalog::restore_file(
@@ -1282,6 +1441,13 @@ impl Desk {
                 u.invoke_manage(n);
                 self.settings.log = u.get_status().to_string()
             }
+            "themes" if u.get_page()==3 => {
+                if old != "themes" { menu = "themes".into(); }
+            }
+            "theme" if old=="themes" && u.get_page()==3 => {
+                theme::select(u, v)?;
+                u.set_status("主题已切换".into());
+            }
             "languages" if u.get_page()==3 => {
                 crate::i18n::reload(u);
                 if old!="languages" { menu="languages".into(); }
@@ -1293,11 +1459,91 @@ impl Desk {
             "langdir" if u.get_page()==3 => {
                 open(&crate::i18n::prepare_folder()?)?;
             }
+            "customgames" if u.get_page() == 3 => {
+                self.custom_first = 0;
+                if old != "customgames" { menu = "customgames".into(); }
+            }
+            "links" if old == "customgames" && u.get_page() == 3 => {
+                self.open_associations(v.parse().map_err(|_| "游戏列表已变化，请重新选择")?)?;
+                menu = "associations".into();
+            }
+            "backgames" if old == "associations" && u.get_page() == 3 => menu = "customgames".into(),
+            "linkprev" | "linknext" | "attach" | "detach" | "separate"
+                if old == "associations" && u.get_page() == 3 =>
+            {
+                self.association_action(u, k, v);
+                menu = "associations".into();
+            }
+            "gamepath" if old == "customgames" && u.get_page() == 3 => {
+                if let Some(path) = v.parse::<usize>().ok().and_then(|i| self.custom_games.get(i)) {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+                    let text: Vec<u16> = path.encode_utf16().chain([0]).collect();
+                    let title = crate::dialog_title("完整路径");
+                    unsafe { MessageBoxW(GetActiveWindow(), text.as_ptr(), title.as_ptr(), MB_OK); }
+                }
+                menu = "customgames".into();
+            }
+            "gameadd" | "gameremove" | "gameprev" | "gamenext" if old == "customgames" && u.get_page() == 3 => {
+                let mut games = self.custom_games.clone();
+                let size = game_panel::PAGE_SIZE;
+                match k {
+                    "gameadd" => {
+                        if let Some(path) = crate::choose_file("exe", "游戏程序", "添加自定义游戏") {
+                            let image = path.to_string_lossy().into_owned();
+                            if !image.to_ascii_lowercase().ends_with(".exe") || !path.is_file() {
+                                return Err("请选择游戏的 EXE 文件".into());
+                            }
+                            if !game_panel::listed(&games, &image) {
+                                self.custom_first = (games.len() + 1).saturating_sub(size);
+                                games.push(image);
+                            }
+                        }
+                    }
+                    "gameremove" => {
+                        if let Ok(index) = v.parse::<usize>() && index < games.len()
+                            && ask(&format!("{}\n\n{}", crate::i18n::tr("从自定义游戏列表移除该程序？不会删除文件。"), games[index])) {
+                            games.remove(index);
+                        }
+                    }
+                    "gameprev" => self.custom_first = self.custom_first.saturating_sub(size),
+                    _ => self.custom_first += size,
+                }
+                if games != self.custom_games {
+                    update_setting(&root().join("Data"), "GamePanelGames", serde_json::json!(games))?;
+                    self.pages.clear();
+                    self.custom_games = games;
+                }
+                self.custom_first = self.custom_first.min(self.custom_games.len().saturating_sub(size));
+                menu = "customgames".into();
+            }
+            "panelscope" if u.get_page() == 3 => {
+                if old != "panelscope" { menu = "panelscope".into(); }
+            }
+            "scopechoice" if old == "panelscope" && u.get_page() == 3 => {
+                if let Ok(index @ 0..=1) = v.parse::<i32>() {
+                    update_setting(&root().join("Data"), "GamePanelScope", index.into())?;
+                    u.set_panel_scope(index);
+                    u.set_panel_conflict(false);
+                }
+            }
+            "panelrecord" if u.get_page() == 3 => {
+                u.set_panel_recording(!u.get_panel_recording());
+            }
+            "gamepanel" if u.get_page()==3 => {
+                let enabled=!u.get_panel_enabled();
+                u.set_panel_enabled(enabled);
+                remember(u,"GamePanel",enabled);
+            }
             "steam_polling" if u.get_page() == 3 => {
                 self.polling.toggle()?;
             }
             "steam_polling_retry" if u.get_page() == 3 => {
                 self.polling.retry();
+            }
+            "discardprefs" if u.get_page()==3 && self.settings.changed() => {
+                if ask("放弃尚未保存的路径、备份数量和保存确认修改？立即生效的选项将保留。") {
+                    self.settings.discard_edits();
+                }
             }
             "saveprefs" => {
                 self.settings.save()?;
@@ -1448,7 +1694,7 @@ impl Desk {
                 self.group = "gyro".into();
                 menu = "group".into();
             }
-            "steamfolder" => open(Path::new(&self.settings.steam))?,
+            "steamfolder" => open(Path::new(self.settings.active_steam()))?,
             "clearlog" => self.settings.log.clear(),
             "cef" => {
                 if !self.flags[3]
@@ -1635,8 +1881,8 @@ impl Desk {
                 self.filter.clear();
                 u.set_entry("".into())
             }
+            self.menu_scroll = if submenu && menu=="files" {self.group_scroll} else {0};
             self.popup = menu;
-            self.menu_scroll = 0
         }
         if old == "picker" && self.popup.is_empty() {
             self.key_mode = 0

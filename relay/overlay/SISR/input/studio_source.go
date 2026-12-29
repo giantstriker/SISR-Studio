@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Alia5/SISR/sdl"
+	"github.com/Alia5/VIIPER/device"
 )
 
 // Session-scoped verifier supplied by the Rust host. An unconfigured store cannot
@@ -38,6 +39,10 @@ func (id modelID) matches(other modelID) bool {
 }
 func steamVirtualModel(id modelID) bool {
 	return (id.vendor == 0x045E && id.product == 0x028E) || (id.vendor == 0x28DE && id.product == 0x11FF)
+}
+
+func privateXbox(id modelID, revision uint16) bool {
+	return id == (modelID{0x045e, 0x028e}) && revision == device.StudioRelayXboxVersion
 }
 
 func eligible(gp *sdl.Gamepad) bool {
@@ -113,6 +118,7 @@ type sourceBinding struct {
 	handle     uint64
 	check      func(string) bool
 	gihSource  bool
+	xboxRelay  bool
 	verified   bool
 	next       time.Time
 	generation uint64
@@ -122,6 +128,15 @@ type sourceBinding struct {
 func (b *sourceBinding) physical(now time.Time) bool {
 	if b.check == nil {
 		return false
+	}
+	if b.xboxRelay {
+		// Windows' XInput index is not Steam's player index. Rust independently
+		// verifies the live USB/IP instance before this endpoint can be used.
+		if !now.Before(b.next) {
+			b.verified = b.check("Studio/XboxRelay")
+			b.next = now.Add(250 * time.Millisecond)
+		}
+		return b.verified
 	}
 	if b.gihSource {
 		return true

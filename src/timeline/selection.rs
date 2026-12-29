@@ -45,9 +45,31 @@ impl Timeline {
         self.clipboard = Some(Clipboard { rows, steps });
         Ok(())
     }
+    // The hint and the actual edit must agree, including paired key releases.
+    fn insertion_point(&self, row: usize) -> usize {
+        let Some(lane) = self.lanes.get(row) else { return 0 };
+        if !self.selection.is_empty() {
+            self.selection
+                .range((row, 0)..=(row, usize::MAX))
+                .next_back()
+                .map_or(lane.len(), |v| v.1.saturating_add(1).min(lane.len()))
+        } else if row == self.line {
+            self.at.map_or(lane.len(), |i| match lane.get(i) {
+                Some(Event::Down(k)) => lane.iter().position(|e| *e == Event::Up(*k)).unwrap_or(i) + 1,
+                Some(_) => i + 1,
+                None => lane.len(),
+            })
+        } else {
+            lane.len()
+        }
+    }
+    pub fn paste_position(&self) -> (usize, usize) {
+        let row = self.selection.first().map_or(self.line, |v| v.0);
+        (row, self.insertion_point(row))
+    }
     pub(super) fn paste_blocks(&mut self) -> Result<(), String> {
         let clip = self.clipboard.as_ref().ok_or("请先复制宏块")?;
-        let base = self.selection.first().map_or(self.line, |v| v.0);
+        let (base, first_at) = self.paste_position();
         if base + clip.rows.len() > self.lanes.len().max(3) {
             return Err("目标序列不足，请选择更靠上的序列".into());
         }
@@ -61,19 +83,7 @@ impl Timeline {
                 draft.lanes.push(vec![]);
             }
             let lane = &mut draft.lanes[row];
-            let at = if !self.selection.is_empty() {
-                self.selection
-                    .range((row, 0)..=(row, usize::MAX))
-                    .next_back()
-                    .map_or(lane.len(), |v| v.1 + 1)
-            } else if row == self.line {
-                self.at.map_or(lane.len(), |i| match lane[i] {
-                    Event::Down(k) => lane.iter().position(|e| *e == Event::Up(k)).unwrap_or(i) + 1,
-                    _ => i + 1,
-                })
-            } else {
-                lane.len()
-            };
+            let at = if r == 0 { first_at } else { self.insertion_point(row) };
             let items = events.iter().cloned().map(|mut e| {
                 if let Event::Down(i) | Event::Up(i) = &mut e {
                     *i += offset;
@@ -357,6 +367,22 @@ mod tests {
         d.add("F2".into(), "key_press F2".into()).unwrap();
         d.lanes[0].insert(1, Delay(100));
         d
+    }
+    #[test]
+    fn paste_hint_matches_press_release_range_and_empty_target() {
+        let mut d = sample();
+        d.at = Some(0);
+        d.copy_blocks().unwrap();
+        assert_eq!(d.paste_position(), (0, 3));
+        d.paste_blocks().unwrap();
+        assert!(d.selected(0, 3) && d.selected(0, 4));
+        assert_eq!(d.paste_position(), (0, 5));
+        d.selection.clear();
+        d.line = 2;
+        d.at = None;
+        assert_eq!(d.paste_position(), (2, 0));
+        d.paste_blocks().unwrap();
+        assert!(d.selected(2, 0));
     }
     #[test]
     fn clipboard_survives_deletion_and_repeated_paste() {

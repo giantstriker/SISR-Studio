@@ -9,9 +9,9 @@ pub(super) fn dialog(f: &mut Frame, u: &Studio, p: &Profile) {
     let output_name = u
         .get_rows()
         .row_data(u.get_selected() as usize)
-        .map(|row| mapping_caption(display_mode(u), &row.output))
+        .map(|row| mapping_caption(output_mode(u), &row.output))
         .unwrap_or_else(|| "未绑定".into());
-    let name = input_title(u.get_mode(), &u.get_input_name());
+    let name = input_title(input_mode(u), &u.get_input_name());
     let press = edit::LABELS[u.get_trigger_index().clamp(0, 5) as usize];
     f.text(
         x + 20,

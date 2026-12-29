@@ -51,6 +51,11 @@ def validate(folder, output):
     captions = json.loads((folder / 'qa-ui-strings.json').read_bytes())
     translations = dict(row.split('\t', 1) for row in captions)
     assert translations['应用设置'] == 'Settings'
+    assert translations['游戏内浮窗'] == 'In-game panel'
+    assert translations['返回游戏'] == 'Back to game'
+    assert translations['保留全局输出并编辑'] == 'Edit with global output'
+    assert translations['停止全局输出，改用游戏模式'] == 'Stop output and use game mode'
+    assert translations['保存宏到布局'] == 'Save macro to layout'
     assert translations['鸣谢'] == 'Credits'
     assert translations['查看源码 ↗'] == 'Source ↗'
     assert translations['打开许可文件夹'] == 'Open licenses'
@@ -65,7 +70,11 @@ def validate(folder, output):
     metrics = json.loads((folder / 'qa-ui-metrics.json').read_bytes())
     screens = {row[0] for row in metrics}
     assert len(screens) >= 80 and len(translations) >= 600
-    for name in ('settings-zh', 'settings-en', 'settings-custom', 'settings-menu-custom', 'settings-minimum',
+    for panel in ('game-panel', 'game-panel-choice', 'game-panel-pending',
+                  'game-panel-quick', 'game-panel-macro'):
+        assert f'{panel}.png' in screens, panel
+        shutil.copyfile(folder / f'{panel}.png', output / f'{panel}.png')
+    for name in ('custom-games-list', 'settings-zh', 'settings-en', 'settings-custom', 'settings-menu-custom', 'settings-minimum',
                  'quick-mouse-position-test', 'quick-mouse-delta-test', 'quick-mouse-input-test',
                  'motion-test', 'motion-sampling', 'motion-stopped', 'motion-minimum',
                  'credits-test', 'credits-minimum',

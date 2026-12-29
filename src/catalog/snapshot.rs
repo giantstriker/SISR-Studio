@@ -17,7 +17,7 @@ pub struct Snapshot {
     millis: u64,
 }
 
-fn local_time(ms: u64) -> Option<String> {
+pub(crate) fn local_time(ms: u64) -> Option<String> {
     let ticks = ms.checked_add(11_644_473_600_000)?.checked_mul(10_000)?;
     let ft = FILETIME {
         dwLowDateTime: ticks as u32,
@@ -106,7 +106,7 @@ fn component(name: &str) -> bool {
     name.trim() == name && super::named::stem(name).is_ok()
 }
 
-pub(super) fn safe_path(path: &Path) -> bool {
+pub(crate) fn safe_path(path: &Path) -> bool {
     !path
         .components()
         .any(|c| c == std::path::Component::ParentDir)
@@ -163,6 +163,7 @@ fn id_for<'a>(meta: &'a Value, name: &'a str) -> Option<&'a str> {
 pub fn folder_id(snapshot: &Path, file: &Path) -> Option<String> {
     let group = file.parent()?;
     if group.parent() != Some(snapshot)
+        || super::shared::runtime(file)
         || super::is_internal_layout(file)
         || !safe_path(file)
         || !file.is_file()

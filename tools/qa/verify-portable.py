@@ -17,6 +17,36 @@ ui = runpy.run_path(str(scripts/'compare-ui.py'))
 release_checks = runpy.run_path(str(scripts/'verify-release.py'))
 
 
+def check_game_panel(folder):
+    """Check the real application captures, including the modal layering."""
+    from PIL import Image
+    frames = {}
+    for suffix in ('', '-quick', '-macro', '-choice', '-pending'):
+        with Image.open(folder / f'game-panel{suffix}.png') as frame:
+            assert frame.size == (1400, 880), (suffix, frame.size)
+            frames[suffix] = frame.convert('RGB')
+    accent = (26, 159, 255)
+    # Use the padding rather than text or controller glyphs.
+    for name in ('', '-quick'):
+        assert frames[name].getpixel((290, 0)) == accent
+        assert frames[name].getpixel((1, 95)) == accent
+        assert frames[name].getpixel((1152, 22)) == (35, 40, 50)
+    assert frames['-quick'].getpixel((985, 164)) == accent
+    assert frames[''].getpixel((985, 164)) != accent
+    for name in ('-choice', '-pending'):
+        assert frames[name].getpixel((290, 0)) != accent
+        assert frames[name].getpixel((474, 319)) == accent
+    # Keep global is the primary, non-destructive option in the choice prompt.
+    assert frames['-choice'].getpixel((612, 536))[2] > 190
+    assert frames['-choice'].getpixel((927, 536)) == (61, 68, 80)
+    assert frames['-pending'].getpixel((927, 536))[2] > 190
+    assert frames['-pending'].getpixel((612, 536)) == (24, 33, 45)
+    assert frames['-macro'].getpixel((290, 0)) != accent
+    assert frames['-macro'].getpixel((975, 418)) == (25, 37, 49)
+    assert len({sha256(f.tobytes()).digest() for f in frames.values()}) == len(frames)
+    return len(frames)
+
+
 def check_face_glyphs(frame, model):
     # The PS prefix and colored background can both render while a glyph
     # itself is blank. Check ink inside each face position, excluding borders
@@ -150,7 +180,9 @@ def verify(dist, out, rendered, reference):
         copyfile(folder/'probe.txt',out/'probe.txt')
         stick=(folder/'stick-check.txt').read_text(encoding='utf-8')
         results.update(stick_results(stick))
-        for item in ('signal-row.png', 'access-minimum.png', 'stick-ready.png', 'stick-analog.png',
+        for item in ('game-panel.png', 'game-panel-choice.png', 'game-panel-pending.png',
+                     'game-panel-quick.png', 'game-panel-macro.png',
+                     'signal-row.png', 'access-minimum.png', 'stick-ready.png', 'stick-analog.png',
                      'minimum-dpi-test.png', 'minimum-dialog-test.png', 'stick-check.txt',
                      'minimum-system-test.png', 'minimum-macro-test.png',
                      'extended-macro-test.png', 'extended-recovery-test.png',
@@ -162,6 +194,7 @@ def verify(dist, out, rendered, reference):
                      'credits-test.png', 'credits-minimum.png',
                      'psmodels-test.png', 'nsmodels-test.png', 'macro-test.png'):
             copyfile(folder/item, out/item)
+        results['game_panel_views'] = check_game_panel(folder)
         fresh = folder/'visual-tests'
         # Include both long-delay states in fresh full-frame comparisons while
         # retaining compatibility with reference sets predating the feature.

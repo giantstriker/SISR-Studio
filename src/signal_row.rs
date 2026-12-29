@@ -752,19 +752,19 @@ impl History {
 
     fn present(&mut self, w: &Studio, physical: bool) {
         let chips = self.render();
-        let more = self.more(chips.row_count());
+        let more = self.more(chips.len());
         if physical {
-            w.set_physical_signals(chips);
+            crate::ui::update_rows(w.get_physical_signals(), &chips, |rows| w.set_physical_signals(rows));
             w.set_physical_more(more);
         } else {
-            w.set_signals(chips);
+            crate::ui::update_rows(w.get_signals(), &chips, |rows| w.set_signals(rows));
             w.set_signal_more(more);
         }
     }
 
     // Reserve one visible chip for each active channel. Then prefer held
     // buttons over released history, preserving chronological order on screen.
-    fn render(&mut self) -> ModelRc<SignalChip> {
+    fn render(&mut self) -> Vec<SignalChip> {
         let available = (self.width - 200 - START).max(0);
         let mut choices = [None; 3];
         for (i, item) in self.items.iter().enumerate() {
@@ -821,7 +821,7 @@ impl History {
             chips.push(chip);
         }
         self.changed = false;
-        ModelRc::from(chips.as_slice())
+        chips
     }
 }
 
@@ -1324,7 +1324,7 @@ mod tests {
         keys[9] = true; // L1 / LB / L
         keys[15] = true; // L2 / LT / ZL
         phys.update_physical(1, keys, [0., -0.9, 0., 0.], 1120);
-        let phys_chips: Vec<_> = phys.render().iter().collect();
+        let phys_chips: Vec<_> = phys.render();
         assert_eq!(phys_chips.len(), 4);
         assert!(
             phys_chips
@@ -1339,7 +1339,7 @@ mod tests {
         // Virtual Controller B in PlayStation, Xbox, and Switch modes:
         let mut out = History::default();
         out.update_virtual_pad(7, 1, keys, [0., -0.9, 0., 0.], 1120, now);
-        let ps_chips: Vec<_> = out.render().iter().collect();
+        let ps_chips: Vec<_> = out.render();
         assert_eq!(ps_chips.len(), 4);
         assert!(
             ps_chips
@@ -1353,7 +1353,7 @@ mod tests {
 
         // Switching target model to Xbox clears stale PS chips and emits Xbox labels:
         out.update_virtual_pad(8, 0, keys, [0., 0., 0.9, 0.], 1120, now);
-        let xbox_chips: Vec<_> = out.render().iter().collect();
+        let xbox_chips: Vec<_> = out.render();
         assert_eq!(xbox_chips.len(), 4);
         assert!(
             xbox_chips
@@ -1392,7 +1392,7 @@ mod tests {
             },
             now,
         );
-        let chips: Vec<_> = out.render().iter().collect();
+        let chips: Vec<_> = out.render();
         let labels: Vec<_> = chips.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(
             labels,
@@ -1459,7 +1459,7 @@ mod tests {
         );
         out.apply_mouse_delta(-12, -12, t0 + Duration::from_millis(16));
 
-        let chips: Vec<_> = out.render().iter().collect();
+        let chips: Vec<_> = out.render();
         let labels: Vec<_> = chips.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(
             labels,

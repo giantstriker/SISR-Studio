@@ -93,7 +93,11 @@ func new(o *device.CreateOptions, edge bool) (*DualSense, error) {
 	}
 
 	// VIIPER encodes the shell color in bytes 4 and 5 of the feature serial.
-	if code := strings.ToUpper(metaState.ShellColor); len(code) == 2 && len(metaState.SerialNumber) >= 6 {
+	relay := metaState.SerialNumber == device.StudioRelaySerial
+	if relay {
+		// Steam can use the pairing feature's MAC instead of the USB serial.
+		metaState.MACAddress = "C1:EA:05:4C:D4:A1"
+	} else if code := strings.ToUpper(metaState.ShellColor); len(code) == 2 && len(metaState.SerialNumber) >= 6 {
 		serial := metaState.SerialNumber
 		metaState.SerialNumber = serial[:4] + code + serial[6:]
 	}
@@ -105,6 +109,10 @@ func new(o *device.CreateOptions, edge bool) (*DualSense, error) {
 	// Edge and standard pads can be enumerated successively. Do not change
 	// the shared product string when creating an Edge.
 	d.descriptor.Strings = maps.Clone(defaultDescriptor.Strings)
+	if relay {
+		d.descriptor.Strings[3] = device.StudioRelaySerial
+		d.descriptor.Device.ISerialNumber = 3
+	}
 	d.descriptor.Device.IDProduct = DefaultPIDDS
 	if edge {
 		d.descriptor.Device.IDProduct = DefaultPIDDSEdge

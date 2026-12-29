@@ -67,6 +67,7 @@ fn collect(
     let mut rx = vec![None; total + 1];
     let mut last = 0;
     let mut duplicates = 0;
+    let mut last_frame_at = None;
     for seq in 4..u32::MAX {
         let requested = Instant::now();
         host.write_all(&request(seq, 1, 4, 64)).unwrap();
@@ -85,7 +86,17 @@ fn collect(
         let b: [u8; 64] = data[48..].try_into().unwrap();
         assert_eq!(b[0], 1);
         if b[3] != 0x45 || b[4] != 0xef {
-            assert_eq!(last, 0);
+            // A neutral startup packet is expected only before the first
+            // numbered report. Distinguish an unexpected idle reset from
+            // a corrupt payload when a heavily loaded replay fails.
+            assert_eq!(
+                last, 0,
+                "unexpected replay packet: seq={seq} last={last} duplicates={duplicates} \
+                 since_last_frame={:?} request_age={:?} prefix={:02x?}",
+                last_frame_at.map(|at| ts.saturating_duration_since(at)),
+                ts.saturating_duration_since(requested),
+                &b[..10],
+            );
             continue;
         }
         let id = u16::from_le_bytes([b[1], b[2]]) as usize;
@@ -95,6 +106,7 @@ fn collect(
             continue;
         }
         last = id;
+        last_frame_at = Some(ts);
         rx[id] = Some((requested, ts, b));
         if id == total {
             break;
@@ -144,6 +156,8 @@ fn check_report(actual: &[u8; 64], want: &[u8; 64]) {
 #[ignore = "Run with tools/qa/test-relay-latency.ps1 -WithMotion or -DirectMotion"]
 fn replay_from_normalized_frame() {
     const WARM: usize = 96;
+    const MAX_PULSE_DETAILS: usize = 16;
+    let no_catchup = env::var("SISR_QA_REPLAY_NO_CATCHUP").as_deref() == Ok("1");
     let n: usize = env::var("SISR_QA_REPLAY_SAMPLES").unwrap().parse().unwrap();
     let hz: Vec<u32> = env::var("SISR_QA_REPLAY_RATES")
         .unwrap()
@@ -194,6 +208,7 @@ fn replay_from_normalized_frame() {
     let mut expected = vec![[0u8; 64]; total + 1];
     let mut jobs = Vec::new();
     let mut i = 0;
+    let mut last_write_start: Option<Instant> = None;
     let reader = std::thread::spawn(move || collect(host, total));
     if direct {
         assert!(!motion_ms::enabled(), "expected raw relay on first use");
@@ -205,12 +220,15 @@ fn replay_from_normalized_frame() {
             // Exercise the bypass, single IMU and Switch-style three-subframe paths.
             let mut proc = motion_ms::Processor::default();
             let step = Duration::from_secs_f64(1. / f64::from(rate));
-            let mut due = Instant::now();
+            let mut due = last_write_start.map_or_else(Instant::now, |last| last + step);
             let start = i + WARM + 1;
             let mut changed = 0;
             for k in 0..n + WARM {
-                if let Some(pause) = due.checked_duration_since(Instant::now()) {
-                    std::thread::sleep(pause)
+                while let Some(pause) = due.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(pause);
+                    if !no_catchup || pause.is_zero() {
+                        break;
+                    }
                 }
                 i += 1;
                 let values = [
@@ -248,7 +266,15 @@ fn replay_from_normalized_frame() {
                     changed += 1;
                 }
                 prior = decoded.buttons;
-                due = (due + step).max(Instant::now());
+                if no_catchup {
+                    // Space the next input from the actual start of this write,
+                    // including after a late wakeup or a change of test rate.
+                    assert!(times[i] >= due, "early replay input at frame {i}");
+                    last_write_start = Some(ready);
+                    due = ready + step;
+                } else {
+                    due = (due + step).max(Instant::now());
+                }
             }
             assert_eq!(changed > 0, !passthrough && variant != 0, "unexpected IMU processing");
             jobs.push((*label, rate, start, i, changed));
@@ -260,6 +286,9 @@ fn replay_from_normalized_frame() {
     output.read_to_string(&mut tail).unwrap();
     assert!(child.wait().unwrap().success(), "{tail}");
     let mut results = vec![];
+    let us = |v: u64| v as f64 / 1000.;
+    let write_at = |id: usize| times[id] + Duration::from_nanos(pretimes[id]);
+    let write_gap_us = |id: usize| us((write_at(id) - write_at(id - 1)).as_nanos() as u64);
     for (mode, rate, lo, hi, changed) in jobs {
         let mut lat = vec![];
         let mut spacing = vec![];
@@ -267,10 +296,11 @@ fn replay_from_normalized_frame() {
         let mut after_ready = vec![];
         let mut worst = 0;
         let mut slowest = Value::Null;
-        let mut skipped = 0;
+        let mut skipped = 0usize;
         let mut max_skipped = 0;
         let mut pulses = vec![];
-        let mut pulse_loss = 0;
+        let mut pulse_loss = 0usize;
+        let mut lost_pulse_details = vec![];
         let mut edge_loss = 0;
         let mut edges = vec![];
         for id in lo..=hi {
@@ -286,7 +316,6 @@ fn replay_from_normalized_frame() {
                 let tail = dt.saturating_sub(pretimes[id]);
                 after_ready.push(tail);
                 if dt > worst {
-                    let us = |v: u64| v as f64 / 1000.;
                     worst = dt;
                     slowest = json!({
                         "frame":id-lo+1,"total_us":us(dt),"input_spacing_us":us(gap),
@@ -302,7 +331,33 @@ fn replay_from_normalized_frame() {
                 skipped += 1;
                 max_skipped = max_skipped.max(skipped);
                 if id % 8 == 3 {
-                    pulse_loss += 1
+                    pulse_loss += 1;
+                    if lost_pulse_details.len() < MAX_PULSE_DETAILS {
+                        // Bound runs to this measured job. Signed offsets refer to
+                        // the missing input, using the nearest distinct reports.
+                        let prev = id - skipped;
+                        let next = (id + 1..=hi).find(|&j| rx[j].is_some());
+                        let offset = |at: Instant| {
+                            if at >= times[id] {
+                                us((at - times[id]).as_nanos() as u64)
+                            } else {
+                                -us((times[id] - at).as_nanos() as u64)
+                            }
+                        };
+                        lost_pulse_details.push(json!({
+                            "frame":id-lo+1,"report_id":id,
+                            "input_spacing_us":us(gap),
+                            "next_input_spacing_us":(id < hi).then(|| offset(times[id+1])),
+                            "write_spacing_us":write_gap_us(id),
+                            "next_write_spacing_us":(id < hi).then(|| write_gap_us(id+1)),
+                            "sender_late_us":us(wake[id]),"preprocess_us":us(pretimes[id]),
+                            "pipe_write_us":us(writes[id]),
+                            "skipped_run":next.unwrap_or(hi+1)-prev-1,"skipped_position":skipped,
+                            "previous_read_offset_us":(prev >= lo).then(|| offset(rx[prev].unwrap().1)),
+                            "next_request_offset_us":next.map(|j| offset(rx[j].unwrap().0)),
+                            "next_read_offset_us":next.map(|j| offset(rx[j].unwrap().1))
+                        }));
+                    }
                 }
             }
             if id % 8 == 0 && id + 7 <= hi {
@@ -322,10 +377,13 @@ fn replay_from_normalized_frame() {
             "sent":n,"coalesced":n-lat.len(),"max_skipped_run":max_skipped,
             "changed_imu":changed,"latency":stats(lat),"slowest":slowest,
             "preprocess":stats(pretimes[lo..=hi].to_vec()),
+            "min_input_spacing_us":us(*spacing.iter().min().unwrap()),
             "input_spacing":stats(spacing),"sender_late":stats(wake[lo..=hi].to_vec()),
             "pipe_write":stats(writes[lo..=hi].to_vec()),
             "host_submit_lag":stats(submit_lag),"ready_to_read":stats(after_ready),
             "one_frame_pulses":stats(pulses),"lost_one_frame_pulses":pulse_loss,
+            "lost_pulse_details":lost_pulse_details,
+            "lost_pulses_omitted":pulse_loss-lost_pulse_details.len(),
             "lost_transitions":edge_loss,"transitions":stats(edges)
         });
         println!(
@@ -338,7 +396,7 @@ fn replay_from_normalized_frame() {
         );
         results.push(result);
     }
-    let summary = json!({"version":2,"window":"synthetic normalized frame before Rust decode & motion processing -> USB/IP IN response read, simulated host","warmup_per_rate":WARM,"repeated_reports_including_warmup":duplicates,"results":results});
+    let summary = json!({"version":2,"window":"synthetic normalized frame before Rust decode & motion processing -> USB/IP IN response read, simulated host","warmup_per_rate":WARM,"repeated_reports_including_warmup":duplicates,"no_catchup":no_catchup,"results":results});
     let result = OpenOptions::new()
         .write(true)
         .create_new(true)

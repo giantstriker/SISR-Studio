@@ -10,6 +10,45 @@ const code = readFileSync(new URL('../../src/steam_input.js', import.meta.url), 
 const choice = { stem: '中文', local:'autosave://D:/Steam/42/中文.vdf', cloud:'usercloud://42/中文' };
 const device = {strSerialNumber:'Real', nControllerIndex:3, eControllerType:34};
 
+// The target belongs to the game, while Steam must see a distinct source.
+// Exercise both discovery and selection, including two of the same model.
+const relayModels = [
+  [0x045e,0x028e,'controller_xbox360','296013F'],
+  [0x054c,0x09cc,'controller_ps4','1111020BF619A500'],
+  [0x057e,0x2069,'controller_switch2_pro','VIIPER-NS2PRO-01'],
+  [0x054c,0x0ce6,'controller_ps5','DSA5FA9CCF9200'],
+  [0x054c,0x0df2,'controller_ps5_edge','DSEA5FE9CCF9200'],
+  [0x057e,0x2009,'controller_switch_pro','VIIPER-NS1PRO-01'],
+];
+for (const [relayModel,[unVendorID,unProductID,type]] of relayModels.entries()) {
+  test('only the current relay may receive the mirror for '+type, async()=>{
+    const relay={nControllerIndex:6,unVendorID,unProductID,strSerialNumber:relayModel===1?'1111C1EA054CD4A1':
+      relayModel===5?'A1:D4:4C:05:EA:C1':'C1EA054CD4A1',eControllerType:34};
+    const editor={EditingConfigurationAppId:0};
+    const inspect={inspectMirror:true,protectEditor:true,relayModel};
+    for (const [target,[vid,pid,_,serial]] of relayModels.entries()) {
+      const game={nControllerIndex:8,unVendorID:vid,unProductID:pid,strSerialNumber:serial,eControllerType:34};
+      const {bridge,writes,reads}=setup({editor,controllerList:[game,relay],typeName:()=>type,
+        previous:{URL:'usercloud://42/active',eSelectionType:1},enabled:true});
+      const discovered=await bridge(42,null,target);
+      assert.equal(reads[0][1],8);
+      const {mirrorGuard}=await bridge(42,inspect);
+      assert.ok(mirrorGuard);
+      assert.deepEqual(discovered.mirrorGuard,mirrorGuard);
+      const copy={...choice,physicalMirror:true,protectEditor:true,controllerType:type,relayModel,mirrorGuard};
+      assert.equal((await bridge(42,{...copy,relayModel:(relayModel+1)%6})).mirrorChanged,true);
+      assert.equal(writes.length,0);
+      assert.equal((await bridge(42,copy)).verified,true);
+      assert.equal(writes.length,1);
+      assert.equal(writes[0][1],6);
+    }
+    const physical={...relay,strSerialNumber:'outside'};
+    const alone=setup({editor,controllerList:[physical],previous:{URL:''}});
+    assert.equal((await alone.bridge(42,inspect)).mirrorChanged,true);
+    assert.equal(alone.writes.length,0);
+  });
+}
+
 function setup({previous, response, readback, physical = true, editor, typeName, enabled, selected=true,
                 controllerList, recent, selectionType=1} = {}) {
     const writes = [];
@@ -889,4 +928,181 @@ test('Delay recovery distinguishes unknown editor state, preview and confirmed i
         assert.equal(r.editorBusy,busy);
         assert.deepEqual(writes,[]);
     }
+});
+
+// Windows can withhold the XUSB serial from Steam. In that case the only
+// trustworthy pin is the newly appeared controller within this Steam session.
+test('anonymous Xbox relay never impersonates the game output',async()=>{
+    const output={nControllerIndex:1,nXInputIndex:0,strSerialNumber:'45e-28e-9e782ab',unVendorID:0x45e,unProductID:0x28e,eControllerType:31};
+    const relay={...output,nControllerIndex:0,nXInputIndex:1};
+    const pads=[output];
+    const {bridge,writes,reads}=setup({controllerList:pads,enabled:true,typeName:()=>'controller_xbox360',editor:{EditingConfigurationAppId:0},previous:{URL:'usercloud://42/layout',eSelectionType:1}});
+    const before=(await bridge(0,{snapshotXbox:true})).xbox;
+    pads.unshift(relay);
+    const fresh=(await bridge(0,{snapshotXbox:true})).xbox.filter(x=>!before.includes(x));
+    assert.equal(fresh.length,1);
+    const hint=fresh[0];
+    assert.equal((await bridge(42,null,0,false)).connected,false);
+    const primary=await bridge(42,null,0,hint);
+    assert.deepEqual(reads,[[42,1],[42,0]]);
+    assert.equal(primary.mirrorGuard.identity,hint);
+    const check=await bridge(42,{inspectMirror:true,relayModel:0},null,hint);
+    assert.equal(check.sharedXbox,true);
+    const copy={...choice,controllerType:'controller_xbox360',physicalMirror:true,relayModel:0,mirrorGuard:check.mirrorGuard};
+    assert.equal((await bridge(42,copy,null,hint)).mirrorChanged,true);
+    assert.equal(writes.length,0);
+    assert.equal((await bridge(42,{...copy,sharedXbox:true},null,hint)).verified,true);
+    assert.deepEqual(writes,[[42,0,choice.cloud,true,1]]);
+    pads.shift();
+    assert.equal((await bridge(42,null,0,hint)).connected,false);
+    assert.equal((await bridge(42,copy,null,hint)).connected,false);
+    assert.equal(writes.length,1);
+});
+
+test('a DS4 relay never changes the type assignment used by other DS4 controllers',async()=>{
+    const output=virtualPads[1];
+    const relay={...output,nControllerIndex:6,strSerialNumber:'1111C1EA054CD4A1',eControllerType:34};
+    const other={...output,...device};
+    for (const previous of [null,{URL:''},{URL:'usercloud://42/independent',eSelectionType:0}]) {
+        const {bridge,writes}=setup({controllerList:[output,other,relay],recent:other.nControllerIndex,
+            editor:{EditingConfigurationAppId:0},previous,enabled:true});
+        const {mirrorGuard}=await bridge(42,{inspectMirror:true,protectEditor:true,relayModel:1});
+        assert.ok(mirrorGuard);
+        const copy={...choice,physicalMirror:true,protectEditor:true,controllerType:'controller_ps4',
+            stem:'_studio_physical',cloud:'usercloud://42/_studio_physical',mirrorGuard,relayModel:1};
+        assert.equal((await bridge(42,copy)).verified,true);
+        assert.deepEqual(writes,[[42,relay.nControllerIndex,copy.cloud,true,1]]);
+    }
+});
+
+test('a direct mirror requires one physical pad and retains its previous scope',async()=>{
+    const pads=[virtualPads[1],device], editor={EditingConfigurationAppId:0};
+    const inspect={inspectMirror:true,protectEditor:true};
+    const {bridge,writes}=setup({controllerList:pads,recent:device.nControllerIndex,
+        editor,previous:null,enabled:true,selectionType:0});
+    const {mirrorGuard}=await bridge(42,inspect);
+    assert.ok(mirrorGuard);
+    const copy={...choice,physicalMirror:true,protectEditor:true,mirrorGuard};
+    pads.push({...device,nControllerIndex:4,strSerialNumber:'Other'});
+    assert.equal((await bridge(42,inspect)).mirrorChanged,true);
+    assert.equal((await bridge(42,copy)).mirrorChanged,true);
+    assert.deepEqual(writes,[]);
+    pads.pop();
+    assert.equal((await bridge(42,copy)).verified,true);
+    assert.deepEqual(writes,[[42,device.nControllerIndex,choice.cloud,true,0]]);
+});
+
+async function sharedXboxSetup(options={}) {
+    const relay={...virtualPads[0],eControllerType:31,nControllerIndex:0};
+    const pads=[relay];
+    const editor={EditingConfigurationAppId:0};
+    const mock=setup({controllerList:pads,editor,typeName:()=>'controller_xbox360',enabled:true,
+        previous:{URL:'usercloud://42/old',eSelectionType:1},...options});
+    const [hint]=(await mock.bridge(0,{snapshotXbox:true})).xbox;
+    pads.push({...relay,nControllerIndex:1});
+    const inspect={inspectMirror:true,relayModel:0,protectEditor:true};
+    const {mirrorGuard,sharedXbox}=await mock.bridge(42,inspect,null,hint);
+    assert.equal(sharedXbox,true);
+    const copy={...choice,physicalMirror:true,protectEditor:true,controllerType:'controller_xbox360',
+        relayModel:0,mirrorGuard,sharedXbox};
+    return {...mock,relay,pads,editor,inspect,hint,copy};
+}
+
+test('a shared Xbox mirror pins both owners even if their serial and URL stay unchanged',async()=>{
+    for (const when of ['during inspection','after inspection','before write','during readback']) {
+        const {bridge,writes,pads,editor,inspect,hint,copy,window}=await sharedXboxSetup();
+        const active=await bridge(42,null,0,hint);
+        assert.deepEqual(active.mirrorGuard,copy.mirrorGuard);
+        assert.equal(copy.mirrorGuard.sharedXboxPeer,active.primaryGuard.identity);
+        const replace=()=>{pads[1]={...pads[1],nControllerIndex:9};};
+        if (when==='during inspection') {
+            const read=window.SteamClient.Input.GetConfigForAppAndController;
+            window.SteamClient.Input.GetConfigForAppAndController=(...args)=>{replace();return read(...args);};
+            assert.equal((await bridge(42,inspect,null,hint)).mirrorChanged,true);
+        } else if (when==='after inspection') {
+            replace();
+        } else if (when==='before write') {
+            editor.m_mapCurrentSelectedConfigs={get:()=>({delete:replace})};
+        } else {
+            const set=window.SteamClient.Input.SetSelectedConfigForApp;
+            window.SteamClient.Input.SetSelectedConfigForApp=(...args)=>{set(...args);replace();};
+        }
+        const result=await bridge(42,copy,null,hint);
+        assert.equal(result.mirrorChanged,true);
+        assert.notEqual(result.verified,true);
+        assert.equal(writes.length,when==='during readback'?1:0);
+    }
+});
+
+test('a second Xbox with an unrecognized output serial cannot claim a shared key',async()=>{
+    const pads=[{...virtualPads[0],strSerialNumber:'45e-28e-bada55',nControllerIndex:0}];
+    const {bridge,writes}=setup({controllerList:pads,previous:null,editor:{EditingConfigurationAppId:0}});
+    const [hint]=(await bridge(0,{snapshotXbox:true})).xbox;
+    const inspect={inspectMirror:true,relayModel:0,protectEditor:true};
+    assert.equal((await bridge(42,inspect,null,hint)).sharedXbox,false);
+    pads.push({...pads[0],nControllerIndex:2});
+    assert.equal((await bridge(42,inspect,null,hint)).mirrorChanged,true);
+    assert.deepEqual(writes,[]);
+});
+
+test('a third Xbox owner cannot turn a shared selection into a private mirror',async()=>{
+    for (const when of ['inspection','before write','during readback']) {
+        const {bridge,writes,pads,relay,editor,inspect,hint,copy,window}=await sharedXboxSetup();
+        const arrive=()=>pads.push({...relay,nControllerIndex:2});
+        if (when==='inspection') {
+            arrive();
+            assert.equal((await bridge(42,inspect,null,hint)).mirrorChanged,true);
+            assert.equal((await bridge(42,{...copy,sharedXbox:false},null,hint)).mirrorChanged,true);
+        } else if (when==='before write') {
+            editor.m_mapCurrentSelectedConfigs={get:()=>({delete:arrive})};
+        } else {
+            const set=window.SteamClient.Input.SetSelectedConfigForApp;
+            window.SteamClient.Input.SetSelectedConfigForApp=(...args)=>{set(...args);arrive();};
+        }
+        const result=await bridge(42,copy,null,hint);
+        assert.equal(result.mirrorChanged,true);
+        assert.notEqual(result.verified,true);
+        assert.equal(writes.length,when==='during readback'?1:0);
+    }
+});
+
+test('a shared Xbox key must never select an internal file',async()=>{
+    const {bridge,writes,hint,copy}=await sharedXboxSetup();
+    for (const stem of ['_studio_physical','_STUDIO_VIRTUAL','_studio_physical_1798161248_3']) {
+        const result=await bridge(42,{...copy,stem,cloud:'usercloud://42/'+stem},null,hint);
+        assert.equal(result.mirrorChanged,true);
+    }
+    assert.deepEqual(writes,[]);
+});
+
+for (const state of ['scope missing','scope changed','enablement missing','UI scope changed','UI stale','confirmed']) {
+    test('shared Xbox verification requires device scope and enabled selection: '+state,async()=>{
+        const {bridge,writes,hint,copy,editor}=await sharedXboxSetup({
+            selectionType:state==='scope missing'?null:state==='scope changed'?0:1,
+            enabled:state==='enablement missing'?undefined:true,
+        });
+        editor.GetActiveConfigForApp=()=>({URL:state==='UI stale'?'usercloud://42/stale':choice.cloud,
+            bSelected:true,bConfigurationEnabled:true,eSelectionType:state==='UI scope changed'?0:1});
+        const result=await bridge(42,copy,null,hint);
+        assert.equal(result.verified,state==='confirmed');
+        assert.deepEqual(writes,[[42,0,choice.cloud,true,1]]);
+    });
+}
+
+test('unknown XInput hardware invalidates a relay snapshot', async()=>{
+    const controllerList=[{nControllerIndex:0,strSerialNumber:'outside',unVendorID:0x45e,unProductID:0x28e,eControllerType:31}];
+    const {bridge,writes}=setup({controllerList});
+    assert.equal((await bridge(0,{snapshotXbox:true})).xbox,null);
+    assert.equal(writes.length,0);
+});
+test('fallback Xbox serial can be the source of a PS output', async()=>{
+    const pads=[{nControllerIndex:7,strSerialNumber:'45e-28e-9e782ab',unVendorID:0x45e,unProductID:0x28e,eControllerType:31},
+        {nControllerIndex:4,strSerialNumber:'1111020BF619A500',unVendorID:0x54c,unProductID:0x09cc,eControllerType:34}];
+    const {bridge,reads}=setup({controllerList:pads,editor:{EditingConfigurationAppId:0},previous:{URL:'usercloud://42/layout'}});
+    const [hint]=(await bridge(0,{snapshotXbox:true})).xbox;
+    const primary=await bridge(42,null,1,hint);
+    assert.equal(primary.mirrorGuard.identity,hint);
+    const peer=await bridge(42,{inspectMirror:true,relayModel:0},null,hint);
+    assert.equal(peer.sharedXbox,false);
+    assert.deepEqual(reads,[[42,4],[42,7],[42,7]]);
 });

@@ -35,7 +35,7 @@ static class Physical
         if (IsVirtualText(ReadRegProp(node, 5))) return true; // CM_DRP_SERVICE
         return false;
     }
-    static readonly string[] VirtualSerialMarkers = { "1111C1EA054CD4A1", "020BF619A50", "A5FA9CCF920", "A5FE9CCF920", "E5570", "E55E0", "2&540A18D" };
+    static readonly string[] VirtualSerialMarkers = { "C1EA054CD4A1", "020BF619A50", "A5FA9CCF920", "A5FE9CCF920", "E5570", "E55E0", "2&540A18D" };
     internal static bool HasVirtualSerial(string? s)
     {
         if (string.IsNullOrEmpty(s)) return false;

@@ -98,6 +98,22 @@ pub(super) fn request_rate(call: polling::Call) -> Res<Value> {
     dispatch(0, None, None, None, None, Some(call))
 }
 
+// Xbox discovery reads only the controller list, before an app is known.
+// Match the whole request so a second action cannot inherit that exemption.
+fn valid_input_app(
+    app: u32,
+    file: Option<&Path>,
+    label: Option<i32>,
+    gate: Option<&Value>,
+    target: Option<i32>,
+) -> bool {
+    app != 0
+        || (file.is_none()
+            && label.is_none()
+            && target.is_none()
+            && gate == Some(&json!({"snapshotXbox": true})))
+}
+
 fn dispatch(
     app: u32,
     revision: Option<Layout<'_>>,
@@ -123,6 +139,9 @@ fn dispatch(
                 .as_ref()
                 .is_none_or(|v| v["openEditor"] == true || v["gameInput"] == true));
     let guard_game = || -> Res<()> {
+        if gate.as_ref().is_some_and(|v| !super::mirror::valid_gate(v)) {
+            return Err("中转手柄正在切换".into());
+        }
         if let Some(call) = &rate {
             return call.guard_session();
         }
@@ -143,7 +162,9 @@ fn dispatch(
     };
     guard_game()?;
     let dir = catalog::steam().ok_or("Steam 未找到")?;
-    if !dir.join(".cef-enable-remote-debugging").is_file() || (app == 0 && rate.is_none()) {
+    if !dir.join(".cef-enable-remote-debugging").is_file()
+        || (rate.is_none() && !valid_input_app(app, file, label, gate.as_ref(), target))
+    {
         return Err("请在「组件管理」中启用 Steam 布局同步，并重启 Steam".into());
     }
     let choice = if let Some(g) = gate.as_ref().filter(|_| file.is_none()) {
@@ -201,6 +222,8 @@ fn dispatch(
         });
         if is_mirror {
             obj["physicalMirror"] = json!(true);
+            obj["sharedXbox"] = json!(gate.as_ref().is_some_and(|g|g["sharedXbox"] == true));
+            obj["relayModel"] = gate.as_ref().map_or(Value::Null, |v| v["relayModel"].clone());
             obj["mirrorGuard"] = gate
                 .as_ref()
                 .map_or(Value::Null, |v| v["mirrorGuard"].clone());
@@ -293,7 +316,8 @@ fn dispatch(
             format!("({code})({registration})")
         } else {
             let code = include_str!("../steam_input.js");
-            format!("({code})({app},{choice},{})", json!(target))
+            let xbox = super::relay_xbox::hint(id);
+            format!("({code})({app},{choice},{},{xbox})", json!(target))
         };
         let payload=json!({"id":1,"method":"Runtime.evaluate","params":{"expression":expr,"returnByValue":true,"awaitPromise":true}}).to_string();
         // Connecting to Steam may have taken seconds. Revalidate before
@@ -346,6 +370,11 @@ fn dispatch(
             // Only our fresh, device-specific log check may confirm activation.
             // A selection response (including a cache hit) cannot attest to it.
             fields.remove("activated");
+            if choice["snapshotXbox"] == true {
+                fields.insert("context".into(), json!(id));
+            } else if choice.get("studioShortcut").is_none() {
+                super::relay_xbox::recover(id);
+            }
             if let (Some(start), Some(index), Some(url)) =
                 (offset, v["index"].as_u64(), v["selectedURL"].as_str())
                 && v["selected"] == true
@@ -382,6 +411,29 @@ fn dispatch(
             return Ok(result);
         }
         Err("Steam 布局查询超时".into())
+    }
+}
+
+#[test]
+fn only_a_pure_xbox_snapshot_may_omit_the_input_app() {
+    let snapshot = json!({"snapshotXbox": true});
+    let read = Some(&snapshot);
+    assert!(valid_input_app(0, None, None, read, None));
+    assert!(valid_input_app(42, None, None, None, Some(0)));
+    assert!(!valid_input_app(0, None, None, None, None));
+    let file = Some(Path::new("layout.vdf"));
+    assert!(!valid_input_app(0, file, None, read, None));
+    assert!(!valid_input_app(0, None, Some(0), read, None));
+    assert!(!valid_input_app(0, None, None, read, Some(0)));
+    for gate in [
+        json!({}),
+        json!({"snapshotXbox": false}),
+        json!({"snapshotXbox": 1}),
+        json!({"snapshotXbox": true, "gate": "set", "value": 2}),
+        json!({"snapshotXbox": true, "openEditor": true}),
+        json!({"snapshotXbox": true, "studioShortcut": {}}),
+    ] {
+        assert!(!valid_input_app(0, None, None, Some(&gate), None));
     }
 }
 

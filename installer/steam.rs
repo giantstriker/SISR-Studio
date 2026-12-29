@@ -217,20 +217,51 @@ pub fn result(status: Option<Status>, reboot: bool) -> (String, bool) {
         None => ("已按选择跳过添加到 Steam 库。", false),
     };
     let mut msg = String::from(line);
-    if warn && !matches!(status, Some(Artwork | RecoveryRequired)) {
-        msg.push_str("\n若库中没有入口，可在 Steam 中选择「添加非 Steam 游戏」，浏览到安装目录下的 SISR Studio.exe。");
-    }
     if reboot {
-        msg.push_str("\n\n驱动安装要求重启 Windows。请重启后再启动 SISR Studio。");
+        msg.push_str("\n\n驱动安装需要重启 Windows。请先保存工作，重启后再使用 Studio。");
     } else if status != Some(RecoveryRequired) {
-        msg.push_str("\n\n请重启 Steam 后再启动 SISR Studio。");
+        if matches!(status, Some(Added | Updated | Present | Artwork)) {
+            msg.push_str("\n\n请保存游戏进度，方便时退出并重启 Steam，再从库中启动 SISR Studio。");
+        } else {
+            msg.push_str("\n\n可以先从安装目录打开 SISR Studio.exe 编辑布局。启用全局输出前再按以下步骤设置。");
+            msg.push_str("\n\n1. 登录目标 Steam 账号，先检查库中有无现有入口，避免重复添加。");
+            msg.push_str("\n2. 确认没有入口后，选择「添加非 Steam 游戏」，浏览到安装目录下的 SISR Studio.exe。");
+            msg.push_str("\n3. 在该入口的属性中设置启动参数 --engine --studio-relay，再从库中启动。");
+        }
     }
     (msg, warn)
+}
+
+// No implicit restart or elevated launch from the setup window.
+pub(super) fn next_step(status: Option<Status>, reboot: bool) -> (&'static str, &'static str, &'static str) {
+    use Status::*;
+    if reboot {
+        return ("已安装 · 需要重启 Windows", "请先保存工作，重启 Windows 后再使用 Studio。\r\n安装程序不会自动重启。", "查看详情");
+    }
+    match status {
+        Some(RecoveryRequired) => ("已安装 · 请先恢复 Steam 游戏库",
+            "请退出 Steam，保留原库和备份文件，暂勿添加新入口。\r\n请先查看恢复步骤。", "查看恢复步骤"),
+        Some(Added | Updated | Present | Artwork) => ("SISR Studio 已安装",
+            "请保存游戏进度，方便时退出并重启 Steam。\r\n需要全局手柄输出时，请从 Steam 库启动 Studio。", "查看详情"),
+        _ => ("SISR Studio 已安装",
+            "可先从安装目录打开 SISR Studio.exe 编辑布局。\r\n需要全局输出时，请先检查 Steam 库中的入口。", "查看添加步骤"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_required_windows_restart_takes_precedence() {
+        for n in 40..=50 {
+            let status = Some(Status::from(n));
+            assert!(next_step(status, true).0.contains("Windows"));
+            assert!(!result(status, true).0.contains("--studio-relay"));
+        }
+        assert!(next_step(Some(Status::RecoveryRequired), false).2.contains("恢复"));
+        assert!(result(Some(Status::Failed), false).0.contains("--engine --studio-relay"));
+        assert!(!result(Some(Status::Present), false).0.contains("添加非 Steam 游戏"));
+    }
     #[test]
     fn default_enabled_opt_out_makes_no_calls() {
         assert_eq!(default_check(), BST_CHECKED);

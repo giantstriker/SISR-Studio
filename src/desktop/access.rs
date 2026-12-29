@@ -352,7 +352,7 @@ impl Panel {
                 notify(
                     u,
                     -1,
-                    format!("{err} · 恢复尚未确认，已暂停输出，请重试取消屏蔽"),
+                    format!("{err} · 恢复尚未确认，已暂停输出，请重试「恢复直接访问」"),
                 );
                 return (true, PollAction::ScrubSyncOnly);
             }
@@ -571,7 +571,7 @@ impl Panel {
                 || self.is_transitioning()
                 || switcher::recovery_pending()
             {
-                return Err("请先点击「取消屏蔽」后再清空记忆存档".into());
+                return Err("请先点击「恢复直接访问」后再清空记忆存档".into());
             }
             crate::hid::clear_known_devices()?;
             self.refresh();
@@ -722,7 +722,7 @@ impl Panel {
                     if self.target_in_flight == Some(switcher::ShieldMode::None) {
                         "正在取消屏蔽…"
                     } else {
-                        "取消屏蔽"
+                        "恢复直接访问"
                     },
                     "",
                     ROW,
@@ -734,7 +734,7 @@ impl Panel {
                     58,
                     108,
                     31,
-                    "取消屏蔽",
+                    "恢复直接访问",
                     "accessrestore",
                     if shielding { BLUE } else { KEY },
                 );
@@ -758,7 +758,7 @@ impl Panel {
         }
 
         // Legacy standalone WinUSB local-layout takeover (`self.direct && !is_source`):
-        // only expose `重新检测` and `取消屏蔽` until native HID is restored.
+        // only expose `重新检测` and `恢复直接访问` until native HID is restored.
         if !(self.direct && !is_source) {
             // Button 2: HIDHIDE 屏蔽模式 (mutually exclusive with GIH 屏蔽模式)
             if active_mode == switcher::ShieldMode::HidHide && !transitioning {
@@ -791,11 +791,7 @@ impl Panel {
                     31,
                     "HIDHIDE 屏蔽模式",
                     "accesshidhide",
-                    if active_mode == switcher::ShieldMode::None {
-                        BLUE
-                    } else {
-                        KEY
-                    },
+                    KEY,
                 );
             }
 
@@ -830,11 +826,7 @@ impl Panel {
                     31,
                     "GIH 屏蔽模式",
                     "accesssource",
-                    if active_mode == switcher::ShieldMode::None {
-                        BLUE
-                    } else {
-                        KEY
-                    },
+                    KEY,
                 );
             }
         }
@@ -856,7 +848,7 @@ impl Panel {
         };
         Self::draw_status(f, x, w, state, tint);
         if self.active {
-            f.btn(x + w - 176, 119, 156, 32, "取消屏蔽", "accessrelease", KEY);
+            f.btn(x + w - 176, 119, 156, 32, "恢复直接访问", "accessrelease", KEY);
         } else if self.direct && !is_source {
             // Legacy local takeover retains the actual operator diagnostics.
             f.text(x + 20, 522, w - 40, 30, &self.message, 13, INK);
@@ -913,7 +905,7 @@ impl Panel {
             ),
             (
                 "GIH",
-                "用 WinUSB 读取有线手柄，通过中转手柄将输入交给 Steam。",
+                "仅限有线手柄。切换为 WinUSB 驱动后经中转手柄输入，切换时请勿拔线。",
             ),
         ]
         .into_iter()
@@ -924,7 +916,7 @@ impl Panel {
                 f.tile(x + 18, y, w - 36, 1, EDGE);
             }
             f.text(x + 18, y, 128, 73, mode, 15, WHITE).bold = true;
-            f.text(x + 155, y, w - 173, 73, route, 14, INK);
+            f.text(x + 155, y + 4, w - 173, 65, route, 14, INK).kind = 21;
         }
     }
 
@@ -1062,7 +1054,7 @@ mod tests {
         for (label, action) in [
             ("GIH 屏蔽模式", "accesssource"),
             ("HIDHIDE 屏蔽模式", "accesshidhide"),
-            ("取消屏蔽", "accessrestore"),
+            ("恢复直接访问", "accessrestore"),
         ] {
             assert!(
                 f.v.iter()

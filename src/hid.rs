@@ -5,6 +5,7 @@ pub(crate) mod hidhide;
 pub(crate) mod session;
 mod devices;
 mod usb_transport;
+mod relay_wire;
 pub(crate) mod motors;
 mod native_hid;
 mod xbox_motors;
@@ -447,9 +448,12 @@ pub(super) fn ensure_monitor() {
                 let mut last_physical_ids: Vec<String> = Vec::new();
                 loop {
                     reader_task::reap();
-                    let pads = checked_pads();
+                    let pads = output::scan_inventory();
                     if let Some(ref list) = pads {
-                        upsert_known_devices_from_pads(list);
+                        let changed = CACHED_PADS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()!=Some(list);
+                        if changed || tick%4==0 {
+                            upsert_known_devices_from_pads(list);
+                        }
                         let source_a = mapped::source_hid_id();
                         let mut cur_physical_ids: Vec<String> = list
                             .iter()
@@ -485,7 +489,6 @@ pub(super) fn ensure_monitor() {
                             read_known_devices_disk();
                     }
                     winusb::refresh_output_ready();
-                    output::refresh_unique_path();
                     if tick % 4 == 0 {
                         session::refresh_cached_status();
                     }
@@ -561,6 +564,10 @@ pub(crate) fn wired_ds4(path:&str)->bool{
  Sony::model(&id)==Some(Sony::Ps4) && inspect(&id).is_some_and(|ancestors| ancestors.iter().any(|a|a.starts_with(r"USB\VID_054C&PID_09CC")||a.starts_with(r"USB\VID_054C&PID_05C4")))
 }
 pub fn verified_source(path: &str) -> bool {
+    if path == "Studio/XboxRelay" {
+        return mapped::source_controller() == Some(crate::controller::Controller::Xbox)
+            && mapped::source_active();
+    }
     let up = path.to_ascii_uppercase();
     if mapped::source_bridge() {
         return interface_id(path).is_some_and(|id| {
@@ -590,13 +597,34 @@ pub fn verified_source(path: &str) -> bool {
     {
         return true;
     }
-    // 2. SDL3 XInput#N or 64-char ASCII hex GameInput APP_LOCAL_DEVICE_ID,
-    //    only when at least one verified physical non-USBIP gamepad is connected.
-    let is_xinput_slot = up
-        .strip_prefix("XINPUT#")
-        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+    // 2. A physical PlayStation or Switch controller does not establish that
+    // an anonymous Xbox slot is real. Use the monitor's cached inventory, not
+    // another bus enumeration in the engine's verification callback.
     let is_gameinput_id = path.len() == 64 && path.bytes().all(|b| b.is_ascii_hexdigit());
-    (is_xinput_slot || is_gameinput_id) && !pads().is_empty()
+    let xinput = up.strip_prefix("XINPUT#").is_some_and(|slot| {
+        matches!(slot, "0" | "1" | "2" | "3")
+            && possible_xinput_source(xinput_topology().map(|(_, t)| t))
+    });
+    (xinput || is_gameinput_id) && !pads().is_empty()
+}
+
+fn possible_xinput_source(snapshot: Option<XInputTopology>) -> bool {
+    // Do not evict a real XInput controller which was already active when
+    // Studio attached its output. Missing inventory alone proves nothing.
+    !matches!(snapshot, Some(t) if t.usbip > 0 && t.physical == 0)
+}
+
+#[test]
+fn anonymous_xinput_cannot_promote_the_only_virtual_xbox_via_a_real_ps_pad() {
+    let usb = XInputTopology { usbip: 1, physical: 0, other: 0 };
+    assert!(!possible_xinput_source(Some(usb)));
+    assert!(!possible_xinput_source(Some(XInputTopology { other: 1, ..usb })));
+    assert!(possible_xinput_source(Some(XInputTopology { physical: 1, ..usb })));
+    assert!(possible_xinput_source(Some(XInputTopology { physical: 1, usbip: 0, ..usb })));
+    assert!(possible_xinput_source(None));
+    for path in ["XInput#", "XInput#4", "XInput#00", "XInput#x"] {
+        assert!(!verified_source(path));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -605,7 +633,17 @@ pub(crate) enum Origin {
     UsbIp(i32),
     Unknown,
 }
+fn relay_serial(id: &str) -> bool {
+    // IDs returned by interface_id and ancestry are already uppercase.
+    ["C1EA054CD4A1", "A1D44C05EAC1", "GIHSRCDS4"].iter().any(|tag| id.contains(tag))
+}
+
 fn origin(id: &str, parents: &[String], usbip: bool) -> Origin {
+    // The HID instance can be opaque. The USB parent still carries the
+    // private relay serial, even while Windows is withdrawing the collection.
+    if relay_serial(id) || parents.iter().any(|p| relay_serial(p)) {
+        return Origin::Unknown;
+    }
     if !usbip {
         return if physical(parents) {
             Origin::Physical
@@ -661,7 +699,7 @@ const OUTPUT_PRODUCTS: [(u16,u16);6] = [
 ];
 
 fn output_device(id: &str) -> Option<i32> {
-    if !id.starts_with("USB\\") || ["C1EA054CD4A1","A1D44C05EAC1","GIHSRCDS4"].iter().any(|tag| id.contains(tag)) {
+    if !id.starts_with("USB\\") || relay_serial(id) {
         return None;
     }
     let pair = product(id)?;
@@ -669,7 +707,7 @@ fn output_device(id: &str) -> Option<i32> {
 }
 
 // Query present USB device interfaces, not Steam's virtual XInput slot.
-// Source A has the same VID/PID as a DS4 output and must be excluded.
+// All six relay identities can share the VID/PID of the game output.
 pub(crate) fn windows_outputs() -> Option<Vec<i32>> {
     windows_release_candidates(0)
 }
@@ -693,6 +731,17 @@ pub(crate) fn windows_release_candidates(strict_mask: i32) -> Option<Vec<i32>> {
 
 #[test]
 fn distinguish_the_source_from_the_six_game_outputs() {
+    for (model, (vendor, product)) in OUTPUT_PRODUCTS.into_iter().enumerate() {
+        let tag = if model == 1 { "1111C1EA054CD4A1" } else { "C1EA054CD4A1" };
+        let hw = format!("VID_{vendor:04X}&PID_{product:04X}");
+        let source=format!(r"USB\{hw}\{tag}");
+        let output=format!(r"USB\{hw}\OTHER");
+        let hid=format!(r"HID\{hw}\7&TEST&0");
+        assert_eq!(output_device(&source),None);
+        assert_eq!(origin(&hid, &[source], true), Origin::Unknown);
+        assert_eq!(output_device(&output),Some(model as i32));
+        assert!(matches!(origin(&hid, &[output], true), Origin::UsbIp(_)));
+    }
     assert_eq!(output_device(r"USB\VID_054C&PID_09CC\GIHSRCDS4"),None);
     assert_eq!(output_device(r"USB\VID_054C&PID_09CC\C1EA054CD4A1"),None);
     for (i,(vid,pid)) in OUTPUT_PRODUCTS.iter().enumerate() {

@@ -170,6 +170,25 @@ impl Desk {
         Ok(&snap.dir)
     }
 
+    pub(super) fn latest_manual_label(&self) -> String {
+        let Some(row) = self.backup_lists.lanes[MANUAL].indices.first().and_then(|&i| self.snapshots.get(i)) else {
+            return crate::i18n::tr("暂无手动备份");
+        };
+        format!("{}  ·  {}", crate::i18n::tr("最近备份"), row.label)
+    }
+
+    pub(super) fn show_history(&mut self) {
+        self.backup_lists.legacy = false;
+        self.snapshots();
+        let list = &mut self.backup_lists.lanes[MANUAL];
+        list.first = 0;
+        if let Some(&i) = list.indices.first() {
+            self.select_snapshot(i);
+        } else {
+            self.show_legacy(false);
+        }
+    }
+
     pub(super) fn show_legacy(&mut self, legacy: bool) {
         self.backup_lists.legacy = legacy;
         let list = &self.backup_lists.lanes[self.backup_lists.upper()];

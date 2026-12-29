@@ -3,6 +3,8 @@ use super::*;
 mod mapping;
 mod signals;
 mod gyro_zero;
+mod game_panel;
+mod ux;
 
 type LayoutList = Rc<RefCell<Vec<(String, PathBuf)>>>;
 
@@ -157,6 +159,14 @@ pub(super) fn run(
                 button: PointerEventButton::Left,
             });
         };
+        if let Some(dir) = std::env::var_os("SISR_QA_UX") {
+            ux::check(&w, &state, &desk, Path::new(&dir), &click, &shot)?;
+            w.hide()?;
+            if !captions.borrow().is_empty() {
+                fs::write(root().join("qa-ui-metrics.json"),serde_json::to_vec(&*captions.borrow())?)?;
+            }
+            return Ok(());
+        }
         for (x, tab) in [(1132., 3), (1235., 1), (1337., 2), (1030., 0)] {
             click(x, 278.);
             assert_eq!(w.get_category(), tab, "quick palette tab {tab}");
@@ -246,7 +256,10 @@ pub(super) fn run(
                 assert!(!has("gyro"));
                 assert_eq!(has("sets"), loaded);
                 assert_eq!(has("cursor"), loaded);
-                assert!(has("apply") && has("savechanges"));
+                assert!(has("apply"));
+                assert_eq!(has("savechanges"), loaded, "a detached preview only offers export");
+                let expected = if loaded { "应用到 Steam" } else { "另存副本" };
+                assert!(w.get_tiles().iter().any(|tile| tile.action=="apply" && tile.label==expected));
                 if !loaded {
                     for mouse in [0, 1] {
                         w.invoke_operate("sets".into(), mouse);
@@ -261,6 +274,7 @@ pub(super) fn run(
         fs::create_dir_all(&folder)?;
         let show = |name: &str| shot(&format!("visual-tests/{name}.png"));
         crate::pads::verify_event_queue()?;
+        game_panel::check(&w,&state,&shot,&click)?;
         for (idx, skin) in ["xbox", "ps", "switch"].iter().enumerate() {
             act("closequick");
             preview(idx as i32);
@@ -444,7 +458,7 @@ pub(super) fn run(
             assert!(
                 tiles
                     .iter()
-                    .any(|t| t.label == "进阶布局" && t.action == "native")
+                    .any(|t| matches!(t.label.as_str(), "进阶布局" | "在 Steam 中编辑") && t.action == "native" && t.w > 0 && t.h > 0)
             );
             assert!(
                 !tiles
@@ -613,6 +627,9 @@ pub(super) fn run(
             left("layout:0");
             assert_eq!(w.get_page(), 2);
             assert!(has("copylive") && !has("pastelive") && !has("snapcopy"));
+            left("liveoptions:0");
+            assert!(has("trash") && has("backupone") && has("applyfile"));
+            act("dismiss");
             right_click("layout:0");
             assert!(has("trash") && has("copylive") && has("applyfile") && !has("snapcopy"));
             show("backup-live-menu")?;
@@ -667,8 +684,12 @@ pub(super) fn run(
             left("snapgroup:0");
             left("snapfile:0");
             assert!(has("copysnap") && !has("snapcopy") && !has("pastesnap"));
+            assert!(has("restoreselected") && has("history"));
             show("backup-panes")?;
             assert_eq!(w.get_page(), 2);
+            left("snapoptions:0");
+            assert!(has("readbackup") && has("restoreone"));
+            act("dismiss");
             right_click("snapfile:0");
             assert!(
                 has("copysnap")
@@ -1265,12 +1286,49 @@ pub(super) fn run(
         use slint::Model;
         let tiles = w.get_tiles();
         let mut last = 0;
-        for action in ["steamdir", "steam_polling", "backupdir", "confirm", "ms_gyro_toggle"] {
+        for action in ["steamdir", "backupdir", "confirm", "gamepanel", "steam_polling", "ms_gyro_toggle"] {
             let tile = tiles.iter().find(|t| t.action == action).expect("missing setting");
             assert!(tile.y > last && tile.x >= 189 && tile.x + tile.w <= w.get_frame_w());
             last = tile.y + tile.h;
             assert!(last <= w.get_frame_h() - 29);
         }
+        let mut right = 189;
+        for action in ["panelscope", "customgames", "panelrecord", "paneldefault", "gamepanel"] {
+            let tile = tiles.iter().find(|t| t.action == action).expect("missing shortcut control");
+            assert!(tile.x >= right && tile.x + tile.w <= w.get_frame_w());
+            right = tile.x + tile.w;
+        }
+        w.invoke_operate("panelscope".into(), 0);
+        for i in 0..2 {
+            let id = format!("scopechoice:{i}");
+            assert!(w.get_tiles().iter().any(|tile| tile.action == id.as_str()));
+        }
+        assert!(!w.get_tiles().iter().any(|tile| tile.action == "scopechoice:2"));
+        shot("settings-scope.png")?;
+        w.invoke_operate("dismiss".into(), 0);
+        w.invoke_operate("customgames".into(), 0);
+        assert!(w.get_tiles().iter().any(|tile| tile.action == "gameadd"));
+        let original = std::mem::replace(&mut desk.borrow_mut().custom_games,
+            (1..=103).map(|n| format!("D:/Games/Example {n}/Binaries/Win64/Game{n}.exe")).collect());
+        redraw();
+        let visible = |id: &str| w.get_tiles().iter().any(|tile| tile.action == id);
+        assert!(visible("gameremove:0") && !visible("gameremove:7"));
+        w.invoke_operate("gamenext".into(), 0);
+        assert!(visible("gameremove:7") && !visible("gameremove:6"));
+        w.invoke_scrolled(500, 350, 1);
+        assert!(visible("gameremove:8") && !visible("gameremove:7"));
+        w.invoke_scrolled(500, 350, 500);
+        assert!(visible("gameremove:102") && !visible("gameremove:95"));
+        assert!(visible("gameadd") && visible("gameprev") && !visible("gamenext"));
+        shot("custom-games-list.png")?;
+        w.invoke_scrolled(500, 350, -500);
+        assert!(visible("gameremove:0") && !visible("gameprev"));
+        desk.borrow_mut().custom_games = original;
+        w.invoke_operate("dismiss".into(), 0);
+        w.invoke_operate("panelrecord".into(), 0);
+        assert!(w.get_panel_recording());
+        w.invoke_operate("panelrecord".into(), 0);
+        assert!(!w.get_panel_recording());
         // A smoke invocation must never contact Steam, even via an explicit UI command.
         w.invoke_operate("steam_polling".into(), 0);
         assert!(!desk.borrow().polling.enabled);

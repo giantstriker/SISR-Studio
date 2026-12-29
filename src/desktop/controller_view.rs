@@ -24,10 +24,13 @@ impl Desk {
             return original.clone();
         }
         let mut cache = self.scaled.borrow_mut();
-        if let Some((last, buffer)) = &cache[mode] {
-            if width == *last {
-                return buffer.clone();
-            }
+        // A panel and the normal window usually have different physical
+        // widths. Retain both sizes across the placement transition.
+        if let Some(i) = cache.iter().position(|(m, w, _)| *m == mode && *w == width) {
+            let hit = cache.remove(i);
+            let image = hit.2.clone();
+            cache.push(hit);
+            return image;
         }
         let Some(src) = original.to_rgba8_premultiplied() else {
             return original.clone();
@@ -59,31 +62,68 @@ impl Desk {
             }
         }
         let image = Image::from_rgba8_premultiplied(result);
-        cache[mode] = Some((width, image.clone()));
+        const LIMIT: u64 = 6 * 1024 * 1024;
+        let bytes = |im: &Image| {
+            let size = im.size();
+            4 * u64::from(size.width) * u64::from(size.height)
+        };
+        if bytes(&image) <= LIMIT {
+            let mut size = bytes(&image) + cache.iter().map(|(_, _, im)| bytes(im)).sum::<u64>();
+            while size > LIMIT || cache.len() >= 6 {
+                size -= bytes(&cache.remove(0).2);
+            }
+            cache.push((mode, width, image.clone()));
+        }
         image
     }
     pub(super) fn overview(&self, f: &mut Frame, u: &Studio, profile: &Profile) {
-        let mode = display_mode(u);
+        let mode = input_mode(u);
+        let target = output_mode(u);
+        // These switches are not part of the front-face illustration.
+        // Keep them accessible in either the main window or the overlay.
+        use crate::controller::Controller;
+        let extra: &[&str] = match crate::pads::detected_controller(u) {
+            Some(Controller::Edge) => &["左背键", "右背键"],
+            Some(Controller::Switch2) => &["左背键", "截屏键", "右背键"],
+            Some(Controller::Switch) => &["截屏键"],
+            _ => &[],
+        };
         let input = u.get_input_name();
         let quick = !input.is_empty();
         let w = f.w - 189 - if quick { 435 } else { 0 };
-        let h = f.h - 192;
+        let top = if !quick && u.get_panel_app() == 0 && u.get_first_visit() {
+            guidance::welcome(f);
+            205
+        } else { 141 };
+        let art_h = f.h - 95 - top;
+        let h = art_h - if extra.is_empty() { 0 } else { 48 };
         let cx = 189 + w / 2;
-        let cy = 98 + h / 2;
+        let cy = top + 1 + h / 2;
         let reference = w + if quick { 96 } else { 0 };
         let avail = reference - 2 * (reference * 16 / 100).clamp(94, 146);
         let scale = (avail as f64 / 560.)
             .min((h - 28) as f64 / 380.)
             .clamp(0.42, 1.35)
             * 0.8;
-        let scale = scale.min(((w - 264) as f64 / 560.).max(0.40));
+        // The silhouette spans 448 artwork units. Reserve the two label
+        // columns once, keeping larger hit targets in a narrow drawer.
+        let gutter = if w < 650 { 108 } else { 130 };
+        let scale = scale.min(((w - 2 * (gutter + 6)) as f64 / 448.).max(0.40));
+        let shoulder_h=((23. * scale).round() as i32).max(19);
         let px = |a: f64| cx + ((a - 280.) * scale).round() as i32;
         let py = |a: f64| cy + ((a - 190.) * scale).round() as i32;
         let sx = |n: i32| px(56. + 0.448 * n as f64);
         let sy = |n: i32| py(64. + 0.448 * n as f64);
         let p = pad_points(mode);
-        f.tile(189, 97, w, h, 0).action = "closequick".into();
-        f.tile(189, 97, w, h, 0).kind = 2;
+        f.tile(189, top, w, f.h - 131 - top, 0).action = "closequick".into();
+        let theme = Theme::current(u);
+        // The glass background already spans the whole window. Reusing it
+        // across drawer transitions avoids generating a second large raster.
+        if theme != Theme::Mist {
+            let glow = f.tile(189, top, w, art_h, 0);
+            glow.kind = 2;
+            glow.photo = self.backdrop.image(w, art_h, theme);
+        }
         let t = f.tile(
             sx(0),
             sy(0),
@@ -123,7 +163,9 @@ impl Desk {
                 17 => (sx(500), sy(126)),
                 _ => (
                     px(if i == 9 || i == 15 { 158. } else { 402. }),
-                    py(if i < 11 { 51. } else { 24. }),
+                    if scale < 0.85 {
+                        sy(0) - shoulder_h/2 - 2 - if i<11 {0} else {shoulder_h+3}
+                    } else { py(if i < 11 { 51. } else { 24. }) },
                 ),
             };
             let selected = input == *name;
@@ -131,7 +173,7 @@ impl Desk {
             let (ww, hh) = if stick_center {
                 (2 * radius, 2 * radius)
             } else if shoulder {
-                ((74. * scale).round() as i32, (23. * scale).round() as i32)
+                (((74. * scale).round() as i32).max(46), shoulder_h)
             } else if i == 17 {
                 (sx(332) - sx(0), sy(190) - sy(0))
             } else {
@@ -166,7 +208,7 @@ impl Desk {
                         tile.edge = col(if active { BLUE } else { 0x524e718a });
                         let outputs = u.get_rows().iter()
                             .filter(|r| behavior::source(&r.source) == Some(group))
-                            .map(|r| output(&r.output)).collect::<Vec<_>>();
+                            .map(|r| (mapping_keys::diagram_caption(target, &r.output), r.output.contains("  /  "))).collect::<Vec<_>>();
                         if let Some(first) = outputs.first() {
                             points.push((zone != 0, top + height / 2, if zone == 0 { from } else { to },
                                 if zone == 1 { usize::MAX } else { i }, first.clone(), outputs.len(), active));
@@ -217,7 +259,7 @@ impl Desk {
                 .get_rows()
                 .iter()
                 .filter(|r| r.source == *name)
-                .map(|r| output(&r.output))
+                .map(|r| (mapping_keys::diagram_caption(target, &r.output), r.output.contains("  /  ")))
                 .collect::<Vec<_>>();
             if let Some(first) = outs.first() {
                 points.push((
@@ -245,16 +287,21 @@ impl Desk {
         for right in [false, true] {
             let side: Vec<_> = points.iter().filter(|p| p.0 == right).collect();
             if side.is_empty() { continue; }
-            let ex = if right { 189 + w - 130 } else { 319 };
+            let ex = if right { 189 + w - gutter } else { 189 + gutter };
+            let label_width=gutter.min(116)-8;
             let sign = if right { 1 } else { -1 };
-            let lanes = leader_rows(side.iter().map(|p| p.1 + offset(p.3)).collect(), 6, f.h);
-            let labels = leader_rows(lanes.clone(), 33, f.h);
+            let lanes = leader_rows(side.iter().map(|p| p.1 + offset(p.3)).collect(), 6, f.h, top + 16);
+            let labels = leader_rows(lanes.clone(), 33, f.h, top + 16);
             let rail = side.iter().zip(&lanes)
                 .map(|(p, y)| ((p.2 - ex).abs() - (p.1 - y).abs() - 3).max(1))
                 .min().unwrap().min(82);
             for ((point, lane), ey) in side.into_iter().zip(lanes).zip(labels) {
-            let (_, y, x, i, label, count, selected) = point.clone();
-            let lx = if right { ex } else { ex - 108 };
+            let (_, y, x, i, (label, alias), count, selected) = point.clone();
+            // The software path renderer clips a 1–2 px high bend at large
+            // aspect ratios. Snap such labels to the straight wire. Keep
+            // the physical control and its click rectangle untouched.
+            let ey = if (lane - ey).abs() <= 2 { lane } else { ey };
+            let lx = if right { ex } else { ex - label_width };
             let stub = (lane - y).abs().min(((ex - x).abs() - rail).max(0));
             let start = x + sign * stub;
             if lane != y && stub > 0 {
@@ -274,11 +321,12 @@ impl Desk {
             }
 
             if selected {
-                f.boxy(lx, ey - 14, 108, 28, 0x243548).edge = col(BLUE);
+                f.boxy(lx, ey - 14, label_width, 28, 0x243548).edge = col(BLUE);
             }
             let n = if count > 1 { 26 } else { 0 };
-            let label = compact_mouse_label(label, count > 1);
-            let t = f.text(lx + 9, ey - 14, 90 - n, 28, label, 12, WHITE);
+            let label = if alias { label } else { compact_mouse_label(label, count > 1) };
+            let t = f.text(lx + 9, ey - 14, label_width - 18 - n, 28, label, 12, WHITE);
+            t.verbatim = alias;
             t.align = if right { 0 } else { 2 };
             let action = if i == usize::MAX {
                 "qcenter".to_owned()
@@ -290,7 +338,7 @@ impl Desk {
             t.action = action.as_str().into();
             if count > 1 {
                 f.btn(
-                    lx + if right { 73 } else { 4 },
+                    lx + if right { label_width - 35 } else { 4 },
                     ey - 7,
                     26,
                     15,
@@ -316,6 +364,35 @@ impl Desk {
                 0x455360
             });
         }
+        if extra.contains(&"截屏键") {
+            // Capture is the small square opposite Home on the Switch art.
+            // Share the actual mapping with the larger accessible button.
+            let size = ((29. * scale).round() as i32).max(16);
+            let capture = f.btn(
+                sx(1000 - p[5].0) - size / 2,
+                sy(p[5].1) - size / 2,
+                size, size, "", "source:截屏键", 0,
+            );
+            capture.radius = 4;
+            capture.edge = col(if input == "截屏键" { CYAN } else { 0x50627280 });
+        }
+        if !extra.is_empty() {
+            let span = 128.min((w - 24) / extra.len() as i32);
+            let left = cx - span * extra.len() as i32 / 2;
+            for (i, &name) in extra.iter().enumerate() {
+                let x = left + span * i as i32 + 4;
+                let y = f.h - 169;
+                let action = format!("source:{name}");
+                let key = f.btn(x, y, span - 8, 28, name, &action,
+                    if input == name {BLUE} else {KEY});
+                key.edge = col(if input == name {CYAN} else {EDGE});
+                if u.get_rows().iter().any(|row| row.source == name) {
+                    let dot = f.tile(x + 9, y + 11, 6, 6, if input == name {WHITE} else {CYAN});
+                    dot.action = action.as_str().into();
+                    dot.radius = 3;
+                }
+            }
+        }
         f.tile(189, f.h - 131, w, 30, BASE);
         f.tile(189, f.h - 131, w, 1, EDGE);
         let set = u
@@ -328,13 +405,6 @@ impl Desk {
             .map(|r| r.source)
             .collect::<std::collections::HashSet<_>>()
             .len();
-        let total = 22
-            + u.get_rows()
-                .iter()
-                .filter(|r| stick::index(&r.source).is_some())
-                .map(|r| r.source)
-                .collect::<std::collections::HashSet<_>>()
-                .len();
         let base = (205
             + 55
             + set
@@ -349,6 +419,7 @@ impl Desk {
             30,
             if u.get_layout_loaded() {format!("操作集 · {set}")}
             else if u.get_file().ends_with("（仅预览）") {format!("仅预览 · {set}")}
+            else if document::copy_only(u) {self.document_owner(u)}
             else {"未加载布局".into()},
             12,
             WHITE,
@@ -359,7 +430,7 @@ impl Desk {
             f.h - 131,
             (189 + w - base - if quick { 10 } else { 330 }).min(450),
             30,
-            format!("·  已绑定 {num} / {} 个按键", total.max(num)),
+            format!("·  此布局已绑定 {num} 个输入"),
             11,
             DIM,
         );
@@ -369,7 +440,7 @@ impl Desk {
                 f.h - 131,
                 304,
                 30,
-                "选择手柄按键或指令即可编辑  ·  Ctrl+S 保存",
+                if u.get_dirty() { "修改后可在「布局详情」查看验证步骤" } else { "点击手柄上的按键开始编辑" },
                 11,
                 MUTED,
             )

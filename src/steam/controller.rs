@@ -1,13 +1,9 @@
 //! Translate output models and compare Steam controller names.
 
 pub(super) fn target_controller_type(mode: i32) -> Option<&'static str> {
-    match mode {
-        0 => Some("controller_xbox360"),
-        1 => Some("controller_ps4"),
-        2 => Some("controller_switch2_pro"),
-        3 | 4 => Some("controller_ps5"),
-        _ => None,
-    }
+    crate::controller::Controller::ALL
+        .get(usize::try_from(mode).ok()?)
+        .map(|model| model.steam_type())
 }
 
 fn normalize_controller_type(t: &str) -> &str {

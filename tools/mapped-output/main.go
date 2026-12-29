@@ -1,4 +1,4 @@
-// Studio sends canonical 64-byte DS4 reports to its private relay. Legacy
+// The private relay consumes one canonical 64-byte report per event. Legacy
 // output helpers still receive the already-mapped 12-byte state.
 package main
 
@@ -190,6 +190,11 @@ func rawDS4Frame(frame [64]byte) *dualshock4.InputState {
 	d.AccelX = int16(binary.LittleEndian.Uint16(frame[19:21]))
 	d.AccelY = int16(binary.LittleEndian.Uint16(frame[21:23]))
 	d.AccelZ = int16(binary.LittleEndian.Uint16(frame[23:25]))
+	// Match the native preview. An individual all-zero contact can be
+	// finger ID zero at the origin, but two identical zero IDs are padding.
+	if [8]byte(frame[35:43]) == [8]byte{} {
+		return d
+	}
 	d.Touch1Active = (frame[35] & 0x80) == 0
 	d.Touch1X = uint16(frame[36]) | (uint16(frame[37]&0x0F) << 8)
 	d.Touch1Y = (uint16(frame[37]) >> 4) | (uint16(frame[38]) << 4)
@@ -234,7 +239,16 @@ func rawPackets(ctx context.Context, in io.Reader) <-chan rawPacket {
 }
 
 func pumpRaw(ctx context.Context, frames <-chan rawPacket, lost <-chan error, send func(*dualshock4.InputState) error, idle, timeout time.Duration) (err error) {
-	defer func() { err = errors.Join(err, send(dualshock4.NewInputState())) }()
+	return pumpSource(ctx, frames, lost, func(f [64]byte) error {
+		if f[0] == 0 {
+			return send(dualshock4.NewInputState())
+		}
+		return send(rawDS4Frame(f))
+	}, idle, timeout)
+}
+
+func pumpSource(ctx context.Context, frames <-chan rawPacket, lost <-chan error, send func([64]byte) error, idle, timeout time.Duration) (err error) {
+	defer func() { err = errors.Join(err, send([64]byte{})) }()
 	neutral := time.NewTimer(idle)
 	limit := time.NewTimer(timeout)
 	defer neutral.Stop()
@@ -250,19 +264,19 @@ func pumpRaw(ctx context.Context, frames <-chan rawPacket, lost <-chan error, se
 			if p.err != nil {
 				return p.err
 			}
-			if err := send(rawDS4Frame(p.frame)); err != nil {
+			if err := send(p.frame); err != nil {
 				return err
 			}
 			neutral.Reset(idle)
 			limit.Reset(timeout)
 		case <-neutral.C:
-			if err := send(dualshock4.NewInputState()); err != nil {
+			if err := send([64]byte{}); err != nil {
 				return err
 			}
 		case <-limit.C:
 			return errors.New("Studio heartbeat timed out")
 		case err := <-lost:
-			return errors.Join(errors.New("source DS4 output disconnected"), err)
+			return errors.Join(errors.New("source controller disconnected"), err)
 		}
 	}
 }
@@ -270,24 +284,24 @@ func pumpRaw(ctx context.Context, frames <-chan rawPacket, lost <-chan error, se
 func run() (err error) {
 	ns := len(os.Args) == 2 && os.Args[1] == "--ns"
 	ps := len(os.Args) == 2 && os.Args[1] == "--ps"
-	sourceDs4 := len(os.Args) == 2 && os.Args[1] == "--source-ds4"
+	relay, source := sourceFor(os.Args)
 	model := "xbox360"
 	var opts *device.CreateOptions
-	if ps || sourceDs4 {
+	if ps {
 		model = "dualshock4"
 	}
-	if sourceDs4 {
-		opts = sourceDS4Options()
+	if source {
+		model, opts = relay.model, relay.options()
 	}
 	if ns {
 		model = "ns2pro"
 	}
 	kind, e := syscall.GetFileType(syscall.Handle(os.Stdin.Fd()))
-	if e != nil || kind != syscall.FILE_TYPE_PIPE || (!ns && !ps && !sourceDs4 && len(os.Args) != 1) {
+	if e != nil || kind != syscall.FILE_TYPE_PIPE || (!ns && !ps && !source && len(os.Args) != 1) {
 		return errors.New("expected private Studio stdin pipe")
 	}
 	// The initial frame gates attachment. Never replay an old button after startup.
-	if sourceDs4 {
+	if source {
 		if _, err = readRawDS4(os.Stdin); err != nil {
 			return err
 		}
@@ -300,9 +314,12 @@ func run() (err error) {
 	defer stopSignals()
 	ctx, cancel := context.WithCancel(sigCtx)
 	defer cancel()
-	var preExistingDS4 map[string]struct{}
-	if sourceDs4 {
-		preExistingDS4 = snapshotVirtualDS4HidIDs()
+	var preExisting map[string]struct{}
+	if source {
+		preExisting, err = relay.snapshotHIDs()
+		if err != nil {
+			return errors.Join(errBinding, err)
+		}
 	}
 	client, done, service, err := embedded.StartMapped(ctx, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	if err != nil {
@@ -349,17 +366,23 @@ func run() (err error) {
 		return errors.Join(errBinding, lookupErr)
 	}
 	lost := make(chan error, 1)
-	if sourceDs4 {
-		sendRaw := sourceDS4Writer(stream)
-		if err = sendRaw(dualshock4.NewInputState()); err != nil {
+	if source {
+		sendRaw := relay.writer(stream)
+		if err = sendRaw([64]byte{}); err != nil {
 			return err
 		}
-		hidID, hidErr := waitVirtualDS4HidID(5*time.Second, sourceDS4Serial, preExistingDS4)
+		hidID, hidErr := relay.waitHID(5*time.Second, preExisting)
 		if hidErr != nil {
 			return errors.Join(errBinding, hidErr)
 		}
 		if _, err = fmt.Fprintf(os.Stdout, "READY %s\n", hidID); err != nil {
 			return err
+		}
+		if relay.model != "dualshock4" {
+			// Game-facing feedback is owned by the engine. Drain this private
+			// source stream so a host LED or output report cannot block it.
+			go func() { _, readErr := io.Copy(io.Discard, stream); lost <- readErr }()
+			return pumpSource(ctx, rawPackets(ctx, os.Stdin), lost, sendRaw, 500*time.Millisecond, 45*time.Second)
 		}
 		go func() {
 			var out dualshock4.OutputState
@@ -377,7 +400,7 @@ func run() (err error) {
 				}
 			}
 		}()
-		return pumpRaw(ctx, rawPackets(ctx, os.Stdin), lost, sendRaw, 500*time.Millisecond, 45*time.Second)
+		return pumpRaw(ctx, rawPackets(ctx, os.Stdin), lost, sourceDS4Writer(stream), 500*time.Millisecond, 45*time.Second)
 	}
 	go func() { _, err := io.Copy(io.Discard, stream); lost <- err }()
 	var monitor *observer

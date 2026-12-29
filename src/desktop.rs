@@ -1,17 +1,24 @@
 //! Native view models. Coordinates are logical pixels, also used for pointer hit-testing.
 mod access;
 mod actions;
+mod associations;
 mod backup_lists;
 mod behavior;
 mod components;
 mod controller_view;
+mod document;
+mod guidance;
+mod focus;
+mod clipboard;
 mod credits;
 mod drawer_view;
 mod flick_fields;
+pub(crate) mod game_panel;
 mod gyro;
 mod gyro_extra;
 mod gyro_fields;
 mod layout_actions;
+pub(crate) mod library;
 mod mapping_keys;
 mod macro_view;
 mod maintenance_view;
@@ -33,6 +40,10 @@ mod snapshot_panes;
 mod stick_fields;
 mod system_view;
 mod templates;
+mod tiles;
+mod backdrop;
+pub(crate) mod theme;
+use theme::Theme;
 
 pub(crate) use components::drivers_ready;
 pub(crate) use mapping_keys::{choices, key_index, macro_caption};
@@ -198,8 +209,8 @@ impl Frame {
     }
 }
 // Center each congested run around its anchors while preserving order.
-fn leader_rows(mut rows: Vec<i32>, spacing: i32, height: i32) -> Vec<i32> {
-    let (top, bottom) = (115, height - 149);
+fn leader_rows(mut rows: Vec<i32>, spacing: i32, height: i32, top: i32) -> Vec<i32> {
+    let bottom = height - 149;
     let gap = spacing.min((bottom - top) / (rows.len() as i32 - 1).max(1));
     let mut blocks: Vec<(i32, i32)> = Vec::new();
     for (i, y) in rows.iter().enumerate() {
@@ -227,11 +238,11 @@ fn leader_rows(mut rows: Vec<i32>, spacing: i32, height: i32) -> Vec<i32> {
 #[test]
 fn leaders_separate_shared_anchors_and_clear_status_bar() {
     for h in [720, 880, 1080] {
-        let lanes = leader_rows(vec![400; 14], 6, h);
+        let lanes = leader_rows(vec![400; 14], 6, h, 157);
         assert!(lanes.windows(2).all(|a| a[1] - a[0] >= 6));
-        let labels = leader_rows(lanes, 33, h);
-        assert!(labels[0] >= 115 && labels[13] <= h - 149);
-        assert!(labels.windows(2).all(|a| a[1] - a[0] >= 33));
+        let labels = leader_rows(lanes, 33, h, 157);
+        assert!(labels[0] >= 157 && labels[13] <= h - 149);
+        assert!(labels.windows(2).all(|a| a[1] - a[0] >= 33.min((h - 306) / 13)));
     }
 }
 
@@ -254,11 +265,24 @@ pub(super) enum CopiedLayout {
 
 #[derive(Default)]
 pub struct Desk {
+    pages: library::Pages,
+    reader: library::Reader,
+    pub(crate) background_scan: bool,
+    tiles: Rc<tiles::Tiles>,
+    spare_tiles: Vec<Tile>,
     scope: Option<Box<motion_view::Monitor>>,
     scope_owner: std::rc::Weak<RefCell<Desk>>,
     // Render-only fixture label. All backup operations still use settings.backup().
     pub(crate) snapshot_backup_label: Option<PathBuf>,
     pub(crate) snapshot_native_connected: Option<bool>,
+    pub(crate) bindings: serde_json::Value,
+    group_exe: String,
+    group_scroll: i32,
+    overlay_exe: String,
+    custom_return: Option<(String, PathBuf, PathBuf)>,
+    pub(crate) custom_games: Vec<String>,
+    custom_first: usize,
+    links: associations::Picker,
     pub(crate) polling: steam::polling::Controller,
     installer: Option<std::thread::JoinHandle<Result<bool, String>>>,
     removal: Option<Removal>,
@@ -294,16 +318,25 @@ pub struct Desk {
     file_scroll: i32,
     current_scroll: i32,
     folder_scroll: i32,
-    art: Vec<Image>,
-    scaled: RefCell<[Option<(u32, Image)>; 3]>,
+    art: [Image; 3],
+    scaled: RefCell<Vec<(usize, u32, Image)>>,
+    backdrop: backdrop::Backdrop,
     last: String,
-    flags: Vec<bool>,
+    // Steam, bundled components, installed drivers and Steam debug mode.
+    // A fresh editor must also have a complete set of status flags.
+    flags: [bool; 4],
+    driver_ready: [bool; 2],
     settings: Preferences,
     snapshots: Vec<catalog::snapshot::Snapshot>,
     files: LayoutFiles,
     destinations: LayoutFiles,
     visible_files: RefCell<LayoutFilter>,
     running_games: Vec<(u32, String)>,
+    // A display-only fixture used by --smoke. Never feeds input or Steam routing.
+    pub(crate) replay_relay: Option<crate::controller::Controller>,
+    guide_tab: u8,
+    guide_first: usize,
+    return_after_apply: Option<game_panel::PendingReturn>,
     templates: templates::Dialog,
     snapshot_groups: Vec<(String,String,Vec<usize>)>,
     snapshot_group: usize,
@@ -379,13 +412,9 @@ fn glyph(mode: i32, i: usize) -> &'static str {
 }
 fn input_title(mode: i32, name: &str) -> String {
     if let Some(i) = NAMES.iter().position(|&s| s == name) {
-        let g = glyph(mode, i);
+        let g = if i == 6 && mode == 1 { "Options" } else { glyph(mode, i) };
         return match i {
-            0 => format!("{g} 键 (确认)"),
-            1 => format!("{g} 键 (取消)"),
-            2 | 3 => format!("{g} 键"),
-            4 => "分享 / 视图键".into(),
-            6 => "选项 / 菜单键".into(),
+            0..=4 | 6 => format!("{g} 键"),
             7..=10 | 15 | 16 => format!("{name} ({g})"),
             _ => name.into(),
         };
@@ -447,11 +476,18 @@ impl Desk {
         let mut f = Frame {
             w: u.get_frame_w().max(1120),
             h: u.get_frame_h().max(720),
-            v: vec![],
+            v: std::mem::take(&mut self.spare_tiles),
         };
         u.set_show_signals(u.get_page() == 0);
         if u.get_page() != motion_view::PAGE && self.scope.is_some() {
             self.leave_motion(u);
+        }
+        let theme = Theme::current(u);
+        if theme == Theme::Mist {
+            let (w, h) = (f.w, f.h);
+            let glass = f.tile(0, 0, w, h, 0);
+            glass.kind = 2;
+            glass.photo = self.backdrop.image(w, h, theme);
         }
         self.shell(&mut f, u);
         if u.get_page() == 0 {
@@ -490,6 +526,7 @@ impl Desk {
             let (w, h) = (f.w, f.h);
             ms_gyro_ui::draw_calib_modal(&mut f, w, h);
         }
+        if u.get_panel_prompt() != 0 { game_panel::prompt(&mut f, u); }
         u.set_modal(self.ms_calib_open || !self.popup.is_empty() || !self.edit.is_empty());
         u.set_block_sync(self.ms_calib_open || self.ms_reset.is_some()
             || popup_blocks_live_sync(&self.popup, &self.edit));
@@ -504,7 +541,13 @@ impl Desk {
             u.set_vscroll_max(0);
             u.set_vscroll_pos(0);
         }
-        u.set_tiles(ModelRc::from(f.v.as_slice()));
+        focus::validate(u, &f);
+        theme.finish(&mut f.v);
+        self.spare_tiles = self.tiles.submit(f.v);
+        let model = ModelRc::from(self.tiles.clone());
+        if u.get_tiles() != model {
+            u.set_tiles(model);
+        }
     }
 }
 
@@ -514,7 +557,7 @@ pub(crate) fn popup_blocks_live_sync(popup: &str, edit: &str) -> bool {
             popup,
             "newlayout"
                 | "confirmremove"
-                | "files"
+                | "files" | "linked" | "linkadd" | "linkremove"
                 | "filemenu"
                 | "onefile"
                 | "copy"
@@ -571,25 +614,56 @@ fn group_values(k: &str) -> &'static [&'static str] {
         _ => &[],
     }
 }
-const CHORD: [(&str, &str); 17] = [
-    ("left_bumper", "LB / L1"),
-    ("right_bumper", "RB / R1"),
-    ("left_trigger", "LT / L2"),
-    ("right_trigger", "RT / R2"),
-    ("left_stick_click", "L3"),
-    ("right_stick_click", "R3"),
-    ("button_a", "A / ×"),
-    ("button_b", "B / ○"),
-    ("button_x", "X / □"),
-    ("button_y", "Y / △"),
-    ("dpad_north", "十字上"),
-    ("dpad_south", "十字下"),
-    ("dpad_west", "十字左"),
-    ("dpad_east", "十字右"),
-    ("button_back", "View / Share"),
-    ("button_start", "Menu / Options"),
-    ("button_guide", "Guide / PS"),
+// The VDF key refers to the physical position. Labels may change when
+// the player picks up another controller, but the recorded key must not.
+const CHORD: [(&str, usize); 17] = [
+    ("left_bumper", 9),
+    ("right_bumper", 10),
+    ("left_trigger", 15),
+    ("right_trigger", 16),
+    ("left_stick_click", 7),
+    ("right_stick_click", 8),
+    ("button_a", 0),
+    ("button_b", 1),
+    ("button_x", 2),
+    ("button_y", 3),
+    ("dpad_north", 11),
+    ("dpad_south", 12),
+    ("dpad_west", 13),
+    ("dpad_east", 14),
+    ("button_back", 4),
+    ("button_start", 6),
+    ("button_guide", 5),
 ];
+
+fn chord_key(p: &Profile, set: usize, row: usize) -> Option<&str> {
+    p.sets.get(set)?.rows.get(row)?.chord_button.as_deref()
+}
+
+fn current_modifier<'a>(u: &Studio, p: &'a Profile, draft: usize) -> &'a str {
+    let mode = input_mode(u);
+    let Some(key) = chord_key(p, u.get_set_index() as usize, u.get_selected() as usize) else {
+        return modifier_label(mode, draft);
+    };
+    // Steam can use modifiers not present in the quick menu. Preserve the key.
+    CHORD.iter()
+        .position(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map_or(key, |j| modifier_label(mode, j))
+}
+
+fn modifier_label(mode: i32, modifier: usize) -> &'static str {
+    match CHORD[modifier].1 {
+        5 if mode == 0 => "Guide",
+        5 if mode == 2 => "Home",
+        6 if mode == 1 => "Options",
+        11 => "十字上",
+        12 => "十字下",
+        13 => "十字左",
+        14 => "十字右",
+        index => glyph(mode, index),
+    }
+}
+
 #[link(name = "shell32")]
 unsafe extern "system" {
     fn ShellExecuteW(
@@ -752,7 +826,7 @@ fn group_label(n: &str) -> &'static str {
         "触控板" => "右触控板 (Right Trackpad)",
         key if key.starts_with("右触控板") => "右触控板 (Right Trackpad)",
         "左肩键" | "右肩键" => "肩键 (Bumpers)",
-        "返回" | "菜单" | "主键" => "系统与功能键",
+        "返回" | "菜单" | "主键" | "截屏键" => "系统与功能键",
         "左背键" | "右背键" => "背键 (Back Grip)",
         key if key.starts_with("左触控板") => "左触控板 (Left Trackpad)",
         key if key.starts_with("中触控板") => "中触控板 · 整板 (Center Trackpad)",
@@ -767,6 +841,7 @@ fn group_label(n: &str) -> &'static str {
 }
 #[derive(Default)]
 struct Preferences {
+    committed: Option<(String, String, i32, bool)>,
     steam: String,
     dir: String,
     keep: i32,
@@ -854,25 +929,73 @@ pub fn backup_dir() -> PathBuf {
 impl Preferences {
     fn load() -> Self {
         let j = prefs();
-        Self {
+        let mut value = Self {
             steam: catalog::steam().unwrap_or_default().display().to_string(),
             dir: backup_dir().display().to_string(),
             keep: j["Retention"].as_i64().unwrap_or(30).clamp(1, 100) as i32,
             confirm: j["Confirm"].as_bool().unwrap_or(true),
             ..Default::default()
-        }
+        };
+        value.mark_committed();
+        value
     }
-    fn save(&self) -> Result<(), String> {
+    fn mark_committed(&mut self) {
+        self.committed = Some((self.steam.clone(), self.dir.clone(), self.keep, self.confirm));
+    }
+    fn changed(&self) -> bool {
+        self.committed.as_ref().is_some_and(|(steam, dir, keep, confirm)| {
+            steam != &self.steam || dir != &self.dir || *keep != self.keep || *confirm != self.confirm
+        })
+    }
+    fn save(&mut self) -> Result<(), String> {
         update_settings(&root().join("Data"), |j| {
             j["SteamDir"] = self.steam.clone().into();
             j["BackupDirectory"] = self.dir.clone().into();
             j["Retention"] = self.keep.into();
             j["Confirm"] = self.confirm.into();
-        })
+        })?;
+        self.mark_committed();
+        Ok(())
     }
+    // Settings fields are a draft. Mapping, backup and component actions
+    // must all use the same committed preferences until save() succeeds.
     fn backup(&self) -> PathBuf {
-        PathBuf::from(&self.dir)
+        PathBuf::from(self.committed.as_ref().map_or(&self.dir, |v| &v.1))
     }
+    fn active_steam(&self) -> &str {
+        self.committed.as_ref().map_or(&self.steam, |v| &v.0)
+    }
+    fn confirm_before_save(&self) -> bool {
+        self.committed.as_ref().map_or(self.confirm, |v| v.3)
+    }
+    fn discard_edits(&mut self) {
+        if let Some((steam, dir, keep, confirm)) = &self.committed {
+            self.steam.clone_from(steam);
+            self.dir.clone_from(dir);
+            self.keep = *keep;
+            self.confirm = *confirm;
+        }
+    }
+}
+
+#[test]
+fn unsaved_settings_do_not_redirect_backups_or_disable_confirmation() {
+    let mut p = Preferences { steam:"live".into(), dir:"saved".into(), keep:30, confirm:true, ..Default::default() };
+    p.mark_committed();
+    p.steam = "trial".into();
+    p.dir = "other".into();
+    p.keep = 1;
+    p.confirm = false;
+    assert!(p.changed() && p.confirm_before_save());
+    assert_eq!(p.active_steam(),"live");
+    assert_eq!(p.backup(),Path::new("saved"));
+    p.discard_edits();
+    assert!(!p.changed() && p.confirm && p.keep==30);
+    p.confirm=false;
+    p.dir="new".into();
+    p.mark_committed();
+    assert!(!p.confirm_before_save());
+    assert_eq!(p.backup(),Path::new("new"));
 }
 
 #[link(name = "user32")]
@@ -998,7 +1121,9 @@ fn double_click_applies_only_current_layouts_and_never_snapshots() {
 }
 
 fn detach_preview(mut doc: Editor) -> Editor {
-    doc.path = None;
+    if let Some(source) = doc.path.take() {
+        doc.origin = Origin::Preview(source);
+    }
     doc.file.push_str("（仅预览）");
     doc
 }
@@ -1028,8 +1153,9 @@ fn apply_change(
 }
 impl Desk {
     fn detect(&mut self) {
-        let steam = Path::new(&self.settings.steam);
-        self.flags = vec![
+        let steam = Path::new(self.settings.active_steam());
+        self.driver_ready = [usbip_installed(), hidhide_installed()];
+        self.flags = [
             steam.join("steam.exe").exists(),
             [
                 "Engine/sisrcore.dll",
@@ -1042,7 +1168,7 @@ impl Desk {
             ]
             .iter()
             .all(|s| engine::verified(s).is_ok()),
-            usbip_installed() && hidhide_installed(),
+            self.driver_ready.iter().all(|&v| v),
             steam.join(".cef-enable-remote-debugging").exists(),
         ];
         self.settings.log = if self.installer.is_some() {
@@ -1055,12 +1181,12 @@ impl Desk {
                 } else {
                     "异常"
                 },
-                if usbip_installed() {
+                if self.driver_ready[0] {
                     "已安装"
                 } else {
                     "未安装"
                 },
-                if hidhide_installed() {
+                if self.driver_ready[1] {
                     "已安装"
                 } else {
                     "未安装"
@@ -1114,7 +1240,13 @@ pub fn ps_choice() -> i32 {
 pub fn ns_choice() -> i32 {
     ps_model::ns_choice()
 }
-fn display_mode(u: &Studio) -> i32 {
+// No physical controller (or several ambiguous ones) keeps the existing
+// offline editor preview. Never change the actual output to draw an input.
+fn input_mode(u: &Studio) -> i32 {
+    crate::pads::detected_physical_mode(u).unwrap_or_else(|| output_mode(u))
+}
+
+fn output_mode(u: &Studio) -> i32 {
     if u.get_game_mode() {
         return crate::pads::detected_physical_mode(u).unwrap_or_else(|| u.get_mode());
     }
@@ -1260,7 +1392,7 @@ fn picker_pad_buttons_align_and_never_overlap_for_all_three_controllers() {
     }
 }
 fn selected_output(u: &Studio) -> i32 {
-    crate::ps::wanted(display_mode(u)) + 1
+    crate::ps::wanted(output_mode(u)) + 1
 }
 fn signature(u: &Studio) -> String {
     format!(
@@ -1272,7 +1404,8 @@ fn signature(u: &Studio) -> String {
             (u.get_mode(), u.get_target_mode(), crate::ps::model(), crate::ps::ns_model(), crate::hid::kbm_guard::remaining_secs()),
             u.get_set_index(),
             u.get_selected(),
-            (u.get_gyro(), u.get_gyro_available())
+            (u.get_gyro(), u.get_gyro_available()),
+            (u.get_panel_enabled(), u.get_panel_conflict(), u.get_panel_app(), u.get_panel_prompt())
         ),
         (
             u.get_dirty(),
@@ -1282,11 +1415,12 @@ fn signature(u: &Studio) -> String {
                 u.get_output_stage(),
                 u.get_virtual_model(),
                 u.get_virtual_readback(),
-                u.get_physical_count(),
+                (u.get_physical_count(), u.get_physical_model()),
                 u.get_paused(),
                 u.get_stopping(),
                 (
                     crate::hid::mapped::source_bridge(),
+                    crate::hid::mapped::source_generation(),
                     crate::hid::mapped::started(),
                     crate::hid::winusb::output_ready(),
                     crate::hid::winusb::physical_connected(),
@@ -1298,7 +1432,7 @@ fn signature(u: &Studio) -> String {
                     crate::hid::switcher::shield_mode() as u8,
                 )
             ),
-            (u.get_syncing(), u.get_sync_result()),
+            (u.get_syncing(), u.get_sync_result(), u.get_document_changed(), u.get_document_kind(), u.get_theme_index()),
             u.get_game_mode(),
             u.get_rows().row_count()
         ),
@@ -1332,8 +1466,7 @@ pub fn wire(
             Image::load_from_path(&base.join(format!("controller_config_controller_{model}.png")))
                 .or_else(|_| Image::load_from_path(&root().join(format!("assets/{alt}.png"))))
                 .unwrap_or_default()
-        })
-        .to_vec();
+        });
     let mut d = Desk {
         pending_mode,
         destinations,
@@ -1346,11 +1479,11 @@ pub fn wire(
         ..Desk::default()
     };
     d.detect();
-    if !w.get_game_mode() && (!usbip_installed() || !hidhide_installed()) {
+    if !w.get_first_visit() && !w.get_game_mode() && !d.flags[2] {
         notify(
             w,
             0,
-            "检测到未安装 USB/IP 或 HidHide 驱动，请前往「组件管理」一键离线安装（无需联网）",
+            "当前可以编辑布局。需要全局输出时，请在「组件管理」检查所需驱动。",
         );
     }
     d.access.refresh();
@@ -1377,6 +1510,7 @@ pub fn wire(
     let d = desk.clone();
     let st = state.clone();
     let weak = w.as_weak();
+    focus::wire(w);
     w.on_operate(move |id, mouse| {
         let Some(u) = weak.upgrade() else { return };
         let Ok(mut desk) = d.try_borrow_mut() else {
@@ -1391,7 +1525,7 @@ pub fn wire(
         if let Err(e) = desk.action(&u, &st, id.as_str(), mouse) {
             let action = id.split(':').next().unwrap_or_default();
             match action {
-                "savechanges" | "rumb" | "psmodel" | "gyrokey" | "gyrobehavior" | "msbtn" => notify(&u, -1, e),
+                "panelkey" | "paneldefault" | "savechanges" | "apply" | "applyreturn" | "guide" | "guidegame" | "theme" | "copyinfo" | "retrylayout" | "revert" | "rumb" | "psmodel" | "gyrokey" | "gyrobehavior" | "msbtn" => notify(&u, -1, e),
                 a if a.starts_with('q') || a.starts_with("access") => {
                     notify(&u, -1, e)
                 }
@@ -1445,11 +1579,17 @@ pub fn wire(
     let weak = w.as_weak();
     w.on_scrolled(move |x, y, dy| {
         if let Some(u) = weak.upgrade() {
+            if u.get_panel_prompt() != 0 { return; }
             let mut d = d.borrow_mut();
             if !d.edit.is_empty() || d.ms_calib_open || d.ms_reset.is_some() {
                 return;
             }
-            if !d.popup.is_empty() {
+            if d.popup == "associations" {
+                d.links.scroll(dy as isize);
+            } else if d.popup == "customgames" {
+                let max = d.custom_games.len().saturating_sub(game_panel::PAGE_SIZE);
+                d.custom_first = d.custom_first.saturating_add_signed(dy as isize).min(max);
+            } else if !d.popup.is_empty() {
                 let step = match d.popup.as_str() {
                     "group" | "props" => 100,
                     _ => 30,
@@ -1477,16 +1617,8 @@ pub fn wire(
                     "mode" => (d.running_games.len() as i32 + 2 - (u.get_frame_h() - 140) / 30)
                         .max(0)
                         * 30,
-                    "files" => {
-                        (u.get_catalog()
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, s)| d.visible_layout(&u, *i, s))
-                            .count() as i32
-                            + 4 + d.running_games.len() as i32
-                            - (u.get_frame_h() - 140) / 30)
-                            .max(0)
-                            * 30
+                    "files" | "linked" | "linkadd" | "linkremove" => {
+                        (d.pages.count.get() - (u.get_frame_h() - 140) / 30).max(0)*30
                     }
                     "snapgames" => (d.snapshot_groups.len() as i32 - (u.get_frame_h()-140)/30).max(0)*30,
                     _ => 0,
@@ -1559,7 +1691,7 @@ pub fn wire(
         // before entering Windows' non-client move loop, which consumes button-up.
         slint::Timer::single_shot(std::time::Duration::ZERO, move || {
             let Some(u) = weak.upgrade() else { return };
-            if u.get_pointer_owner() != 1 {
+            if u.get_pointer_owner() != 1 || u.get_panel_app() != 0 {
                 return;
             }
             cancel_pointer(&u);
@@ -1597,6 +1729,8 @@ pub fn wire(
             let Ok(mut d) = d.try_borrow_mut() else {
                 return;
             };
+            d.poll_files(&u);
+            d.poll_associations();
             if d.polling.tick() && u.get_page() == 3 {
                 d.last.clear();
             }

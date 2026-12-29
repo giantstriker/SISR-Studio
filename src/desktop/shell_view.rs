@@ -38,169 +38,12 @@ fn sync_badge_never_claims_binding_verification_or_hides_retry_behind_another_la
 impl Desk {
     pub(super) fn shell(&self, f: &mut Frame, u: &Studio) {
         let (w, h) = (f.w, f.h);
-        f.tile(0, 0, w, 44, BASE).action = "title".into();
-        f.tile(0, 44, w, 1, EDGE);
-        f.tile(0, 45, 188, h - 74, SIDE);
-        f.tile(188, 45, 1, h - 74, EDGE);
-        let logo = f.tile(14, 8, 28, 28, BASE);
-        logo.kind = 1;
-        logo.photo = u.get_brand();
-        logo.action = "title".into();
-        f.text(51, 0, 215, 44, crate::WINDOW_TITLE, 13, WHITE).bold = true;
         let game = u.get_game_mode();
         let running = u.get_running();
-        let mut px = w - 225;
-        for (i, g) in [
-            "\u{e921}",
-            if u.window().is_maximized() {
-                "\u{e923}"
-            } else {
-                "\u{e922}"
-            },
-            "\u{e8bb}",
-        ]
-        .iter()
-        .enumerate()
-        {
-            f.icon(
-                w - 126 + i as i32 * 42,
-                0,
-                42,
-                44,
-                g,
-                ["min", "max", "quit"][i],
-                DIM,
-            )
-            .font = 11;
-        }
-        {
-            let shield_ready =
-                crate::hid::mapped::source_bridge() && crate::hid::winusb::output_ready();
-            let (badge, ink, width) = if game {
-                ("● 原生手柄直连", 0x9ed474, 108)
-            } else if crate::hid::switcher::restoring() {
-                ("● 正在清理旧屏蔽…", CYAN, 134)
-            } else if crate::hid::switcher::taking() && !shield_ready {
-                if crate::hid::switcher::is_hidhide_only() {
-                    ("● 正在启动 HIDHIDE…", CYAN, 146)
-                } else {
-                    ("● 正在启动 GIH 屏蔽…", CYAN, 146)
-                }
-            } else if crate::hid::switcher::transitioning() {
-                ("● 正在切换模式…", CYAN, 122)
-            } else if u.get_stopping() {
-                ("● 正在重置映射…", DIM, 114)
-            } else if running && (u.get_output_active() || u.get_output_stage() == 4) {
-                if crate::hid::mapped::source_bridge() {
-                    let hh = crate::hid::switcher::is_hidhide_only();
-                    if !crate::hid::winusb::physical_connected() {
-                        if hh {
-                            ("● HIDHIDE 预备 · 待插手柄", CYAN, 174)
-                        } else {
-                            ("● GIH 预备屏蔽 · 待插手柄", CYAN, 168)
-                        }
-                    } else if hh {
-                        ("● HIDHIDE 屏蔽运行中", 0x9ed474, 152)
-                    } else {
-                        ("● GIH 屏蔽运行中", 0x9ed474, 128)
-                    }
-                } else {
-                    ("● 映射运行中", 0x9ed474, 98)
-                }
-            } else {
-                ("● 正在连接映射…", CYAN, 114)
-            };
-            let t = f.btn(px + 87 - width, 8, width, 28, badge, "", ROW);
-            t.ink = col(ink);
-            t.bold = true;
-            px -= width + 6;
-        }
-        let mode_w = if game { 118 } else { 84 };
-        let mode_x = px + 84 - mode_w;
-        f.btn(
-            mode_x,
-            8,
-            mode_w,
-            28,
-            if game {
-                "Steam 游戏模式  ▼"
-            } else {
-                "全局模式  ▼"
-            },
-            "mode",
-            KEY,
-        );
-        f.icon(mode_x - 40, 6, 34, 32, "\u{e72c}", "refresh", DIM);
-        px = mode_x - 55;
-        let ready = self.flags[..3].iter().all(|b| *b);
-        for (s, ok, act) in [
-            (if ready { "组件就绪" } else { "待配置" }, ready, "nav:4"),
-            (
-                if u.get_stopping() {
-                    "正在停止"
-                } else if u.get_paused() {
-                    "输出已暂停"
-                } else if u.get_output_active() {
-                    if u.get_virtual_model() > 0 { "正在输出" } else { "确认虚拟手柄" }
-                } else if running {
-                    match u.get_output_stage() {
-                        0 => "正在启动",
-                        3 => "连接虚拟手柄",
-                        // An idle relay is normal for mouse-only layouts.
-                        _ => "",
-                    }
-                } else {
-                    "输出已停止"
-                },
-                u.get_output_active() && u.get_virtual_model() > 0 && !u.get_stopping() && !u.get_paused(),
-                "output",
-            ),
-            (
-                if self.flags.first() == Some(&true) {
-                    "Steam 已安装"
-                } else {
-                    "未找到 Steam"
-                },
-                self.flags.first() == Some(&true),
-                "refresh",
-            ),
-        ] {
-            if s.is_empty() || (game && act == "output") {
-                continue;
-            }
-            let len = match act {
-                "nav:4" => 78,
-                "refresh" => 94,
-                _ => 95,
-            };
-            px -= len;
-            f.boxy(px, 10, len, 25, ROW).action = if act == "output" { "" } else { act }.into();
-            f.dot(px + 10, 19, if ok { 0xa5d332 } else { MUTED });
-            f.text(px + 22, 10, len - 23, 25, s, 11, WHITE);
-            px -= 8;
-        }
-        f.text(16, 53, 165, 25, "控制器配置", 11, DIM);
-        f.tile(15, 243, 159, 1, EDGE);
-        f.text(16, 249, 165, 23, "系统与维护", 11, DIM);
-        for (i, name, icon, y) in [
-            (0, "按键映射", "\u{e7fc}", 79),
-            (rumble::PAGE, "手柄振动", "\u{e877}", 117),
-            (1, "手柄访问", "\u{ea18}", 155),
-            (motion_view::PAGE, "体感检测", "\u{e9d9}", 193),
-            (2, "配置备份", "\u{e74e}", 274),
-            (4, "组件管理", "\u{e896}", 312),
-            (3, "应用设置", "\u{e713}", 350),
-            (credits::PAGE, "鸣谢", "\u{eb51}", 388),
-        ] {
-            let sel = u.get_page() == i;
-            f.tile(0, y, 188, 38, if sel { 0x323a47 } else { SIDE })
-                .action = format!("nav:{i}").into();
-            if sel {
-                f.tile(1, y + 5, 3, 28, BLUE).radius = 1;
-            }
-            let c = if sel { WHITE } else { DIM };
-            f.icon(9, y, 27, 38, icon, "", c);
-            f.text(41, y, 139, 38, name, 13, c).bold = sel;
+        if u.get_panel_app() != 0 {
+            game_panel::header(f,u,self);
+        } else {
+            self.desktop_header(f,u,game,running);
         }
         // These cards follow connected devices, not the currently edited
         // profile, selected access rule or pending output destination.
@@ -235,7 +78,7 @@ impl Desk {
         } else {
             format!("目标 · {}", crate::pads::model_name(selected_output(u)))
         };
-        let bridge_online = crate::hid::mapped::source_active()
+        let bridge_online = self.replay_relay.is_some() || crate::hid::mapped::source_active()
             || (!crate::hid::mapped::source_bridge()
                 && crate::hid::winusb::attached()
                 && crate::hid::mapped::started());
@@ -247,14 +90,15 @@ impl Desk {
         } else {
             "未启用"
         };
-        let bridge_name = if bridge_online || bridge_taking {
-            if crate::hid::switcher::is_hidhide_only() {
-                "DualShock 4 (HidHide)"
-            } else {
-                "DualShock 4 (GIH)"
-            }
+        let bridge_name = if let Some(model) = self.replay_relay.or_else(crate::hid::mapped::source_controller) {
+            let method = if self.replay_relay.is_some() || crate::hid::switcher::is_hidhide_only() { "HidHide" } else { "GIH" };
+            format!("{} ({method})", model.name())
+        } else if bridge_online {
+            format!("{} (GIH)", crate::pads::model_name(crate::hid::mapped::model() + 1))
+        } else if bridge_taking {
+            "正在连接".to_owned()
         } else {
-            "未开启屏蔽"
+            "未开启屏蔽".to_owned()
         };
         f.boxy(11, h - 189, 167, 150, ROW);
         f.tile(22, h - 140, 145, 1, 0x343c48);
@@ -269,7 +113,7 @@ impl Desk {
                 if physical_online { "已连接" } else { "未检测到" },
                 if physical_online { physical_display } else { "等待真实手柄" },
                 physical_online, CYAN),
-            (h - 135, "中转手柄", bridge_state, bridge_name,
+            (h - 135, "中转手柄", bridge_state, bridge_name.as_str(),
                 bridge_online || bridge_taking, 0x7cb7ff),
             (h - 85, "虚拟输出手柄", virtual_status,
                 if virtual_online { crate::pads::model_name(virtual_id) } else { target.as_str() },
@@ -283,208 +127,332 @@ impl Desk {
         }
         f.tile(0, h - 29, w, 29, BASE);
         f.tile(0, h - 29, w, 1, EDGE);
-        f.dot(15, h - 18, if u.get_dirty() { 0xf1a742 } else { MUTED });
+        let start = if u.get_last_issue().is_empty() {
+            f.dot(15, h - 18, if u.get_dirty() { 0xf1a742 } else { MUTED });
+            28
+        }else{
+            let t=f.btn(8,h-26,123,23,"查看上次错误","lastissue",ROW);
+            t.ink=col(0xffae92);
+            t.font=12;
+            142
+        };
         f.text(
-            28,
+            start,
             h - 29,
-            w - 280,
+            w - 396 - start,
             29,
             format!("{}   ·   {}", u.get_status(), u.get_file()),
             11,
             DIM,
         );
         for (x, t, label, act) in [
-            (238, "Ctrl+S", "保存", "apply"),
-            (154, "Ctrl+Z", "撤销", "undo"),
-            (71, "Esc", "关闭", "escape"),
+            (381, "Ctrl+S", document::shortcut(u), "apply"),
+            (191, "Ctrl+Z", "撤销", "undo"),
+            (87, "Esc", "返回", "escape"),
         ] {
-            let wide = if x == 71 { 25 } else { 44 };
-            f.btn(w - x, h - 22, wide, 16, t, act, ROW).font = 10;
-            f.text(w - x + wide + 5, h - 29, 32, 29, label, 11, MUTED);
+            let wide = if act == "escape" { 31 } else { 48 };
+            f.btn(w - x, h - 24, wide, 19, t, act, ROW).font = 11;
+            f.text(w - x + wide + 6, h - 29, if act=="apply" {132} else {48}, 29, label, 12, DIM);
         }
     }
-    pub(super) fn toolbar(&self, f: &mut Frame, u: &Studio) {
-        let w = f.w;
-        f.tile(189, 45, w - 189, 51, BASE);
-        f.tile(189, 96, w - 189, 1, EDGE);
-        let game = u.get_game_mode();
-        let locating = game && (u.get_game() == "Steam" || u.get_game().is_empty());
-        // In a narrow translated toolbar the model and filename cannot share
-        // a single line. Use both lines and keep the user's filename verbatim.
-        let stacked = !game && w < 1280 && u.get_language_revision() != 0;
-        let name = if stacked {
-            u.get_file()
-        } else if locating {
-            "正在检测游戏".into()
-        } else if game {
-            u.get_game()
-        } else {
-            crate::PRODUCT_NAME.into()
-        };
-        let xx = if w < 1280 {
-            125
-        } else if game {
-            132
-        } else {
-            208
-        };
-        f.boxy(201, 53, xx, 36, SURF).action = "files".into();
-        f.dot(
-            211,
-            67,
-            if u.get_dirty() {
-                0xf1a742
-            } else if locating {
-                MUTED
+    fn desktop_header(&self, f: &mut Frame, u: &Studio, game:bool, running:bool) {
+        let (w,h)=(f.w,f.h);
+        f.tile(0, 0, w, 44, BASE).action = "title".into();
+        f.tile(0, 44, w, 1, EDGE);
+        f.tile(0, 45, 188, h - 74, SIDE);
+        f.tile(188, 45, 1, h - 74, EDGE);
+        let logo = f.tile(14, 8, 28, 28, 0);
+        logo.kind = 1;
+        logo.photo = u.get_brand();
+        logo.action = "title".into();
+        f.text(51, 0, 215, 44, crate::WINDOW_TITLE, 13, WHITE).bold = true;
+        f.btn(254, 7, 100, 30, "设置帮助", "help", ROW).ink = col(CYAN);
+        let mut px = w - 225;
+        for (i, g) in [
+            "\u{e921}",
+            if u.window().is_maximized() {
+                "\u{e923}"
             } else {
-                GREEN
+                "\u{e922}"
             },
-        );
-        let game_title=f.text(227, 55, xx - 31, 18, name, 12, WHITE);
-        game_title.bold=true;
-        game_title.verbatim = (game && !locating) || (stacked && u.get_layout_loaded());
-        f.text(
-            227,
-            72,
-            xx - 30,
-            16,
-            if locating {
-                "等待游戏启动".to_owned()
-            } else if game {
-                format!("布局 · {}", u.get_file())
-            } else if stacked {
-                crate::pads::model_name(selected_output(u)).to_owned()
-            } else {
-                format!("目标 {} · {}", crate::pads::model_name(selected_output(u)), u.get_file())
-            },
-            10,
-            CYAN,
-        );
-        let x = 209 + xx;
-        f.boxy(x, 54, 152, 34, 0x10141a);
-        let active_skin = display_mode(u);
-        for (i, (k, dx, dw)) in [("Xbox", 3, 43), ("PS", 47, 30), ("NS", 98, 31)]
-            .iter()
-            .enumerate()
+            "\u{e8bb}",
+        ]
+        .iter()
+        .enumerate()
         {
-            let sel = active_skin == i as i32;
-            let (bg, ink, act) = if game {
-                (
-                    if sel { 0x363c46 } else { 0x1b2028 },
-                    if sel { 0x9ea7b4 } else { 0x555f6e },
-                    String::new(),
-                )
-            } else {
-                (
-                    if sel { BLUE } else { ROW },
-                    if sel { WHITE } else { DIM },
-                    format!("skin:{i}"),
-                )
-            };
-            f.btn(x + dx, 58, *dw, 26, k, act, bg).ink = col(ink);
-        }
-        let selected = active_skin == 1;
-        let arrow = f.btn(
-            x + 78,
-            58,
-            19,
-            26,
-            "▼",
-            if game { "" } else { "psmodels" },
-            if game {
-                if selected { 0x363c46 } else { 0x1b2028 }
-            } else if selected {
-                BLUE
-            } else {
-                ROW
-            },
-        );
-        arrow.font = 10;
-        arrow.ink = col(if game {
-            if selected { 0x8c96a4 } else { 0x555f6e }
-        } else if selected {
-            WHITE
-        } else {
-            DIM
-        });
-        let ns_selected = active_skin == 2;
-        let ns_arrow = f.btn(
-            x + 130,
-            58,
-            19,
-            26,
-            "▼",
-            if game { "" } else { "nsmodels" },
-            if game {
-                if ns_selected { 0x363c46 } else { 0x1b2028 }
-            } else if ns_selected {
-                BLUE
-            } else {
-                ROW
-            },
-        );
-        ns_arrow.font = 10;
-        ns_arrow.ink = col(if game {
-            if ns_selected { 0x8c96a4 } else { 0x555f6e }
-        } else if ns_selected {
-            WHITE
-        } else {
-            DIM
-        });
-        let pos = w - 646;
-        let left = x + 160;
-        let loaded = u.get_layout_loaded();
-        let width = (pos - left - 39).clamp(64, 137);
-        let n = u
-            .get_sets()
-            .row_data(u.get_set_index() as usize)
-            .unwrap_or_default();
-        let caption = if !loaded { "操作集".to_owned() } else if width >= 126 {
-            format!("操作集 · {n}  ▼")
-        } else {
-            format!("{} ▼",crate::i18n::set_title(n.as_str()))
-        };
-        let sets = f.btn(left, 57, width, 28, caption, if loaded {"sets"} else {""}, if loaded {KEY} else {ROW});
-        sets.verbatim=loaded && width<126;
-        sets.font = 12;
-        if !loaded { sets.ink = col(MUTED); }
-        f.icon(left + width + 6, 57, 29, 28, "\u{e713}", if loaded {"cursor"} else {""}, if loaded {INK} else {MUTED})
-            .bg = col(if loaded {KEY} else {ROW});
-        let pos = pos.max(left + width + 42);
-        f.boxy(pos, 55, 142, 32, 0x10141a);
-        for (i, t) in ["简易布局", "进阶布局"].iter().enumerate() {
-            let active = i == 0;
-            f.btn(
-                pos + 3 + i as i32 * 68,
-                58,
-                68,
-                26,
-                t,
-                if active { "view:0" } else { "native" },
-                if active { BLUE } else { ROW },
+            f.icon(
+                w - 126 + i as i32 * 42,
+                0,
+                42,
+                44,
+                g,
+                ["min", "max", "quit"][i],
+                DIM,
             )
-            .font = 12;
+            .font = 11;
         }
-        let mut k = pos + 150;
-        let save_x = w - 186;
-        if k + 192 <= save_x {
-            let (label, action) = sync_badge(u);
-            f.btn(k, 57, 85, 28, label, action, ROW)
-            .radius = 14;
-            k += 90;
+        {
+            let shield_ready =
+                crate::hid::mapped::source_bridge() && crate::hid::winusb::output_ready();
+            let (badge, ink, width) = if game {
+                ("● 原生手柄直连", if u.get_physical_count() > 0 {0x9ed474} else {DIM}, 108)
+            } else if crate::hid::switcher::restoring() {
+                ("● 正在清理旧屏蔽…", CYAN, 134)
+            } else if crate::hid::switcher::taking() && !shield_ready {
+                if crate::hid::switcher::is_hidhide_only() {
+                    ("● 正在启动 HIDHIDE…", CYAN, 146)
+                } else {
+                    ("● 正在启动 GIH 屏蔽…", CYAN, 146)
+                }
+            } else if crate::hid::switcher::transitioning() {
+                ("● 正在切换模式…", CYAN, 122)
+            } else if u.get_stopping() {
+                ("● 正在重置映射…", DIM, 114)
+            } else if running && (u.get_output_active() || u.get_output_stage() == 4) {
+                if self.replay_relay.is_some() || crate::hid::mapped::source_bridge() {
+                    let hh = self.replay_relay.is_some() || crate::hid::switcher::is_hidhide_only();
+                    if self.replay_relay.is_none() && !crate::hid::winusb::physical_connected() {
+                        if hh {
+                            ("● HIDHIDE 预备 · 待插手柄", CYAN, 174)
+                        } else {
+                            ("● GIH 预备屏蔽 · 待插手柄", CYAN, 168)
+                        }
+                    } else if hh {
+                        ("● HIDHIDE 屏蔽运行中", 0x9ed474, 152)
+                    } else {
+                        ("● GIH 屏蔽运行中", 0x9ed474, 128)
+                    }
+                } else {
+                    ("● 映射运行中", 0x9ed474, 98)
+                }
+            } else {
+                if running { ("● 正在连接映射…", CYAN, 114) } else { ("全局输出已停止", DIM, 112) }
+            };
+            let t = f.btn(px + 87 - width, 8, width, 28, badge, "", ROW);
+            t.ink = col(ink);
+            t.bold = true;
+            px -= width + 6;
         }
-        f.toggle(k, 61, u.get_syncing(), "sync");
-        f.text(k + 47, 56, 55, 29, "实时同步", 12, WHITE);
-        k += 102;
-        if k + 116 <= save_x {
-            f.icon(k, 56, 30, 30, "\u{e7a7}", "undo", DIM);
-            f.icon(k + 32, 56, 30, 30, "\u{e7a6}", "redo", DIM);
-            f.btn(k + 65, 57, 43, 28, "恢复", "revert", ROW).font = 12;
+        let mode_w = if game { 118 } else { 84 };
+        let mode_x = px + 84 - mode_w;
+        f.btn(
+            mode_x,
+            8,
+            mode_w,
+            28,
+            if game {
+                "Steam 游戏模式  ▼"
+            } else {
+                "全局模式  ▼"
+            },
+            "mode",
+            KEY,
+        );
+        f.icon(mode_x - 40, 6, 34, 32, "\u{e72c}", "refresh", DIM);
+        px = mode_x - 55;
+        let ready = if game { self.flags[0] } else { self.flags[..3].iter().all(|b| *b) };
+        for (s, ok, act) in [
+            (if ready { "组件就绪" } else { "待配置" }, ready, "nav:4"),
+            (
+                if u.get_stopping() {
+                    "正在停止"
+                } else if u.get_paused() {
+                    "输出已暂停"
+                } else if u.get_output_active() {
+                    if u.get_virtual_model() > 0 { "正在输出" } else { "确认虚拟手柄" }
+                } else if running {
+                    match u.get_output_stage() {
+                        0 => "正在启动",
+                        3 => "连接虚拟手柄",
+                        // An idle relay is normal for mouse-only layouts.
+                        _ => "",
+                    }
+                } else {
+                    "输出已停止"
+                },
+                document::output_state(u) == "已连接",
+                "output",
+            ),
+            (
+                if self.flags.first() == Some(&true) {
+                    "Steam 已安装"
+                } else {
+                    "未找到 Steam"
+                },
+                self.flags.first() == Some(&true),
+                "refresh",
+            ),
+        ] {
+            if s.is_empty() || (game && act == "output") {
+                continue;
+            }
+            let len = match act {
+                "nav:4" => 78,
+                "refresh" => 94,
+                _ => 95,
+            };
+            px -= len;
+            f.boxy(px, 10, len, 25, ROW).action = if act == "output" { "details" } else { act }.into();
+            f.dot(px + 10, 19, if ok { 0xa5d332 } else { MUTED });
+            f.text(px + 22, 10, len - 23, 25, s, 11, WHITE);
+            px -= 8;
         }
-        f.btn(save_x, 57, 70, 28, "保存改动", "savechanges", KEY).font = 12;
-        f.btn(save_x + 75, 57, 70, 28, "应用改动", "apply", BLUE).font = 12;
-        f.btn(w - 36, 57, 31, 28, "···", "more", BASE);
+        f.text(16, 53, 165, 25, "控制器配置", 11, DIM);
+        f.tile(15, 243, 159, 1, EDGE);
+        f.text(16, 249, 165, 23, "系统与维护", 11, DIM);
+        for (i, name, icon, y) in [
+            (0, "按键映射", "\u{e7fc}", 79),
+            (rumble::PAGE, "手柄振动", "\u{e877}", 117),
+            (1, "手柄访问", "\u{ea18}", 155),
+            (motion_view::PAGE, "体感检测", "\u{e9d9}", 193),
+            (2, "配置备份", "\u{e74e}", 274),
+            (4, "组件管理", "\u{e896}", 312),
+            (3, "应用设置", "\u{e713}", 350),
+            (credits::PAGE, "鸣谢", "\u{eb51}", 388),
+        ] {
+            let sel = u.get_page() == i;
+            f.tile(0, y, 188, 38, if sel { 0x323a47 } else { SIDE })
+                .action = format!("nav:{i}").into();
+            if sel {
+                f.tile(1, y + 5, 3, 28, BLUE).radius = 1;
+            }
+            let c = if sel { WHITE } else { DIM };
+            f.icon(9, y, 27, 38, icon, "", c);
+            f.text(41, y, 139, 38, name, 13, c).bold = sel;
+        }
     }
 
-    // Keep thin outlines visible when the full-resolution PNG is reduced to a small preview.
+    pub(super) fn toolbar(&self, f: &mut Frame, u: &Studio) {
+        use crate::i18n::tr;
+        let (w, game) = (f.w, u.get_game_mode());
+        let detached = document::copy_only(u);
+        f.tile(189, 45, w - 189, 51, BASE);
+        f.tile(189, 96, w - 189, 1, EDGE);
+        let primary_w = if u.get_timeline() { 164 } else { 126 };
+        let primary = w - primary_w - 50;
+        f.btn(primary, 54, primary_w, 34, document::shortcut(u), "apply", BLUE);
+        f.btn(w - 43, 54, 34, 34, "···", "more", ROW);
+        let mut right = primary - 8;
+        if !detached {
+            right -= 110;
+            f.btn(right, 54, 110, 34, "仅保存到文件", "savechanges", KEY);
+            right -= 8;
+        }
+        if w >= 1220 || detached {
+            right -= 112;
+            f.btn(right, 54, 112, 34, "重新载入布局", "revert", ROW).font = 12;
+            right -= 8;
+        }
+        right -= 68;
+        f.icon(right, 54, 32, 34, "\u{e7a7}", "undo", INK);
+        f.icon(right + 33, 54, 32, 34, "\u{e7a6}", "redo", INK);
+        if !detached {
+            right -= 121;
+            f.toggle(right, 61, u.get_syncing(), "sync");
+            f.text(right + 47, 54, 72, 34, "实时同步", 12, WHITE).action = "syncinfo".into();
+        }
+        let state_w = if w < 1220 { 144 } else { 172 };
+        let file_w = (right - 201 - state_w - 16).min(490);
+        let owner = self.document_owner(u);
+        let file = f.boxy(201, 50, file_w, 41, SURF);
+        file.action = "files".into();
+        let title = f.text(213, 51, file_w - 42, 18, owner, 12, CYAN);
+        title.verbatim = true;
+        let name = f.text(213, 68, file_w - 42, 21, u.get_file(), 14, WHITE);
+        name.bold = true;
+        name.verbatim = u.get_document_kind() != "example";
+        f.icon(201 + file_w - 30, 51, 28, 39, "\u{e70d}", "", DIM).font = 11;
+
+        let left = 201 + file_w + 8;
+        let details = f.boxy(left, 50, state_w, 41, ROW);
+        details.action = "details".into();
+        let failed = matches!(u.get_sync_result(), -1 | -2) && !detached;
+        let ok = !detached && !u.get_dirty() && !u.get_document_changed() &&
+            u.get_target_mode() < 0 && matches!(u.get_sync_result(), 1 | 3);
+        let tint = if failed || u.get_dirty() { 0xf4b556 } else if ok { 0xace485 } else { DIM };
+        if u.get_conflict_summary().is_empty() {
+            f.text(left+10, 51, state_w-24, 19, document::file_state(u), 12, WHITE);
+        } else {
+            f.text(left+10,51,state_w-24,19,"查看版本冲突",12,0xffc474).action="details".into();
+        }
+        let (badge, retry) = sync_badge(u);
+        if retry.is_empty() || detached {
+            f.text(left+10, 69, state_w-20, 19, document::steam_state(u), 11, tint);
+        } else {
+            f.text(left+10, 69, state_w-22, 19, badge, 12, tint).action = retry.into();
+        }
+        f.icon(left+state_w-21, 52, 18, 18, "\u{e946}", "", DIM).font = 11;
+        if right - left - state_w >= 116 {
+            f.btn(left+state_w+8, 55, 105, 32, "布局详情", "details", ROW);
+        }
+
+        // Leave the right editor at its original height. Secondary information
+        // folds into Details before the target picker or the set selector shrink.
+        let inner = w - if u.get_input_name().is_empty() { 0 } else { 435 };
+        f.tile(189, 97, inner - 189, 43, SIDE);
+        f.tile(189, 140, inner - 189, 1, EDGE);
+        let span = inner - 213;
+        let tabs_w = if span >= 740 { 208 } else { 146 };
+        let tabs_x = inner - 12 - tabs_w;
+        let set_w = if span >= 740 { 164 } else if span >= 535 { 114 } else { 78 };
+        let sets_x = tabs_x - set_w - 43;
+        let space = sets_x - 201;
+        if game {
+            let caption = if space >= 362 {
+                "Steam 游戏模式 · 由 Steam 和游戏处理输入"
+            } else { "Steam 原生输入" };
+            f.text(206, 100, space - 14, 36, caption, 13, CYAN).action = "details".into();
+        } else {
+            let label_w = if space >= 304 { 138 } else { 43 };
+            let x = 201 + label_w;
+            f.text(203, 100, label_w - 3, 36,
+                if label_w > 45 { "游戏看到的手柄" } else { "目标" }, 12, INK).action = "details".into();
+            f.boxy(x, 101, 152, 34, INPUT);
+            let active = output_mode(u);
+            for (mode, dx, dw, label, action) in [
+                (0, 3, 43, "Xbox", "skin:0"), (1, 47, 30, "PS", "skin:1"),
+                (1, 78, 19, "▼", "psmodels"), (2, 98, 31, "NS", "skin:2"),
+                (2, 130, 19, "▼", "nsmodels"),
+            ] {
+                let selected = mode == active;
+                let b = f.btn(x + dx, 105, dw, 26, label, action, if selected { BLUE } else { ROW });
+                if label == "▼" { b.font = 10; }
+                if selected { b.edge = col(0x92d8ff); }
+            }
+            let left = x + 164;
+            let avail = sets_x - left - 7;
+            if avail >= 112 {
+                let status = document::output_state(u);
+                let model = crate::pads::model_name(selected_output(u));
+                let online = status == "已连接";
+                let width = if avail > 410 { 220 } else { avail };
+                let t = f.text(left, 99, width, 37, format!("{model} · {}", tr(status)), 12,
+                    if online {0xade290} else { CYAN });
+                t.action = "details".into();
+                t.verbatim = true;
+                if avail > 410 {
+                    let text = format!("{} · {}", tr("真实手柄"), document::physical_name(u));
+                    let t = f.text(left+width, 99, avail - width, 37, text, 12, DIM);
+                    t.action = "details".into();
+                    t.verbatim = true;
+                }
+            }
+        }
+        let loaded = u.get_layout_loaded();
+        let n = u.get_sets().row_data(u.get_set_index() as usize).unwrap_or_default();
+        let caption = if !loaded { tr("操作集") } else {
+            let set = crate::i18n::set_title(n.as_str());
+            if set_w > 145 { format!("{} · {set}  ▼",tr("操作集")) } else { format!("{set} ▼") }
+        };
+        let sets = f.btn(sets_x, 103, set_w, 31, caption, if loaded {"sets"} else {""}, if loaded {KEY} else {ROW});
+        sets.verbatim = true;
+        sets.font = 12;
+        if !loaded { sets.ink = col(MUTED); }
+        f.icon(tabs_x - 39, 103, 31, 31, "\u{e713}", if loaded {"cursor"} else {""}, if loaded {INK} else {MUTED})
+            .bg = col(if loaded {KEY} else {ROW});
+        f.boxy(tabs_x, 101, tabs_w, 34, INPUT);
+        f.btn(tabs_x + 3, 104, 68, 28, "简易布局", "view:0", BLUE).font = 12;
+        f.btn(tabs_x + 73, 104, tabs_w - 76, 28,
+            if tabs_w > 150 { "在 Steam 中编辑" } else { "进阶布局" }, "native", ROW).font = 12;
+    }
 }

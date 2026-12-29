@@ -321,8 +321,8 @@ pub(super) fn header(f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) ->
                 .rows
                 .iter()
                 .find(|r| r.source == button)
-                .map(|r| output(&r.output))
-                .unwrap_or_else(|| "选择指令".into());
+                .map(|r| mapping_keys::translated_mapping(output_mode(u), &r.output))
+                .unwrap_or_else(|| crate::i18n::tr("选择指令"));
             let label = match text {
                 "↑" => "↑    向上",
                 "↓" => "↓    向下",
@@ -343,7 +343,7 @@ pub(super) fn header(f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) ->
                 } else {
                     KEY
                 },
-            );
+            ).verbatim = true;
             y += 35;
         }
     }
@@ -452,7 +452,7 @@ pub(super) fn options(
                 let target = selection(key, &mode, &u.get_input_name());
                 list.push((key.into(), format!("qinput:{target}")));
             }
-            if u.get_mode() == 1 || p.controller.contains("ps") || g.contains("触控板") {
+            if input_mode(u) == 1 || g.contains("触控板") {
                 for (key, _) in PADS {
                     let label = if key == "中触控板" {
                         "中触控板（整板）"
@@ -475,7 +475,7 @@ pub(super) fn options(
                     ""
                 };
                 list.push((
-                    format!("{mark}按住 {} 时  ›", input_title(u.get_mode(), b)),
+                    format!("{mark}按住 {} 时  ›", input_title(input_mode(u), b)),
                     format!("qmod:{n}"),
                 ));
             }
@@ -513,7 +513,7 @@ pub(super) fn options(
                     if let Some((b, m)) = shift {
                         format!(
                             "模式切换 · {} / {}  ›",
-                            input_title(u.get_mode(), &b),
+                            input_title(input_mode(u), &b),
                             label(g, &m)
                         )
                     } else {

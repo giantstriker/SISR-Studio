@@ -201,6 +201,9 @@ fn physical_and_virtual_xbox_with_same_product_do_not_share_a_route() {
     assert!(!eligible(id, &usb, false, Origin::UsbIp(0)));
     assert!(!eligible(id, &bus, true, Origin::Physical));
     assert!(eligible(id, &bus, true, Origin::UsbIp(0)));
+    let relay = vec![r"USB\VID_045E&PID_028E\C1EA054CD4A1".into(), r"ROOT\USB\0000".into()];
+    assert!(!eligible(id, &relay, true, Origin::UsbIp(0)));
+    assert!(!eligible(id, &relay, true, Origin::Physical));
     assert!(!eligible(id, &bus, false, Origin::Physical));
     for bad in [
         "VID_28DE&PID_11FF&IG_00",

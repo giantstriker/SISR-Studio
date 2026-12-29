@@ -1,4 +1,9 @@
-//! Local interpretation only. No DS4 report leaves this process.
+//! Own one local output. Relay sessions pass normalized input to a model-specific
+//! USB helper, while standalone layouts keep their separate mapped report format.
+use crate::controller::Controller;
+mod source;
+pub(crate) use source::{source_controller, source_generation};
+pub(super) use source::{follow_reader, prime_source, source_output};
 use super::{layout::Layout, switcher};
 mod preview;
 pub(crate) use preview::standalone_reports;
@@ -169,8 +174,7 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 static LAYOUT: Mutex<Option<Layout>> = Mutex::new(None);
 
 fn valid_source_hid_id(id: &str) -> bool {
-    let up = id.trim().to_ascii_uppercase();
-    up.starts_with(r"HID\VID_054C&PID_09CC\") && up.len() <= 199 && !up.contains('\0')
+    source::valid_id(id.trim()).is_some()
 }
 
 fn cache_path() -> std::path::PathBuf {
@@ -436,8 +440,11 @@ pub(crate) fn source_hid_id() -> Option<String> {
 /// `GIH.Switch.exe` enables HidHide. `mapped::output()` will later re-attach
 /// Virtual Controller A behind active HidHide, blocking `WM_INPUT` leaks.
 pub(super) fn probe_source_hid_id() -> Res<String> {
-    let stream = Stream::new_source()?;
-    let id = source_hid_id().ok_or("未获取到虚拟源 DS4 的 HID 实例 ID")?;
+    let stream = Stream::new_source(source::preferred(), Attachment::Probe)?;
+    let Detach::Source(_, ref id) = stream.detach else {
+        return Err("未获取到中转手柄的 HID 实例 ID".into());
+    };
+    let id = id.clone();
     drop(stream);
     release_result()?;
     Ok(id)
@@ -555,7 +562,7 @@ pub(super) fn replace_output(old: Stream) -> Res<Option<Stream>> {
 }
 pub(crate) fn model() -> i32 {
     if source_bridge() {
-        return 1;
+        return source::preferred().family();
     }
     LAYOUT.lock().unwrap().as_ref().map_or(-1, |l| l.model)
 }
@@ -566,7 +573,8 @@ pub fn status() -> Option<String> {
     started().then(|| {
         if source_bridge() {
             format!(
-                "GIH 虚拟源 DS4 · 已转发 {} 份报告",
+                "中转手柄 {} · 已转发 {} 份报告",
+                source::preferred().name(),
                 COUNT.load(SeqCst)
             )
         } else {
@@ -589,7 +597,7 @@ pub(super) fn output() -> Res<Option<Stream>> {
         return Ok(None);
     }
     if source_bridge() {
-        return Stream::new_source().map(Some);
+        return source_output(None);
     }
     let l = LAYOUT.lock().unwrap().clone().ok_or("没有已验证的布局")?;
     Stream::new(l).map(Some)
@@ -608,11 +616,18 @@ pub(super) struct Stream {
     child: Process,
     pipe: Option<ChildStdin>,
     layout: Option<Layout>,
-    raw_source: bool,
+    raw_source: Option<Controller>,
     last: [u8; 12],
     last_raw: [u8; 64],
     at: Instant,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attachment {
+    Probe, // no input authority before the shield is ready
+    Reader,
+    Recheck, // at most one post-cloak reconnection
+}
+
 impl Stream {
     fn new(layout: Layout) -> Res<Self> {
         require_idle()?;
@@ -635,7 +650,7 @@ impl Stream {
             child,
             pipe: Some(pipe),
             layout: Some(layout),
-            raw_source: false,
+            raw_source: None,
             last: [0; 12],
             last_raw: [0; 64],
             at: Instant::now(),
@@ -654,12 +669,12 @@ impl Stream {
         ACTIVE.store(true, SeqCst);
         Ok(s)
     }
-    fn new_source() -> Res<Self> {
+    fn new_source(model: Controller, phase: Attachment) -> Res<Self> {
         *SOURCE_HID_ID.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let exe = crate::engine::verified("GIH.Mapped.exe")?;
-        let detach = Detach::StartingSource(ds4_interfaces(false));
+        let detach = Detach::StartingSource(model, relay_interfaces(model, false));
         let (child, pipe, rx, err_rx) =
-            spawn_owned(Command::new(exe).arg("--source-ds4").stderr(Stdio::piped()))?;
+            spawn_owned(Command::new(exe).arg(model.relay_arg()).stderr(Stdio::piped()))?;
         let (err_tx, err_out) = std::sync::mpsc::channel();
         if let Some(err_pipe) = err_rx {
             thread::spawn(move || {
@@ -679,7 +694,7 @@ impl Stream {
             child,
             pipe: Some(pipe),
             layout: None,
-            raw_source: true,
+            raw_source: Some(model),
             last: [0; 12],
             last_raw: init,
             at: Instant::now(),
@@ -728,25 +743,42 @@ impl Stream {
                     .ok()
                     .filter(|s| !s.is_empty());
                 return Err(match detail {
-                    Some(d) => format!("虚拟源 DS4 启动失败（{d}）"),
-                    None => "虚拟源 DS4 启动失败，检查 USB/IP 及输出占用".into(),
+                    Some(d) => format!("中转手柄启动失败（{d}）"),
+                    None => "中转手柄启动失败，检查 USB/IP 及输出占用".into(),
                 });
             }
         };
-        s.detach = Detach::Source(hid_id.clone());
-        save_source_hid_id(&hid_id);
-        if let Some(expected) = EXPECTED_CLOAK_ID
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        if source::valid_id(&hid_id) != Some(model) {
+            return Err("中转手柄的 HID 型号与实体手柄不符".into());
+        }
+        s.detach = Detach::Source(model, hid_id.clone());
+        if phase == Attachment::Probe {
+            return Ok(s);
+        }
+        let expected = EXPECTED_CLOAK_ID.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(expected) = expected
             && !hid_id.eq_ignore_ascii_case(&expected)
         {
-            return Err(format!(
-                "虚拟源 DS4 实例 ID 变更（预期 {expected}，实际 {hid_id}），已更新缓存，请重试开启"
-            ));
+            if phase != Attachment::Reader {
+                return Err("中转手柄实例已改变，请重新开启屏蔽".into());
+            }
+            // Switching physical models in GIH mode changes the USB identity.
+            // While still neutral, ask the lease owner to confirm this exact
+            // collection, then reattach it behind the verified cloak.
+            switcher::confirm_new_relay(&hid_id)?;
+            set_expected_cloak_id(Some(&hid_id));
+            drop(s);
+            release_result()?;
+            if !switcher::taking() || switcher::restoring() || !source_bridge() {
+                return Err("中转已停止".into());
+            }
+            return Self::new_source(model, Attachment::Recheck);
         }
-        *SOURCE_HID_ID.lock().unwrap_or_else(|e| e.into_inner()) = Some(hid_id);
-        ACTIVE.store(true, SeqCst);
+        if !switcher::taking() || switcher::restoring() || !source_bridge() {
+            return Err("中转已停止".into());
+        }
+        save_source_hid_id(&hid_id);
+        source::publish(model, hid_id);
         Ok(s)
     }
     fn write(&mut self, f: [u8; 12]) -> Res<()> {
@@ -769,8 +801,14 @@ impl Stream {
         self.at = Instant::now();
         Ok(())
     }
+    pub(super) fn send_physical(&mut self, report: &[u8;64], native_buttons:u32) -> Res<()> {
+        match self.raw_source {
+            None | Some(Controller::Ds4) => self.send(report),
+            Some(_) => self.send(&super::relay_wire::packet(*report, native_buttons)),
+        }
+    }
     pub(super) fn send(&mut self, report: &[u8; 64]) -> Res<()> {
-        if self.raw_source {
+        if self.raw_source.is_some() {
             let has_gyro = report[13..19] != [0; 6];
             if has_gyro || *report != self.last_raw || self.at.elapsed() >= Duration::from_millis(70) {
                 self.write_raw(report)?;
@@ -789,8 +827,8 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         ACTIVE.store(false, SeqCst);
-        if !self.raw_source {preview::stop();}
-        if self.raw_source {
+        if self.raw_source.is_none() {preview::stop();}
+        if self.raw_source.is_some() {
             *SOURCE_HID_ID.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         // Both Go pumps send a final neutral frame on EOF. Writing it here
@@ -814,17 +852,17 @@ impl Drop for Stream {
 #[derive(Clone)]
 enum Detach {
     Standalone(Vec<(u32, u16)>),
-    StartingSource(Option<Vec<String>>),
-    Source(String),
+    StartingSource(Controller, Option<Vec<String>>),
+    Source(Controller, String),
 }
 
-fn ds4_interfaces(skip_physical: bool) -> Option<Vec<String>> {
+fn relay_interfaces(model: Controller, skip_physical: bool) -> Option<Vec<String>> {
     Some(
         super::checked_interfaces(std::ptr::null())?
             .iter()
             .filter_map(|path| super::interface_id(path))
-            .filter(|id| id.starts_with(r"HID\VID_054C&PID_09CC"))
-            // During a cancelled startup a physical DS4 may have just returned
+            .filter(|id| source::valid_id(id) == Some(model))
+            // During a cancelled startup a physical pad may have just returned
             // from WinUSB. Ignore only positively identified physical pads.
             .filter(|id| !skip_physical || super::inspect(id).is_none())
             .collect(),
@@ -837,8 +875,8 @@ impl Detach {
     fn source_gone(&self, now: Option<Vec<String>>) -> bool {
         let Some(ids) = now else { return false };
         match self {
-            Self::Source(source) => !ids.iter().any(|id| id.eq_ignore_ascii_case(source)),
-            Self::StartingSource(before) => ids
+            Self::Source(_, source) => !ids.iter().any(|id| id.eq_ignore_ascii_case(source)),
+            Self::StartingSource(_, before) => ids
                 .iter()
                 .all(|id| before.as_ref().is_some_and(|old| old.contains(id))),
             Self::Standalone(_) => false,
@@ -854,7 +892,8 @@ impl Detach {
                             .iter()
                             .any(|x| !before.iter().any(|old| old.0 == x.0))
                 }
-                _ => self.source_gone(ds4_interfaces(matches!(self, Self::StartingSource(_)))),
+                Self::StartingSource(model, _) => self.source_gone(relay_interfaces(*model, true)),
+                Self::Source(model, _) => self.source_gone(relay_interfaces(*model, false)),
             };
             if detached || start.elapsed() >= budget {
                 return detached;
@@ -884,22 +923,22 @@ pub(crate) fn states() -> Vec<(u32, u16)> {
 fn source_detach_ignores_external_pads_but_never_an_unknown_inventory() {
     let ours = r"HID\VID_054C&PID_09CC\THIS-SESSION".to_owned();
     let other = r"HID\VID_054C&PID_09CC\OTHER-SESSION".to_owned();
-    let target = Detach::Source(ours.clone());
+    let target = Detach::Source(Controller::Ds4, ours.clone());
     assert!(!target.source_gone(None));
     assert!(!target.source_gone(Some(vec![other.clone(), ours.to_ascii_lowercase()])));
     assert!(target.source_gone(Some(vec![other.clone()])));
-    let pending = Detach::StartingSource(Some(vec![other.clone()]));
+    let pending = Detach::StartingSource(Controller::Ds4, Some(vec![other.clone()]));
     assert!(!pending.source_gone(None));
     assert!(!pending.source_gone(Some(vec![other.clone(), ours])));
     assert!(pending.source_gone(Some(vec![other.clone()])));
-    assert!(!Detach::StartingSource(None).source_gone(Some(vec![other])));
+    assert!(!Detach::StartingSource(Controller::Ds4, None).source_gone(Some(vec![other])));
 }
 
 #[test]
 fn release_failure_is_reported_then_rechecked_before_retry() {
     let state = Mutex::new(OutputOwner {
         process: None,
-        pending: Some(Detach::Source("old".into())),
+        pending: Some(Detach::Source(Controller::Ds4, "old".into())),
         error: exit_error(Some(4), false),
     });
     assert!(confirm_release_in(&state, false, |_| true).is_err());

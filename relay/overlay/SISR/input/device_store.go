@@ -66,6 +66,7 @@ func (ds *deviceStore) OpenGamePad(id sdl.GamepadID) (*Device, error) {
 		model:     model(gp),
 		check:     ds.checkSource,
 		gihSource: isGihSourceSerial(gp.Serial()),
+		xboxRelay: privateXbox(model(gp), gp.ProductVersion()),
 	}
 	if steamHandle != 0 && source.path == "" {
 		dev = ds.candidate(source.model, steamHandle)

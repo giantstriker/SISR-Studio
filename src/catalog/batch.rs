@@ -957,3 +957,13 @@ mod tests {
         t.assert_clean();
     }
 }
+
+// Only discard our private transport file if its contents are still ours.
+pub(super) fn discard_runtime(path: &Path, expected: &str) {
+    if !super::shared::runtime(path) { return; }
+    let Some(dir) = path.parent() else { return };
+    let Ok(_guards) = directories(dir, false) else { return };
+    if let Ok(file) = pin_source(path, expected, true) {
+        let _ = discard(&file);
+    }
+}

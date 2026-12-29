@@ -423,6 +423,24 @@ internal static class Program
             }
         }
 
+        void ConfirmPendingRelay()
+        {
+            if (!confirmShield) return;
+            try
+            {
+                ShieldHandshake.ConfirmRelay(pid, StopRequested, Devices.Inventory, id =>
+                {
+                    CloakLiveHids([id], "relay change");
+                    (hidHide ?? throw new IOException("未确认中转手柄已屏蔽")).VerifyApplied();
+                });
+            }
+            catch (Exception e)
+            {
+                // No acknowledgement: Studio keeps the new relay neutral.
+                Log("relay change not confirmed: " + e.Message);
+            }
+        }
+
         bool TryAutoShieldHotplug(bool confirming = false)
         {
             if (activeTarget != null)
@@ -550,6 +568,7 @@ internal static class Program
                             outcome = 6;
                             break;
                         }
+                        if (ReferenceEquals(triggered, rescan)) ConfirmPendingRelay();
                         hotplugEvent = ReferenceEquals(triggered, pnpWatch.Signal) || ReferenceEquals(triggered, rescan);
                     }
                     if(hotplugEvent || activeTarget==null)
@@ -583,6 +602,7 @@ internal static class Program
                         var triggered = leaseHandles[hit];
                         if (ReferenceEquals(triggered, stop) || ReferenceEquals(triggered, localStop) || ReferenceEquals(triggered, studioWait) || studio.HasExited)
                             break;
+                        if (ReferenceEquals(triggered, rescan)) ConfirmPendingRelay();
                         if (ReferenceEquals(triggered, pnpWatch.Signal) || ReferenceEquals(triggered, rescan))
                             burstUntilMs = loopClock.ElapsedMilliseconds + 5000;
                     }

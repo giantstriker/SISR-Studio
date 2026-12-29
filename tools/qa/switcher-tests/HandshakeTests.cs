@@ -1,7 +1,56 @@
 static class HandshakeTests
 {
+    static void CheckModelChanges(Action<bool,string> check, Action<Action> fails)
+    {
+        int pid = Environment.ProcessId;
+        bool stopped = false;
+        bool stop() => stopped;
+        int scans = 0, changes = 0;
+        var tree = new Dictionary<string,Node>();
+        Dictionary<string,Node> scan() { scans++; return tree; }
+        void apply(string id) { changes++; }
+        ShieldHandshake.ConfirmRelay(pid, stop, scan, apply);
+        check(scans == 0, "ordinary rescans do not inventory devices for a relay change");
+        using var request = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\SISR.GIH.RelayPending." + pid);
+        foreach (var model in new[] { "054C&PID_09CC","054C&PID_0CE6","054C&PID_0DF2","045E&PID_028E","057E&PID_2009","057E&PID_2069" })
+        {
+            string hardware = "VID_" + model;
+            string tag = (model == "054C&PID_09CC" ? "1111" : "") + "C1EA054CD4A1";
+            var root = new Node(@"ROOT\USB\0000", "USB", "", @"ROOT\USBIP_WIN2\UDE", "", Guid.Empty, "");
+            var serial = root with { Id = $@"USB\{hardware}\{tag}", Hardware = "", Parent = root.Id };
+            var inner = serial with { Id = $@"USB\{hardware}&MI_00\PORT", Parent = serial.Id };
+            var pad = inner with { Id = $@"HID\{hardware}&MI_00\1&X&0", Class="HIDCLASS", Hardware="HID_DEVICE_SYSTEM_GAME", Parent=inner.Id };
+            tree = new[] {root, serial, inner, pad}.ToDictionary(n => n.Id);
+            changes = 0;
+            ShieldHandshake.ConfirmRelay(pid,stop,scan,apply);
+            check(changes == 0,"no request for this instance");
+            using var reply = new EventWaitHandle(false,EventResetMode.ManualReset,
+                @"Local\SISR.GIH.Relay-" + pad.Id.Replace('\\','#') + "." + pid);
+            tree[root.Id] = root with {Hardware="USB_HUB"};
+            ShieldHandshake.ConfirmRelay(pid,stop,scan,apply);
+            tree[root.Id] = root;
+            tree[serial.Id] = serial with { Id = serial.Id + "0" };
+            ShieldHandshake.ConfirmRelay(pid,stop,scan,apply);
+            tree[serial.Id] = serial;
+            tree[pad.Id] = pad with { Service = "MOUHID" };
+            ShieldHandshake.ConfirmRelay(pid,stop,scan,apply);
+            tree[pad.Id] = pad;
+            tree[pad.Id+"2"] = pad with { Id=pad.Id+"2" };
+            ShieldHandshake.ConfirmRelay(pid,stop,scan,apply);
+            tree.Remove(pad.Id+"2");
+            check(changes == 0 && !reply.WaitOne(0), "reject physical, different serial, mouse or ambiguous " + model);
+            fails(() => ShieldHandshake.ConfirmRelay(pid,stop,scan,_=>throw new IOException("simulated cloak failure")));
+            ShieldHandshake.ConfirmRelay(pid,stop,scan,_=>stopped=true);
+            check(!reply.WaitOne(0), "no Ready after failed verification or concurrent stop");
+            stopped = false;
+            ShieldHandshake.ConfirmRelay(pid,stop,scan,apply);
+            check(changes == 1 && reply.WaitOne(100),"exact relay was confirmed " + model);
+        }
+    }
+
     public static void Run(Action<bool,string> check, Action<Action> fails)
     {
+        CheckModelChanges(check, fails);
         // Use a private mutex. The installer must not signal a running session.
         using (var gate = new Mutex(true))
         {

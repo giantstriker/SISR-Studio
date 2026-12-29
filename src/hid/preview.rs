@@ -8,8 +8,8 @@ use std::{
 };
 
 // Preserve native controls lost in DS4 conversion. Bits 5..=8 also feed
-// the separately verified bridge paddle path. The normalized DS4 relay
-// and action-set report itself remain byte for byte unchanged.
+// the separately verified bridge paddle path. Non-DS4 relays restore
+// supported extra keys when encoding their final USB report.
 pub(super) fn extra_buttons(kind: u8, report: &[u8]) -> u32 {
     let flag = |b: u8, mask: u8, bit: u32| u32::from(b & mask != 0) << bit;
     match (kind, report.first().copied(), report.len()) {

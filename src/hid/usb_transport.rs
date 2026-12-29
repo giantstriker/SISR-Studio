@@ -479,7 +479,7 @@ fn axis_i16_to_u8(v: i16, invert: bool) -> u8 {
 }
 
 fn scale_ds5_touch(src: &[u8]) -> [u8; 4] {
-    if src.len() < 4 || src[0] & 0x80 != 0 || src[..4] == [0; 4] {
+    if src.len() < 4 || src[0] & 0x80 != 0 {
         return [0x80, 0, 0, 0];
     }
     let x = (u16::from(src[1]) | (u16::from(src[2] & 0x0F) << 8)).min(1919);
@@ -493,7 +493,7 @@ fn scale_ds5_touch(src: &[u8]) -> [u8; 4] {
     ]
 }
 
-// Every PhysicalPacket entering the bridge uses the relay DS4's advertised
+// Every PhysicalPacket entering motion processing uses a common DS4-compatible
 // scale, including the three individual Switch samples used by the MS filter.
 pub(super) const DS4_COUNTS_PER_DPS: f32 = 16.0;
 pub(super) const DS5_NS2_COUNTS_PER_DPS: f32 = 16.384;
@@ -716,8 +716,15 @@ pub(super) fn translate_dualsense(
     normalize_sony_imu(&mut out, calibration, true);
     out[30] = 0x1B;
     out[33] = 0x01;
-    out[35..39].copy_from_slice(&scale_ds5_touch(&raw[33..37]));
-    out[39..43].copy_from_slice(&scale_ds5_touch(&raw[37..41]));
+    // ID zero at (0, 0) is valid. Only an all-zero pair denotes padding.
+    if raw[33..41] == [0; 8] {
+        out[35] = 0x80;
+        out[39] = 0x80;
+    } else {
+        out[35..39].copy_from_slice(&scale_ds5_touch(&raw[33..37]));
+        out[39..43].copy_from_slice(&scale_ds5_touch(&raw[37..41]));
+    }
+    super::relay_wire::touch(&mut out, raw);
     out
 }
 
@@ -735,6 +742,7 @@ fn unpack_switch_sticks12(out: &mut [u8; SIZE], s: &[u8]) {
     out[2] = map12(ly12, true);
     out[3] = map12(rx12, false);
     out[4] = map12(ry12, true);
+    super::relay_wire::sticks(out, [lx12, ly12, rx12, ry12]);
 }
 
 pub(super) fn translate_switch2_pro(raw: &[u8; SIZE], len: u32) -> Option<[u8; SIZE]> {
@@ -850,20 +858,7 @@ pub(super) fn encode_ns2_hd_rumble(seq: u8, large: u8, small: u8) -> [u8; 6] {
 pub(super) fn translate_switch_pro_with_subframes(raw: &[u8; SIZE], stamp: u16) -> ([u8; SIZE], [[i16; 6]; 3]) {
     let mut out = [0u8; SIZE];
     out[0] = 1;
-    // 12-bit sticks: center ~2048, range ~[600..3500]
-    let lx12 = (u16::from(raw[6]) | (u16::from(raw[7] & 0x0F) << 8)) as i32;
-    let ly12 = ((u16::from(raw[7]) >> 4) | (u16::from(raw[8]) << 4)) as i32;
-    let rx12 = (u16::from(raw[9]) | (u16::from(raw[10] & 0x0F) << 8)) as i32;
-    let ry12 = ((u16::from(raw[10]) >> 4) | (u16::from(raw[11]) << 4)) as i32;
-    let map12 = |v: i32, inv: bool| -> u8 {
-        let d = (v - 2048) * 127 / 1450;
-        let s = if inv { 128 - d } else { 128 + d };
-        s.clamp(0, 255) as u8
-    };
-    out[1] = map12(lx12, false);
-    out[2] = map12(ly12, true);
-    out[3] = map12(rx12, false);
-    out[4] = map12(ry12, true);
+    unpack_switch_sticks12(&mut out, &raw[6..12]);
 
     let b3 = raw[3]; // Y=0x01, X=0x02, B=0x04, A=0x08, R=0x40, ZR=0x80
     let b4 = raw[4]; // Minus=0x01, Plus=0x02, RStick=0x04, LStick=0x08, Home=0x10, Capture=0x20
@@ -957,6 +952,7 @@ fn translate_xbox360(raw: &[u8; SIZE]) -> [u8; SIZE] {
     out[2] = axis_i16_to_u8(ly, true);
     out[3] = axis_i16_to_u8(rx, false);
     out[4] = axis_i16_to_u8(ry, true);
+    super::relay_wire::xbox(&mut out, [lx, ly, rx, ry]);
 
     let mut face = dpad_hat(b0 & 0x01 != 0, b0 & 0x02 != 0, b0 & 0x04 != 0, b0 & 0x08 != 0);
     if b1 & 0x40 != 0 { face |= 0x10; } // X -> Square
@@ -999,6 +995,7 @@ fn translate_xbox_one(raw: &[u8; SIZE]) -> [u8; SIZE] {
     out[2] = axis_i16_to_u8(ly, true);
     out[3] = axis_i16_to_u8(rx, false);
     out[4] = axis_i16_to_u8(ry, true);
+    super::relay_wire::xbox(&mut out, [lx, ly, rx, ry]);
 
     let mut face = dpad_hat(b1 & 0x01 != 0, b1 & 0x02 != 0, b1 & 0x04 != 0, b1 & 0x08 != 0);
     if b0 & 0x40 != 0 { face |= 0x10; } // X -> Square
@@ -2108,6 +2105,29 @@ mod tests {
         assert_eq!(ds4_x, 960);
         assert_eq!(ds4_y, 460); // 535 / 1070 * 920 == 460
         assert_eq!(ds4[39] & 0x80, 0x80);
+    }
+
+    #[test]
+    fn dualsense_distinguishes_padding_origin_and_released_contacts() {
+        let mut raw = [0u8; SIZE];
+        raw[0] = 1;
+        raw[10] = 2; // The mechanical click is independent of both fingers.
+        for (records, active) in [
+            ([0; 8], [false, false]),
+            ([0, 0, 0, 0, 0x80, 0, 0, 0], [true, false]),
+            ([0x80, 0, 0, 0, 0, 0, 0, 0], [false, true]),
+            ([0, 0, 0, 0, 1, 40, 24, 1], [true, true]),
+            ([0x80, 0, 0, 0, 1, 40, 24, 1], [false, true]),
+            ([0x80, 0, 0, 0, 0x81, 40, 24, 1], [false, false]),
+        ] {
+            raw[33..41].copy_from_slice(&records);
+            let frame = translate_dualsense(&raw, None);
+            assert_eq!([frame[35] & 128 == 0, frame[39] & 128 == 0], active);
+            assert_eq!(frame[7], 2);
+            if active[0] {
+                assert_eq!(&frame[35..39], &[0; 4]);
+            }
+        }
     }
 
     #[test]

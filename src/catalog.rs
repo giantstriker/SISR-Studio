@@ -1,4 +1,8 @@
 mod batch;
+mod parse_cache;
+pub(crate) use parse_cache::open_profile;
+pub(crate) mod shared;
+pub(crate) mod studio;
 pub(crate) use batch::{
     DISPLACED_SHORTCUTS, directories as pin_directories, publish_shortcuts,
     restore_shortcuts, shortcut_recovery_pending,
@@ -19,7 +23,8 @@ mod running;
 pub mod snapshot;
 use crate::Editor;
 pub use named::{create_named, ensure_default_game_vdf};
-pub(crate) use running::still_selected;
+pub(crate) use named::open_foreground;
+pub(crate) use running::{GameIdentity, game_for_pid, select_foreground, still_selected};
 pub use running::{game_lock, running_games, select_game, selected_game};
 use std::{
     collections::HashMap,
@@ -78,6 +83,16 @@ pub(crate) fn steam_user_setting(key:&str) -> Option<String> {
     String::from_utf16(&value).ok().map(|s|s.trim_end_matches('\0').to_owned()).filter(|s|!s.is_empty())
 }
 fn number(sub: &str, key: &str) -> u32 {
+    #[cfg(test)]
+    if let Some(value) = GAME_FIXTURE.with_borrow(|fixture| {
+        fixture.as_ref().map(|(_, user, ids)| match key {
+            "ActiveUser" => *user,
+            "Running" => u32::from(ids.iter().any(|id| sub == format!(r"\Apps\{id}"))),
+            _ => 0,
+        })
+    }) {
+        return value;
+    }
     reg(HKCU, &format!("Software\\Valve\\Steam{sub}"), key, 16)
         .filter(|v| v.len() == 2)
         .map_or(0, |v| v[0] as u32 | ((v[1] as u32) << 16))
@@ -110,9 +125,15 @@ pub(crate) fn game_id(id: u32) -> Option<String> {
 #[cfg(test)]
 thread_local! {
     static ISOLATED_CATALOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static GAME_FIXTURE: std::cell::RefCell<Option<(PathBuf, u32, Vec<u32>)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub fn steam() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = GAME_FIXTURE.with_borrow(|f| f.as_ref().map(|x| x.0.clone())) {
+        return Some(path);
+    }
     #[cfg(test)]
     if ISOLATED_CATALOG.get() {
         return None;
@@ -298,12 +319,30 @@ fn validate_mapping_path(path: &Path) -> Result<(), String> {
 
 // Enumerating sources or taking a snapshot must never run Editor::load's
 // optional gyro repair. A backup must contain the bytes before conversion.
-fn read_mapping(path: &Path) -> Result<crate::profile::Profile, String> {
+fn inspect_mapping(path: &Path) -> Result<std::sync::Arc<crate::profile::Profile>, String> {
     validate_mapping_path(path)?;
     let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let profile = crate::profile::Profile::parse(raw)?;
+    let profile = parse_cache::parsed(raw)?;
     require_mapping(&profile)?;
     Ok(profile)
+}
+
+fn read_mapping(path: &Path) -> Result<crate::profile::Profile, String> {
+    inspect_mapping(path).map(std::sync::Arc::unwrap_or_clone)
+}
+
+// A foreground change must not retype a controller or convert an existing
+// gyro mapping. Explicit controller changes and saves use the normal path.
+pub(crate) fn read_foreground(game: GameIdentity, path: &Path) -> Result<Editor, String> {
+    let current = || game.current() && is_current_layout(path, true);
+    if !current() {
+        return Err("前台游戏已改变，请重试".into());
+    }
+    let profile = read_mapping(path)?;
+    if !current() || blank_game_autosave(path, &profile.text) {
+        return Err("Steam 正在更新布局，请稍后重试".into());
+    }
+    Ok(Editor::from_profile(path, profile))
 }
 
 pub(crate) fn mapped(path: &Path) -> Result<Editor, String> {
@@ -374,7 +413,7 @@ fn folders(
         }
         let mut files: Vec<_> = children(&path)
             .into_iter()
-            .filter(|p| read_mapping(p).is_ok())
+            .filter(|p| !shared::runtime(p) && inspect_mapping(p).is_ok())
             .collect();
         if !studio && !running && files.is_empty() {
             continue;
@@ -465,8 +504,34 @@ pub(crate) fn backup_checked(required: HashMap<&Path, &str>) -> Result<String, S
     let Some((dest, n)) = snapshot::manual(&root, &base, live_folders(&root), required)? else {
         return Ok("没有可备份的布局".into());
     };
-    crate::motion_ms::profiles::backup_sidecars_to_snapshot(&crate::root(), &dest)
-        .map_err(|e| format!("已备份 VDF，但陀螺仪配置备份未完成 · {e}"))?;
+    finish_snapshot(&root, &base, &dest, n, None)
+}
+
+/// Back up exactly the selected on-disk layout, never an editor draft.
+pub(crate) fn backup_layout(path: &Path) -> Result<String, String> {
+    let root = apps().ok_or("Steam 账号不可用")?;
+    let base = crate::desktop::backup_dir();
+    let folder = path.parent().ok_or("目录名无效")?;
+    if folder.parent() != Some(root.as_path()) || shared::runtime(path) || !snapshot::safe_path(path) {
+        return Err("Steam 账号或布局目录已改变".into());
+    }
+    let name = folder.file_name().and_then(|s| s.to_str()).ok_or("目录名无效")?;
+    let profile = inspect_mapping(path)?;
+    let row = Folder { rank: 0, name: name.to_owned(), path: folder.to_owned(), files: vec![path.to_owned()] };
+    if apps().as_deref() != Some(&root) { return Err("Steam 账号或布局目录已改变".into()); }
+    let required = HashMap::from([(path, profile.text.as_str())]);
+    let (dest, n) = snapshot::manual(&root, &base, vec![row], required)?.ok_or("没有可备份的布局")?;
+    finish_snapshot(&root, &base, &dest, n, Some(path))
+}
+
+fn finish_snapshot(root: &Path, base: &Path, dest: &Path, n: usize, only: Option<&Path>) -> Result<String, String> {
+    use crate::motion_ms::profiles;
+    let result = if let Some(layout) = only {
+        profiles::backup_one_sidecar(&crate::root(), dest, layout)
+    } else {
+        profiles::backup_sidecars_to_snapshot(&crate::root(), dest)
+    };
+    result.map_err(|e| format!("已备份 VDF，但陀螺仪配置备份未完成 · {e}"))?;
     let account = root
         .parent()
         .and_then(|p| p.file_name()?.to_str())
@@ -475,7 +540,7 @@ pub(crate) fn backup_checked(required: HashMap<&Path, &str>) -> Result<String, S
         .as_i64()
         .unwrap_or(30)
         .clamp(1, 100) as i32;
-    snapshot::retain(&base, account, keep, snapshot::Category::Manual)
+    snapshot::retain(base, account, keep, snapshot::Category::Manual)
         .map_err(|e| format!("已创建快照，旧手动备份未能全部归档 · {e}"))?;
     Ok(format!("已备份 {n} 份布局 · {}", dest.display()))
 }
@@ -966,6 +1031,7 @@ pub(crate) fn adopt_autosave_in(
     Ok(true)
 }
 fn preferred_in(dir: &Path, game: bool) -> Option<PathBuf> {
+    if game && let Some(path) = shared::preferred(dir) { return Some(path); }
     // On Windows DirEntry has the modification time from directory enumeration.
     // Walk newest first, falling through only when the candidate isn't a layout.
     let mut files: Vec<_> = fs::read_dir(dir)
@@ -973,7 +1039,7 @@ fn preferred_in(dir: &Path, game: bool) -> Option<PathBuf> {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if is_internal_layout(&path) || !path.extension()?.eq_ignore_ascii_case("vdf") {
+            if shared::runtime(&path) || is_internal_layout(&path) || !path.extension()?.eq_ignore_ascii_case("vdf") {
                 return None;
             }
             let meta = entry.metadata().ok()?;
@@ -1003,7 +1069,7 @@ pub fn template_for(mode: i32, game: bool) -> Result<Editor, String> {
         .ok_or("未检测到 Steam")?
         .join("controller_base/templates");
     let path = dir.join(format!("{kind}_gamepad_joystick.vdf"));
-    let mut doc = Editor::load(&path)?;
+    let mut doc = Editor::read_original(&path)?;
     if mode == 1 && doc.profile.controller != kind {
         let text = output::typed(&doc.base, kind)?;
         doc.profile = crate::profile::Profile::parse(text.clone())?;
@@ -1011,14 +1077,21 @@ pub fn template_for(mode: i32, game: bool) -> Result<Editor, String> {
         doc.base = text;
     }
     doc.file = format!("{kind}.vdf");
+    doc.origin = crate::Origin::Template;
     doc.path = None;
     Ok(doc)
 }
 pub struct RestorePlan {
     source: crate::profile::Profile,
     original: Option<Editor>,
-    snap_dir: PathBuf,
+    gyro: Option<crate::motion_ms::profiles::VdfMsProfile>,
 }
+pub(crate) fn backup_before_restore(plans: &[(PathBuf, RestorePlan)]) -> Result<String, String> {
+    let originals = plans.iter().filter_map(|(path, plan)|
+        plan.original.as_ref().map(|editor| (path.as_path(), editor.base.as_str()))).collect();
+    backup_checked(originals)
+}
+
 pub fn stage_restore(
     snap: &Path,
     files: &[PathBuf],
@@ -1045,22 +1118,29 @@ pub fn stage_restore(
             return Err("不支持还原到链接目录".into());
         }
         let original = if target.exists() {
-            Some(Editor::load(&target)?)
+            // Building a confirmation must be read-only even with MS enabled.
+            Some(Editor::read_original(&target)?)
         } else {
             None
         };
+        let gyro = crate::motion_ms::profiles::snapshot_sidecar(snap, &target)
+            .map_err(|e| format!("无法读取备份中的陀螺仪配置，未恢复布局 · {e}"))?;
         plans.push((
             target,
             RestorePlan {
-                source: mapped(f)?.profile,
+                source: read_mapping(f)?,
                 original,
-                snap_dir: snap.to_owned(),
+                gyro,
             },
         ));
     }
     Ok(plans)
 }
 pub fn restore_file(path: &Path, plan: RestorePlan, backups: &Path) -> Result<(), String> {
+    restore_to(&crate::root(), path, plan, backups)
+}
+
+fn restore_to(root: &Path, path: &Path, plan: RestorePlan, backups: &Path) -> Result<(), String> {
     if !snapshot::safe_path(path) {
         return Err("还原路径已改变或指向链接".into());
     }
@@ -1080,11 +1160,11 @@ pub fn restore_file(path: &Path, plan: RestorePlan, backups: &Path) -> Result<()
             return Err("还原后校验失败".into());
         }
     }
-    let _ = crate::motion_ms::profiles::restore_sidecar_from_snapshot(
-        &crate::root(),
-        &plan.snap_dir,
-        path,
-    );
+    if let Some(profile) = plan.gyro {
+        use crate::motion_ms::profiles::{save_sidecar_at, vdf_profile_key};
+        save_sidecar_at(root, &vdf_profile_key(path), &profile)
+            .map_err(|e| format!("布局已写入，但陀螺仪设置恢复失败 · {e}"))?;
+    }
     Ok(())
 }
 #[test]
@@ -1100,12 +1180,39 @@ fn snapshot_rotation() {
     let meta =
         serde_json::json!({"source":crate::PRODUCT_NAME,"format":1,"files":1,"account":"100"});
     fs::write(snap.join("meta.json"), meta.to_string()).unwrap();
+    use crate::motion_ms::profiles::{self, VdfMsProfile};
+    let app = base.join("app");
+    let key = profiles::vdf_profile_key(&dest.join("20/布局.vdf"));
+    let mut saved = VdfMsProfile::default();
+    saved.default.sensitivity = 2.75;
+    profiles::save_sidecar_at(&app, &key, &saved).unwrap();
+    profiles::save_sidecar_at(&app, "unrelated", &VdfMsProfile::default()).unwrap();
+    assert_eq!(profiles::backup_one_sidecar(&app, &snap, &file).unwrap(), 1);
+    let json = snap.join("ms_profiles").join(format!("{key}.json"));
+    assert!(json.is_file());
+    assert!(!snap.join("ms_profiles/unrelated.json").exists());
+    profiles::save_sidecar_at(&app, &key, &VdfMsProfile::default()).unwrap();
+    let original_config = fs::read(&json).unwrap();
+    fs::write(&json, "broken").unwrap();
+    assert!(stage_restore(&snap, std::slice::from_ref(&file), &dest).is_err());
+    assert!(!dest.exists());
+    fs::write(&json, original_config).unwrap();
     let mut plan = stage_restore(&snap, std::slice::from_ref(&file), &dest).unwrap();
     assert!(stage_restore(&dest, std::slice::from_ref(&file), &dest).is_err());
     let (out, p) = plan.pop().unwrap();
     fs::rename(&snap, base.join("archive")).unwrap();
-    restore_file(&out, p, &base).unwrap();
+    restore_to(&app, &out, p, &base).unwrap();
+    let restored = profiles::load_sidecar_at(&app, &key).unwrap();
+    assert!((restored.default.sensitivity - 2.75).abs() < 0.0001);
     assert_eq!(fs::read_to_string(&out).unwrap(), data);
+    fs::remove_file(base.join("archive/ms_profiles").join(format!("{key}.json"))).unwrap();
+    fs::remove_dir(base.join("archive/ms_profiles")).unwrap();
+    for name in [&key, "unrelated"] {
+        fs::remove_file(profiles::sidecar_path_for(&app, name)).unwrap();
+    }
+    fs::remove_dir(profiles::profiles_dir(&app)).unwrap();
+    fs::remove_dir(app.join("Data")).unwrap();
+    fs::remove_dir(app).unwrap();
     fs::remove_file(&out).unwrap();
     fs::remove_dir(dest.join("20")).unwrap();
     fs::remove_dir(dest).unwrap();

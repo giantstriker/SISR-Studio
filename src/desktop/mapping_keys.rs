@@ -1,5 +1,5 @@
 //! Steam command vocabulary shared by the compact and macro key palettes.
-use super::{Studio, display_mode, glyph, output, picker};
+use super::{Studio, glyph, output, output_mode, picker};
 
 // Keep existing action indices stable. Extra keyboard keys follow the original banks.
 pub(super) const BANK: [&str; 5] = [
@@ -123,7 +123,14 @@ fn keyboard_binding(key: &str) -> &str {
     }
 }
 
+// VDFs may use BACK for the controller's Select button. The mouse's
+// BACK and a keyboard Backspace are separate commands.
+pub(super) fn canonical_pad(key: &str) -> &str {
+    if key.eq_ignore_ascii_case("back") { "SELECT" } else { key }
+}
+
 fn pad_label(mode: i32, key: &str) -> Option<&'static str> {
+    let key = canonical_pad(key);
     BANK[2]
         .split([' ', '|'])
         .enumerate()
@@ -131,9 +138,36 @@ fn pad_label(mode: i32, key: &str) -> Option<&'static str> {
         .map(|(i, name)| choice_label(mode, 2, i, name))
 }
 
+// The face in the diagram is the physical input. The small label at
+// the far end of its line describes the game-facing command. Steam stores
+// that command using Xbox tokens regardless of the selected output.
+pub(super) fn diagram_caption(mode: i32, value: &str) -> String {
+    if value.contains("  /  ") {
+        return output(value);
+    }
+    if let Some(key) = value.strip_prefix("手柄 · ") {
+        if let Some(label) = pad_label(mode, key) {
+            return label.to_owned();
+        }
+    } else if let Some(side) = value.strip_prefix("扳机 · ") {
+        if side.eq_ignore_ascii_case("left") {
+            return glyph(mode, 15).into();
+        }
+        if side.eq_ignore_ascii_case("right") {
+            return glyph(mode, 16).into();
+        }
+    } else if value.starts_with("键盘 · ") {
+        return mapping_caption(mode, value);
+    }
+    output(value)
+}
+
 // Keep a keyboard letter, the same gamepad letter, and a numpad digit
 // distinguishable without changing the underlying Steam command or alias.
 pub(super) fn mapping_caption(mode: i32, value: &str) -> String {
+    if value.contains("  /  ") {
+        return output(value);
+    }
     if let Some(key) = value.strip_prefix("手柄 · ")
         && let Some(label) = pad_label(mode, key)
     {
@@ -152,7 +186,7 @@ pub(super) fn mapping_caption(mode: i32, value: &str) -> String {
 pub(crate) fn macro_caption(u: &Studio, cmd: &str) -> Option<String> {
     let (kind, name) = cmd.split_once(' ')?;
     match kind {
-        "xinput_button" => pad_label(display_mode(u), name).map(|s| format!("手柄 {s}")),
+        "xinput_button" => pad_label(output_mode(u), name).map(|s| format!("手柄 {s}")),
         "key_press" if canonical_key(name) == "NUM_LOCK" => Some("Num Lock".into()),
         "key_press" if canonical_key(name).starts_with("KEYPAD_") => {
             Some(format!("Num {}", key_label(canonical_key(name))))
@@ -166,6 +200,12 @@ pub(crate) fn macro_caption(u: &Studio, cmd: &str) -> Option<String> {
         "controller_action" => picker::mouse_caption(cmd),
         _ => None,
     }
+}
+
+// Command names come from the user, even if their text coincides with a UI label.
+pub(super) fn translated_mapping(mode: i32, value: &str) -> String {
+    let text = mapping_caption(mode, value);
+    if value.contains("  /  ") { text } else { crate::i18n::tr(&text) }
 }
 
 pub(super) fn choice_prefix(bank: usize, key: &str) -> &'static str {
@@ -221,6 +261,21 @@ pub(crate) fn choices(t: i32) -> Vec<(String, String)> {
         items.extend_from_slice(&commands[key_index(4, 0)..]);
     }
     items
+}
+
+#[test]
+fn diagram_labels_follow_the_game_while_input_icons_follow_the_physical_pad() {
+    for (mode, south, bumper, trigger) in [(0,"A","LB","RT"),(1,"×","L1","R2"),(2,"B","L","ZR")] {
+        assert_eq!(diagram_caption(mode, "手柄 · A"), south);
+        assert_eq!(diagram_caption(mode, "手柄 · BACK"), glyph(mode,4));
+        assert_eq!(diagram_caption(mode, "手柄 · SELECT"), glyph(mode,4));
+        assert_eq!(diagram_caption(mode, "鼠标 · BACK"), output("鼠标 · BACK"));
+        assert_eq!(diagram_caption(mode, "手柄 · SHOULDER_LEFT"), bumper);
+        assert_eq!(diagram_caption(mode, "扳机 · RIGHT"), trigger);
+        assert_eq!(diagram_caption(mode, "自定义  /  手柄 · A"), "自定义");
+        assert_eq!(diagram_caption(mode, "键盘 · A"), "键盘 A");
+        assert_eq!(diagram_caption(mode, "鼠标 · LEFT"), "左键");
+    }
 }
 
 #[test]

@@ -96,6 +96,7 @@ impl Profile {
             let keys = &[
                 "button_back_left",
                 "button_back_right",
+                "button_capture",
                 "button_a",
                 "button_b",
                 "button_x",
@@ -133,7 +134,7 @@ impl Profile {
                                 "button_a" | "button_b" | "button_x" | "button_y" => {
                                     group == "button_diamond" || group.ends_with("trackpad")
                                 }
-                                "button_back_left" | "button_back_right" | "button_escape"
+                                "button_back_left" | "button_back_right" | "button_capture" | "button_escape"
                                 | "button_menu" | "left_bumper" | "right_bumper" => {
                                     group == "switch"
                                 }
@@ -274,6 +275,31 @@ fn shared_stick_is_private_after_edit() {
             .iter()
             .all(|s| s.rows.iter().any(|r| r.source == "左摇杆按下"))
     );
+}
+
+#[test]
+fn physical_grips_and_capture_keep_their_own_steam_keys_on_xbox_layouts() {
+    let src = r#""controller_mappings" {
+        "controller_type" "controller_xbox360" "preset" { "id" "0" "name" "Main" }
+        "untouched" "keep me"
+    }"#;
+    let mut p = Profile::parse(src.to_owned()).unwrap();
+    for (name, key, bind) in [
+        ("截屏键", "button_capture", "key_press F12"),
+        ("左背键", "button_back_left", "key_press TAB"),
+        ("右背键", "button_back_right", "xinput_button X"),
+    ] {
+        p = p.add(0, name, 0, bind).unwrap();
+        assert!(p.text.contains(key) && p.text.contains(bind));
+    }
+    for model in ["controller_ps5", "controller_switch2_pro", "controller_switch_pro"] {
+        let copy = crate::catalog::physical_layout(&p.text,model).unwrap();
+        let other = Profile::parse(copy).unwrap();
+        for name in ["左背键", "右背键", "截屏键"] {
+            assert_eq!(other.sets[0].rows.iter().filter(|row|row.source == name).count(), 1);
+        }
+        assert!(other.text.contains("keep me"));
+    }
 }
 
 #[test]

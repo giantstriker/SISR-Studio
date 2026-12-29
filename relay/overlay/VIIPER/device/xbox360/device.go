@@ -21,7 +21,8 @@ type Xbox360 struct {
 }
 
 type Xbox360CreateOptions struct {
-	SubType *uint8 `json:"subType"`
+	SubType      *uint8 `json:"subType"`
+	SerialNumber string `json:"serial_number"`
 }
 
 // New returns a new Xbox360 device.
@@ -41,6 +42,10 @@ func New(o *device.CreateOptions) (*Xbox360, error) {
 			err := json.Unmarshal([]byte(o.DeviceSpecific), &args)
 			if err != nil {
 				return nil, fmt.Errorf("invalid JSON payload: %w", err)
+			}
+			if args.SerialNumber == device.StudioRelaySerial {
+				d.descriptor.Strings[3] = args.SerialNumber
+				d.descriptor.Device.BcdDevice = device.StudioRelayXboxVersion
 			}
 			if args.SubType != nil {
 				d.descriptor.Interfaces[0].ClassDescriptors[0].Payload[2] = *args.SubType

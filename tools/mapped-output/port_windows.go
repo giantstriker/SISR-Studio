@@ -98,13 +98,12 @@ func matchModel(rows []imported, service uint16, bus string, model string) (impo
 	return target, nil
 }
 func validModel(r imported, model string) bool {
-	if model == "dualshock4" {
-		return r.VID == 0x054c && r.PID == 0x09cc
+	for _, p := range sourcePads {
+		if p.model == model {
+			return r.VID == p.vid && r.PID == p.pid
+		}
 	}
-	if model == "ns2pro" {
-		return r.VID == 0x057e && r.PID == 0x2069
-	}
-	return model == "xbox360" && r.VID == 0x045e && r.PID == 0x028e
+	return false
 }
 func claim(service uint16, bus string, model string) (*sessionPort, error) {
 	h, e := driver()
@@ -136,7 +135,14 @@ func canonical(r imported) imported {
 }
 func stillOwned(rows []imported, want imported) bool {
 	port := want.Where.Port
-	if port < 1 || port > 255 || (!validModel(want, "xbox360") && !validModel(want, "ns2pro") && !validModel(want, "dualshock4")) {
+	allowed := false
+	for _, p := range sourcePads {
+		if p.vid == want.VID && p.pid == want.PID {
+			allowed = true
+			break
+		}
+	}
+	if port < 1 || port > 255 || !allowed {
 		return false
 	}
 	found := false
@@ -175,7 +181,7 @@ var (
 
 const cmDrpHardwareID = 2
 
-func hidInstanceFromPath(path string) (string, bool) {
+func (p sourcePad) hidInstanceFromPath(path string) (string, bool) {
 	trimmed := strings.TrimPrefix(path, `\\?\`)
 	if trimmed == path {
 		return "", false
@@ -185,7 +191,15 @@ func hidInstanceFromPath(path string) (string, bool) {
 		return "", false
 	}
 	id = strings.ToUpper(strings.ReplaceAll(id, "#", `\`))
-	if !strings.HasPrefix(id, `HID\VID_054C&PID_09CC`) {
+	// XUSB exposes &IG_00 and composite HID devices may add &MI_XX.
+	trimmedID, ok := strings.CutPrefix(id, "HID\\")
+	if !ok {
+		return "", false
+	}
+	hardware, instance, ok := strings.Cut(trimmedID, "\\")
+	prefix := fmt.Sprintf("VID_%04X&PID_%04X", p.vid, p.pid)
+	if !ok || instance == "" ||
+		(hardware != prefix && !strings.HasPrefix(hardware, prefix+"&")) {
 		return "", false
 	}
 	return id, true
@@ -251,65 +265,74 @@ func deviceAncestors(instanceID string) []string {
 }
 
 func ancestorsMatchUsbIpSerial(instanceID string, ancestors []string, wantSerial string) bool {
-	hasUsbIp := false
-	hasSerial := wantSerial == ""
-	upperSerial := strings.ToUpper(wantSerial)
-	if !hasSerial && strings.Contains(strings.ToUpper(instanceID), upperSerial) {
-		hasSerial = true
+	hasUsbIp, hasSerial := false, false
+	if wantSerial == "" {
+		return false
 	}
-	for _, pid := range ancestors {
-		if strings.Contains(pid, "USBIP") || strings.HasPrefix(pid, `ROOT\USBIP_WIN2`) {
+	id, ok := strings.CutPrefix(strings.ToUpper(instanceID), "HID\\")
+	if !ok {
+		return false
+	}
+	hw, _, ok := strings.Cut(id, "\\")
+	if !ok || len(hw) < 17 {
+		return false
+	}
+	prefix := "USB\\" + hw[:17] + "\\"
+	for _, parent := range ancestors {
+		upper := strings.ToUpper(parent)
+		if strings.HasPrefix(upper, "ROOT\\USBIP_WIN2\\") || upper == "ROOT\\USBIP_WIN2" ||
+			strings.HasPrefix(upper, "USBIP_WIN2\\") || upper == "USBIP_WIN2" {
 			hasUsbIp = true
 		}
-		if !hasSerial && strings.Contains(pid, upperSerial) {
+		if strings.EqualFold(upper, prefix+wantSerial) {
 			hasSerial = true
 		}
 	}
 	return hasUsbIp && hasSerial
 }
 
-func isUsbIpDeviceWithSerial(instanceID string, wantSerial string) bool {
-	return ancestorsMatchUsbIpSerial(instanceID, deviceAncestors(instanceID), wantSerial)
-}
+var sourceHIDGUID = windows.GUID{Data1: 0x4d1e55b2, Data2: 0xf16f, Data3: 0x11cf, Data4: [8]byte{0x88, 0xcb, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30}}
 
-func snapshotVirtualDS4HidIDs() map[string]struct{} {
-	hidGuid := windows.GUID{Data1: 0x4d1e55b2, Data2: 0xf16f, Data3: 0x11cf, Data4: [8]byte{0x88, 0xcb, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30}}
-	seen := make(map[string]struct{})
-	paths, err := windows.CM_Get_Device_Interface_List("", &hidGuid, 0)
+func (p sourcePad) snapshotHIDs() (map[string]struct{}, error) {
+	paths, err := windows.CM_Get_Device_Interface_List("", &sourceHIDGUID, 0)
 	if err != nil {
-		return seen
+		return nil, err
 	}
-	for _, p := range paths {
-		if id, ok := hidInstanceFromPath(p); ok {
+	seen := make(map[string]struct{})
+	for _, path := range paths {
+		if id, ok := p.hidInstanceFromPath(path); ok {
 			seen[id] = struct{}{}
 		}
 	}
-	return seen
+	return seen, nil
 }
 
-// waitVirtualDS4HidID polls for the newly attached USB/IP DualShock 4 HID instance ID
-// matching wantSerial (never confusing Virtual Controller A with another USB/IP DS4).
-func waitVirtualDS4HidID(timeout time.Duration, wantSerial string, preExisting map[string]struct{}) (string, error) {
-	hidGuid := windows.GUID{Data1: 0x4d1e55b2, Data2: 0xf16f, Data3: 0x11cf, Data4: [8]byte{0x88, 0xcb, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30}}
+// A model match alone is never enough. Reject pre-existing HID nodes and
+// require a unique collection on our USB/IP device with its private serial.
+func (p sourcePad) waitHID(timeout time.Duration, before map[string]struct{}) (string, error) {
 	deadline := time.Now().Add(timeout)
 	for {
-		paths, err := windows.CM_Get_Device_Interface_List("", &hidGuid, 0)
+		current, err := p.snapshotHIDs()
 		if err == nil {
-			for _, p := range paths {
-				id, ok := hidInstanceFromPath(p)
-				if !ok {
+			found := ""
+			for id := range current {
+				if _, existed := before[id]; existed {
 					continue
 				}
-				if _, existed := preExisting[id]; existed {
+				if !ancestorsMatchUsbIpSerial(id, deviceAncestors(id), p.serial()) {
 					continue
 				}
-				if isUsbIpDeviceWithSerial(id, wantSerial) {
-					return id, nil
+				if found != "" {
+					return "", fmt.Errorf("ambiguous %s relay HID", p.model)
 				}
+				found = id
+			}
+			if found != "" {
+				return found, nil
 			}
 		}
 		if time.Now().After(deadline) {
-			return "", fmt.Errorf("virtual DS4 HID instance (serial=%s) not enumerated within %v", wantSerial, timeout)
+			return "", fmt.Errorf("%s relay HID not verified in %v", p.model, timeout)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

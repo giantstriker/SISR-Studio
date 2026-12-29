@@ -134,7 +134,7 @@ pub(crate) fn source_epoch() -> u64 {
     } else {0}
 }
 
-pub(super) fn physical_kind() -> u8 {
+pub(crate) fn physical_kind() -> u8 {
     PHYSICAL_KIND.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -538,13 +538,13 @@ fn consume(
     let mut prior = [false; crate::stick::COUNT];
     let mut gyro = GyroReports::default();
     let (mut reader, mut output) = if super::mapped::source_bridge() {
-        // Pre-armed source bridge: always bring Virtual Controller A online
-        // immediately with neutral heartbeats so Steam + Virtual Controller B
-        // reach stage=4 before plug-in, then attach any ready WinUSB pad.
-        let mut out = super::mapped::output()?;
+        // Use the actual reader before publishing the relay. Empty standby
+        // keeps the previous identity alive with neutral heartbeats.
         let attached_r = initial_path
             .filter(|p| verified(p))
             .and_then(|p| Reader::open(p).ok());
+        if !live() { return Ok(()) }
+        let mut out = super::mapped::source_output(attached_r.as_ref().map(Reader::kind_code))?;
         if !live() { return Ok(()) }
         if let Some(ref r) = attached_r {
             PHYSICAL_KIND.store(r.kind_code(), std::sync::atomic::Ordering::Relaxed);
@@ -653,8 +653,11 @@ fn consume(
             };
             match reattached {
                 Some(new_r) => {
+                    super::mapped::follow_reader(&mut output, new_r.kind_code())?;
+                    if !live() { break; }
                     reader = Some(new_r);
                     mark_connected();
+                    refresh_output_ready();
                     prior = [false; crate::stick::COUNT];
                     gyro = GyroReports::default();
                     ms_proc.reset_device();
@@ -725,7 +728,7 @@ fn consume(
             } else {
                 pkt.frame
             };
-            stream.send(&relay_bytes)?;
+            stream.send_physical(&relay_bytes, pkt.native_buttons)?;
             if let Some(at) = scope {
                 super::motion::observe(at, &pkt, Some(&relay_bytes));
             }
@@ -755,9 +758,10 @@ fn consume_hidhide(sink: &Weak<Mutex<super::PreviewWindow>>) -> Result<(), Strin
 
     let mut prior = [false; crate::stick::COUNT];
     let mut gyro = GyroReports::default();
-    let mut output = super::mapped::output()?;
     if !live() { return Ok(()) }
     let mut reader = NativeReader::open_any();
+    if !live() { return Ok(()) }
+    let mut output = super::mapped::source_output(reader.as_ref().map(NativeReader::kind_code))?;
     if !live() { return Ok(()) }
     if let Some(ref r) = reader {
         PHYSICAL_KIND.store(r.kind_code(), std::sync::atomic::Ordering::Relaxed);
@@ -806,8 +810,11 @@ fn consume_hidhide(sink: &Weak<Mutex<super::PreviewWindow>>) -> Result<(), Strin
             };
             match reattached {
                 Some(new_r) => {
+                    super::mapped::follow_reader(&mut output, new_r.kind_code())?;
+                    if !live() { break; }
                     reader = Some(new_r);
                     mark_connected();
+                    refresh_output_ready();
                     prior = [false; crate::stick::COUNT];
                     gyro = GyroReports::default();
                     ms_proc.reset_device();
@@ -854,7 +861,7 @@ fn consume_hidhide(sink: &Weak<Mutex<super::PreviewWindow>>) -> Result<(), Strin
                 pkt.has_imu,
                 pkt.native_buttons,
             );
-            stream.send(&relay_bytes)?;
+            stream.send_physical(&relay_bytes, pkt.native_buttons)?;
             if let Some(at) = scope {
                 super::motion::observe(at, &pkt, Some(&relay_bytes));
             }

@@ -49,6 +49,8 @@ pub(super) fn draw(
             kind,
             if kind.eq_ignore_ascii_case("key_press") {
                 canonical_key(key)
+            } else if kind.eq_ignore_ascii_case("xinput_button") {
+                super::mapping_keys::canonical_pad(key)
             } else {
                 key
             },
@@ -357,6 +359,20 @@ fn mouse((w, h): (i32, i32), key: &str, quick: bool) -> Rect {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn legacy_back_and_select_highlight_the_same_controller_button() {
+        for mode in 0..3 {
+            for token in ["BACK", "select"] {
+                let mut f = Frame::default();
+                draw(&mut f,mode,2,(17,39,406,210),&format!("xinput_button {token}"),
+                    Image::default(),Surface::Quick);
+                let keys = f.v.iter().filter(|t| t.bg == col(BLUE) && t.action.starts_with("key:"))
+                    .map(|t|t.label.as_str()).collect::<Vec<_>>();
+                assert_eq!(keys,[super::super::glyph(mode,4)]);
+            }
+        }
+    }
 
     fn caps(mode: i32, tab: i32, w: i32, h: i32, selected: &str) -> BTreeMap<String, Tile> {
         let mut f = Frame::default();

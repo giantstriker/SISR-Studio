@@ -19,7 +19,9 @@ If you're unsure, start with Global. All you need for the exercise below is one 
 3. Connect one controller by USB or pair it in Windows Bluetooth settings. Open **Bindings**. Press a face button and move a stick. If the matching controls on the diagram respond, Studio is receiving your input.
 4. Open **Components**. Global mode requires USB/IP. Follow the prompts if it's missing. To apply layouts to Steam, enable Steam layout sync. This enables local debugging in Steam. Save your game progress, restart Steam when prompted, then reopen Studio from your library.
 
-Switch languages in **Settings → Language**. If you already have custom layouts, choose **Backups → Back up all** before editing.
+Choose **Settings → Theme** for **Steam** (dark blue), **Mist** (translucent panels), or **Eclipse** (graphite and amber). Theme and language changes apply immediately in both the main window and the in-game panel. Click **Save settings** after changing folders or the number of backups. If you have custom layouts, start with **Backups → Back up all**.
+
+**Want to practice first?** Choose **Setup help → Browse or practice → Create a practice copy**. Try editing it and press **Ctrl+S** to save a copy. Your original stays intact. When ready, use the menu at the top left to select a game or Studio layout to apply to Steam.
 
 <details>
 <summary>Using the portable ZIP or can't find Studio in Steam?</summary>
@@ -31,10 +33,48 @@ Extract the entire ZIP first if you downloaded the portable version. Search your
 <a id="mode"></a>
 ## 2. Choose a layout
 
-- **Global**. Select **Global** at the top right. Start with **Xbox 360** as the output and wait for **Active**. You can use this option even with a PlayStation or Switch controller. It determines which controller the game sees.
-- **Steam game**. Launch your game from Steam. Switch back to Studio and select the running game at the top right. Check its name at the top left. Global output stops when you select a game.
+- **Global**. Select **Global** at the top right. Click **Xbox** and wait for **Active**. The game sees an Xbox 360 controller even if you use a PlayStation or Switch controller.
+- **Steam game**. Start the game in Steam. Select it at the top right in Studio. If the in-game panel asks how to edit, choose **Stop output and use game mode**. The game and Steam handle the input directly.
+
+**Edit the controller in your hands.** When Studio recognizes one controller, the center diagram follows it. In Global mode, the Xbox, PS and NS selector at the top sets what the game receives. Switching updates the controller type in the open layout and keeps your touchpad bindings. The Xbox 360 has no touchpad of its own, but you can map the PS4 touchpad to an Xbox button or a keyboard key.
+
+Look below the controller for the two rear buttons on DualSense Edge, the Capture button on Switch Pro, or all three on Switch 2 Pro. Select one to assign it. The labels at the end of the lines show what the game receives.
+
+With HidHide or GIH active, the bottom left shows your physical controller, the relay Steam reads and the virtual output sent to the game. Supported PS and Switch controllers use a matching relay model. Xbox pads use an Xbox 360 compatible relay. When changing pads, let the relay reconnect. Unrecognized generic pads keep the existing compatibility mode.
 
 Open the layout menu at the top left. To keep your original layout, note its name and choose **Create default gamepad layout… → Standard gamepad**. Name the new layout “Practice” and select **Create and apply**. You can switch back after the exercise.
+
+### Use the PS4 touchpad as the Xbox A button
+
+1. Connect a DualShock 4 (DS4). In **Global** mode, click **Xbox**. If the relay is active, the **Physical → Relay → Virtual** cards at the bottom left should show **DualShock 4 → DualShock 4 → Xbox 360**.
+2. Open **Bindings → Quick**. On the diagram, click **Full** along the bottom of the touchpad. This covers the whole surface. For just one half, choose **Left** or **Right**.
+3. Open the **Behavior** menu on the right (it may show **Behavior · None**) and choose **Single button**. Each area keeps its own settings. To use only the full pad, set **Behavior** to **None** for each half, then return to **Full**.
+4. Under **Touchpad commands**, click the command beside **Touch** and choose **Gamepad → A**. If you prefer a physical click, assign A to **Press** and clear **Touch**.
+5. Press **Ctrl+S** to apply. Lightly touch the pad and look for A in the virtual output at the bottom. To test in Notepad, change **Touch** to **Keyboard → Space**, apply again and try it there.
+
+Touch and left/right detection require full input reports with finger positions. If clicks register over Bluetooth but no dot follows your finger on the diagram, try a USB data cable.
+
+### Edit a layout in the game
+
+**Follow Steam games in Global mode.** Save a global layout and start virtual output first. The desktop edits your Studio layout. When you open the panel in a recognized Steam game, Studio loads its last confirmed VDF and keeps your virtual controller and access mode. Check the game and filename in the panel toolbar. Use the file menu to choose another layout for that game. Saving updates the original game file used by Steam game mode. Switching away restores your global layout.
+
+Studio remembers your layout for each Steam account and game. If the saved choice is unavailable, Studio looks for the most recently modified usable layout. Finish any pending edits before switching. Hover or press Tab to focus a shortened filename to see its full name.
+
+**Custom games**. The panel opens in Steam games only by default. To use it in other games, follow these steps in Global mode.
+
+1. Under **Settings → In-game panel**, choose **Steam and custom games**. Select **Manage games → Add custom game** and choose the program that owns the game window.
+2. Choose **Link layouts** beside the game and link an existing Studio layout. Edits to a shared file affect every linked game. For a separate setup, choose **Link a separate copy**. It uses the last saved file and leaves the original and the current output unchanged.
+3. Enable the panel and global output. The first time you focus the game, Studio uses the first valid linked layout. After that it remembers your last choice. In the panel, use the top-left menu to switch, link, or unlink layouts. Closing the panel keeps your selection active. Switching to the desktop restores your previous global layout. If you had no desktop layout, the first layout stays active.
+
+You can also expand the game name in the desktop layout menu to edit layouts or manage links without starting the game. Unlinking leaves the file in place.
+
+The default shortcut is **Ctrl + Alt + M**. In **Settings → In-game panel**, click the shortcut and press a new combination to save it. Use Ctrl or Alt with a letter or number, optionally with Shift, or press F1 through F11. Press Esc to cancel or click **Reset** to restore the default.
+
+Keep Studio running and press the shortcut in the game. Check the game name and layout before assigning a command. Press **Ctrl+S** to apply. **Apply and return** waits for Steam to confirm. **Back to game** or the shortcut just closes the panel. Unsaved edits stay in the editor and Live sync keeps running if enabled.
+
+- With several Steam games running, game mode follows the game you bring to the front. Switching to a browser or Studio keeps the current selection. Finish any pending edits, macro changes or sync before switching games.
+- When prompted, **Edit with global output** keeps the virtual controller active. Check the filename to avoid editing a layout shared with other games.
+- Use windowed or borderless fullscreen. The panel may be unavailable in exclusive fullscreen. If the shortcut is busy or Studio cannot identify the game, select it manually in Studio. To disable the shortcut, turn off **Settings → In-game panel**.
 
 <a id="map"></a>
 ## 3. Make your first assignment
@@ -42,16 +82,20 @@ Open the layout menu at the top left. To keep your original layout, note its nam
 **Try typing a space with your controller in Global mode.**
 
 1. Open **Bindings → Quick**. On the diagram, select a button such as A or ×.
-2. Choose **Regular → Keyboard → Space**. Check that **Output** shows Space.
+2. Choose **Regular → Keyboard → Space**. Check that Space appears after the arrow on the right.
 3. Press **Ctrl+S** to apply. Open Notepad, type “leftright” and place the cursor between “left” and “right”.
 4. Press the controller button once. If the text now reads “left right”, your assignment works.
 
 In Steam game mode, test inside the selected game. For example, if Space makes your character jump, try the button somewhere your character can jump.
 
 <a id="sync"></a>
-**Want to undo the change?** Return to Studio, press **Ctrl+Z**, then **Ctrl+S** to apply. You can also switch back to your original layout. **Clear command** removes the assignment, so use Undo or switch layouts to restore the previous button.
+**Want to undo the change?** Return to Studio, press **Ctrl+Z**, then **Ctrl+S** to apply. You can also switch back to your original layout. **Remove this binding** clears only the selected press type.
 
-With **Live sync** on, Studio tries to apply edits automatically. With it off, **Save** keeps changes locally. Press **Ctrl+S** to send them to Steam. Edit a layout in one window at a time to avoid conflicting changes.
+**Where do edits go?** For a Studio or game layout, **Ctrl+S** means **Apply to Steam**. **Save file only** updates the local file without sending the change to Steam. Enabling **Live sync** saves edits and tries to apply them automatically for this and subsequent layouts. In the macro editor, **Ctrl+S** first adds the macro to the layout.
+
+Click the status beside the filename for **Layout details**. Saving the file, getting confirmation from Steam and seeing the result in the game are separate checks. If you see **Review conflict**, compare the times and edits shown. When possible, Studio uses the newer version and keeps a copy of the other one. A tie pauses saving. To resolve a conflict manually, save a copy of the draft before reloading.
+
+Use **Tab** or **Shift+Tab** to move, **Enter** to choose and **Esc** to go back one step. Missed an error? Select **Last error** at the bottom to read or copy it.
 
 <a id="motion"></a>
 ## 4. Try another control
@@ -61,14 +105,14 @@ With **Live sync** on, Studio tries to apply edits automatically. With it off, *
 | Swap one button for another | Select the original button, then choose a replacement on the **Gamepad** tab. In Global mode, check the virtual output at the bottom. |
 | Give a tap and a hold different actions | Assign one command under **Regular** and another under **Long press**. |
 | Move with a stick using keyboard keys | Select the stick, set its behavior to **D-pad**, then assign W, S, A and D to up, down, left and right respectively. |
-| Press several keys together | Choose **Macro / Multi-bind → Add chord**, select the keys, then choose **Done → Save macro** and press Ctrl+S. |
+| Press several keys together | Choose **Macro / Multi-bind → Add chord**, select the keys and choose **Done → Save macro to layout**. If Live sync is off, press Ctrl+S to apply. |
 | Control the mouse | Select a button and open **Mouse**. Choose a click or scroll direction, move to a position, or move by a distance. |
 
 <a id="help"></a>
 ## 5. Troubleshooting
 
 - **The diagram doesn't respond.** Connect just one controller. Reconnect the USB cable or check Bluetooth, then choose **Controller access → Rescan**.
-- **The diagram responds but the game doesn't.** Check the selected game and layout. Enable Steam Input for the relevant library entry. Press Ctrl+S and return to the game. If the game only supports Xbox controllers, select Xbox 360 in Global mode before restarting the game.
+- **The diagram responds but the game doesn't.** Check the selected game and layout. Enable Steam Input for the relevant library entry. Press Ctrl+S and return to the game. If the game only supports Xbox controllers, click **Xbox** in Global mode before restarting the game.
 - **Steam didn't pick up the change.** Check that you enabled Steam layout sync in **Components** and restarted Steam. Close Steam’s layout editor, check the active layout in Studio and apply again.
 
 <a id="access"></a>
@@ -76,17 +120,21 @@ With **Live sync** on, Studio tries to apply edits automatically. With it off, *
 
 | Option | When to use it |
 | --- | --- |
-| Restore HID | Start here. Games can read the physical controller directly. |
+| Restore HID | Remove Studio’s hiding rules. Rules set by other applications may still apply. |
 | Use HidHide | Hide the physical device and let Studio pass the input along. Try this first for duplicate input in Global mode. |
 | Use GIH | Studio takes control of a supported wired controller over USB. Keep it plugged in while the driver changes. |
 
-If the controller stops working after you hide it, select **Restore HID** and wait for recovery to finish before reconnecting. Steam game mode usually needs no hiding.
+If the controller stops working after you hide it, select **Restore HID**. Keep the controller connected until recovery is confirmed. Retry if needed. **Controller access → Check double input** explains the options.
 
 <a id="rumble"></a>
-**No vibration?** Open **Rumble**, enable **Game rumble**, check that motor strength is above zero and select **Test rumble**. If the test works but the game stays quiet, check the game’s vibration settings and supported controller types.
+**No vibration?** Open **Rumble**, enable **Game rumble** and return both motors to 100%. Choose **Test physical controller** in Steam game mode or **Test virtual feedback** in Global mode. Check that you feel it. A successful write confirms only the software step.
+
+**Check motion**. Choose a source in **Motion monitor** and start sampling. Preview bias affects only this page. Virtual Xbox 360 has no motion sensors. Select a supported physical controller or a PlayStation or Switch output to check motion.
+
+**Back up or restore**. Save the layout file, then choose **Backups → Back up current**. To restore, open **History** and select a backed-up layout. Its menu offers a read-only preview. **Restore selected** shows the source and destination. After you confirm, Studio backs up the original before restoring.
 
 <a id="backup"></a>
-**Upgrading or uninstalling?** Choose **Backups → Back up all**. Open the backup folder and copy the backup outside the installation folder. If you hid the controller, restore access and wait for recovery before quitting Studio.
+**Upgrading or uninstalling?** Choose **Backups → Back up all**. Open the backup folder and keep a copy outside the installation directory. If you hid your controller, restore direct access and wait for recovery before exiting Studio.
 
 <a id="development"></a>
 <details>

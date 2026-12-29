@@ -382,6 +382,27 @@ fn named_confirmation(stage: &str) -> Res<OwnedHandle> {
     Ok(event)
 }
 
+// A GIH hot-plug can change the relay PID. The privileged lease checks
+// the USB ancestry of the requested device independently. Never forward input
+// until it has confirmed this specific HID collection; cancel on shutdown.
+pub(super) fn confirm_new_relay(hid_id: &str) -> Res<()> {
+    let live = || taking() && !restoring() && !is_hidhide_only() && super::mapped::source_bridge();
+    if !live() { return Err("中转已停止".into()) }
+    let key=hid_id.to_ascii_uppercase().replace('\\', "#");
+    let ack = named_confirmation(&format!("Relay-{key}"))?;
+    let _request = named_confirmation("RelayPending")?;
+    let start = Instant::now();
+    while live() && start.elapsed() < Duration::from_secs(10) {
+        super::signal_switcher_rescan();
+        match unsafe { WaitForSingleObject(ack.as_raw_handle(), 350) } {
+            WAIT_OBJECT_0 if live() => return Ok(()),
+            WAIT_TIMEOUT => {}
+            _ => break,
+        }
+    }
+    Err("未确认新中转手柄的屏蔽状态，已暂停转发".into())
+}
+
 fn confirmation_with_retry() -> Res<OwnedHandle> {
     let mut tries = 0;
     loop {
@@ -564,6 +585,7 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
     crate::engine::verified("GIH.Switch.exe")?;
     let hidhide_only = target == ShieldMode::HidHide;
     ACTIVE_MODE.store(if hidhide_only { 2 } else { 1 }, SeqCst);
+    super::mapped::prime_source();
     super::mapped::enable_source_bridge();
     STARTING.store(true, SeqCst);
     TAKING.store(true, SeqCst);
@@ -648,9 +670,9 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
     }
     super::winusb::refresh_output_ready();
     note(if hidhide_only {
-        "HIDHIDE 屏蔽与虚拟源 DS4 已就绪 · 免换驱动运行中"
+        "HIDHIDE 屏蔽与中转手柄已就绪 · 免换驱动运行中"
     } else {
-        "WinUSB 虚拟源 DS4 已就绪 · 正在由 HidHide 屏蔽"
+        "WinUSB 中转手柄已就绪 · 正在由 HidHide 屏蔽"
     });
     Ok(target)
 }
@@ -787,7 +809,7 @@ fn run_legacy_layout_take() -> Res<()> {
     let child = launch(true, None, false)?;
     *TAKE_LAUNCH_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     STARTING.store(false, SeqCst);
-    note("正在接管，请等待首份有效 DS4 报告");
+    note("正在接管，请等待首份有效手柄报告");
     let mut ready = false;
     loop {
         match unsafe { WaitForSingleObject(child.as_raw_handle(), 25) } {

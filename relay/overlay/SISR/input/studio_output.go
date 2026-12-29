@@ -42,9 +42,9 @@ func (out *StudioOutput) Bind(d *Device) bool {
 }
 
 // Called by the SDL thread after CheckOutputSource. Only the verified
-// intermediate DS4 may contribute the four out-of-band paddle bits.
+// intermediate controller may contribute the four out-of-band paddle bits.
 func (d *Device) BridgeSource() bool {
-	return d.source.active && d.borrowed != nil && (d.source.gihSource || isGihSourceSerial(d.source.path))
+	return d.source.active && d.borrowed != nil && (d.source.gihSource || d.source.xboxRelay || isGihSourceSerial(d.source.path))
 }
 
 // Caller holds d's lock. Unlink first, then replace all pending input with

@@ -77,11 +77,7 @@ fn pointer_drag_keeps_native_widths_and_commits_the_visible_slots() {
     w.set_timeline(true);
     w.set_input_name("下方键".into());
     w.set_delay("100".into());
-    let desk = Rc::new(RefCell::new(Desk {
-        flags: vec![false; 4],
-        art: vec![Image::default(); 3],
-        ..Default::default()
-    }));
+    let desk = Rc::new(RefCell::new(Desk::default()));
     let state = Rc::new(RefCell::new(
         Editor::load(Path::new("examples/demo.vdf")).unwrap(),
     ));

@@ -39,7 +39,7 @@ fn src(n: &str) -> &str {
     }
     match n {
         "下方键" | "上方键" | "左方键" | "右方键" => "button_diamond",
-        "菜单" | "返回" | "左肩键" | "右肩键" | "左背键" | "右背键" => "switch",
+        "菜单" | "返回" | "左肩键" | "右肩键" | "左背键" | "右背键" | "截屏键" => "switch",
         "左扳机" => "left_trigger",
         "右扳机" => "right_trigger",
         n if n.starts_with("左摇杆") => "joystick",
@@ -531,7 +531,10 @@ impl Profile {
             return Ok((String::new(), String::new()));
         }
         let root = read(&self.text)?;
-        let mut n = next(&root, "group")?;
+        self.clone_groups_at(i, layer, next(&root, "group")?)
+    }
+    fn clone_groups_at(&self, i: usize, layer: bool, mut n: u32) -> Result<(String, String), String> {
+        let root = read(&self.text)?;
         let mut groups = String::new();
         let mut links = String::new();
         let mut ids = std::collections::HashMap::new();
@@ -592,6 +595,37 @@ impl Profile {
             ));
         }
         Ok((groups, links))
+    }
+    pub fn reset_bindings(&self, i: usize, fps: bool) -> Result<Self, String> {
+        if self.layer.is_some() {
+            return Err("请先退出操作集层编辑".into());
+        }
+        if let Some(p) = self.missing_links(i)? {
+            return p.reset_bindings(i, fps);
+        }
+        let template = Self::parse(if fps {
+            include_str!("../templates/keyboard-mouse-fps.vdf")
+        } else {
+            include_str!("../templates/gamepad.vdf")
+        }.into())?;
+        let root = read(&self.text)?;
+        let current = self.links(&root, i)?;
+        let (groups, links) = template.clone_groups_at(0, false, next(&root, "group")?)?;
+        let mut edits = vec![
+            (current.span.clone(), format!("{{ {links} }}")),
+            append(&root, groups),
+        ];
+        // Keep groups referenced by any other set or layer, including inactive links.
+        for group in root.all("group") {
+            let id = group.text("id");
+            if !id.is_empty() && current.get(id).is_some()
+                && !root.all("preset").flat_map(|p| p.all("group_source_bindings"))
+                    .any(|l| l.key_start != current.key_start && l.get(id).is_some())
+            {
+                edits.push((group.key_start..group.span.end, String::new()));
+            }
+        }
+        change(self, edits)
     }
     pub fn copy_into(&self, i: usize, j: usize) -> Result<Self, String> {
         if i == j {
@@ -943,4 +977,41 @@ fn parameter_ranges_and_mode() {
         t.read_setting(0, 0, "", "delay_start").as_deref(),
         Some("20")
     );
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::*;
+
+    #[test]
+    fn reset_preserves_shared_groups_layers_and_metadata() {
+        let p = Profile::parse(r#"controller_mappings {
+            title "Keep"
+            group { id 77 mode four_buttons inputs {} }
+            preset { id 0 name Default group_source_bindings { 77 "button_diamond active" } }
+            preset { id 4 name Second group_source_bindings { 77 "button_diamond active" } }
+            preset { id 8 name Layer parent_preset 4 group_source_bindings { 77 "button_diamond inactive" } }
+        }"#.into()).unwrap();
+        let fps = p.reset_bindings(1, true).unwrap();
+        assert_eq!(fps.sets[1].id, "4");
+        assert!(fps.text.contains("key_press W"));
+        assert_eq!(fps.quick_mode(1, "right_joystick").as_deref(), Some("joystick_mouse"));
+        let pad = fps.reset_bindings(1, false).unwrap();
+        assert!(!pad.text.contains("key_press W"));
+        assert_eq!(pad.quick_mode(1, "right_joystick").as_deref(), Some("joystick_move"));
+        assert!(pad.text.contains("group { id 77"));
+        assert!(pad.text.contains(r#"title "Keep""#));
+        assert!(pad.text.contains("preset { id 0 name Default group_source_bindings { 77"));
+        assert!(pad.text.contains("preset { id 8 name Layer parent_preset 4 group_source_bindings { 77"));
+        let again = pad.reset_bindings(1, false).unwrap();
+        assert_eq!(read(&pad.text).unwrap().all("group").count(), read(&again.text).unwrap().all("group").count());
+    }
+
+    #[test]
+    fn reset_empty_set_and_reject_invalid_target() {
+        let p = Profile::parse("controller_mappings { preset { id 0 name Default } }".into()).unwrap();
+        assert!(p.reset_bindings(1, true).is_err());
+        let pad = p.reset_bindings(0, false).unwrap();
+        assert!(pad.quick_mode(0, "right_joystick").is_some());
+    }
 }

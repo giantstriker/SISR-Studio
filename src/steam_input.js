@@ -1,4 +1,4 @@
-async (app, choice, target = null) => {
+async (app, choice, target = null, xboxRelay = null) => {
     const input = window.SteamClient?.Input;
     const store = window.ControllerStore;
     let subscription, details;
@@ -97,10 +97,24 @@ async (app, choice, target = null) => {
         if (/^e55e0[01]gtd1190a50[0-9a-f]$/.test(s)) return "e55e01gtd1190a500";
         return s;
     };
+    // Profile aliases identify a model, not an individual hot-plug generation.
+    const identity = c => JSON.stringify([c.nControllerIndex,
+        String(c.strSerialNumber ?? "").trim().toLowerCase(),c.unVendorID,c.unProductID,c.eControllerType]);
+    const localPad = c => !c.bRemoteDevice && Number.isInteger(c.nControllerIndex) && c.nControllerIndex >= 0;
+    const localXbox = c => localPad(c) && c.unVendorID === 0x045e && c.unProductID === 0x028e;
+    const xboxAlias = c => localXbox(c) && /^(?:45e-28e-[0-9a-f]{1,8}|296013f)$/.test(serialOf(c));
+    if (choice?.snapshotXbox) {
+        const pads = controllers().filter(localXbox);
+        // No visible controller with an unrecognized identity may participate
+        // in a before/after comparison. Explicit relay serials need no hint.
+        return pads.every(xboxAlias) ? {xbox:pads.map(identity)} : {xbox:null};
+    }
     const isSourceBridge = c => {
+        if (typeof xboxRelay === "string" && xboxAlias(c) && identity(c) === xboxRelay) return true;
         const s = serialOf(c).replace(/[:-]/g, "");
         return s.includes("c1ea054cd4a1") || s.includes("a1d44c05eac1") || s.includes("gihsrcds4");
     };
+    const waitingXbox = pads => xboxRelay !== null && !pads.some(c => localXbox(c) && isSourceBridge(c));
     const isVirtualPad = c => !isSourceBridge(c) && (
         virtual.includes(serialOf(c)) ||
         String(c.strName ?? "").startsWith("Studio Virtual ") ||
@@ -112,6 +126,7 @@ async (app, choice, target = null) => {
         if (!profile) return {renamed:false};
         const label = ["Studio Virtual Xbox","Studio Virtual PS4","Studio Virtual NS","Studio Virtual DualSense","Studio Virtual DualSense Edge","Studio Virtual NS Pro"][mode];
         const candidate = () => {
+            if (mode === 0 && xboxRelay !== null) return;
             const same = controllers()
                 .filter(p => !p.bRemoteDevice && !isSourceBridge(p) && p.unVendorID === profile[0] && p.unProductID === profile[1]);
             const matches = same.filter(p => profile[2].includes(serialOf(p)));
@@ -138,6 +153,7 @@ async (app, choice, target = null) => {
         return {renamed:check?.nControllerIndex === index && check.strSerialNumber === serial && check.strName === label};
     }
     const locate = (pads = controllers()) => {
+        if (waitingXbox(pads) && (target === 0 || target === null)) return;
         if (target !== null) {
             const profile = Number.isInteger(target) && profiles[target];
             if (!profile) return;
@@ -146,11 +162,11 @@ async (app, choice, target = null) => {
                 c.unProductID === profile[1] && profile[2].includes(serialOf(c)));
             return matches.length === 1 ? matches[0] : undefined;
         }
-        const sourcePads = pads.filter(c => !c.bRemoteDevice && Number.isInteger(c.nControllerIndex) && c.nControllerIndex >= 0 && isSourceBridge(c));
+        const sourcePads = pads.filter(c => localPad(c) && isSourceBridge(c));
         if (sourcePads.length > 0) {
             return sourcePads.find(c => c.nControllerIndex === window.SteamUIStore?.MostRecentlyActiveControllerIndex) ?? sourcePads[0];
         }
-        const physical = pads.filter(c => !c.bRemoteDevice && Number.isInteger(c.nControllerIndex) && c.nControllerIndex >= 0 && !isVirtualPad(c));
+        const physical = pads.filter(c => localPad(c) && !isVirtualPad(c));
         const knownTypes = [30, 31, 32, 33, 34, 38, 39, 40, 42, 45, 48];
         return physical.find(c => c.nControllerIndex === window.SteamUIStore?.MostRecentlyActiveControllerIndex)
             ?? physical.find(c => knownTypes.includes(c.eControllerType))
@@ -158,9 +174,6 @@ async (app, choice, target = null) => {
     };
     const pad = locate();
     const i = pad?.nControllerIndex;
-    // Profile aliases identify a model, not an individual hot-plug generation.
-    const identity = c => JSON.stringify([c.nControllerIndex,
-        String(c.strSerialNumber ?? "").trim().toLowerCase(),c.unVendorID,c.unProductID,c.eControllerType]);
     const pinned = pad ? identity(pad) : null;
     const present = () => {
         const pads = controllers();
@@ -303,17 +316,42 @@ async (app, choice, target = null) => {
         if (prior !== 2 || (choice.physical && choice.physical !== pinned)) return disabled;
     }
     const mirrorChanged = () => ({connected:true, applied:false, mirrorChanged:true});
-    const uniqueRelay = () => controllers().filter(c => !c.bRemoteDevice &&
-        Number.isInteger(c.nControllerIndex) && c.nControllerIndex >= 0 && isSourceBridge(c)).length <= 1;
+    const uniqueRelay = () => {
+        const pads = controllers().filter(localPad);
+        const peers = pads.filter(isSourceBridge);
+        // A recent button press is insufficient to identify the destination
+        // of an automatic mirror when several physical pads are connected.
+        if (choice?.relayModel == null) {
+            const candidates = peers.length ? peers : pads.filter(c => !isVirtualPad(c));
+            return candidates.length === 1 && identity(candidates[0]) === pinned;
+        }
+        const profile = Number.isInteger(choice.relayModel) && profiles[choice.relayModel];
+        return !!profile && peers.length === 1 && identity(peers[0]) === pinned &&
+            peers[0].unVendorID === profile[0] && peers[0].unProductID === profile[1];
+    };
+    // A private key returns false. A shared key needs the exact other owner.
+    // Null is ambiguous and must never authorize a private mirror.
+    const xboxPeer = (source, pads = controllers()) => {
+        if (!localXbox(source) || !isSourceBridge(source) || !xboxAlias(source)) return false;
+        const same = pads.filter(c => localXbox(c) && serialOf(c) === serialOf(source));
+        if (!same.some(c => identity(c) === identity(source))) return null;
+        if (same.length === 1) return false;
+        const peer = same.find(c => !isSourceBridge(c) && c.nControllerIndex !== source.nControllerIndex &&
+            profiles[0][2].includes(serialOf(c)));
+        return same.length === 2 && peer ? identity(peer) : null;
+    };
+    const mirrorSelection = (identity, url, peer) => peer ? {identity,url,sharedXboxPeer:peer} : {identity,url};
     if (choice?.inspectMirror) {
         if (!uniqueRelay()) return mirrorChanged();
+        const peer = xboxPeer(pad);
+        if (peer === null) return mirrorChanged();
         let current;
         try { current = await read(); } catch { return mirrorChanged(); }
         if (blocked() || !canDetectEditor()) return busy();
         if (!present() || !uniqueRelay()) return mirrorChanged();
         const url = selectionURL(current);
-        if (url === undefined) return mirrorChanged();
-        return {connected:true, mirrorGuard:{identity:pinned,url}};
+        if (url === undefined || peer !== xboxPeer(pad)) return mirrorChanged();
+        return {connected:true, mirrorGuard:mirrorSelection(pinned,url,peer), sharedXbox:!!peer};
     }
     if (!choice) {
         const url = selectionURL(await read());
@@ -327,15 +365,16 @@ async (app, choice, target = null) => {
             // A failed or ambiguous relay read must not be confused with an empty URL.
             if (sources.length > 0) mirrorGuard = null;
             if (sources.length === 1) {
-                const src = sources[0], key = identity(src);
+                const src = sources[0], key = identity(src), peer = xboxPeer(src,pads);
                 try {
                     const candidate = await input.GetConfigForAppAndController(app, src.nControllerIndex);
-                    const fresh = relay(controllers());
-                    if (fresh.length === 1 && identity(fresh[0]) === key) {
+                    const now = controllers(), fresh = relay(now);
+                    if (peer !== null && fresh.length === 1 && identity(fresh[0]) === key &&
+                        xboxPeer(fresh[0],now) === peer) {
                         const selected = selectionURL(candidate);
                         if (selected !== undefined) {
                             sourceUrl = selected;
-                            mirrorGuard = {identity:key,url:sourceUrl};
+                            mirrorGuard = mirrorSelection(key,sourceUrl,peer);
                         }
                     }
                 } catch { /* relay detached mid-read */ }
@@ -371,12 +410,23 @@ async (app, choice, target = null) => {
         return {connected:true, applied:false, controllerTypeMismatch:true, vdfType, targetType:type};
     const stem = choice.stem.toLowerCase();
     const byType = type.startsWith("controller_") && normType(stem) === normType(type);
+    // Identical Steam-generated Xbox serials share a persisted device
+    // selection. Never publish an internal mirror to this shared key.
     const isMirror = choice.physicalMirror === true;
-    // A device override wins over a type assignment. Replace it in place for
-    // the mirror instead of deleting both scopes before attempting the write.
-    const selection = !isMirror && (target !== null || stem === serial) ? 1 :
-        !isMirror && byType ? 0 : cfg?.eSelectionType === 1 ? 1 : 0;
-    const url = !isMirror && (stem === serial || byType) ? choice.local : choice.cloud;
+    const shared = isMirror && choice.sharedXbox === true;
+    const sameRelay = () => {
+        if (!isMirror) return true;
+        const peer = xboxPeer(pad);
+        return uniqueRelay() && peer !== null && shared === !!peer &&
+            peer === (choice.mirrorGuard?.sharedXboxPeer ?? false);
+    };
+    if (!sameRelay() || (shared && (choice.relayModel !== 0 || !choice.mirrorGuard ||
+        /^_studio_(?:physical|virtual)(?:_\d{10}_\d+)?$/.test(stem)))) return mirrorChanged();
+    // A verified relay owns only its device override, even on first use.
+    // Keep the existing scope for ordinary controllers without a relay.
+    const byDevice = isMirror ? choice.relayModel != null : target !== null || stem === serial;
+    const selection = byDevice ? 1 : !isMirror && byType ? 0 : cfg?.eSelectionType === 1 ? 1 : 0;
+    const url = (!isMirror || shared) && (stem === serial || byType) ? choice.local : choice.cloud;
     const normalize = value => String(value ?? "").replaceAll("\\","/").toLowerCase();
     const matches = value => {
         const expected = normalize(url);
@@ -396,7 +446,7 @@ async (app, choice, target = null) => {
     if (!present()) return missing();
     if (blocked()) return busy();
     if (choice.protectEditor && !canDetectEditor()) return incompatible("controller editor state");
-    if (choice.mirrorGuard && !uniqueRelay()) return mirrorChanged();
+    if (!sameRelay()) return mirrorChanged();
     const result = await input.SetSelectedConfigForApp(app,i,url,true,selection);
     if (result === false) return {connected:true, applied:false, rejected:true};
     // The Rust bridge submits any explicit physical mirror separately.
@@ -437,6 +487,7 @@ async (app, choice, target = null) => {
         }
         // Keep verified for existing callers. Steam reported selection, not
         // the command bytes for each binding in the selected file.
+        if (!sameRelay()) return mirrorChanged();
         const selected = {connected:true, applied:true, verified:true,
             selectionVerified:true, bindingsVerified:false, index:i, selectedURL:url,
             selected:true, expected:choice.modes?.length??0};

@@ -217,7 +217,7 @@ fn same_directory(raw: &str, path: &Path) -> bool {
     })
 }
 
-const OPTIONS: &str = "--engine --studio-relay";
+pub(crate) const OPTIONS: &str = "--engine --studio-relay";
 
 fn launch_id(source: &[u8], exe: &Path) -> Res<u32> {
     let info = slot(source)?;

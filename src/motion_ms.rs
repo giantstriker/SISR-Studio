@@ -1586,7 +1586,7 @@ impl Processor {
     }
 
     /// Process one DS4-normalized physical report (plus optional Switch 1 Pro 3× subframes).
-    /// Returns the relay DS4 report to transmit to Virtual Controller A (`GIH.Mapped.exe --source-ds4`).
+    /// Returns the common report. The private helper encodes the actual relay model.
     pub fn process(
         &mut self,
         frame: &[u8; 64],

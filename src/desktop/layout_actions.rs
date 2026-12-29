@@ -7,20 +7,9 @@ impl Desk {
         let Some((name, path)) = files.get(i) else {
             return false;
         };
-        let matches_folder = if u.get_game_mode() {
-            let target = u.get_layout_game_id();
-            target > 0
-                && path
-                    .parent()
-                    .and_then(Path::file_name)
-                    .is_some_and(|n| n == target.to_string().as_str())
-        } else {
-            label
-                .split_once("   /   ")
-                .is_some_and(|(name, _)| display_title(name) == crate::PRODUCT_NAME)
-        };
+        let game = u.get_game_mode().then(|| u.get_layout_game_id().to_string());
         name == label
-            && matches_folder
+            && library::in_folder(label, path, game.as_deref(), catalog::shared::folder().as_deref())
             && self
                 .visible_files
                 .borrow_mut()
@@ -71,6 +60,9 @@ impl Desk {
             }
             LayoutChoice::Apply(index) => {
                 let path = self.layout_path(index)?;
+                if !game && u.get_page() == 0 && catalog::shared::attached() {
+                    return catalog::shared::choose(u, &mut state.borrow_mut(), &mut self.live.borrow_mut(), &path);
+                }
                 if u.get_page() == 0 && !catalog::is_current_layout(&path, game) {
                     return Err("当前游戏或布局目录已变化，请重新选择".into());
                 }
@@ -80,7 +72,13 @@ impl Desk {
                 if !self.current_indices(u).contains(&index) {
                     return Err("游戏配置清单已变化，请重新选择文件".into());
                 }
-                (Editor::load(&self.layout_path(index)?)?, false)
+                let path = self.layout_path(index)?;
+                let doc = if catalog::is_current_layout(&path, game) {
+                    Editor::load(&path)?
+                } else {
+                    Editor::read_original(&path)?
+                };
+                (doc, false)
             }
             LayoutChoice::Snapshot(index) => {
                 self.checked_snapshot()?;
@@ -88,7 +86,7 @@ impl Desk {
                     return Err("快照分组已变化，请重新选择文件".into());
                 }
                 let path = self.snapshot_files.get(index).ok_or("快照不可用")?;
-                (Editor::load(path)?, false)
+                (Editor::read_original(path)?, false)
             }
         };
         let current = matches!(choice, LayoutChoice::Open(_))
@@ -103,7 +101,13 @@ impl Desk {
             // Neither automatic sync nor a later Ctrl+S may write a preview
             // back to the source game or its snapshot.
             self.live.borrow_mut().cancel();
-            (detach_preview(doc), false)
+            let mut preview = detach_preview(doc);
+            if matches!(choice, LayoutChoice::Snapshot(_)) {
+                if let Origin::Preview(src) = preview.origin {
+                    preview.origin = Origin::Backup(src);
+                }
+            }
+            (preview, false)
         };
         if created || adapted {
             u.invoke_refresh();
@@ -115,6 +119,8 @@ impl Desk {
         u.set_page(0);
         self.scroll = 0;
         if apply {
+            #[cfg(test)]
+            if catalog::GAME_FIXTURE.with_borrow(|f| f.is_some()) {return Ok(())}
             self.live.borrow_mut().select(u, &ed, created);
         } else {
             crate::notify_layout(u, 0, format!("{} · 未切换 Steam 布局，可另存副本", ed.file));
@@ -176,6 +182,7 @@ impl Desk {
         if current {
             self.live.borrow_mut().cancel();
             let mut ed = state.borrow_mut();
+            ed.origin = Origin::Removed;
             ed.path = None;
             ed.file = format!("{}（已删除，仅预览）", ed.file);
             ed.version = version();
@@ -312,6 +319,109 @@ impl Desk {
         self.listen = false;
         self.popup.clear();
         self.filter.clear();
+        Ok(())
+    }
+}
+
+impl Desk {
+    pub(super) fn linked_to(&self, exe: &str, path: &Path) -> bool {
+        self.bindings[exe].as_array().is_some_and(|paths| paths.iter().any(|v|
+            v.as_str().is_some_and(|s| Path::new(s) == path)))
+    }
+
+    pub(super) fn group_action(&mut self,u:&Studio,state:&State,k:&str,j:usize)->Result<(),String>{
+        self.check_layout_pick(u,j)?;
+        let path=self.layout_path(j)?;
+        let exe=self.group_exe.clone();
+        if u.get_game_mode() || catalog::shared::attached() || !catalog::is_current_layout(&path,false)
+            || !game_panel::listed(&self.custom_games,&exe)
+            || (u.get_panel_app()!=0 && (u.get_panel_app()!=-1 || self.overlay_exe!=exe)) {
+            return Err("当前游戏或布局目录已变化，请重新选择".into());
+        }
+        let linked=self.linked_to(&exe,&path);
+        if k=="usegroup" {
+            let panel=u.get_panel_app()==-1;
+            if !linked || (!panel && self.live.borrow().pending_write())
+                || self.live.borrow().editing_in_steam() || state.borrow().sync_blocked {
+                return Err("请先完成当前布局的编辑和同步".into());
+            }
+            let home=self.custom_return.as_ref().map(|t|t.1.clone()).or_else(||state.borrow().path.clone());
+            // No desktop layout yet: the first explicit selection becomes the baseline.
+            let home=home.filter(|p|catalog::is_current_layout(p,false) && p.is_file())
+                .unwrap_or_else(||path.clone());
+            self.pick_layout(u,state,LayoutChoice::Apply(j))?;
+            if panel && let Some(active)=state.borrow().path.clone(){
+                self.live.borrow_mut().custom_pin=Some(active.clone());
+                self.custom_return=Some((exe.clone(),home,active));
+            } else { self.custom_return=None; }
+            // The first linked path for this account is its last explicit selection.
+            let mut next=self.bindings.clone();
+            if let Some(paths)=next[&exe].as_array_mut()
+                && let Some(index)=paths.iter().position(|v|v.as_str().is_some_and(|p|Path::new(p)==path))
+                && index>0 {
+                let selected=paths.remove(index);
+                paths.insert(0,selected);
+                update_setting(&root().join("Data"),"GamePanelBindings",next.clone())?;
+                self.pages.clear();
+                self.bindings=next;
+            }
+            return Ok(());
+        }
+        self.set_association(&exe, &path, k == "bindfile")
+    }
+
+    pub(super) fn enter_custom(&mut self,u:&Studio,state:&State,image:&str)->Result<(),String>{
+        if self.custom_return.is_some() || u.get_game_mode() || !game_panel::can_follow(u)
+            || u.get_paused() || !game_panel::listed(&self.custom_games,image) {return Ok(())}
+        let exe=game_panel::normalized(image);
+        let Some(paths)=self.bindings[&exe].as_array() else{return Ok(())};
+        let Ok(mut ed)=state.try_borrow_mut() else{return Ok(())};
+        if ed.sync_blocked || ed.profile.text!=ed.base || ed.profile.text!=ed.saved {return Ok(())}
+        let Ok(mut sync)=self.live.try_borrow_mut() else{return Ok(())};
+        if sync.pending_write() || sync.editing_in_steam(){return Ok(())}
+
+        let Some(path)=paths.iter().filter_map(|v|v.as_str()).map(PathBuf::from)
+            .find(|p|catalog::visible_for_mode(p,u.get_mode())
+            && p.is_file() && catalog::is_current_layout(p,false)) else{return Ok(())};
+        let home=ed.path.clone().filter(|p|catalog::is_current_layout(p,false) && p.is_file())
+            .unwrap_or_else(||path.clone());
+        let next=catalog::for_output(&catalog::mapped(&path)?,u.get_mode(),false)?.0;
+        self.custom_return=Some((exe,home,path.clone()));
+        sync.custom_pin=Some(path);
+        *ed=next;
+        ed.draw(u,0);
+        u.set_scan_requested(true);
+        #[cfg(test)]
+        if catalog::GAME_FIXTURE.with_borrow(|f| f.is_some()) {return Ok(())}
+        sync.select(u,&ed,false);
+        Ok(())
+    }
+
+    pub(super) fn restore_custom(&mut self,u:&Studio,state:&State,image:&str)->Result<(),String>{
+        let Some((exe,home,active))=&self.custom_return else{return Ok(())};
+        let Ok(mut ed)=state.try_borrow_mut() else{return Ok(())};
+        if u.get_game_mode() || ed.path.as_ref()!=Some(active) {
+            self.live.borrow_mut().custom_pin=None;
+            self.custom_return=None;
+            return Ok(());
+        }
+        if game_panel::normalized(image)==*exe || !game_panel::can_follow(u) || ed.sync_blocked || ed.profile.text!=ed.base {return Ok(())}
+        let Ok(mut sync)=self.live.try_borrow_mut() else{return Ok(())};
+        if sync.pending_write() || sync.editing_in_steam(){return Ok(())}
+        if active==home {
+            self.custom_return=None;
+            sync.custom_pin=None;
+            return Ok(())
+        }
+        if !catalog::is_current_layout(home,false){return Err("Steam 账号或布局目录已改变".into())}
+        *ed=catalog::for_output(&catalog::mapped(home)?,u.get_mode(),false)?.0;
+        self.custom_return=None;
+        sync.custom_pin=None;
+        ed.draw(u,0);
+        u.set_scan_requested(true);
+        #[cfg(test)]
+        if catalog::GAME_FIXTURE.with_borrow(|f| f.is_some()) {return Ok(())}
+        sync.select(u,&ed,false);
         Ok(())
     }
 }

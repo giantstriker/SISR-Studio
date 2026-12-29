@@ -4,7 +4,7 @@ impl Desk {
     pub(super) fn quick(&self, f: &mut Frame, u: &Studio, profile: &Profile) {
         let x = f.w - 422;
         let input = u.get_input_name();
-        let mode = u.get_mode();
+        let mode = input_mode(u);
         f.tile(x - 12, 97, 435, f.h - 162, SURF);
         f.tile(x - 12, 97, 1, f.h - 162, EDGE);
         let mut offset = 0;
@@ -125,7 +125,7 @@ impl Desk {
                     );
                 }
                 let set = u.get_set_index() as usize;
-                gyro::draw(f, profile, set, mode, x + 3, 370, 403);
+                gyro::draw(f, profile, set, gyro::source(u), x + 3, 370, 403);
                 let y = 376 + gyro::HEIGHT;
                 gyro::draw_behavior(f, profile, set, x + 3, y, 403);
                 let adv_label = if ms_on && matches!(u.get_gyro(), 1 | 2 | 3 | 5) {
@@ -157,6 +157,14 @@ impl Desk {
             }
             return;
         }
+        let mut populated = [false; 6];
+        let mut slots = vec![];
+        for (i, row) in u.get_rows().iter().enumerate().filter(|(_, r)| r.source==input) {
+            if let Some(press) = edit::LABELS.iter().position(|&label| label == row.trigger.as_str()) {
+                populated[press] = true;
+                if press == u.get_trigger_index() as usize { slots.push((i, row)); }
+            }
+        }
         for (i, s) in edit::LABELS.iter().enumerate() {
             let a = f.btn(
                 x + i as i32 % 3 * 136,
@@ -173,20 +181,17 @@ impl Desk {
             );
             a.font = 12;
             a.kind = 0;
-            if u.get_trigger_index() != i as i32 {
-                a.ink = col(DIM);
+            let selected = u.get_trigger_index()==i as i32;
+            if !selected {
+                a.ink = col(if populated[i] { INK } else { DIM });
+            } else {
+                a.edge = col(0x97daff);
+            }
+            if populated[i] {
+                f.dot(x + i as i32 % 3 * 136 + 9,166 + offset + i as i32 / 3 * 26,
+                    if selected { WHITE } else { CYAN });
             }
         }
-        let slots = u
-            .get_rows()
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                r.source == input
-                    && Some(r.trigger.as_str())
-                        == edit::LABELS.get(u.get_trigger_index() as usize).copied()
-            })
-            .collect::<Vec<_>>();
         let many = slots.len() > 1;
         let dy = offset
             + if u.get_trigger_index() == 5 {
@@ -195,7 +200,7 @@ impl Desk {
                     215 + offset,
                     403,
                     28,
-                    format!("组合键修饰键  ·  {}   ▼", CHORD[self.modifier].1),
+                    format!("组合键修饰键  ·  {}   ▼", current_modifier(u, profile, self.modifier)),
                     "chord",
                     KEY,
                 );
@@ -203,39 +208,26 @@ impl Desk {
             } else {
                 0
             };
-        let target_mode = display_mode(u);
+        let target_mode = output_mode(u);
         let compact_slots = many && f.h < 810;
         if !compact_slots {
             f.boxy(x, 214 + dy, 411, if many { 84 } else { 44 }, BG);
-            f.text(x + 11, 217 + dy, 380, 16, "当前输出", 11, MUTED);
+            let press = edit::LABELS.get(u.get_trigger_index() as usize).copied().unwrap_or_default();
+            let summary = format!("{}   ·   {}", crate::i18n::tr(&input_title(mode, &input)), crate::i18n::tr(press));
+            f.text(x + 11, 215 + dy, 386, 20, summary, 12, DIM).verbatim = true;
             let current = u
                 .get_rows()
                 .row_data(u.get_selected() as usize)
-                .map(|r| mapping_caption(target_mode, &r.output))
-                .unwrap_or_else(|| "未绑定".into());
-            let key = NAMES
-                .iter()
-                .position(|n| input == *n)
-                .map(|i| glyph(mode, i))
-                .unwrap_or("");
-            f.text(
-                x + 11,
-                232 + dy,
-                388,
-                20,
-                if current == "未绑定" {
-                    current
-                } else {
-                    format!("{key}   ·   {current}")
-                },
-                13,
-                CYAN,
-            )
-            .bold = true;
+                .map(|r| mapping_keys::translated_mapping(target_mode, &r.output))
+                .unwrap_or_else(|| crate::i18n::tr("未绑定"));
+            let caption = format!("→   {current}");
+            let t = f.text(x + 11, 234 + dy, 388, 22, caption, 14, CYAN);
+            t.bold = true;
+            t.verbatim = true;
         }
         if many {
             for (n, (i, row)) in slots.iter().take(6).enumerate() {
-                f.btn(
+                let slot = f.btn(
                     x + 11 + n as i32 * 65,
                     if compact_slots { 214 + dy } else { 263 + dy },
                     62,
@@ -247,8 +239,9 @@ impl Desk {
                     } else {
                         KEY
                     },
-                )
-                .font = 11;
+                );
+                slot.font = 11;
+                slot.verbatim = row.output.contains("  /  ");
             }
         }
         let y = dy
@@ -296,13 +289,13 @@ impl Desk {
         for (i, (s, cmd)) in [
             (
                 if self.listen {
-                    "请按下键盘按键…"
+                    "等待按键 · Esc 取消"
                 } else {
                     "从键盘录入"
                 },
                 "listen",
             ),
-            ("清除当前指令", "clear"),
+            ("清除这条绑定", "clear"),
         ]
         .iter()
         .enumerate()
@@ -350,10 +343,12 @@ impl Desk {
             y + 149,
             406,
             22,
-            if u.get_syncing() {
-                "更改将自动同步至 Steam。按 Ctrl+Z 撤销。"
+            if document::copy_only(u) {
+                "Ctrl+S 另存副本 · 原件不变"
+            } else if u.get_syncing() {
+                "自动保存并尝试应用到 Steam · Ctrl+Z 撤销"
             } else {
-                "按 Ctrl+S 保存，按 Ctrl+Z 撤销。"
+                "Ctrl+S 应用到 Steam · Ctrl+Z 撤销"
             },
             11,
             MUTED,

@@ -8,7 +8,11 @@ use std::{
 };
 
 mod controller;
+#[cfg(test)]
+mod focus_test;
 mod mirror;
+mod output_retry;
+pub(crate) mod relay_xbox;
 pub(crate) mod polling;
 mod retry;
 mod transport;
@@ -767,6 +771,7 @@ fn resolve_steam_vdf(url: &str, game: bool, id: u32) -> Option<(PathBuf, String,
             })
     });
     let path = candidates.next()?;
+    if catalog::shared::runtime(&path) && catalog::shared::source_name(&path).is_none() { return None; }
     // Percent escapes and literal percent signs can be ambiguous on disk.
     if candidates.next().is_some() || !catalog::is_current_layout(&path, game) {
         return None;
@@ -819,6 +824,7 @@ fn load_external_named(ed: &mut crate::Editor, u: &Studio, path: &Path) -> bool 
 
 #[derive(Default)]
 pub struct Sync {
+    pub(crate) custom_pin: Option<PathBuf>,
     last_applied: Option<(PathBuf,u64,Instant)>,
     native_interaction: Option<Instant>,
     import_retry: retry::Backoff,
@@ -834,12 +840,16 @@ pub struct Sync {
     previous: String,
     previous_source: String,
     initial: bool,
+    // One read for the foreground game. Keep the account and document version
+    // with the request so a late response cannot replace a newer selection.
+    focused: Option<(catalog::GameIdentity, u64)>,
     reading: bool,
     generation: u64,
     switching: Option<(u64, bool, std::time::Instant)>,
     writing: Option<PathBuf>,
     last_target: Option<(Option<i32>, Option<u32>)>,
     output_wait: OutputWait,
+    output_retry: Option<output_retry::OutputRetry>,
 }
 impl Sync {
     // A positive read of the active file and a known idle editor are required.
@@ -967,6 +977,7 @@ impl Sync {
             .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
     }
     pub fn cancel(&mut self) {
+        self.output_retry = None;
         self.permit.renew();
         self.deferred_save = None;
         self.output_wait = OutputWait::Idle;
@@ -974,6 +985,7 @@ impl Sync {
         self.pending = None;
         self.switching = None;
         self.generation = 0;
+        self.focused = None;
         self.initial = false;
     }
     pub fn pending_write(&self) -> bool {
@@ -985,7 +997,8 @@ impl Sync {
         if let Some(task) = &self.task {
             return task.is_finished();
         }
-        self.pending.is_some() && self.output_wait.due(Instant::now())
+        self.output_retry_due(Instant::now())
+            || (self.pending.is_some() && self.output_wait.due(Instant::now()))
     }
     pub fn busy_with(&self, path: &Path) -> bool {
         let same = |p: &Path| p.as_os_str().eq_ignore_ascii_case(path.as_os_str());
@@ -999,6 +1012,45 @@ impl Sync {
         self.previous.clear();
         self.previous_source.clear();
     }
+    pub(crate) fn follow_game(&mut self, u: &Studio, ed: &crate::Editor, game: catalog::GameIdentity) {
+        self.track_target(u);
+        self.follow();
+        self.focused = Some((game, ed.version));
+    }
+
+    // A newer backup in the same folder need not be Steam's active layout.
+    // Accept Steam's exact, validated path, without pushing or merging files
+    // just because focus changed. Ordinary edits still use the sync policy.
+    fn read_focused(
+        &mut self, u: &Studio, ed: &mut crate::Editor, id: u32, active: &Candidate,
+    ) -> bool {
+        let Some((game, version)) = self.focused.take() else { return false };
+        let (path, sig, _) = active;
+        if !u.get_game_mode() || u.get_layout_game_id() != game.app as i32 || game.app != id
+            || version != ed.version || !game.current() || ed.sync_blocked || u.get_dirty()
+            || ed.base != ed.profile.text || ed.saved != ed.profile.text
+            || ed.path.as_deref().is_none_or(|p| !catalog::is_current_layout(p, true))
+        {
+            return true;
+        }
+        if ed.path.as_ref() != Some(path) {
+            let next = match catalog::read_foreground(game, path) {
+                Ok(doc) => doc,
+                Err(message) => {
+                    u.set_status(message.into());
+                    self.focused = Some((game, version));
+                    return true;
+                }
+            };
+            *ed = next;
+            ed.draw_external(u, 0);
+            u.set_sync_result(0);
+            u.set_status("已切换至 Steam 当前布局。".into());
+        }
+        self.previous.clone_from(sig);
+        true
+    }
+
     /// Scrubs all cached Steam Input VDF signatures & rate-limit state across shielding mode transitions
     /// so `_studio_physical.vdf` (Virtual A vs Real Pad) and Virtual Controller B resubmit immediately.
     pub fn scrub_for_mode_switch(&mut self) {
@@ -1135,6 +1187,9 @@ impl Sync {
             let _ = self.peer_sync.take().unwrap().join();
         }
         let target = self.track_target(u);
+        if self.output_retry.is_some() {
+            self.retry_output(u, ed);
+        }
         let ready = output_ready(u.get_running(), u.get_stopping(), u.get_output_stage());
         if u.get_paused() {
             if self.task.as_ref().is_some_and(|t| t.is_finished()) {
@@ -1237,6 +1292,11 @@ impl Sync {
                     && ed.base == ed.profile.text
                     && std::fs::read_to_string(&p).is_ok_and(|text| text == ed.base);
                 if activated && r.as_ref().is_ok_and(|v|v["verified"]==true) {
+                    if u.get_game_mode() {
+                        catalog::shared::confirmed(id, &p);
+                    } else {
+                        catalog::shared::activated(&p);
+                    }
                     self.last_applied=Some((p.clone(),ed.version, Instant::now()));
                 }
                 let selected_url = r
@@ -1335,6 +1395,12 @@ impl Sync {
                     let game = u.get_game_mode();
                     let backups = desktop::backup_dir().join("session");
                     let virt = resolve_steam_vdf(raw_url, game, id);
+                    if game && let Some((path, _, _)) = &virt
+                        && u.get_layout_game_id() == id as i32
+                        && catalog::is_current_layout(path, true)
+                    {
+                        catalog::shared::confirmed(id, path);
+                    }
                     let src_pad = (!game)
                         .then(|| {
                             resolve_steam_vdf(
@@ -1344,6 +1410,13 @@ impl Sync {
                             )
                         })
                         .flatten();
+                    // Ignore delayed named-layout notifications from the desktop while
+                    // a custom game owns the global layout. Keep same-file edits.
+                    let accepts = |(path,_,auto): &Candidate| game || *auto ||
+                        self.custom_pin.as_ref().is_none_or(|pin| ed.path.as_ref()!=Some(pin)
+                            || pin.as_os_str().eq_ignore_ascii_case(path.as_os_str()));
+                    let src_pad=src_pad.filter(accepts);
+                    let virt=virt.filter(accepts);
                     if ed.delays.pending() {
                         let active=recovery_candidate(ed.path.as_deref(),ed.delays.pending_peer(),src_pad.as_ref(),virt.as_ref());
                         if self.recover_delays(u,ed,&v,active,&backups) {return;}
@@ -1378,6 +1451,9 @@ impl Sync {
                         }
                         return;
                     }
+                    if game && let Some(active) = &virt && self.read_focused(u, ed, id, active) {
+                        return;
+                    }
                     if let Some((p, version)) = self.deferred_save.take()
                         && u.get_syncing()
                         && ed.version == version
@@ -1404,9 +1480,13 @@ impl Sync {
                         && ed.path.as_ref() == Some(vp)
                         && ed.base == ed.profile.text
                         && catalog::is_current_layout(vp, false)
-                        && mirror::stale(vp, v["sourceUrl"].as_str().unwrap_or_default())
                     {
-                        self.queue_mirror(id, vp.clone(), Some(ed.base.clone()), true, v.get("mirrorGuard"));
+                        // A replacement controller may inherit the old mirror's
+                        // URL and mtime even though its controller_type changed.
+                        let reconnect = mirror::awaiting_relay(&v);
+                        if reconnect || mirror::stale(vp, v["sourceUrl"].as_str().unwrap_or_default()) {
+                            self.queue_mirror(id, vp.clone(), Some(ed.base.clone()), !reconnect, v.get("mirrorGuard"));
+                        }
                     }
                     let mut handled_src = false;
                     if let Some((sp, ssig, sauto)) = src_pad {

@@ -139,44 +139,22 @@ pub(crate) fn model_name(id: i32) -> &'static str {
 }
 
 pub(crate) fn physical_mode_from_name(name: &str) -> Option<i32> {
-    let lower = name.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower.contains("个实体手柄") {
-        return None;
+    crate::controller::Controller::from_name(name).map(|pad| pad.family())
+}
+
+pub(crate) fn detected_controller(w: &Studio) -> Option<crate::controller::Controller> {
+    use crate::controller::Controller;
+    if crate::hid::winusb::physical_connected() {
+        return Controller::from_reader(crate::hid::winusb::physical_kind());
     }
-    if lower.contains("dualshock")
-        || lower.contains("dualsense")
-        || lower.contains("ps4")
-        || lower.contains("ps5")
-        || lower.contains("playstation")
-        || lower.contains("sony")
-    {
-        Some(1)
-    } else if lower.contains("switch")
-        || lower.contains("nintendo")
-        || lower.contains("joy-con")
-        || lower.contains("joycon")
-        || lower.contains("ns1")
-        || lower.contains("ns2")
-    {
-        Some(2)
-    } else if lower.contains("xbox") || lower.contains("xinput") || lower.contains("microsoft") {
-        Some(0)
-    } else {
-        None
+    if w.get_physical_count() == 1 {
+        return Controller::from_name(w.get_physical_model().as_str());
     }
+    None
 }
 
 pub(crate) fn detected_physical_mode(w: &Studio) -> Option<i32> {
-    if crate::hid::winusb::physical_connected()
-        && let Some(label) = crate::hid::winusb::physical_label()
-        && let Some(m) = physical_mode_from_name(label)
-    {
-        return Some(m);
-    }
-    if w.get_physical_count() > 0 {
-        return physical_mode_from_name(w.get_physical_model().as_str());
-    }
-    None
+    detected_controller(w).map(|pad| pad.family())
 }
 
 #[test]
@@ -1104,7 +1082,7 @@ impl Pads {
                     }
                 }
                 self.old = down;
-                w.set_pressed(ModelRc::from(down.as_slice()));
+                crate::ui::update_rows(w.get_pressed(), &down, |rows| w.set_pressed(rows));
             }
         }
     }

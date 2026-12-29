@@ -258,13 +258,13 @@ mod tests {
             },
             now,
         );
-        let shown = h.render().row_count();
+        let shown = h.render().len();
         let more = h.more(shown);
         assert_eq!(more.hidden_count + shown as i32, 36);
         assert!(more.held.contains("键盘 A") && more.held.contains("键盘 8"));
         assert!(more.recent.contains("键盘 9"));
         h.apply_kbm_event(KbmEvent::Wheel(WheelDir::Up), now);
-        let shown = h.render().row_count();
+        let shown = h.render().len();
         assert!(h.more(shown).recent.contains("滚轮↑"));
         assert!(h.items.iter().any(|i| i.chip.mouse && !i.chip.held));
         for vk in (0x41..=0x5a).chain(0x30..=0x38).rev() {

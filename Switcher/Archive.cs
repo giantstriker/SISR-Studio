@@ -35,7 +35,7 @@ internal partial class ArchiveJsonContext : JsonSerializerContext
 
 static class Archive
 {
-    static readonly string[] VirtualSerials = { "1111C1EA054CD4A1", "020BF619A50", "A5FA9CCF920", "A5FE9CCF920", "E5570", "E55E0", "2&540A18D" };
+    static readonly string[] VirtualSerials = { "C1EA054CD4A1", "020BF619A50", "A5FA9CCF920", "A5FE9CCF920", "E5570", "E55E0", "2&540A18D" };
 
     static bool IsVirtualInstance(string id)
     {

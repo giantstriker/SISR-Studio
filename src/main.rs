@@ -4,6 +4,7 @@
 const _: Option<&str> = option_env!("SISR_BUILD_INPUT_SHA256");
 mod advanced;
 mod catalog;
+mod controller;
 mod cli;
 mod desktop;
 mod diagnostic;
@@ -65,13 +66,18 @@ fn dialog_title(action: &str) -> Vec<u16> {
 }
 
 fn choose() -> Option<PathBuf> {
+    choose_file("vdf", "Steam 手柄布局文件", "打开手柄布局")
+}
+
+fn choose_file(ext: &str, label: &str, caption: &str) -> Option<PathBuf> {
     let mut path = [0u16; 32768];
-    let filter: Vec<_> = format!("{} (*.vdf)\0*.vdf\0\0", i18n::tr("Steam 手柄布局文件"))
+    let filter: Vec<_> = format!("{} (*.{ext})\0*.{ext}\0\0", i18n::tr(label))
         .encode_utf16()
         .collect();
-    let title = dialog_title("打开手柄布局");
+    let title = dialog_title(caption);
     let mut dialog = OPENFILENAMEW::default();
     dialog.lStructSize = std::mem::size_of_val(&dialog) as u32;
+    dialog.hwndOwner = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
     dialog.lpstrTitle = title.as_ptr();
     dialog.lpstrFile = path.as_mut_ptr();
     dialog.nMaxFile = path.len() as u32;
@@ -109,6 +115,9 @@ fn notify_for(u: &ui::Studio, kind: i32, text: impl Into<SharedString>, seconds:
     let id = u.get_notice_id().wrapping_add(1);
     u.set_notice_id(id);
     u.set_notice_kind(kind);
+    // The toast may expire while the user is in a game. Keep the last
+    // failure in memory until acknowledged, independent of later hints.
+    if kind < 0 { u.set_last_issue(text.clone()); }
     u.set_status(text.clone());
     u.set_notice(text);
     let weak = u.as_weak();
@@ -142,7 +151,26 @@ fn load_mode(
     sync: &mut steam::Sync,
     game: bool,
 ) -> Result<(), String> {
+    // Choosing game mode in the panel opens what this particular game
+    // already uses. An explicit layout selection still goes through select().
+    let panel = (game && u.get_panel_app() > 0).then(|| catalog::GameIdentity {
+        app: u.get_panel_app() as u32,
+        user: catalog::input_account(),
+    });
+    load_mode_for(u, ed, sync, game, panel)
+}
+
+fn load_mode_for(
+    u: &Studio,
+    ed: &mut Editor,
+    sync: &mut steam::Sync,
+    game: bool,
+    foreground: Option<catalog::GameIdentity>,
+) -> Result<(), String> {
     let id = if game { catalog::selected_game().unwrap_or(0) } else { 0 };
+    if foreground.is_some_and(|expected| expected.app != id || !expected.current()) {
+        return Err("前台游戏已改变，请重试".into());
+    }
     let mode = if game {
         pads::detected_physical_mode(u).unwrap_or_else(|| u.get_mode())
     } else {
@@ -150,7 +178,11 @@ fn load_mode(
     };
     let pasted = catalog::take_paste(game);
     let mut auto_created = false;
-    let next = if let Some(path) = pasted.clone().or_else(|| catalog::preferred(game)) {
+    let next = if let Some(target) = foreground.filter(|_| pasted.is_none()) {
+        let (doc, created) = catalog::open_foreground(target, mode)?;
+        auto_created = created;
+        doc
+    } else if let Some(path) = pasted.clone().or_else(|| catalog::preferred(game)) {
         let doc = Editor::load(&path)?;
         catalog::for_output(&doc, mode, game)?.0
     } else if game && id != 0 && catalog::target(true).is_some() {
@@ -160,7 +192,14 @@ fn load_mode(
     } else {
         catalog::template_for(mode, game)?
     };
+    if foreground.is_some_and(|expected| {
+        !expected.current() || id != expected.app
+            || next.path.as_deref().is_none_or(|p| !catalog::is_current_layout(p, true))
+    }) {
+        return Err("前台游戏已改变，请重试".into());
+    }
     let returning = game && !u.get_game_mode();
+    if returning { catalog::shared::detach(); }
     u.set_mode(mode);
     u.set_game_mode(game);
     u.set_layout_game_id(id as i32);
@@ -168,11 +207,20 @@ fn load_mode(
     *ed = next;
     u.set_sync_result(0);
     ed.draw(u, 0);
-    u.invoke_refresh();
+    // A foreground change already opened and verified the exact layout.
+    // Don't walk the rest of the Steam library on the hotkey callback.
+    if foreground.is_some() {
+        u.set_scan_requested(true);
+    } else {
+        u.invoke_refresh();
+    }
     if returning && isolation::leave_global() {
         // A mode change must not immediately overwrite the restored preference.
-        sync.cancel();
-        sync.follow();
+        if let Some(target) = foreground {
+            sync.follow_game(u, ed, target);
+        } else {
+            sync.follow();
+        }
         u.set_status("正在恢复各游戏原有的 Steam Input 设置".into());
         return Ok(());
     }
@@ -195,6 +243,11 @@ fn load_mode(
     } else if pasted.is_some() && !u.get_syncing() {
         sync.cancel();
         notify_layout(u, 0, format!("已加载 {}，请手动应用", ed.file));
+    } else if let Some(target) = foreground.filter(|_| !auto_created && pasted.is_none()) {
+        // Focusing a different game is a read, never a request to overwrite
+        // Steam's live mapping with whichever local file was newest.
+        sync.follow_game(u, ed, target);
+        notify_layout(u, 0, format!("已打开 {}，正在读取 Steam 当前布局", ed.file));
     } else if pasted.is_some() || (game && id != 0) {
         sync.select(u, ed, auto_created);
     } else {
@@ -214,9 +267,23 @@ struct Revision {
     text:String,
     rules:timeline::protection::Rules,
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Origin {
+    #[default]
+    Managed,
+    Example,
+    Template,
+    Preview(PathBuf),
+    Backup(PathBuf),
+    Local(PathBuf),
+    Removed,
+}
+
 struct Editor {
+    origin: Origin,
     delays: timeline::protection::Guard,
     edited_at: Option<std::time::SystemTime>,
+    conflict: Option<sync::conflict::Conflict>,
     version: u64,
     redo: Vec<Revision>,
     profile: Profile,
@@ -229,6 +296,21 @@ struct Editor {
     sync_blocked: bool,
 }
 impl Editor {
+    // Browsing a snapshot or a loose file must not run the gyro migration.
+    fn read_original(p: &Path) -> Result<Self, String> {
+        let text = fs::read_to_string(p).map_err(|e| e.to_string())?;
+        catalog::open_profile(text).map(|profile| Self::from_profile(p, profile))
+    }
+    fn browse(p: &Path, game: bool) -> Result<Self, String> {
+        if catalog::is_current_layout(p, game) {
+            return Self::load(p);
+        }
+        let mut doc = Self::read_original(p)?;
+        doc.origin = Origin::Local(p.to_owned());
+        doc.path = None;
+        Ok(doc)
+    }
+
     fn load(p: &Path) -> Result<Self, String> {
         let raw_text = fs::read_to_string(p).map_err(|e| e.to_string())?;
         let text = if !catalog::is_internal_layout(p) && motion_ms::enabled() {
@@ -243,21 +325,27 @@ impl Editor {
         } else {
             raw_text
         };
-        let profile = Profile::parse(text.clone())?;
-        Ok(Self {
+        catalog::open_profile(text).map(|profile| Self::from_profile(p, profile))
+    }
+
+    fn from_profile(p: &Path, profile: Profile) -> Self {
+        let text = profile.text.clone();
+        Self {
+            origin: Origin::Managed,
             delays: timeline::protection::Guard::load(p),
             profile,
             file: p.file_name().unwrap_or_default().to_string_lossy().into(),
             history: vec![],
             version: version(),
             edited_at: None,
+            conflict: None,
             redo: vec![],
             base: text.clone(),
             path: Some(p.to_owned()),
             backed: false,
             sync_blocked: false,
             saved: text,
-        })
+        }
     }
     fn remember_revision(&mut self,text:String) {
         let rules = self.delays.rules.clone();
@@ -316,7 +404,9 @@ impl Editor {
         self.draw(w, set);
     }
     fn draw(&self, w: &Studio, set: usize) {
-        if w.get_file().as_str() != self.file || (w.get_sync_result() == -2 && !self.sync_blocked) {
+        let label = self.path.as_deref().and_then(catalog::shared::source_name);
+        self.describe(w);
+        if w.get_file().as_str() != label.as_deref().unwrap_or(&self.file) || (w.get_sync_result() == -2 && !self.sync_blocked) {
             w.set_sync_result(0);
         }
         let set = self.profile.visible_set(set);
@@ -343,8 +433,8 @@ impl Editor {
             self.profile.quick_mode(set, source).as_deref() == Some("joystick_mouse")
         };
         w.set_mouse_sticks(i32::from(mouse("左摇杆")) + 2 * i32::from(mouse("右摇杆")));
-        w.set_layout_loaded(self.path.is_some());
-        w.set_file(self.file.as_str().into());
+        w.set_layout_loaded(self.path.is_some() || matches!(self.origin, Origin::Local(_)));
+        w.set_file(label.as_deref().unwrap_or(&self.file).into());
         let ty = &self.profile.controller;
         w.set_pad(
             if ty.contains("ps") || ty.contains("dualshock") {
@@ -436,7 +526,7 @@ impl Editor {
                     f.write_all(self.profile.text.as_bytes())
                         .and_then(|_| f.sync_all())
                         .map_err(|e| e.to_string())?;
-                    let check = Self::load(&dest)?;
+                    let check = Self::read_original(&dest)?;
                     if check.profile.text != self.profile.text {
                         return Err("导出校验失败".into());
                     }
@@ -569,7 +659,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let regular = args.is_empty() || args.iter().any(|a| a == "--studio-relay" || a == "--engine");
     if regular { ps::observe(&hid::pads()); ps::commit(ps::wanted(1)); }
     let preferences = desktop::prefs();
-    i18n::install(&w, &preferences, args.first().is_some_and(|s|s=="--smoke"));
+    let smoke = args.first().is_some_and(|s| s == "--smoke");
+    i18n::install(&w, &preferences, smoke);
+    desktop::theme::init(&w, &preferences, smoke);
     if regular {
         motion_ms::init_idle_calibration(&preferences);
         let _ = motion_ms::enabled();
@@ -582,6 +674,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|a| !a.to_string_lossy().starts_with("--") || *a == "--smoke")
         .map(PathBuf::from)
         .or_else(|| catalog::preferred(game));
+    w.set_first_visit(regular && preferences.as_object().is_some_and(|j| j.is_empty())
+        && initial.is_none() && !crate::editor_files::root().join("Data/settings.json").is_file()
+        && !root().join("Data/settings.json").is_file());
     let retention_error = if regular {
         let keep = preferences["Retention"].as_i64().unwrap_or(30).clamp(1, 100) as i32;
         catalog::snapshot::enforce_retention(&desktop::backup_dir(), keep).err()
@@ -596,7 +691,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let first = initial.as_deref().map(Editor::load);
+    let first = initial.as_deref().map(|p| {
+        if regular || smoke { Editor::load(p) } else { Editor::browse(p, game) }
+    });
     let mut editor = match first {
         Some(Ok(e)) => {
             if w.get_syncing() {
@@ -612,10 +709,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Editor {
                 delays: Default::default(),
                 profile: Profile::parse(text.clone())?,
+                origin: Origin::Example,
                 file: "示例 · PS4".into(),
                 history: vec![],
                 version: version(),
-            edited_at: None,
+                edited_at: None,
+                conflict: None,
                 redo: vec![],
                 base: text.clone(),
                 path: None,
@@ -625,7 +724,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
-    if editor.path.is_none() && args.first().is_none_or(|s| s != "--smoke") {
+    if editor.origin == Origin::Example && !smoke {
         if let Ok(template) = catalog::template(1) {
             editor = template;
             w.set_status("暂无自定义布局，可根据 Steam 模板创建布局".into())
@@ -703,6 +802,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     return;
                 }
+                if w.get_covered() && desktop::game_panel::has_focus() {
+                    w.set_covered(false);
+                }
                 crate::ui_watch::mark(crate::ui_watch::Phase::Reports);
                 let reports=signals.reports(&w);
                 if let Some(p) = &mut pads {
@@ -759,7 +861,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if regular && !game {
         live.borrow_mut().follow()
     }
-    let mut virtual_name = steam::VirtualName::default();
+    let virtual_name = RefCell::new(steam::VirtualName::default());
+    let watch = RefCell::new(regular.then(|| sync::Watch::start(&w)).flatten());
     let file_timer = slint::Timer::default();
     let weak = w.as_weak();
     let session = state.clone();
@@ -767,9 +870,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(250),
         move || {
+            if let Some(w) = weak.upgrade() { w.invoke_poll_layout(false); }
+        },
+    );
+    let weak = w.as_weak();
+    w.on_poll_layout(
+        move |ready| {
             let Some(w) = weak.upgrade() else { return };
-            if !w.get_startup_check().is_empty() { return; }
-            if regular { virtual_name.poll(&w); }
+            let reply = watch.borrow_mut().as_mut().and_then(sync::Watch::take);
+            if (ready && reply.is_none()) || !w.get_startup_check().is_empty() { return; }
+            if regular && !ready { virtual_name.borrow_mut().poll(&w); }
             if pending_mode.get().is_some()
                 || w.get_timeline()
                 || w.get_block_sync()
@@ -780,10 +890,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Ok(mut ed) = session.try_borrow_mut() else {
                 return;
             };
-            // Templates, deleted layouts and backup previews have no writable target.
-            if ed.path.is_none() || ed.sync_blocked {
-                return;
-            }
+            // A delayed read may arrive after a drag, edit, change of
+            // layout or MS toggle. Never let it trigger a save for a new draft.
+            let ms = motion_ms::enabled();
+            let reply = reply.filter(|r| r.current(&ed, ms));
+            if ready && reply.is_none() { return; }
+            let Some(path) = ed.path.as_deref() else { return };
+            if ed.sync_blocked { return; }
             if w.get_game_mode() && w.get_layout_game_id() != catalog::selected_game().unwrap_or(0) as i32 {
                 sync_handle.borrow_mut().cancel();
                 if w.get_dirty() {
@@ -806,10 +919,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sync_handle.borrow_mut().tick(&w, &mut ed);
                 return;
             }
-            let backups = desktop::backup_dir().join("session");
-            let change = if w.get_syncing() && ed.base != ed.profile.text {
-                catalog::save_family(&mut ed, w.get_game_mode(), w.get_mode(), &backups)
-            } else { ed.sync(false, &backups) };
+            // Only a clean, idle document can use the read-only fast path.
+            // Explicit writes, repairs and Steam replies still confirm the
+            // current disk contents immediately before acting.
+            let clean = ed.base == ed.profile.text && !ed.delays.pending()
+                && !sync_handle.borrow().pending_write() && !sync_handle.borrow().needs_fast_tick();
+            if clean && reply.is_none()
+                && watch.borrow_mut().as_mut().is_some_and(|watch| watch.request(path, &ed, ms)) {
+                return;
+            }
+            let change = if clean && reply.is_some_and(|r| r.unchanged()) {
+                Ok(sync::Change::No)
+            } else {
+                let backups = desktop::backup_dir().join("session");
+                if w.get_syncing() && ed.base != ed.profile.text {
+                    catalog::save_family(&mut ed, w.get_game_mode(), w.get_mode(), &backups)
+                } else { ed.sync(false, &backups) }
+            };
             match change {
                 Ok(sync::Change::No) => {}
                 Ok(sync::Change::Read) => {
@@ -822,6 +948,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     w.set_dirty(false);
                 }
                 Ok(sync::Change::Written) => {
+                    ed.describe(&w);
                     ed.persist_delays(&w);
                     if w.get_file().as_str() != ed.file {
                         let keep = w.get_modal().then(|| {
@@ -836,12 +963,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         w.invoke_refresh();
                     }
                     w.set_dirty(false);
+                    w.set_document_changed(false);
                     w.set_status("当前布局已保存，正在等待 Steam 确认".into());
                     if let Some(p) = &ed.path {
                         sync_handle.borrow_mut().auto_send(&w, p, ed.version);
                     }
                 }
                 Err(e) => {
+                    ed.describe(&w);
                     ed.sync_blocked = true;
                     sync_handle.borrow_mut().pause_auto(&w);
                     w.set_sync_result(-2);
@@ -864,11 +993,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
-        let msg = i18n::wide("是否为所有布局开启实时同步？切换布局、切换游戏或重启后仍然有效。当前和后续的布局更改将自动保存，首次写入前会备份原文件。示例和备份预览不会写回。");
+        let msg = i18n::wide("是否为所有布局开启实时同步？当前及后续修改会自动保存并尝试应用到 Steam。首次写入前会备份原文件。切换游戏或重启后仍生效，示例和预览不会写回。");
         let ttl = dialog_title("开启实时同步");
         if unsafe {
             MessageBoxW(
-                std::ptr::null_mut(),
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow(),
                 msg.as_ptr(),
                 ttl.as_ptr(),
                 MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
@@ -890,22 +1019,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weak = w.as_weak();
     let game_editor = state.clone();
     let mode_live = live.clone();
+    let mode_pending = menu_pending.clone();
     game_timer.start(
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(850),
         move || {
             if let Some(w) = weak.upgrade() {
-                if !w.get_startup_check().is_empty() || !w.get_game_mode() || w.get_timeline() || w.get_modal() || w.get_dirty() {
+                if regular && !w.get_game_mode() && w.get_panel_app() == 0
+                    && mode_pending.get().is_none() && w.get_running()
+                    && let (Ok(mut ed), Ok(mut sync)) = (game_editor.try_borrow_mut(), mode_live.try_borrow_mut())
+                {
+                    if !catalog::shared::attached() { return; }
+                    let game = desktop::game_panel::foreground_game().filter(|g| catalog::shared::matches_focus(Some(*g)));
+                    if let Err(e) = catalog::shared::follow(&w, &mut ed, &mut sync, game) {
+                        w.set_status(e.into());
+                    }
+                    return;
+                }
+                if !w.get_game_mode() || w.get_panel_app() != 0 || mode_pending.get().is_some()
+                    || !desktop::game_panel::can_follow(&w) {
+                    return;
+                }
+                if regular && let Some(game) = desktop::game_panel::foreground_game() {
+                    if let Err(err) = desktop::game_panel::follow(&w, &game_editor, &mode_live, game) {
+                        w.set_status(err.into());
+                    }
                     return;
                 }
                 let id = catalog::selected_game().unwrap_or(0) as i32;
                 let phys_changed = pads::detected_physical_mode(&w).is_some_and(|m| m != w.get_mode());
+                // The old game may have exited while Studio or another app
+                // held focus. Treat this fallback as a read on game changes.
+                let next_game = (id > 0 && w.get_layout_game_id() != id).then(|| catalog::GameIdentity {
+                    app: id as u32,
+                    user: catalog::input_account(),
+                });
                 if let Ok(mut e) = game_editor.try_borrow_mut()
                     && (w.get_layout_game_id() != id || phys_changed
                         // The account / target can become available after a template was drawn.
                         || (id > 0 && e.path.is_none() && !e.sync_blocked && catalog::target(true).is_some()))
                     && let Ok(mut sync) = mode_live.try_borrow_mut()
-                    && let Err(err) = load_mode(&w, &mut e, &mut sync, true)
+                    && desktop::game_panel::can_replace(&w, &e, &sync)
+                    && let Err(err) = load_mode_for(&w, &mut e, &mut sync, true, next_game)
                 {
                     sync.cancel();
                     notify(&w, -1, format!("切换游戏布局失败 · {err}"));
@@ -926,14 +1081,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(fixture) => catalog::smoke_inventory(&fixture.0),
             None => catalog::inventory(),
         };
-        ui.set_folders(ModelRc::from(
-            dest.iter()
-                .map(|(n, _)| SharedString::from(n))
-                .collect::<Vec<_>>()
-                .as_slice(),
-        ));
-        *update_folders.borrow_mut() = dest;
-
         let target = if test_catalog.is_some() {
             PRODUCT_NAME.to_owned()
         } else if ui.get_game_mode() {
@@ -941,19 +1088,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             shortcut::layout_folder()
         };
-        list.sort_by_key(|(_, p)| {
-            !p.parent()
-                .and_then(|d| d.file_name())
-                .is_some_and(|n| n.eq_ignore_ascii_case(&target))
-        });
-        ui.set_catalog(ModelRc::from(
-            list.iter()
-                .map(|(n, _)| SharedString::from(n))
-                .collect::<Vec<_>>()
-                .as_slice(),
-        ));
+        desktop::library::prioritize(&mut list,&target);
         ui.set_status(format!("{} 份配置 · 点击打开", list.len()).into());
-        *other.borrow_mut() = list;
+        desktop::library::publish(&ui,&update_folders,&other,dest,list);
     });
     let destinations = folders.clone();
     bind!(on_manage, |ui, _ed, i| {
@@ -999,7 +1136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         if let Some(p) = choose() {
-            match Editor::load(&p) {
+            match Editor::browse(&p, ui.get_game_mode()) {
                 Ok(other) => {
                     *ed = other;
                     ed.draw(&ui, 0);
@@ -1117,7 +1254,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match draft.action(&ui, op, value, &ed.profile, &ed.delays.rules) {
             Ok(Some((next,mut rules))) => {
                 let before=ed.version;
-                ed.apply(&ui,ui.get_set_index() as usize,Ok(next),"宏已添加至当前布局");
+                let note = if ed.path.is_none() {
+                    "宏已加入布局。按 Ctrl+S 另存副本。"
+                } else if !ui.get_syncing() {
+                    "宏已加入布局。按 Ctrl+S 应用到 Steam。"
+                } else {
+                    "宏已添加至当前布局"
+                };
+                ed.apply(&ui,ui.get_set_index() as usize,Ok(next),note);
                 if ed.version!=before {
                     rules.retain_after_edit(ed.history.last().map_or("",|r|r.text.as_str()),&ed.profile.text);
                     ed.delays.rules=rules;
@@ -1208,14 +1352,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match ed.export() {
             Ok(p) => {
                 ui.set_dirty(false);
+                ui.set_exported_copy(p.to_string_lossy().as_ref().into());
                 ui.set_status(format!("副本已校验  ·  {}", p.display()).into())
             }
             Err(e) => ui.set_status(e.into()),
         }
     });
-    let startup_status = w.get_status();
-    w.invoke_refresh();
-    w.set_status(startup_status);
+    if regular {
+        // Show the active document immediately. The first menu or the
+        // desktop timer will populate the browse list on the index worker.
+        w.set_scan_requested(true);
+    } else {
+        let startup_status = w.get_status();
+        w.invoke_refresh();
+        w.set_status(startup_status);
+    }
     if let Some(e) = retention_error { notify(&w, -1, format!("备份归档未完成 · {e}")); }
     let (desk, _draw) = desktop::wire(&w, state.clone(), timeline_ref, live, files.clone(), destinations.clone(), menu_pending);
     let weak = w.as_weak();
@@ -1304,6 +1455,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(e)=shortcut::art::install(){ eprintln!("Steam 图片补全失败：{e}"); }
         });
     }
+    w.set_panel_scope(i32::from(preferences["GamePanelScope"].as_u64() == Some(1)));
+    desk.borrow_mut().background_scan = regular;
+    desk.borrow_mut().bindings = preferences["GamePanelBindings"].clone();
+    desk.borrow_mut().custom_games = desktop::game_panel::custom_paths(&preferences["GamePanelGames"]);
+    desktop::game_panel::load_shortcut(preferences["GamePanelShortcut"].as_u64());
+    w.set_panel_enabled(preferences["GamePanel"].as_bool().unwrap_or(true));
+    let _game_panel = regular.then(|| desktop::game_panel::wire(&w, &desk, &state));
     let _isolation = boot.then(|| isolation::Session::start(&w));
     let _startup = boot.then(|| startup_cycle::start(&w, game));
     if !boot && !w.get_game_mode()
@@ -1333,6 +1491,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let watchdog = regular.then(ui_watch::start);
     let result = w.run();
     drop(watchdog);
+    catalog::shared::detach();
     if let Ok(mut desk) = desk.try_borrow_mut() { desk.leave_motion(&w); }
     // Also cover non-window exits, including event-loop failures.
     if let Err(error) = hid::kbm_guard::stop() {

@@ -177,6 +177,17 @@ pub fn copy_sidecar_at(root: &Path, src_vdf: &Path, dst_vdf: &Path) -> Result<bo
     Ok(true)
 }
 
+/// Copy just the matching MS profile for a single-layout snapshot.
+pub(crate) fn backup_one_sidecar(root: &Path, snap: &Path, path: &Path) -> Result<usize, String> {
+    let name = format!("{}.json", vdf_profile_key(path));
+    let src = profiles_dir(root).join(&name);
+    if !src.try_exists().map_err(|e| e.to_string())? { return Ok(0); }
+    let dst = snap.join("ms_profiles");
+    fs::create_dir(&dst).map_err(|e| e.to_string())?;
+    fs::copy(src, dst.join(name)).map_err(|e| e.to_string())?;
+    Ok(1)
+}
+
 /// Copy all VDF MS sidecar files into `<snap_dir>/ms_profiles/` during snapshot backup.
 pub fn backup_sidecars_to_snapshot(root: &Path, snap_dir: &Path) -> Result<usize, String> {
     let src_dir = profiles_dir(root);
@@ -201,22 +212,27 @@ pub fn backup_sidecars_to_snapshot(root: &Path, snap_dir: &Path) -> Result<usize
     Ok(copied)
 }
 
-/// Restore a matching VDF's MS sidecar from `<snap_dir>/ms_profiles/` when restoring a snapshot VDF.
-pub fn restore_sidecar_from_snapshot(
-    root: &Path,
+/// Read the matching settings before restore confirmation. A pre-restore
+/// backup can rotate this whole snapshot into the archive.
+pub(crate) fn snapshot_sidecar(
     snap_dir: &Path,
     target_vdf: &Path,
-) -> Result<bool, String> {
+) -> Result<Option<VdfMsProfile>, String> {
     let key = vdf_profile_key(target_vdf);
     let src = snap_dir.join("ms_profiles").join(format!("{key}.json"));
-    if !src.is_file() {
-        return Ok(false);
+    if !crate::catalog::snapshot::safe_path(&src) {
+        return Err("快照中的陀螺仪配置路径无效".into());
+    }
+    if !src.try_exists().map_err(|e| e.to_string())? {
+        return Ok(None);
     }
     let text = fs::read_to_string(&src).map_err(|e| e.to_string())?;
     let val = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
         .map_err(|e| e.to_string())?;
-    save_sidecar_at(root, &key, &VdfMsProfile::from_json(&val))?;
-    Ok(true)
+    if !val.is_object() {
+        return Err("快照中的陀螺仪配置无效".into());
+    }
+    Ok(Some(VdfMsProfile::from_json(&val)))
 }
 
 /// Copy a sidecar from a snapshot VDF (`snap_src_vdf` mapped via its original folder ID) to a pasted target VDF.
@@ -536,7 +552,8 @@ mod tests {
         save_sidecar_at(&root, &key_a, &mutated).unwrap();
         assert!((load_sidecar_at(&root, &key_a).unwrap().resolve("1").sensitivity - 4.5).abs() < 1e-4);
 
-        assert!(restore_sidecar_from_snapshot(&root, &snap, vdf_a).unwrap());
+        let staged = snapshot_sidecar(&snap, vdf_a).unwrap().unwrap();
+        save_sidecar_at(&root, &key_a, &staged).unwrap();
         let restored = load_sidecar_at(&root, &key_a).unwrap();
         assert!((restored.resolve("0").sensitivity - 2.25).abs() < 1e-4);
         assert!((restored.resolve("1").sensitivity - 0.85).abs() < 1e-4);

@@ -158,3 +158,24 @@ func TestEmbeddedShutdownCleanup(t *testing.T) {
 		t.Fatal("external server must still receive removal")
 	}
 }
+
+func TestXboxRelayRevisionRequiresALiveHost(t *testing.T) {
+	x := modelID{0x045e, 0x028e}
+	if !privateXbox(x, 0x3531) || privateXbox(x, 0x114) || privateXbox(modelID{0x28de, 0x11ff}, 0x3531) {
+		t.Fatal("Xbox identity")
+	}
+	var live bool
+	b := sourceBinding{path: "XInput#3", model: x, xboxRelay: true, handle: 26, check: func(s string) bool { return live && s == "Studio/XboxRelay" }}
+	now := time.Now()
+	if b.ready(now, true, x, 26) {
+		t.Fatal("unverified topology")
+	}
+	live = true
+	if !b.ready(now.Add(time.Second), true, x, 26) {
+		t.Fatal("verified Xbox refused")
+	}
+	live = false
+	if b.ready(now.Add(2*time.Second), true, x, 26) {
+		t.Fatal("stale Xbox accepted")
+	}
+}

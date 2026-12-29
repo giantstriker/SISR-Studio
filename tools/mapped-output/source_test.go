@@ -18,6 +18,30 @@ func pressedSourceFrame() [64]byte {
 	return b
 }
 
+func TestSourceTouchPaddingAndOrigin(t *testing.T) {
+	frame := pressedSourceFrame()
+	frame[7] = 2
+	for _, tc := range []struct {
+		contacts [8]byte
+		active   [2]bool
+	}{
+		{[8]byte{}, [2]bool{}},
+		{[8]byte{4: 0x80}, [2]bool{true, false}},
+		{[8]byte{0x80}, [2]bool{false, true}},
+		{[8]byte{4: 1, 40, 24, 1}, [2]bool{true, true}},
+		{[8]byte{0x80, 0, 0, 0, 1, 40, 24, 1}, [2]bool{false, true}},
+		{[8]byte{0x80, 0, 0, 0, 0x81, 40, 24, 1}, [2]bool{}},
+	} {
+		copy(frame[35:43], tc.contacts[:])
+		d := rawDS4Frame(frame)
+		if [2]bool{d.Touch1Active, d.Touch2Active} != tc.active ||
+			d.Buttons != dualshock4.ButtonCross|dualshock4.ButtonTouchpadClick ||
+			d.Touch1X != 0 || d.Touch1Y != 0 {
+			t.Fatalf("contacts %x: %+v", tc.contacts, d)
+		}
+	}
+}
+
 func TestSourcePipeReleasesOnEOFAndTruncation(t *testing.T) {
 	for _, partial := range []bool{false, true} {
 		frame := pressedSourceFrame()

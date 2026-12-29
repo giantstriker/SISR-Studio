@@ -195,7 +195,19 @@ pub(super) fn quick(
         assert_eq!(parsed.sets[0].rows[0].output, caption);
         tap("keys:1");
         assert_eq!(tile(w, id).kind, 5);
-        assert!(w.get_tiles().iter().any(|t| t.label.contains(caption)));
+        // The editor composes the arrow with a translated value. The parsed
+        // VDF above and the diagram callout below remain language-neutral.
+        let value_label = crate::i18n::tr(caption);
+        if crate::i18n::auditing_english() {
+            let expected = if id == "mousecoord:0" {
+                "Move to (1234, 567)"
+            } else {
+                "Move by (-120, 35)"
+            };
+            assert_eq!(value_label, expected);
+        }
+        let summary = format!("→   {value_label}");
+        assert!(w.get_tiles().iter().any(|t| t.verbatim && t.label == summary.as_str()));
         let callout = if id == "mousecoord:0" { "定位 1234,567" } else { "偏移 -120,35" };
         assert!(w.get_tiles().iter().any(|t| t.label == callout));
         shot(image)?;

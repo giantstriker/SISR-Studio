@@ -5,10 +5,12 @@ import (
 	"errors"
 	"slices"
 	"time"
+
+	"github.com/Alia5/VIIPER/device"
 )
 
 // MappedSourceSerial identifies Studio's private hardware-paced DS4 relay.
-const MappedSourceSerial = "1111C1EA054CD4A1"
+const MappedSourceSerial = "1111" + device.StudioRelaySerial
 
 // Mutable report state is protected by DualShock4.mtx. A single pending
 // notification is either buffered or reserved by an interrupt transfer.

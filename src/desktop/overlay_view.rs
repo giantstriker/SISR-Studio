@@ -1,13 +1,91 @@
 use super::*;
 
+impl Frame {
+    fn menu_shield(&mut self) {
+        let hit = self.tile(0, 0, self.w, self.h, 0);
+        hit.kind = 19;
+        hit.action = "dismiss".into();
+    }
+}
+
 impl Desk {
     pub(super) fn overlays(&self, f: &mut Frame, u: &Studio, p: &Profile) {
         if u.get_timeline() {
             self.macro_view(f, u, &self.timeline.borrow());
         }
         match self.popup.as_str() {
+            // Keep the transparent outside-click surface in the same
+            // model slot. Adding it on every menu would dirty the full scene.
+            "" if self.edit.is_empty() && !self.ms_calib_open => f.menu_shield(),
             "" => {}
+            "help" => self.guide_view(f, u),
+            "lastissue" => {
+                let (x,y)=f.dialog(710,318,"上次错误");
+                f.text(x+22,y+42,665,44,"保留最近一次错误，当前状态请查看对应页面。关闭此窗口仍可再次查看。",13,DIM).kind=21;
+                f.boxy(x+20,y+91,670,149,ROW);
+                f.text(x+36,y+96,639,138,u.get_last_issue(),14,INK).kind=21;
+                f.btn(x+20,y+260,152,35,"复制错误详情","copyinfo:issue",KEY);
+                f.btn(x+180,y+260,152,35,"清除此条记录","clearissue",ROW);
+                f.btn(x+536,y+260,154,35,"返回","dismiss",BLUE);
+            }
+            "duplicatehelp" => {
+                let (x, y) = f.dialog(716, 374, "排查重复输入");
+                for (i, (title, note)) in [
+                    ("先检查是否真的重复", "只连接一只手柄，按一次方向键。列表里出现多个接口并不代表游戏收到了两次输入。"),
+                    ("先用直接访问", "暂时关闭其他映射工具。若仍然按一次跳两格，请检查游戏是否同时读取实体和虚拟手柄。"),
+                    ("确认重复后再选择屏蔽", "HidHide 对未获准访问的程序隐藏实体手柄。GIH 会更换有线手柄驱动，切换时请保持连接。"),
+                    ("恢复直接访问", "返回手柄访问页，选择「恢复直接访问」并重新检测。若恢复未确认，请保持连接并重试。"),
+                ].into_iter().enumerate() {
+                    let y = y + 47 + i as i32 * 68;
+                    f.text(x + 20, y, 676, 22, title, 14, CYAN).bold = true;
+                    f.text(x + 20, y + 22, 676, 42, note, 13, INK).kind = 21;
+                }
+                f.btn(x + 438, y + 325, 120, 32, "关闭", "dismiss", KEY);
+                f.btn(x + 566, y + 325, 130, 32, "重新检测", "accessrefresh", BLUE);
+            }
+            "details" | "syncinfo" => self.layout_details(f, u),
+            "themes" => Theme::picker(u, f),
             "newlayout" => self.templates.draw(f),
+            "associations" => self.draw_associations(f),
+            "customgames" => {
+                let size = game_panel::PAGE_SIZE;
+                let count = self.custom_games.len();
+                let start = self.custom_first.min(count.saturating_sub(size));
+                let end = (start + size).min(count);
+                let (x, y) = f.dialog(824, 554, "管理游戏");
+                f.text(x + 20, y + 45, 580, 32, "全局模式下生效 · 点击游戏查看完整路径", 12, DIM);
+                f.btn(x + 630, y + 43, 174, 32, "添加自定义游戏", "gameadd", BLUE);
+                f.boxy(x + 20, y + 88, 784, 406, BASE);
+                if count == 0 {
+                    f.text(x + 40, y + 272, 744, 36, "尚未添加自定义游戏", 15, DIM).align = 1;
+                }
+                for (row, path) in self.custom_games[start..end].iter().enumerate() {
+                    let i = start + row;
+                    let top = y + 88 + row as i32 * 58;
+                    let name = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
+                    let tile = f.boxy(x + 20, top, 774, 56, SURF);
+                    tile.action = format!("gamepath:{i}").into();
+                    let title = f.text(x + 34, top + 5, 516, 22, name, 14, WHITE);
+                    title.bold = true;
+                    title.verbatim = true;
+                    title.action = format!("gamepath:{i}").into();
+                    let line = f.text(x + 34, top + 27, 516, 22, path, 12, DIM);
+                    line.verbatim = true;
+                    line.action = format!("gamepath:{i}").into();
+                    f.btn(x + 561, top + 12, 128, 32, "关联布局", format!("links:{i}"), KEY);
+                    f.btn(x + 697, top + 12, 82, 32, "移除", format!("gameremove:{i}"), KEY).ink = col(0xff8978);
+                }
+                if count > size {
+                    let h = (406 * size / count).max(18);
+                    let top = start * (406 - h) / (count - size);
+                    f.boxy(x + 798, y + 88 + top as i32, 5, h as i32, CYAN).radius = 2;
+                }
+                let range = if count == 0 { "0 / 0".to_owned() } else { format!("{}–{} / {}", start + 1, end, count) };
+                f.text(x + 20, y + 506, 260, 32, range, 13, CYAN);
+                f.btn(x + 300, y + 506, 104, 32, "上一页", if start > 0 { "gameprev" } else { "block" }, if start > 0 { KEY } else { SURF });
+                f.btn(x + 412, y + 506, 104, 32, "下一页", if end < count { "gamenext" } else { "block" }, if end < count { KEY } else { SURF });
+                f.btn(x + 690, y + 506, 114, 32, "关闭", "dismiss", KEY);
+            }
             "confirmremove" => {
                 if let Some(item) = &self.removal {
                     let (x,y,h)=match item {
@@ -96,13 +174,24 @@ impl Desk {
                 f.btn(x + 25, y + 204, 252, 34, "确认", "cursorok", BLUE);
                 f.btn(x + 281, y + 204, 252, 34, "取消", "dismiss", KEY);
             }
-            kind => {
+            requested => {
+                let cascade=u.get_panel_app()!=-1 && matches!(requested,"linked"|"linkadd"|"linkremove");
+                let mut anchor:Option<(i32,i32,i32)>=None;
+                for kind in [if cascade {Some("files")} else {None}, Some(requested)].into_iter().flatten() {
+                let parent=cascade && kind=="files";
+                let mut scroll=if parent {self.group_scroll} else {self.menu_scroll};
                 let mut entries = Vec::new();
                 let mut add = |s: &str, id: &str| entries.push((s.to_owned(), id.to_owned()));
                 let mut x = self.menu_xy.0;
                 let mut y = self.menu_xy.1;
                 let mut width = 227;
                 match kind {
+                    "panelscope" => {
+                        width = 205;
+                        for (i, name) in game_panel::SCOPES.iter().enumerate() {
+                            add(name, &format!("scopechoice:{i}"));
+                        }
+                    }
                     "languages" => {
                         width=230;
                         entries=crate::i18n::menu();
@@ -117,32 +206,26 @@ impl Desk {
                         width = 228;
                         ps_model::ns_options(&mut add);
                     }
-                    "files" => {
-                        width = 411;
-                        if u.get_game_mode() {
-                            game_menu_rows(&self.running_games, u.get_layout_game_id(), &mut add);
-                        }
-                        add("在 Steam 中选择布局…", "native");
-                        add("导入本地布局并应用…", "import");
-                        add("创建默认手柄映射…", "create");
-                        for (i, s) in u.get_catalog().iter().enumerate() {
-                            if !self.visible_layout(u, i, &s) {
-                                continue;
-                            }
-                            add(&layout_caption(&s), &format!("pick:{i}"));
-                        }
-                        add("查看全部配置…", "nav:2");
+                    "files" | "linked" | "linkadd" | "linkremove" => {
+                        width=411;
+                        entries=self.layout_page(u,kind,scroll,((f.h-140)/30) as usize,parent);
+                        scroll=0;
                     }
                     "more" => {
                         for (s, id) in [
                             ("打开本地布局文件…", "open"),
                             ("另存副本", "save"),
-                            ("应用改动   Ctrl+S", "apply"),
+                            (if document::copy_only(u) { "另存副本   Ctrl+S" } else { "应用到 Steam   Ctrl+S" }, "apply"),
+                            ("布局详情", "details"),
                             ("在 Steam 中编辑", "native"),
-                            ("恢复上次保存的布局", "revert"),
+                            ("重新载入布局", "revert"),
                             ("控制器设置", "manage:4"),
                             ("通过 Steam 启动本应用…", "register"),
                         ] {
+                            if document::copy_only(u) && id == "save" { continue; }
+                            if u.get_panel_app() != 0 && matches!(id, "register" | "manage:4" | "open") {
+                                continue;
+                            }
                             add(s, id);
                         }
                     }
@@ -198,6 +281,8 @@ impl Desk {
                                 ("新建空白操作集", "newset"),
                                 ("复制为新操作集", "cloneset"),
                                 ("从其他操作集复制到此操作集", "fromset"),
+                                ("重置为默认手柄", "resetpad"),
+                                ("重置为标准fps手柄", "resetfps"),
                                 ("清空操作集映射", "clearset"),
                                 if p.sets[u.get_set_index() as usize].id != "0" && p.sets.len() > 1
                                 {
@@ -230,6 +315,8 @@ impl Desk {
                                 ("新建空白操作集", "newset"),
                                 ("复制为新操作集", "cloneset"),
                                 ("从其他操作集复制到此操作集", "fromset"),
+                                ("重置为默认手柄", "resetpad"),
+                                ("重置为标准fps手柄", "resetfps"),
                                 ("清空操作集映射", "clearset"),
                             ] {
                                 add(s, &format!("{id}:{index}"));
@@ -281,8 +368,9 @@ impl Desk {
                         }
                     }
                     "chord" => {
-                        for (j, (_, s)) in CHORD.iter().enumerate() {
-                            add(s, &format!("modifier:{j}"));
+                        let mode = input_mode(u);
+                        for j in 0..CHORD.len() {
+                            add(modifier_label(mode, j), &format!("modifier:{j}"));
                         }
                     }
                     "actkind" => {
@@ -308,6 +396,7 @@ impl Desk {
                         }
                     }
                     "onefile" => {
+                        add("只读预览", "readbackup");
                         add("复制", "copysnap");
                         add("粘贴", "pastesnap");
                         add("仅还原此布局", "restoreone");
@@ -316,6 +405,7 @@ impl Desk {
                     }
                     "copy" => {
                         add("应用到当前映射", "applyfile");
+                        add("仅备份此布局", "backupone");
                         add("复制", "copylive");
                         add("粘贴", "pastelive");
                         add("打开所在目录", "reveal");
@@ -356,7 +446,7 @@ impl Desk {
                     let n = entries.len().min(((f.h - 140) / 30) as usize);
                     let height = match kind {
                         "sets" => n as i32 * 30 - 1,
-                        "setmenu" => 206,
+                        "setmenu" => n as i32 * 28 + 10,
                         _ => n as i32 * 30 + 8,
                     };
                     let rh = (height - 8) / n as i32;
@@ -369,21 +459,27 @@ impl Desk {
                         x = x.clamp(1, f.w - width - 2);
                         y = y.clamp(1, f.h - height - 2);
                     }
-                    f.tile(0, 0, f.w, f.h, 0).action = "dismiss".into();
+                    if cascade && !parent {
+                        let Some((left,top,right))=anchor else {continue};
+                        x=if right+width+2<=f.w {right} else {(left-width-3).max(1)};
+                        y=(top-4).clamp(1,f.h-height-2);
+                    } else {
+                        f.menu_shield();
+                    }
                     f.boxy(x, y, width, height, SURF).edge = col(0x444b57);
                     for (i, (s, id)) in entries
                         .iter()
-                        .skip((self.menu_scroll / 30).max(0) as usize)
+                        .skip(((scroll / 30).max(0) as usize).min(entries.len().saturating_sub(n)))
                         .take(n)
                         .enumerate()
                     {
                         let gap = kind == "sets"
                             && i + (self.menu_scroll / 30).max(0) as usize
-                                >= entries.len().saturating_sub(7);
+                                >= entries.len().saturating_sub(9);
                         let top = y + if matches!(kind, "sets" | "setmenu") {
                             let position = if gap {
                                 i.saturating_add((self.menu_scroll / 30).max(0) as usize)
-                                    .saturating_sub(entries.len() - 7)
+                                    .saturating_sub(entries.len() - 9)
                             } else {
                                 i
                             };
@@ -426,9 +522,15 @@ impl Desk {
                             SURF,
                         );
                         a.align = 0;
-                        a.verbatim=matches!(kind,"languages"|"snapgames") || (kind=="filemenu" && id=="dismiss")
+                        a.verbatim=id.starts_with("usegroup:") || matches!(kind,"languages"|"snapgames") || (kind=="filemenu" && id=="dismiss")
                             || matches!(id.split(':').next(),Some("set"|"pair"|"copyfrom"|"target"|"pickdelete")) && id.contains(':');
-                        if kind=="languages" && s.starts_with('●') {
+                        if parent && id.strip_prefix("gamegroup:").and_then(|v|v.parse::<usize>().ok())
+                            .and_then(|i|self.custom_games.get(i)).is_some_and(|p|game_panel::normalized(p)==self.group_exe) {
+                            anchor=Some((x,top,x+width+3));
+                            a.bg=col(0x213c52);
+                            a.ink=col(CYAN);
+                        }
+                        if (kind=="languages" && s.starts_with('●')) || id == &format!("scopechoice:{}", u.get_panel_scope()) {
                             a.ink=col(CYAN);
                             a.bg=col(0x213c52);
                             a.bold=true;
@@ -446,6 +548,7 @@ impl Desk {
                         }
                     }
                 }
+            }
             }
         }
         if !self.edit.is_empty() {

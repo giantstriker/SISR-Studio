@@ -1,3 +1,6 @@
+pub(crate) mod conflict;
+mod watch;
+pub(crate) use watch::Watch;
 use crate::{Editor, profile::Profile};
 use std::{fs, io::Write, path::Path};
 pub enum Change {
@@ -67,6 +70,9 @@ impl Editor {
         let disk = fs::read_to_string(path).map_err(|e| e.to_string())?;
         if disk != self.base {
             if self.profile.text != self.base && self.profile.text != disk {
+                let remote = fs::metadata(path).and_then(|m| m.modified()).ok();
+                let parsed = Profile::parse(disk.clone()).ok();
+                self.conflict = Some(conflict::Conflict::new(self, &disk, parsed.as_ref(), remote));
                 return Err(
                     "布局文件和当前草稿均有更改，已暂停同步。请先另存副本，再重新打开布局。".into(),
                 );

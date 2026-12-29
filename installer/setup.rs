@@ -99,6 +99,8 @@ const ID_LBL_STATUS: usize = 105;
 const ID_BTN_INSTALL: usize = 106;
 const ID_LBL_SUBTITLE: usize = 107;
 const ID_CHK_STEAM: usize = 108;
+const ID_LBL_TITLE: usize = 109;
+const ID_LBL_DIR: usize = 110;
 
 #[repr(C)]
 struct WNDCLASSEXW {
@@ -180,6 +182,8 @@ unsafe extern "system" {
         parent: HWND, menu: HMENU, inst: HINSTANCE, param: *mut c_void,
     ) -> HWND;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
+    fn MoveWindow(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, repaint: i32) -> i32;
+    fn SetFocus(hwnd: HWND) -> HWND;
     fn UpdateWindow(hwnd: HWND) -> i32;
     fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32) -> i32;
     fn TranslateMessage(msg: *const MSG) -> i32;
@@ -297,6 +301,7 @@ struct AppState {
     target_dir: String,
     steam_status: Option<status::Status>,
     error_text: String,
+    completion: Option<(String, u32)>,
     lbl_subtitle: HWND,
 }
 
@@ -313,6 +318,7 @@ fn state() -> &'static Mutex<AppState> {
             target_dir: String::new(),
             steam_status: None,
             error_text: String::new(),
+            completion: None,
             lbl_subtitle: null_mut(),
         })
     })
@@ -812,7 +818,7 @@ fn register_uninstall(install_dir: &Path, exe_path: &Path, uninst_exe: &Path) ->
     }
     let version = include_str!("../Cargo.toml").lines()
         .find_map(|s| s.strip_prefix("version = \"").and_then(|v| v.strip_suffix('"')))
-        .unwrap_or("0.2.3-alpha");
+        .unwrap_or("0.2.4-alpha");
     let written = [
         set_reg_sz(hkey, "InstallLocation", &install_dir.to_string_lossy()),
         set_reg_sz(hkey, "UninstallString", &format!("\"{}\"", uninst_exe.display())),
@@ -1041,12 +1047,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 .to_string_lossy()
                 .into_owned();
             unsafe {
-                create_ctrl(hwnd, 0, "STATIC", "SISR Studio (GIH 屏蔽与映射套件)", 0, 20, 16, 480, 26, 0, font_bold);
+                create_ctrl(hwnd, 0, "STATIC", "SISR Studio 安装", 0, 20, 16, 480, 26, ID_LBL_TITLE, font_bold);
                 let sub = create_ctrl(
-                    hwnd, 0, "STATIC", "选择安装目录和快捷方式。Steam 入口会添加到当前用户的游戏库。",
+                    hwnd, 0, "STATIC", "选择安装位置。使用全局手柄输出时，请从 Steam 库启动。",
                     0, 20, 48, 480, 20, ID_LBL_SUBTITLE, font_regular,
                 );
-                create_ctrl(hwnd, 0, "STATIC", "安装目录：", 0, 20, 82, 74, 22, 0, font_regular);
+                create_ctrl(hwnd, 0, "STATIC", "安装目录", 0, 20, 82, 74, 22, ID_LBL_DIR, font_regular);
                 create_ctrl(
                     hwnd, WS_EX_CLIENTEDGE, "EDIT", &default_dir,
                     WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
@@ -1100,6 +1106,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_COMMAND => {
             let id = wparam & 0xFFFF;
+            let complete = state().lock().ok().and_then(|st| st.completion.clone());
+            if let Some((details, icon)) = complete {
+                unsafe {
+                    if id == ID_BTN_INSTALL {
+                        DestroyWindow(hwnd);
+                    } else if id == ID_BTN_BROWSE {
+                        MessageBoxW(hwnd, wide(&details).as_ptr(), wide("安装详情").as_ptr(), MB_OK | icon);
+                    }
+                }
+                return 0;
+            }
             if id == ID_BTN_BROWSE {
                 if let Some(dir) = browse_folder(hwnd) {
                     unsafe { SetWindowTextW(GetDlgItem(hwnd, ID_EDIT_DIR as i32), wide(&dir).as_ptr()) };
@@ -1168,17 +1185,47 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 (st.target_dir.clone(), st.steam_status)
             };
             let (next, _) = steam::result(outcome, wparam != 0);
-            let mut msg_txt = format!("SISR Studio 已安装到：\n{target}\n\n{next}");
+            let mut msg_txt = format!("安装目录\n{target}\n\n{next}");
             if lparam & 1 != 0 {
                 msg_txt.push_str("\nWindows 卸载登记未完成。可在安装目录中运行 Uninstall.exe。");
             }
             if lparam & 2 != 0 {
-                msg_txt.push_str("\n部分快捷方式未创建。可从安装目录启动 SISR Studio.exe。");
+                msg_txt.push_str("\n部分快捷方式未创建，程序文件仍在安装目录中。");
             }
             let icon = if lparam == 0 { MB_ICONINFORMATION } else { MB_ICONWARNING };
+            let (title, step, details) = steam::next_step(outcome, wparam != 0);
+            let status = if outcome == Some(status::Status::RecoveryRequired) {
+                "上次 Steam 登记中断，请先查看安装详情并保留原始文件。"
+            } else { next.lines().next().unwrap_or_default() };
+            let summary = if lparam & 3 != 0 {
+                format!("{status}\r\n部分系统登记未完成，请查看详情。")
+            } else { status.to_owned() };
+            {
+                let mut st = state().lock().unwrap();
+                st.busy = false;
+                st.wait = studio_exit::Wait::Idle;
+                st.completion = Some((msg_txt, icon));
+            }
+            // Reuse the controls so the outcome remains readable. Do not
+            // start a second installation, run Studio as admin or force a reboot.
             unsafe {
-                MessageBoxW(hwnd, wide(&msg_txt).as_ptr(), wide("安装完成").as_ptr(), MB_OK | icon);
-                DestroyWindow(hwnd);
+                let item = |id| GetDlgItem(hwnd, id as i32);
+                for id in [ID_CHK_DESKTOP, ID_CHK_STEAM, ID_PROGRESS] {
+                    ShowWindow(item(id), 0);
+                }
+                SetWindowTextW(item(ID_LBL_TITLE), wide(title).as_ptr());
+                MoveWindow(item(ID_LBL_SUBTITLE), 20, 46, 480, 46, 1);
+                SetWindowTextW(item(ID_LBL_SUBTITLE), wide(&summary).as_ptr());
+                MoveWindow(item(ID_LBL_DIR), 20, 99, 74, 24, 1);
+                MoveWindow(item(ID_EDIT_DIR), 96, 96, 404, 26, 1);
+                MoveWindow(item(ID_LBL_STATUS), 20, 131, 480, 46, 1);
+                SetWindowTextW(item(ID_LBL_STATUS), wide(step).as_ptr());
+                MoveWindow(item(ID_BTN_BROWSE), 20, 182, 135, 34, 1);
+                SetWindowTextW(item(ID_BTN_BROWSE), wide(details).as_ptr());
+                EnableWindow(item(ID_BTN_BROWSE), 1);
+                SetWindowTextW(item(ID_BTN_INSTALL), wide("稍后处理").as_ptr());
+                EnableWindow(item(ID_BTN_INSTALL), 1);
+                SetFocus(item(ID_BTN_INSTALL));
             }
             0
         }
@@ -1322,7 +1369,15 @@ mod installer_tests {
             assert_eq!(SendMessageW(GetDlgItem(window, ID_PROGRESS as i32), 0x0408, 0, 0), 0);
             assert!(!state().lock().unwrap().busy);
             assert!(checked(steam) && !checked(desktop));
-            DestroyWindow(window);
+            state().lock().unwrap().steam_status = Some(status::Status::Failed);
+            SendMessageW(window, WM_APP_DONE, 0, 4);
+            let n = GetWindowTextW(button, buf.as_mut_ptr(), buf.len() as i32);
+            assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), "稍后处理");
+            let n = GetWindowTextW(GetDlgItem(window, ID_BTN_BROWSE as i32), buf.as_mut_ptr(), buf.len() as i32);
+            assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), "查看添加步骤");
+            assert!(state().lock().unwrap().completion.is_some());
+            SendMessageW(window, WM_COMMAND, ID_BTN_INSTALL, 0);
+            state().lock().unwrap().completion = None;
         }
     }
     use std::os::windows::fs::OpenOptionsExt;

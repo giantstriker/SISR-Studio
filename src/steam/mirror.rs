@@ -1,10 +1,54 @@
 //! Physical-controller layout mirrors and stale-file cleanup.
 use super::*;
 
-fn physical_controller_type() -> &'static str {
-    if crate::hid::mapped::source_bridge() {
-        return "controller_ps4";
+use crate::controller::Controller;
+use crate::hid::mapped;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+static CONFIRMED_SOURCE: AtomicU64 = AtomicU64::new(0);
+
+// Capture identity as well as model. A replacement of the same model can
+// arrive in the same Steam slot with the same hardware serial.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Peer {
+    model: Option<Controller>,
+    generation: u64,
+}
+impl Peer {
+    fn current() -> Option<Self> {
+        let generation = mapped::source_generation();
+        let model = if mapped::source_bridge() {
+            Some(mapped::source_controller()?)
+        } else {
+            None
+        };
+        (generation == mapped::source_generation() && mapped::source_bridge() == model.is_some())
+            .then_some(Self { model, generation })
     }
+    fn gate(self, mut value: Value) -> Value {
+        value["relayGeneration"] = json!(self.generation);
+        if let Some(model) = self.model {
+            value["relayModel"] = json!(model as u8);
+        }
+        value
+    }
+}
+
+pub(super) fn valid_gate(gate: &Value) -> bool {
+    let Some(generation) = gate["relayGeneration"].as_u64() else { return true };
+    Peer::current().is_some_and(|p| p.generation == generation
+        && p.model.map(|model| model as u64) == gate["relayModel"].as_u64())
+}
+
+pub(super) fn awaiting_relay(observation: &Value) -> bool {
+    let Some(peer) = Peer::current().filter(|p| p.model.is_some()) else {return false};
+    if peer.generation == CONFIRMED_SOURCE.load(SeqCst) {return false;}
+    let Some(url) = observation["mirrorGuard"]["url"].as_str() else {return false};
+    let leaf = url.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+    url.is_empty() || leaf.trim_end_matches(".vdf") == "_studio_physical"
+}
+
+fn physical_controller_type() -> &'static str {
     for (id, _) in crate::hid::pads() {
         let up = id.to_ascii_uppercase();
         if up.contains("VID_054C&PID_0CE6") || up.contains("VID_054C&PID_0DF2") {
@@ -51,6 +95,23 @@ pub(super) fn cleanup_stale_internal_files(dir: &Path) {
     }
 }
 
+// With one shared Xbox key, selecting the primary may already have changed
+// this exact peer to the intended layout. Never accept a new peer, a third
+// layout, or an ambiguous filename, even after a successful primary write.
+fn same_selection(
+    prior: &Value,
+    guard: &Value,
+    shared: bool,
+    selected: impl FnOnce(&str) -> bool,
+) -> bool {
+    prior == guard || (shared
+        && prior["identity"].is_string()
+        && prior["identity"] == guard["identity"]
+        && prior["sharedXboxPeer"] == guard["sharedXboxPeer"]
+        && prior["url"].is_string()
+        && guard["url"].as_str().is_some_and(selected))
+}
+
 // The caller holds SUBMIT across the source selection and the mirror write.
 pub(super) fn submit(
     id: u32,
@@ -68,7 +129,9 @@ pub(super) fn submit(
         return None;
     }
     let dir = src.parent()?;
-    let mirrored = match catalog::physical_layout(text, physical_controller_type()) {
+    let Some(peer) = Peer::current() else { return Some(Err("中转手柄正在切换".into())) };
+    let controller = peer.model.map(Controller::steam_type).unwrap_or_else(physical_controller_type);
+    let mirrored = match catalog::physical_layout(text, controller) {
         Ok(text) => text,
         Err(e) => return Some(Err(e)),
     };
@@ -78,7 +141,7 @@ pub(super) fn submit(
         id,
         None,
         None,
-        Some(json!({"inspectMirror":true,"protectEditor":true})),
+        Some(peer.gate(json!({"inspectMirror":true,"protectEditor":true}))),
         None,
     ) {
         Ok(v) => v,
@@ -95,8 +158,32 @@ pub(super) fn submit(
     if !guard["identity"].is_string() || !guard["url"].is_string() {
         return Some(Err("未确认 Steam 中转手柄".into()));
     }
-    if observed.is_some_and(|prior| prior != guard) {
+    if Peer::current() != Some(peer) || observed.is_some_and(|prior| {
+        !same_selection(prior, guard, check["sharedXbox"] == true, |url| {
+            resolve_steam_vdf(url, false, id)
+                .is_some_and(|(selected, _, _)| selected == src && layout.current())
+        })
+    }) {
         return Some(Ok(json!({"mirrorChanged":true})));
+    }
+    if check["sharedXbox"] == true {
+        if peer.model != Some(Controller::Xbox) || !layout.current()
+            || !crate::vdf::read(text).is_ok_and(|v| !super::controller_type_mismatched(v.text("controller_type"), "controller_xbox360"))
+        {
+            return Some(Ok(json!({"mirrorChanged":true})));
+        }
+        // A second name for the same Steam device key would also replace
+        // the primary layout. Use the exact original, guarded by both reads.
+        let res = request_input(id, Some(layout), None, Some(peer.gate(json!({
+            "physicalMirror":true, "sharedXbox":true, "mirrorGuard":guard
+        }))), None);
+        if Peer::current() != Some(peer) {
+            return Some(Ok(json!({"mirrorChanged":true})));
+        }
+        if res.as_ref().is_ok_and(|v|v["applied"] == true && v["verified"] == true) {
+            CONFIRMED_SOURCE.store(peer.generation, SeqCst);
+        }
+        return Some(res);
     }
     let mirrored = if crate::motion_ms::enabled() {
         crate::motion_ms::enforce_vdf_lossless_base(&mirrored)
@@ -109,7 +196,7 @@ pub(super) fn submit(
         cleanup_stale_internal_files(dir);
     }
     let dst = dir.join("_studio_physical.vdf");
-    let wrote = match publish(layout, &dst, &mirrored, repair) {
+    let wrote = match publish_checked(layout, &dst, &mirrored, repair, || Peer::current() == Some(peer)) {
         Ok(wrote) => wrote,
         Err(reason) => {
             let reply =
@@ -118,6 +205,9 @@ pub(super) fn submit(
             return Some(reply);
         }
     };
+    if Peer::current() != Some(peer) {
+        return Some(Ok(json!({"mirrorChanged":true})));
+    }
     if wrote {
         let t0 = std::time::Instant::now();
         let mres = request_input(
@@ -129,9 +219,15 @@ pub(super) fn submit(
                 permit,
             }),
             None,
-            Some(json!({"physicalMirror":true,"mirrorGuard":guard})),
+            Some(peer.gate(json!({"physicalMirror":true,"mirrorGuard":guard}))),
             None,
         );
+        if Peer::current() != Some(peer) {
+            return Some(Ok(json!({"mirrorChanged":true})));
+        }
+        if peer.model.is_some() && mres.as_ref().is_ok_and(|v| v["applied"] == true && v["verified"] == true) {
+            CONFIRMED_SOURCE.store(peer.generation, SeqCst);
+        }
         log_sync(&mres, t0.elapsed().as_millis() as u64);
         Some(mres)
     } else {
@@ -197,11 +293,17 @@ fn reproducible(dst: &Path, previous: &[u8]) -> bool {
         })
 }
 
-fn publish(
+#[cfg(test)]
+fn publish(layout: Layout<'_>, dst: &Path, content: &str, repair: bool) -> Result<bool,&'static str> {
+    publish_checked(layout, dst, content, repair, || true)
+}
+
+fn publish_checked(
     layout: Layout<'_>,
     dst: &Path,
     content: &str,
     repair: bool,
+    peer_still_present: impl Fn() -> bool,
 ) -> Result<bool, &'static str> {
     use std::fs;
     let src = layout.path;
@@ -216,7 +318,7 @@ fn publish(
         Err(e) => Err(e),
     };
     let before = read().map_err(|_| "unreadable mirror")?;
-    let current = || layout.current() && !dst.is_symlink() && (!repair || stale(src, ""));
+    let current = || peer_still_present() && layout.current() && !dst.is_symlink() && (!repair || stale(src, ""));
     if !current() {
         return Ok(false);
     }
@@ -280,6 +382,12 @@ fn same_url_newer_joystick_mouse_replaces_old_physical_q_only() {
     // Choosing a different layout still works when the newer mirror is
     // recognizably generated from the previous named document.
     fs::write(root.join("previous.vdf"), &old).unwrap();
+    let seen = std::cell::Cell::new(0);
+    assert!(!publish_checked(layout, &dst, &output, false, || {
+        seen.set(seen.get()+1);
+        seen.get()==1
+    }).unwrap());
+    assert_eq!(fs::read_to_string(&dst).unwrap(),old);
     assert!(publish(layout, &dst, &output, false).unwrap());
     fs::write(&dst, &old).unwrap();
     stamp(t - Duration::from_secs(87));
@@ -308,4 +416,69 @@ fn same_url_newer_joystick_mouse_replaces_old_physical_q_only() {
     );
     assert!(!publish(layout, &dst, &output, true).unwrap());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn shared_xbox_guard_accepts_only_the_primary_selection_on_the_same_peer() {
+    let first = json!({"identity":"A","url":"old"});
+    let guard = json!({"identity":"A","url":"desired"});
+    assert!(same_selection(&first, &first, false, |_| panic!("unchanged")));
+    assert!(same_selection(&first, &guard, true, |s|s=="desired"));
+    assert!(!same_selection(&first, &guard, false, |_|true));
+    assert!(!same_selection(&first, &guard, true, |_|false));
+    assert!(!same_selection(&first,&json!({"identity":"B","url":"desired"}),true, |_|true));
+    assert!(!same_selection(&Value::Null,&guard,true, |_|true));
+    let pinned = json!({"identity":"A","sharedXboxPeer":"B","url":"old"});
+    let different = json!({"identity":"A","sharedXboxPeer":"C","url":"desired"});
+    assert!(!same_selection(&pinned, &different, true, |_| true));
+    assert!(!same_selection(&pinned, &guard, true, |_| true));
+}
+
+#[test]
+fn touchpad_edits_follow_the_input_across_every_game_output() {
+    use crate::profile::Profile;
+    for (source, zone, command) in [
+        ("左触控板","left_trackpad","key_press SPACE"),
+        ("右触控板","right_trackpad","xinput_button A"),
+        ("中触控板","center_trackpad","mouse_button LEFT"),
+    ] {
+        let initial = Profile::parse(r#""controller_mappings" {
+            "controller_type" "controller_xbox360"
+            "unknown_option" "keep"
+            "preset" { "id" "0" "name" "Default" }
+        }"#.into()).unwrap();
+        let direction=format!("{source}上");
+        let p=initial.set_quick_mode(0,source,"four_buttons").unwrap()
+            .add(0,&direction,0,command).unwrap()
+            .write_setting(0,0,&direction,"haptic_intensity","2").unwrap();
+        let mut current=p.text.clone();
+        for output in Controller::ALL {
+            current=catalog::physical_layout(&current,output.steam_type()).unwrap();
+            for relay in [Controller::Ds4,Controller::DualSense,Controller::Edge] {
+                let text=catalog::physical_layout(&current,relay.steam_type()).unwrap();
+                let mirror=Profile::parse(text.clone()).unwrap();
+                assert_eq!(mirror.controller,relay.steam_type());
+                assert_eq!(mirror.quick_mode(0,zone).as_deref(),Some("four_buttons"));
+                assert!(mirror.sets[0].rows.iter().any(|r|r.source==direction));
+                assert_eq!(mirror.read_setting(0,0,&direction,"haptic_intensity").as_deref(),Some("2"));
+                assert!(text.contains(command) && text.contains("unknown_option"));
+                assert_eq!(catalog::physical_layout(&text,output.steam_type()).unwrap(),current);
+            }
+        }
+        assert_eq!(catalog::physical_layout(&current,"controller_xbox360").unwrap(),p.text);
+    }
+}
+
+#[test]
+fn relay_hint_is_present_only_for_the_verified_source() {
+    for model in Controller::ALL {
+        let guard = Peer { model: Some(model), generation: 19 }.gate(json!({}));
+        assert_eq!(guard["relayModel"],model as u8);
+        assert_eq!(guard["relayGeneration"],19);
+        assert_eq!(super::target_controller_type(model as i32),Some(model.steam_type()));
+    }
+    let direct = Peer { model: None, generation: 19 }.gate(json!({}));
+    assert!(direct.get("relayModel").is_none());
+    assert!(super::target_controller_type(-1).is_none());
+    assert!(super::target_controller_type(6).is_none());
 }

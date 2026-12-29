@@ -432,6 +432,17 @@ impl Monitor {
                 text[1] = tr("点击「开始采样」查看实时波形");
                 text[20] = tr("等待采样");
             }
+            // Explain an absent sensor without faking data or starting a capture.
+            if data.is_none() && self.source == Source::Output {
+                let active = u.get_virtual_model();
+                if active == 1 || (active == 0 && !u.get_game_mode() && super::selected_output(u) == 1) {
+                    text[1] = tr("虚拟 Xbox 360 没有六轴传感器");
+                    text[20] = tr("不支持体感");
+                } else if active == 0 && u.get_game_mode() {
+                    text[1] = tr("游戏模式使用实体手柄，请选择实体手柄");
+                    text[20] = tr("未启用虚拟输出");
+                }
+            }
             self.pose = if data.is_some() {
                 trace.pose()
             } else {

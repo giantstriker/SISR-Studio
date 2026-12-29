@@ -179,6 +179,7 @@ impl Monitor {
             live || self.frozen,
         );
         secondary(f, edge - 241, 66, 104, "预览校准", "scope:calibrate", ready);
+        f.text(edge - 252, 98, 126, 17, "只影响本页", 12, SOFT).align = 1;
         secondary(
             f, edge - 449, 66, 112,
             if calibrated { "管理输出校准" } else { "输出校准 · 3 秒" },

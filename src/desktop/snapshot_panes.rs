@@ -184,6 +184,7 @@ impl Desk {
         if let Some(path) = &doc.path {
             catalog::remember_paste(path);
         }
+        self.pages.clear();
         self.visible_files.get_mut().rows.clear();
         u.invoke_refresh();
         self.folder = self

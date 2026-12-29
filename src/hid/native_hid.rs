@@ -230,6 +230,19 @@ fn classify_pad(id: &str) -> (NativeKind, bool) {
     (kind, is_bt)
 }
 
+pub(super) fn relay_hint(id: &str) -> Option<crate::controller::Controller> {
+    use crate::controller::Controller;
+    Some(match classify_pad(id).0 {
+        NativeKind::Ds4 => Controller::Ds4,
+        NativeKind::DualSense => Controller::DualSense,
+        NativeKind::DualSenseEdge => Controller::Edge,
+        NativeKind::SwitchPro => Controller::Switch,
+        NativeKind::Switch2Pro => Controller::Switch2,
+        NativeKind::Xbox => Controller::Xbox,
+        NativeKind::GenericHid => return None,
+    })
+}
+
 struct NativeOutput {
     product: Option<(u16, u16)>,
     handle: OwnedHandle,
@@ -622,6 +635,17 @@ impl NativeReader {
                 }
             }
             NativeKind::DualSense | NativeKind::DualSenseEdge => {
+                if let Some(frame) = basic_dualsense_frame(data, self.output.is_bt) {
+                    self.last_frame = frame;
+                    self.last_hw_ts = None;
+                    return Some(PhysicalPacket {
+                        frame,
+                        native_buttons: 0,
+                        ns1_subframes: None,
+                        dt_sec: None,
+                        has_imu: false,
+                    });
+                }
                 let raw64 = if data[0] == 0x01 && data.len() >= SIZE {
                     let mut b = [0u8; SIZE];
                     b.copy_from_slice(&data[..SIZE]);
@@ -651,26 +675,6 @@ impl NativeReader {
                         ns1_subframes: None,
                         dt_sec: dt,
                         has_imu: has_motion(&raw[16..28]),
-                    })
-                } else if data[0] == 0x01 && data.len() >= 10 {
-                    // Basic BT DualSense report before 0x31 switch
-                    let mut frame = [0u8; SIZE];
-                    frame[0] = 1;
-                    frame[1..5].copy_from_slice(&data[1..5]);
-                    frame[5] = data[5];
-                    frame[6] = data[6];
-                    frame[7] = data[7] & 0x03;
-                    frame[8] = data[8];
-                    frame[9] = data[9];
-                    frame[35] = 0x80;
-                    frame[39] = 0x80;
-                    self.last_frame = frame;
-                    Some(PhysicalPacket {
-                        frame,
-                        native_buttons: super::preview::extra_buttons(self.kind_code(), data),
-                        ns1_subframes: None,
-                        dt_sec: None,
-                        has_imu: false,
                     })
                 } else {
                     None
@@ -840,21 +844,21 @@ impl NativeReader {
             (((i64::from(signed) - i64::from(lo)) * 255) / span).clamp(0, 255) as u8
         };
 
-        if let Some(v) = read_axis(0x01, 0x30) {
-            out[1] = norm_u8(v);
+        let left = [read_axis(0x01, 0x30), read_axis(0x01, 0x31)];
+        let right = [read_axis(0x01, 0x33), read_axis(0x01, 0x34)];
+        let has_rx_ry = right.iter().all(Option::is_some);
+        let [rx, ry] = if has_rx_ry { right } else {
+            [read_axis(0x01, 0x32), read_axis(0x01, 0x35)]
+        };
+        let mut axes = [0i16; 4];
+        for (i, value) in [left[0], left[1], rx, ry].into_iter().enumerate() {
+            if let Some(v) = value {
+                axes[i] = super::relay_wire::hid_axis(v, i % 2 == 1);
+                out[1 + i] = norm_u8(v);
+            }
         }
-        if let Some(v) = read_axis(0x01, 0x31) {
-            out[2] = norm_u8(v);
-        }
-        // Standard Windows Xbox HID (`IG_nn`): Rx=0x33, Ry=0x34, Z=0x32 (triggers or L2), Rz=0x35 (R2)
-        let has_rx_ry = read_axis(0x01, 0x33).is_some() && read_axis(0x01, 0x34).is_some();
+        super::relay_wire::xbox(&mut out, axes);
         if has_rx_ry {
-            if let Some(v) = read_axis(0x01, 0x33) {
-                out[3] = norm_u8(v);
-            }
-            if let Some(v) = read_axis(0x01, 0x34) {
-                out[4] = norm_u8(v);
-            }
             // Triggers: check UsagePage 0x02 (Brake=0xC5, Accel=0xC4), or Z (0x32) + Rz (0x35), or combined Z
             if let (Some(lt), Some(rt)) = (read_axis(0x02, 0xC5), read_axis(0x02, 0xC4)) {
                 out[8] = norm_u8(lt);
@@ -870,14 +874,6 @@ impl NativeReader {
                 } else if z8 < 126 {
                     out[9] = ((128 - z8) * 2).clamp(0, 255) as u8;
                 }
-            }
-        } else {
-            // DirectInput layout (e.g. Z = RX, Rz = RY)
-            if let Some(v) = read_axis(0x01, 0x32) {
-                out[3] = norm_u8(v);
-            }
-            if let Some(v) = read_axis(0x01, 0x35) {
-                out[4] = norm_u8(v);
             }
         }
         if out[8] >= 30 {
@@ -1083,6 +1079,21 @@ impl Drop for NativeReader {
     }
 }
 
+// Before enhanced mode, Windows can pad the ten-byte Bluetooth 0x01
+// report to 78 bytes. Its buttons precede the triggers (SDL_hidapi_ps5.c).
+fn basic_dualsense_frame(data: &[u8], bluetooth: bool) -> Option<[u8; SIZE]> {
+    let basic = (10..SIZE).contains(&data.len()) || (bluetooth && data.len() == 78);
+    if !basic || data[0] != 0x01 {
+        return None;
+    }
+    let mut frame = [0u8; SIZE];
+    frame[..10].copy_from_slice(&data[..10]);
+    frame[7] &= 0x03;
+    frame[35] = 0x80;
+    frame[39] = 0x80;
+    Some(frame)
+}
+
 fn decode_switch1_simple_0x3f(data: &[u8]) -> [u8; SIZE] {
     let mut out = [0u8; SIZE];
     out[0] = 1;
@@ -1156,6 +1167,11 @@ fn decode_switch1_simple_0x3f(data: &[u8]) -> [u8; SIZE] {
     out[2] = u16_to_u8(data[6], data[7], false);
     out[3] = u16_to_u8(data[8], data[9], false);
     out[4] = u16_to_u8(data[10], data[11], false);
+    let axes = std::array::from_fn(|i| {
+        let v = i32::from(u16::from_le_bytes([data[4 + 2*i], data[5 + 2*i]]) >> 4);
+        if i % 2 == 0 { v } else { 4095-v }
+    });
+    super::relay_wire::sticks(&mut out, axes);
     out
 }
 
@@ -1165,6 +1181,25 @@ mod io_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_bluetooth_dualsense_keeps_basic_buttons_and_triggers() {
+        let mut data = [0xf4; MAX_REPORT];
+        data[..10].copy_from_slice(&[1, 128, 128, 128, 128, 0x28, 0x11, 0xff, 0, 217]);
+        let frame = basic_dualsense_frame(&data[..10], true).unwrap();
+        assert_eq!(basic_dualsense_frame(&data[..78], true), Some(frame));
+        assert_eq!(&frame[5..10], &[0x28, 0x11, 3, 0, 217]);
+        assert_eq!(&frame[13..25], &[0; 12]);
+        assert_eq!((frame[35], frame[39]), (0x80, 0x80));
+        for n in 0..10 {
+            assert!(basic_dualsense_frame(&data[..n], true).is_none());
+        }
+        for n in [SIZE, 78, MAX_REPORT] {
+            assert!(basic_dualsense_frame(&data[..n], false).is_none());
+        }
+        data[0] = 0x31;
+        assert!(basic_dualsense_frame(&data[..78], true).is_none());
+    }
 
     #[test]
     fn bt_crc32_and_pad_classification_are_accurate() {

@@ -7,8 +7,25 @@ const BEHAVIORS: [&str; 3] = ["按住时关闭", "按住时开启", "按下切�
 pub(super) const HEIGHT: i32 = 204;
 type Choice = (u8, String);
 
-fn choices(profile: &Profile, mode: i32) -> Vec<Choice> {
-    let controller = profile.controller.to_ascii_lowercase();
+#[derive(Clone, Copy)]
+pub(super) struct Source {
+    live: Option<crate::controller::Controller>,
+    preview: i32,
+}
+
+pub(super) fn source(u: &Studio) -> Source {
+    Source { live: crate::pads::detected_controller(u), preview: output_mode(u) }
+}
+
+fn choices(profile: &Profile, source: Source) -> Vec<Choice> {
+    use crate::controller::Controller;
+    // The VDF's root can describe an Xbox output even when the gyro trigger
+    // is the real PS touchpad. Read and edit the exact same visible mask.
+    let controller = match source.live {
+        Some(Controller::Edge) => "controller_ps5_edge".to_owned(),
+        Some(model) => model.steam_type().to_owned(),
+        None => profile.controller.to_ascii_lowercase(),
+    };
     let deck = controller.contains("neptune") || controller.contains("steamdeck");
     let dualsense = controller.contains("ps5") || controller.contains("dualsense");
     let edge = controller.contains("edge");
@@ -20,7 +37,7 @@ fn choices(profile: &Profile, mode: i32) -> Vec<Choice> {
     } else if deck || controller.contains("xbox") {
         0
     } else {
-        mode.clamp(0, 2)
+        source.preview.clamp(0, 2)
     };
     let mut choices = Vec::new();
     let mut add = |bit: u8, title: &str| choices.push((bit, title.into()));
@@ -122,9 +139,9 @@ fn visible(choices: &[Choice]) -> i64 {
     choices.iter().fold(0, |m, (bit, _)| m | (1_i64 << *bit))
 }
 
-pub(super) fn edit(p: &Profile, set: usize, mode: i32, command: &str) -> Result<Profile, String> {
+pub(super) fn edit(p: &Profile, set: usize, source: Source, command: &str) -> Result<Profile, String> {
     let mask = current(p, set)?;
-    let options = choices(p, mode);
+    let options = choices(p, source);
     let bits = visible(&options);
     // Never discard unsupported bits when switching between controller types.
     let next = match command {
@@ -176,7 +193,7 @@ pub(super) fn draw_behavior(f: &mut Frame, p: &Profile, set: usize, x: i32, y: i
     }
 }
 
-pub(super) fn draw(f: &mut Frame, p: &Profile, set: usize, mode: i32, x: i32, y: i32, w: i32) {
+pub(super) fn draw(f: &mut Frame, p: &Profile, set: usize, source: Source, x: i32, y: i32, w: i32) {
     f.boxy(x, y, w, HEIGHT, ROW);
     let mask = match current(p, set) {
         Ok(m) => m,
@@ -185,7 +202,7 @@ pub(super) fn draw(f: &mut Frame, p: &Profile, set: usize, mode: i32, x: i32, y:
             return;
         }
     };
-    let options = choices(p, mode);
+    let options = choices(p, source);
     let bits = visible(&options);
     let count = (mask & bits).count_ones();
     let other = (mask & !bits).count_ones();
@@ -243,6 +260,26 @@ pub(super) fn draw(f: &mut Frame, p: &Profile, set: usize, mode: i32, x: i32, y:
 #[cfg(test)]
 mod tests {
     use super::*;
+    const PS: Source = Source { live: None, preview: 1 };
+    #[test]
+    fn a_live_pad_owns_activation_buttons_even_on_a_different_output_vdf() {
+        use crate::controller::Controller::*;
+        let mut p = fixture("gyro_button 0");
+        p.controller = "controller_xbox360".into();
+        for (input, touch, capture) in [(Ds4,true,false), (DualSense,true,true),
+            (Edge,true,true), (Switch,false,true), (Switch2,false,true), (Xbox,false,false)] {
+            let source = Source { live: Some(input), preview: 0 };
+            let mask = visible(&choices(&p, source));
+            assert_eq!(mask & (1<<27) != 0, touch);
+            assert_eq!(mask & (1<<29) != 0, capture);
+            assert_eq!(mask & (1<<42) != 0, input == Edge);
+            assert_eq!(edit(&p, 0, source, "20").is_ok(), touch);
+        }
+        let p = edit(&p, 0, Source { live: Some(Ds4), preview: 0 }, "27").unwrap();
+        assert_eq!(current(&p,0).unwrap(), 1<<27);
+        let p = edit(&p, 0, Source { live: Some(Switch), preview: 1 }, "clear").unwrap();
+        assert_eq!(current(&p,0).unwrap(), 1<<27);
+    }
     fn fixture(settings: &str) -> Profile {
         Profile::parse(format!(
             r#"controller_mappings {{
@@ -258,9 +295,9 @@ mod tests {
     fn legacy_enum_and_high_bits_round_trip_without_changing_other_sets() {
         let p = fixture("gyro_button 12");
         assert_eq!(current(&p, 0).unwrap(), 1_i64 << 25);
-        let p = edit(&p, 0, 1, "2").unwrap();
-        let p = edit(&p, 0, 1, "3").unwrap();
-        let p = edit(&p, 0, 1, "20").unwrap();
+        let p = edit(&p, 0, PS, "2").unwrap();
+        let p = edit(&p, 0, PS, "3").unwrap();
+        let p = edit(&p, 0, PS, "20").unwrap();
         assert_eq!(current(&p, 0).unwrap(), 34603020);
         assert_eq!(p.read_setting(0, 0, "gyro", "gyro_button"), None);
         assert_eq!(
@@ -280,22 +317,22 @@ mod tests {
     #[test]
     fn all_and_clear_keep_unrecognized_bits_and_refuse_invalid_values() {
         let p = fixture(&format!("{GYRO_MASK} {}", 1_i64 << 47));
-        let p = edit(&p, 0, 1, "all").unwrap();
+        let p = edit(&p, 0, PS, "all").unwrap();
         assert_eq!(
             current(&p, 0).unwrap(),
-            (1_i64 << 47) | visible(&choices(&p, 1))
+            (1_i64 << 47) | visible(&choices(&p, PS))
         );
-        let p = edit(&p, 0, 1, "clear").unwrap();
+        let p = edit(&p, 0, PS, "clear").unwrap();
         assert_eq!(current(&p, 0).unwrap(), 1_i64 << 47);
-        let p = edit(&p, 0, 1, "31").unwrap();
+        let p = edit(&p, 0, PS, "31").unwrap();
         assert_eq!(current(&p, 0).unwrap(), (1_i64 << 47) | (1_i64 << 31));
-        assert!(edit(&p, 0, 1, "64").is_err());
-        assert!(edit(&fixture("gyro_button 99"), 0, 1, "all").is_err());
+        assert!(edit(&p, 0, PS, "64").is_err());
+        assert!(edit(&fixture("gyro_button 99"), 0, PS, "all").is_err());
         assert!(
             edit(
                 &fixture(&format!("{GYRO_MASK} 9223372036854775808")),
                 0,
-                1,
+                PS,
                 "3"
             )
             .is_err()

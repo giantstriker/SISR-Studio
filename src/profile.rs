@@ -1,18 +1,23 @@
 use crate::vdf::{self, Entry};
 use std::{collections::HashMap, ops::Range};
 
+#[derive(Clone)]
 pub struct Binding {
     pub source: String,
     pub trigger: String,
+    // Read from this activator when parsing, not from the last open menu.
+    pub chord_button: Option<Box<str>>,
     pub output: String,
     pub preset: Option<u32>,
     pub span: Range<usize>,
 }
+#[derive(Clone)]
 pub struct Set {
     pub id: String,
     pub title: String,
     pub rows: Vec<Binding>,
 }
+#[derive(Clone)]
 pub struct Profile {
     pub layer: Option<String>,
     pub sets: Vec<Set>,
@@ -59,6 +64,7 @@ pub(crate) fn source(group: &str, key: &str) -> String {
         "click" if group == "center_trackpad" => "中触控板",
         "button_back_left" => "左背键",
         "button_back_right" => "右背键",
+        "button_capture" if group == "switch" => "截屏键",
         "click" if group == "right_trackpad" => "触控板",
         "button_escape" => "菜单",
         "button_menu" => "返回",
@@ -68,6 +74,8 @@ pub(crate) fn source(group: &str, key: &str) -> String {
         "button_b" => "右方键",
         "button_x" => "左方键",
         "button_y" => "上方键",
+        "button_shoulder_left" if group == "switch" => "左肩键",
+        "button_shoulder_right" if group == "switch" => "右肩键",
         "left_bumper" => "左肩键",
         "right_bumper" => "右肩键",
         "button_start" => "菜单",
@@ -285,6 +293,11 @@ impl Profile {
                                     rows.push(Binding {
                                         source: source(group, &input.name),
                                         trigger: trigger(&act.name),
+                                        chord_button: act.get("settings")
+                                            .and_then(|s| s.get("chord_button"))
+                                            .and_then(|s| s.value.as_deref())
+                                            .filter(|v| !v.is_empty())
+                                            .map(Box::from),
                                         output: output(raw, &titles),
                                         preset: preset_id(raw),
                                         span: b.span.clone(),
@@ -354,6 +367,29 @@ impl Profile {
         Self::parse_selected(next, self.layer.as_deref())
     }
 }
+#[test]
+fn legacy_shoulder_names_edit_the_same_control_and_preserve_steam_keys() {
+    let fixture = include_str!("../examples/controller-test.vdf");
+    let canonical = fixture.replace("button_shoulder_left","left_bumper")
+        .replace("button_shoulder_right","right_bumper");
+    for original in [fixture, canonical.as_str()] {
+        let p = Profile::parse(original.to_owned()).unwrap();
+        for (name, command) in [
+            ("左肩键", "xinput_button SHOULDER_LEFT"),
+            ("右肩键", "xinput_button SHOULDER_RIGHT"),
+        ] {
+            let row = p.sets[0].rows.iter().position(|r|r.source == name).unwrap();
+            let next = p.replace(0,row,"key_press F9").unwrap();
+            assert_eq!(next.text, original.replacen(command,"key_press F9",1));
+            assert_eq!(next.sets[0].rows.iter().filter(|r|r.source == name).count(),1);
+            let double = p.add(0,name,1,"key_press TAB").unwrap();
+            assert_eq!(double.text.matches("left_bumper").count(), original.matches("left_bumper").count());
+            assert_eq!(double.text.matches("right_bumper").count(), original.matches("right_bumper").count());
+            assert_eq!(double.sets[0].rows.iter().filter(|r|r.source == name).count(),2);
+        }
+    }
+}
+
 #[test]
 fn edits_one_binding() {
     let s = include_str!("../examples/demo.vdf");

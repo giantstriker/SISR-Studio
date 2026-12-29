@@ -1,7 +1,7 @@
 //! A layout keeps its selected path for every controller. Only the root
 //! controller_type is device-specific when switching an existing document.
 use super::{batch, is_link, mapped, named};
-use crate::{Editor, profile::Profile, sync::Change, vdf};
+use crate::{Editor, profile::Profile, sync::{Change, conflict::{Conflict, Selection}}, vdf};
 use std::{fs, path::Path};
 
 type Family = [(&'static str, &'static str); 3];
@@ -192,6 +192,7 @@ fn save_as(
     // Without an edit timestamp the existing exact-byte guard remains authoritative.
     let path = ed.path.as_deref().ok_or("缺少映射文件")?;
     let mut expected = None;
+    let mut retained = None;
     if dirty && let Some(local) = ed.edited_at {
         let stamp = || {
             fs::metadata(path)
@@ -204,8 +205,17 @@ fn save_as(
             if remote != stamp()? || !current() {
                 return Err("布局仍在修改，已暂停保存".into());
             }
-            super::require_mapping(&Profile::parse(disk.clone())?)?;
+            let disk_profile = Profile::parse(disk.clone())?;
+            super::require_mapping(&disk_profile)?;
+            if disk != ed.profile.text {
+                let mut info = Conflict::new(ed, &disk, Some(&disk_profile), Some(remote));
+                let draft = remote >= local;
+                let older = if draft { &ed.profile.text } else { &disk };
+                info.preserve(backups, &ed.file, older, draft)?;
+                retained = Some(info);
+            }
             if remote == local && disk != ed.profile.text {
+                ed.conflict = retained;
                 return Err("两边修改时间相同，已保留草稿和磁盘文件".into());
             }
             if remote > local || disk == ed.profile.text {
@@ -214,15 +224,9 @@ fn save_as(
                 if next.base != disk {
                     return Err("Steam 正在保存布局，请稍后重试".into());
                 }
-                if disk != ed.profile.text {
-                    fs::create_dir_all(backups).map_err(|e| e.to_string())?;
-                    let name = format!(
-                        "draft-{}-{}-{}",
-                        std::process::id(),
-                        crate::version(),
-                        ed.file
-                    );
-                    crate::sync::write_file(&backups.join(name), &ed.profile.text)?;
+                if let Some(mut info) = retained {
+                    info.selection = Selection::Disk;
+                    next.conflict = Some(info);
                 }
                 *ed = next;
                 return Ok(Change::Read);
@@ -244,6 +248,10 @@ fn save_as(
         return Ok(Change::No);
     }
     // Do not discard the user's undo/redo history when a write completes.
+    if let Some(mut info) = retained {
+        info.selection = Selection::Local;
+        ed.conflict = Some(info);
+    }
     ed.profile = doc.profile;
     ed.base = doc.base;
     ed.saved = doc.saved;
@@ -273,6 +281,11 @@ fn update_as(
         let files = vec![(path.to_owned(), Some(ed.base.clone()), text.clone())];
         if saving {
             batch::commit(files, backups)?;
+            if let Err(error) = super::shared::save(path, &text, backups) {
+                // Roll back only the exact transport revision we just wrote.
+                batch::commit_transient(vec![(path.to_owned(), Some(text), ed.base.clone())], backups)?;
+                return Err(error);
+            }
         } else {
             batch::commit_transient(files, backups)?;
         }
@@ -569,6 +582,15 @@ fn simultaneous_edits_compare_edit_time_and_archive_the_loser() {
             1 => assert!(matches!(result, Ok(Change::Written))),
             _ => assert!(result.is_err()),
         }
+        let info = ed.conflict.as_ref().unwrap();
+        assert_eq!(info.selection,match order { -1=>Selection::Disk, 1=>Selection::Local, _=>Selection::Paused });
+        assert_eq!(info.disk.time, Some(t));
+        let copy=info.copy.as_ref().unwrap();
+        assert_eq!(copy.parent(),Some(backups.as_path()));
+        let preserved=fs::read_to_string(copy).unwrap();
+        assert!(preserved.contains(if order == 1 {"key_press B"}else{"key_press X"}));
+        assert!(info.local.example.ends_with(" · X"),"{}",info.local.example);
+        assert!(info.disk.example.ends_with(" · B"),"{}",info.disk.example);
         let disk = fs::read_to_string(&path).unwrap();
         if order == 1 {
             assert!(disk.contains("key_press X"))

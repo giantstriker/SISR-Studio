@@ -51,7 +51,7 @@ impl Desk {
             let badge = NAMES
                 .iter()
                 .position(|s| *s == src.as_str())
-                .map_or(src.as_str(), |i| glyph(u.get_mode(), i));
+                .map_or(src.as_str(), |i| glyph(input_mode(u), i));
             let trigger = if act == 0 {
                 "常规按压"
             } else {
@@ -60,17 +60,17 @@ impl Desk {
             let label = u
                 .get_rows()
                 .row_data(row)
-                .map(|r| output(&r.output))
+                .map(|r| mapping_keys::translated_mapping(output_mode(u), &r.output))
                 .unwrap_or_default();
             f.text(
                 x + 17,
                 y + 32,
                 311,
                 19,
-                format!("{badge} · {trigger} · {label}"),
+                format!("{} · {} · {label}", crate::i18n::tr(badge), crate::i18n::tr(trigger)),
                 12,
                 CYAN,
-            );
+            ).verbatim = true;
             let detail = if raw.starts_with("controller_action") {
                 u.get_rows()
                     .row_data(row)
@@ -147,7 +147,7 @@ impl Desk {
                     y + 396,
                     173,
                     30,
-                    format!("修饰键 · {}", CHORD[self.modifier].1),
+                    format!("修饰键 · {}", current_modifier(u, p, self.modifier)),
                     "chord",
                     KEY,
                 );
@@ -532,7 +532,7 @@ impl Desk {
                 let hh = row_height(key, limit);
                 if yy + hh > y + 99 && yy < f.h - 29 {
                     if key == advanced::GYRO_MASK {
-                        gyro::draw(f, p, set, u.get_mode(), x + 17, yy, 427 - gutter);
+                        gyro::draw(f, p, set, gyro::source(u), x + 17, yy, 427 - gutter);
                         yy += hh + 6;
                         continue;
                     }
