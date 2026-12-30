@@ -72,7 +72,8 @@ def verify(package, out, lang, scale, binary=None):
     with tempfile.TemporaryDirectory(prefix='sisr-ux-qa-') as tmp:
         folder = Path(tmp)
         checks = runpy.run_path(str(ROOT / 'tools/qa/verify-release.py'))
-        with zipfile.ZipFile(package / checks['ZIP']) as z:
+        zip_name, _ = checks['release_names'](package)
+        with zipfile.ZipFile(package / zip_name) as z:
             checks['check_members'](z.namelist())
             z.extractall(folder)
         app = folder / checks['APP']

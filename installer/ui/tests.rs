@@ -1,6 +1,14 @@
 use super::*;
 
 #[test]
+fn package_version_follows_the_release_channel() {
+    assert_eq!(version::display("1.0.0"), "1.0.0");
+    assert_eq!(version::display("0.3.1-beta"), "0.3.1 Beta");
+    assert_eq!(version::display("0.4.0-rc.2"), "0.4.0 RC 2");
+    assert!(setup_label().ends_with(&version::display(version())));
+}
+
+#[test]
 fn windows_fit_the_work_area_including_mixed_dpi_desktops() {
     for (width, height, dpi) in [
         (1920, 1032, 96),
@@ -46,6 +54,7 @@ fn native_setup_keeps_choices_and_retries_in_one_window() {
     // No driver or package is ever launched by this test. The real controls
     // are created hidden; use an invalid path to exercise initial validation.
     assert_eq!(unsafe { IsWindowVisible(h) }, 0);
+    assert_eq!(native::text(h), format!("SISR Studio {}", setup_label()));
     assert!(item(h, 108).is_null()); // removed automatic Steam checkbox
     assert!(view().plan.desktop);
     assert_eq!(view().plan.drivers, Drivers::default());

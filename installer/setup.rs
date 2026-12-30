@@ -647,10 +647,21 @@ mod usbip;
 
 use flow::{Drivers, Installed, Plan, Reporter, Step};
 
+mod version;
+
 fn version() -> &'static str {
-    include_str!("../Cargo.toml").lines()
-        .find_map(|s| s.strip_prefix("version = \"").and_then(|v| v.strip_suffix('"')))
-        .unwrap_or("0.3.1-beta")
+    // Setup is compiled directly with rustc. Use the same package as Cargo.
+    include_str!("../Cargo.toml")
+        .split_once("[package]")
+        .and_then(|(_, package)| {
+            package.lines().map(str::trim)
+                .take_while(|line| !line.starts_with('['))
+                .filter_map(|line| line.split_once('='))
+                .find(|(key, _)| key.trim() == "version")
+                .and_then(|(_, raw)| raw.trim().strip_prefix('"')?.split_once('"'))
+                .map(|(value, _)| value)
+        })
+        .expect("Missing Cargo package version")
 }
 
 fn driver_exit(label: &str, code: i32, msi: bool) -> Result<bool, String> {

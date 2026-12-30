@@ -98,7 +98,7 @@ def verify(dist, out, rendered, reference):
     if reference is not None and reference.resolve() == rendered.resolve():
         raise ValueError('Refusing to overwrite UI references')
     artifact = release_checks['check_portable'](dist, require_staging=True)
-    release = dist/release_checks['ZIP']
+    release = dist/artifact['zip']
     files = artifact['files']
     results = {'zip_sha256': artifact['sha256'], 'setup_sha256': artifact['setup_sha256'],
                'package_files': len(files), 'reference_states': 0, 'ui_comparison': 'skipped-no-reference'}

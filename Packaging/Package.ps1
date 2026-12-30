@@ -39,12 +39,17 @@ try {
     }
     Invoke-CheckedScript './installer/build-setup.ps1'
     Invoke-CheckedScript './verify-release.ps1'
-    $files=@('SISR-Studio-Setup-win-x64.exe','SISR-Studio-Portable-win-x64.zip')
+    . "$project/installer/release-info.ps1"
+    $info = Get-StudioReleaseInfo $project
+    $files = @($info.Setup, $info.Portable)
     $hashes=foreach($name in $files){
         $dest=Join-Path $release $name
         Copy-Item -LiteralPath "$project\dist\$name" -Destination $dest -Force
-        "$((Get-FileHash -LiteralPath $dest).Hash)  $name"
+        "$((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash)  $name"
     }
-    $hashes | Set-Content -LiteralPath "$release\SHA256.txt" -Encoding ascii
-    Write-Host "Ready: $release"
+    $hashes | Set-Content -LiteralPath "$release\$($info.Checksums)" -Encoding ascii
+    & python ./tools/qa/verify-release.py --portable $release --report "$project/verification/rust/release-$($info.Version).json"
+    if ($LASTEXITCODE) { throw 'Final release verification failed' }
+    Write-Host "Ready $($info.Display) in $release"
+    Write-Host $info.Setup $info.Portable $info.Checksums
 } finally {Pop-Location}

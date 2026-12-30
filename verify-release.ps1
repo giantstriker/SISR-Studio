@@ -45,8 +45,13 @@ if (Test-Path $hidHide) {
     Check "HidHide standalone EXE size > 7MB" ($len -gt 7000000) "($([math]::Round($len/1MB,2)) MB)"
 }
 
-$zip = Join-Path $root 'dist\SISR-Studio-Portable-win-x64.zip'
-$setup = Join-Path $root 'dist\SISR-Studio-Setup-win-x64.exe'
+. "$root/installer/release-info.ps1"
+$info = Get-StudioReleaseInfo $root
+$zip = Join-Path $root "dist/$($info.Portable)"
+$setup = Join-Path $root "dist/$($info.Setup)"
+Assert-StudioBinaryVersion "$p\SISR Studio.exe" $info 'SISR Studio.exe'
+Assert-StudioBinaryVersion "$p\Uninstall.exe" $info 'Uninstall.exe'
+Assert-StudioBinaryVersion $setup $info $info.Setup
 Check "Portable ZIP exists" (Test-Path $zip)
 Check "Setup EXE exists" (Test-Path $setup)
 

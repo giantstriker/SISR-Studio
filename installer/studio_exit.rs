@@ -153,6 +153,7 @@ mod tests {
             "Steam Input Studio Rust.exe",
             "GIH.Switch.exe",
             "SISR-Studio-Setup-win-x64.exe",
+            "SISR-Studio-0.3.1-beta-Setup-win-x64.exe",
         ] {
             assert!(!studio_name(OsStr::new(image)));
         }

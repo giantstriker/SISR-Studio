@@ -18,7 +18,7 @@ function Get-StudioInputDigest {
             $paths.Add([IO.Path]::GetRelativePath($root,$file.FullName))
         }
     }
-    foreach ($file in 'Cargo.toml','Cargo.lock','resources.rc','assets/app.ico','build.rs') {
+    foreach ($file in 'Cargo.toml','Cargo.lock','resources.rc','installer/version.rs','assets/app.ico','build.rs') {
         $paths.Add($file)
     }
     $paths.Sort([StringComparer]::Ordinal)

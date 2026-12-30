@@ -164,7 +164,7 @@ impl View {
         c.emblem();
         c.text(50, 0, 106, BAR_H, "SISR Studio", 15, WHITE, true, 0);
         c.fill(159, 14, 1, 16, 0x353d49);
-        c.label(173, 0, 180, BAR_H, "安装程序", DIM);
+        c.label(173, 0, 394, BAR_H, setup_label(), DIM);
         c.fill(1, FOOT, WIDTH - 2, 1, EDGE);
         c.fill(1, FOOT + 1, WIDTH - 2, HEIGHT - FOOT - 2, BAR);
         let foot = |s: &str, tint| c.label(30, FOOT + 1, 338, HEIGHT - FOOT - 2, s, tint);
@@ -193,10 +193,7 @@ impl View {
                     },
                 );
                 if self.feedback.is_empty() {
-                    foot(
-                        &format!("{}   ·   Windows x64", version().replace("-beta", " Beta")),
-                        DIM,
-                    );
+                    foot("Windows x64", DIM);
                 } else {
                     foot(&self.feedback, if self.error { RED } else { CYAN });
                 }

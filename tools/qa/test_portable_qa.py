@@ -31,6 +31,45 @@ def fixture_log():
 
 
 class PortableChecks(unittest.TestCase):
+    def test_versioned_pairs_take_priority_over_older_and_unversioned_files(self):
+        select = shipping['release_names']
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(select.__globals__, {'root': Path(tmp)}):
+            d = Path(tmp)
+            for name in (shipping['ZIP'], shipping['SETUP']):
+                (d/name).touch()
+            for version in ('2.0.0-beta', '2.0.0-rc.2', '2.0.0'):
+                (d/'Cargo.toml').write_text(f'[package]\nversion = "{version}"\n', 'utf-8')
+                prefix = f'SISR-Studio-{version}-'
+                files = (prefix+'Portable-win-x64.zip', prefix+'Setup-win-x64.exe')
+                for name in files:
+                    (d/name).touch()
+                self.assertEqual(select(d), files)
+
+    def test_an_incomplete_release_never_borrows_another_versions_installer(self):
+        select = shipping['release_names']
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(select.__globals__, {'root': Path(tmp)}):
+            d = Path(tmp)
+            (d/'Cargo.toml').write_text('[package]\nversion = "3.0.0"\n', 'utf-8')
+            (d/shipping['SETUP']).touch()
+            (d/shipping['ZIP']).touch()
+            self.assertEqual(select(d), (shipping['ZIP'], shipping['SETUP']))
+            (d/'SISR-Studio-3.0.0-Portable-win-x64.zip').touch()
+            self.assertEqual(select(d)[1], 'SISR-Studio-3.0.0-Setup-win-x64.exe')
+            (d/'Cargo.toml').write_text('[package]\nversion = "4.0.0"\n', 'utf-8')
+            with self.assertRaisesRegex(ValueError, 'Multiple Studio releases'):
+                select(d)
+
+    def test_renamed_setup_cannot_pass_as_a_different_version(self):
+        check = shipping['check_payload']
+        name = 'SISR-Studio-2.0.0-Setup-win-x64.exe'
+        stub = name.encode('utf-16-le')
+        payload = b'ZIP'
+        setup = stub + payload + b'SISRPAYL' + len(stub).to_bytes(8, 'little')
+        with patch.dict(check.__globals__, {'pe_check': lambda data: {'architecture': 'x64'}}):
+            self.assertEqual(check(setup, payload, original_name=name), shipping['digest'](payload))
+            with self.assertRaisesRegex(ValueError, 'original filename'):
+                check(setup, payload, original_name=name.replace('2.0.0', '3.0.0'))
+
     def test_missing_ps_face_does_not_pass_with_only_a_prefix(self):
         with Image.new('RGB', (1400,880), '#4a391a') as image:
             image.paste('white', (425, 828, 439, 838))

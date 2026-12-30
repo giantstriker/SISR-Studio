@@ -170,7 +170,7 @@ def check_stage(stage, preparing=False):
     check_members(names)
 
 
-def check_payload(setup, payload, *, require_digest=False):
+def check_payload(setup, payload, *, require_digest=False, original_name=None):
     offset = int.from_bytes(setup[-8:], 'little')
     if (setup[-16:-8] != b'SISRPAYL' or offset < 64 or offset+len(payload)+16 != len(setup)
             or setup[offset:-16] != payload):
@@ -180,10 +180,37 @@ def check_payload(setup, payload, *, require_digest=False):
         raise ValueError('Invalid setup architecture')
     # Older published packages can still be inspected. New staged builds must
     # embed the digest that setup checks before it closes Studio.
+    if original_name and original_name.encode('utf-16-le') not in stub:
+        raise ValueError('Setup original filename does not match the release version')
     checksum = digest(payload)
     if require_digest and checksum.upper().encode('ascii') not in stub:
         raise ValueError('Setup is missing the matching embedded ZIP digest')
     return checksum
+
+
+def release_names(directory):
+    """Select one exact pair, even when several releases share a directory."""
+    manifest = (root/'Cargo.toml').read_text(encoding='utf-8')
+    package = re.search(r'(?ms)^\[package\][^\r\n]*\r?\n(.*?)(?=^\[|\Z)', manifest)
+    match = package and re.search(r'(?m)^\s*version\s*=\s*"([\w.-]+)"', package[1])
+    if not match:
+        raise ValueError('Missing Cargo package version')
+    expected = f'SISR-Studio-{match[1]}-'
+    candidates = set()
+    for path in directory.iterdir():
+        m = re.fullmatch(r'(SISR-Studio-(?:\d+\.\d+\.\d+(?:-[\w.-]+)?-)?)'
+                         r'(?:Portable-win-x64\.zip|Setup-win-x64\.exe)', path.name)
+        if m:
+            candidates.add(m[1])
+    if expected in candidates:
+        prefix = expected
+    elif len(candidates) == 1:
+        prefix = candidates.pop()
+    elif not candidates:
+        raise FileNotFoundError(f'No Studio package in {directory}')
+    else:
+        raise ValueError(f'Multiple Studio releases in {directory}, none matching {match[1]}')
+    return prefix + 'Portable-win-x64.zip', prefix + 'Setup-win-x64.exe'
 
 
 def check_portable(directory, require_staging=False):
@@ -191,15 +218,23 @@ def check_portable(directory, require_staging=False):
     if not __debug__:
         raise RuntimeError('Run without -O')
     check_install_manifest()
-    release = directory/ZIP
-    setup = (directory/SETUP).read_bytes()
+    zip_name, setup_name = release_names(directory)
+    release = directory/zip_name
+    setup = (directory/setup_name).read_bytes()
     payload = release.read_bytes()
     stage = directory/'SISR-Studio-Portable'
     staged = require_staging or stage.exists()
-    checksum = check_payload(setup, payload, require_digest=staged)
-    result = {'zip': release.name, 'bytes': len(payload), 'sha256': checksum,
+    checksum = check_payload(setup, payload, require_digest=staged or zip_name != ZIP,
+                             original_name=setup_name if setup_name != SETUP else None)
+    result = {'zip': release.name, 'setup': setup_name, 'bytes': len(payload), 'sha256': checksum,
               'setup_sha256': digest(setup), 'files': {}}
     del payload, setup
+    if setup_name != SETUP:
+        listing = directory / (setup_name.removesuffix('Setup-win-x64.exe') + 'SHA256.txt')
+        if listing.exists():
+            expected = [f"{result['setup_sha256'].upper()}  {setup_name}", f"{checksum.upper()}  {zip_name}"]
+            if listing.read_text('ascii').splitlines() != expected:
+                raise ValueError(f'Mismatched release checksums: {listing.name}')
     if staged:
         if not stage.is_dir():
             raise FileNotFoundError(stage)

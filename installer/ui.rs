@@ -12,6 +12,11 @@ mod tests;
 use layout::*;
 use native::*;
 
+fn setup_label() -> &'static str {
+    static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LABEL.get_or_init(|| format!("安装程序 · {}", version::display(version())))
+}
+
 #[derive(Clone)]
 enum Page {
     Ready,

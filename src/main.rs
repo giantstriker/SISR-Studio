@@ -54,10 +54,7 @@ use ui::{Mapping, Studio};
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 
 // Display only. The Steam shortcut name and existing layout directories are separate identities.
-const WINDOW_TITLE: &str = concat!(
-    "SISR Studio ", env!("CARGO_PKG_VERSION_MAJOR"), ".",
-    env!("CARGO_PKG_VERSION_MINOR"), ".", env!("CARGO_PKG_VERSION_PATCH"), " Beta"
-);
+const WINDOW_TITLE: &str = concat!("SISR Studio ", env!("SISR_DISPLAY_VERSION"));
 const PRODUCT_NAME: &str = "SISR Studio";
 
 fn dialog_title(action: &str) -> Vec<u16> {

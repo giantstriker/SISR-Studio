@@ -463,7 +463,7 @@ pub(super) fn create(plan: Plan, dpi: i32) -> HWND {
         CreateWindowExW(
             0x40000,
             class.as_ptr(),
-            wide("SISR Studio 安装程序").as_ptr(),
+            wide(&format!("SISR Studio {}", setup_label())).as_ptr(),
             style,
             r.left,
             r.top,
