@@ -1,19 +1,14 @@
 # SISR Studio
 
-[简体中文](README.zh-CN.md) · **[User manual](docs/USER-GUIDE.md)** · [Download for Windows x64](https://github.com/giantstriker/SISR-Studio/releases/latest)
+[简体中文](README.zh-CN.md) · **[Download for Windows x64](https://github.com/giantstriker/SISR-Studio/releases/latest)** · [User guide](docs/USER-GUIDE.md)
 
-SISR Studio is a Windows application for editing Steam Input layouts and using them with games and applications outside Steam.
+Remap your controller with Steam Input for Steam games, non-Steam games and desktop apps.
 
-## What the upstream project does
+- **Virtual controllers** — Choose Xbox, PlayStation or Switch output. Play an Xbox-only game with a PlayStation controller and keep the touchpad for shortcuts.
+- **Buttons and motion** — Set up long presses, double taps, chords, macros and virtual menus. Tune sticks, triggers and gyro aiming.
+- **Game layouts** — Switch layouts by game, use action sets for walking and driving, and edit controls while playing.
+- **Testing and backups** — Compare input and output, test motion and rumble, and restore saved layouts.
 
-[**Alia5/SISR**](https://github.com/Alia5/SISR) stands for **Steam Input System Redirector**. Steam Input applies your layout. SISR forwards the resulting controller input to the operating system through a virtual controller provided by [VIIPER](https://github.com/Alia5/VIIPER). The upstream project supports local and network forwarding.
+[SISR](https://github.com/Alia5/SISR) uses [VIIPER](https://github.com/Alia5/VIIPER) to send mapped input to a virtual controller. Studio is an unofficial Windows fork that adds layout editing and testing.
 
-## What this repository adds
-
-**SISR Studio** is an unofficial fork focused on local use. It integrates the relay with a graphical layout editor, so you can configure a controller and see what it sends from the same window.
-
-- **Edit layouts** on a controller diagram, including action sets, macros, sticks, touchpads and gyro response curves.
-- **Choose where input goes.** Edit a running Steam game’s layout directly, or use a virtual Xbox, PlayStation or Switch controller in Global mode.
-- **Check the result.** Compare physical input with virtual output, manage controller visibility, test vibration and restore earlier layouts.
-
-[Read the manual](docs/USER-GUIDE.md) · [Build from source](docs/USER-GUIDE.md#development) · [GPL-3.0-only](LICENSE)
+[GPL-3.0-only](LICENSE) · [Third-party licenses](Licenses/)
