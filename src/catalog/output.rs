@@ -43,6 +43,49 @@ fn kind_for(mode: i32, game: bool) -> Result<&'static str, String> {
 
 // Preserve the title, URL, capabilities, comments, nested keys and unknown
 // settings byte for byte. Refuse malformed or ambiguous root declarations.
+// Steam's mode-shift target is a bare group ID, without the empty
+// display-name fields emitted by earlier Studio versions for normal commands.
+fn repair_shift_tokens(text: &mut String) -> Result<(), String> {
+    if !text.contains("mode_shift ") { return Ok(()); }
+    let root = vdf::read(text)?;
+    let mut replacements = Vec::new();
+    for binding in root.all("group")
+        .filter_map(|g| g.get("inputs"))
+        .flat_map(|inputs| &inputs.children)
+        .filter_map(|input| input.get("activators"))
+        .flat_map(|acts| &acts.children)
+        .filter_map(|act| act.get("bindings"))
+        .flat_map(|bindings| bindings.all("binding"))
+    {
+        let Some(cmd) = binding.value.as_deref().and_then(|v| v.strip_suffix(", , ")) else { continue };
+        let mut parts = cmd.split_whitespace();
+        if let (Some("mode_shift"), Some(src), Some(id), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && src.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && id.parse::<u32>().is_ok()
+        {
+            replacements.push((binding.span.clone(), vdf::quote(cmd)));
+        }
+    }
+    for (span, value) in replacements.into_iter().rev() {
+        text.replace_range(span, &value);
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_touch_shift_keeps_only_the_bare_group_id() {
+    let input = r#"controller_mappings { group { inputs { touch { activators { Full_Press { bindings {
+        binding "mode_shift right_joystick 45, , "
+        binding "key_press 3, , "
+        binding "mode_shift joystick 9, custom, "
+    } } } } } } }"#;
+    let mut text = input.to_string();
+    repair_shift_tokens(&mut text).unwrap();
+    repair_shift_tokens(&mut text).unwrap();
+    assert_eq!(text, input.replace("right_joystick 45, , ", "right_joystick 45"));
+}
+
 pub(super) fn typed(source: &str, kind: &str) -> Result<String, String> {
     let root = vdf::read(source)?;
     let mut entries = root.all("controller_type");
@@ -79,6 +122,7 @@ pub(super) fn typed(source: &str, kind: &str) -> Result<String, String> {
             &format!("{newline}\t\"controller_type\"\t{}{end}", vdf::quote(kind)),
         );
     }
+    repair_shift_tokens(&mut text)?;
     if crate::motion_ms::enabled()
         && let Ok((converted, true)) = crate::motion_ms::enforce_vdf_lossless_base(&text)
     {

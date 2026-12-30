@@ -52,7 +52,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::*;
 // Display only. The Steam shortcut name and existing layout directories are separate identities.
 const WINDOW_TITLE: &str = concat!(
     "SISR Studio ", env!("CARGO_PKG_VERSION_MAJOR"), ".",
-    env!("CARGO_PKG_VERSION_MINOR"), ".", env!("CARGO_PKG_VERSION_PATCH"), " Alpha"
+    env!("CARGO_PKG_VERSION_MINOR"), ".", env!("CARGO_PKG_VERSION_PATCH"), " Beta"
 );
 const PRODUCT_NAME: &str = "SISR Studio";
 
@@ -425,9 +425,6 @@ impl Editor {
                 .map(|s| SharedString::from(&s.title)),
         );
         w.set_targets(ModelRc::from(targets.as_slice()));
-        let [show, hide] = self.profile.cursor();
-        w.set_shown(show);
-        w.set_hidden(hide);
         w.set_gyro(self.profile.gyro(set));
         let mouse = |source: &str| {
             self.profile.quick_mode(set, source).as_deref() == Some("joystick_mouse")
@@ -648,6 +645,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let w = Studio::new()?;
+    w.on_matches_shift(|mask, held| mask & held != 0);
     w.set_window_caption(WINDOW_TITLE.into());
     if !exit_guard::install() {
         eprintln!("未检测到可保护的窗口事件队列，仍可通过主窗口正常退出。");
@@ -662,6 +660,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let smoke = args.first().is_some_and(|s| s == "--smoke");
     i18n::install(&w, &preferences, smoke);
     desktop::theme::init(&w, &preferences, smoke);
+    // UX tests run two isolated instances and check the same startup path.
+    w.set_extended_sequences(desktop::extends_sequences(&preferences));
     if regular {
         motion_ms::init_idle_calibration(&preferences);
         let _ = motion_ms::enabled();
@@ -883,6 +883,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if pending_mode.get().is_some()
                 || w.get_timeline()
                 || w.get_block_sync()
+                || (w.get_choosing_command() && !w.get_entry().is_empty())
                 || w.get_pointer_owner() != 0
             {
                 return;
@@ -940,7 +941,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(sync::Change::No) => {}
                 Ok(sync::Change::Read) => {
                     w.set_sync_result(0);
-                    if !w.get_syncing() { ed.delays.cancel(); }
+                    if !w.get_syncing() || !w.get_extended_sequences() { ed.delays.cancel(); }
                     ed.draw_external(&w, w.get_set_index() as usize);
                     w.set_status("已加载其他应用对布局的更改".into());
                     // A file notification is not an instruction to re-select Steam's layout.
@@ -1075,6 +1076,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weak = w.as_weak();
     let test_catalog = args.first().is_some_and(|arg| arg == "--smoke")
         .then(smoke::TestCatalog::new).transpose()?;
+    let fixture_settings = test_catalog.as_ref().map(|fixture| fixture.0.join("Data"));
     w.on_refresh(move || {
         let Some(ui) = weak.upgrade() else { return };
         let (dest, mut list) = match &test_catalog {
@@ -1108,10 +1110,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     c.arg(d);
                     c
                 }
-                4 => {
-                    return desktop::launch(Path::new("steam://settings/controller"))
-                        .map(|_| "已打开 Steam 控制器设置".into());
-                }
                 _ => return Err("无效操作".into()),
             };
             cmd.spawn().map_err(|e| e.to_string())?;
@@ -1140,7 +1138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(other) => {
                     *ed = other;
                     ed.draw(&ui, 0);
-                    if !ui.get_running() {
+                    if !ui.get_running() && ui.get_paused_device() < 0 {
                         ui.set_mode(match ui.get_pad().as_str() {
                             "ps" => 1,
                             "ns" => 2,
@@ -1178,10 +1176,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             next,
             "已更新当前操作集",
         );
-    });
-    bind!(on_cursor, |ui, ed, kind, idx| {
-        let next = ed.profile.set_cursor(kind as usize, idx as usize);
-        ed.apply(&ui, ui.get_set_index() as usize, next, "已更新光标切换规则");
     });
     bind!(on_change_set, |ui, ed, i| {
         let Ok(index) = usize::try_from(i) else { return };
@@ -1368,7 +1362,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         w.set_status(startup_status);
     }
     if let Some(e) = retention_error { notify(&w, -1, format!("备份归档未完成 · {e}")); }
-    let (desk, _draw) = desktop::wire(&w, state.clone(), timeline_ref, live, files.clone(), destinations.clone(), menu_pending);
+    let (desk, draw_timer) = desktop::wire(&w, state.clone(), timeline_ref, live, files.clone(), destinations.clone(), menu_pending);
+    desk.borrow_mut().fixture_settings = fixture_settings;
     let weak = w.as_weak();
     let access = Rc::downgrade(&desk);
     let eng = engine.clone();
@@ -1376,6 +1371,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(w) = weak.upgrade() {
             let starting = !w.get_running() && !w.get_game_mode()
                 && w.get_startup_check().is_empty() && engine::steam_session();
+            if !w.get_running() && hid::winusb::input_stopped() { return; }
             // Menu actions already hold Desk and prepare access themselves.
             if starting && let Some(desk) = access.upgrade()
                 && let Ok(mut d) = desk.try_borrow_mut() {
@@ -1435,7 +1431,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         slint::CloseRequestResponse::HideWindow
     });
     if args.first().is_some_and(|a| a == "--smoke") {
-        // QA switches modes in the fixture. Never auto-create a layout in a real game.
+        // A UI test may advance Slint timers to verify real pointer dwell.
+        // Keep the sampling, hardware access, output and sync callbacks stopped.
+        // The smoke harness paints frames explicitly.
+        draw_timer.stop();
+        timer.stop();
         game_timer.stop();
         file_timer.stop();
         let result = smoke::run(w, &args, desk, state, files, destinations);
@@ -1461,6 +1461,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     desk.borrow_mut().custom_games = desktop::game_panel::custom_paths(&preferences["GamePanelGames"]);
     desktop::game_panel::load_shortcut(preferences["GamePanelShortcut"].as_u64());
     w.set_panel_enabled(preferences["GamePanel"].as_bool().unwrap_or(true));
+    if regular { desktop::game_panel::start_brake(&w, preferences["MappingStopShortcut"].as_u64()); }
     let _game_panel = regular.then(|| desktop::game_panel::wire(&w, &desk, &state));
     let _isolation = boot.then(|| isolation::Session::start(&w));
     let _startup = boot.then(|| startup_cycle::start(&w, game));

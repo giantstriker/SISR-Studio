@@ -41,6 +41,24 @@ pub fn resolve(family: i32, model: i32) -> i32 {
         _ => family,
     }
 }
+// Output identity survives missing Windows readback during an intentional pause.
+pub fn family_of(device: i32) -> Option<i32> {
+    match device {
+        0 => Some(0),
+        1 | 3 | 4 => Some(1),
+        2 | 5 => Some(2),
+        _ => None,
+    }
+}
+
+#[test]
+fn pause_keeps_all_six_models_in_the_selected_family() {
+    for (device, family) in [(0,0),(1,1),(3,1),(4,1),(2,2),(5,2)] {
+        assert_eq!(family_of(device), Some(family));
+    }
+    assert_eq!(family_of(-1), None);
+}
+
 pub fn wanted(family: i32) -> i32 {
     if family == 2 {
         ns_resolve(ns_model())

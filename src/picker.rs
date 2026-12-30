@@ -205,6 +205,57 @@ pub const TABS: [&[Key]; 5] = [
 
 // Both entry points dispatch the same ordered commands. No desktop operation
 // is executed when the user chooses a binding.
+pub(crate) const MEDIA: &[(&str, &str)] = &[
+    ("静音", "key_press MUTE"),
+    ("播放", "key_press PLAY"),
+    ("停止播放", "key_press STOP"),
+    ("上一曲", "key_press PREV_TRACK"),
+    ("下一曲", "key_press NEXT_TRACK"),
+    ("提高音量键", "key_press VOLUME_UP"),
+    ("降低音量键", "key_press VOLUME_DOWN"),
+];
+pub(crate) const STICKS: &[(&str, &str)] = &[
+    ("左摇杆上", "xinput_button LSTICK_UP"),
+    ("左摇杆下", "xinput_button LSTICK_DOWN"),
+    ("左摇杆左", "xinput_button LSTICK_LEFT"),
+    ("左摇杆右", "xinput_button LSTICK_RIGHT"),
+    ("右摇杆上", "xinput_button RSTICK_UP"),
+    ("右摇杆下", "xinput_button RSTICK_DOWN"),
+    ("右摇杆左", "xinput_button RSTICK_LEFT"),
+    ("右摇杆右", "xinput_button RSTICK_RIGHT"),
+];
+pub(crate) const DEVICE_ACTIONS: &[(&str, &str)] = &[
+    ("最小化大屏幕", "controller_action bigpicture_minimize"),
+    ("切换原始模式", "controller_action toggle_lizard"),
+];
+pub(crate) const POWER: &[(&str, &str, &str)] = &[
+    (
+        "系统睡眠",
+        "controller_action host_suspend",
+        "触发此按键可能让电脑睡眠。确认绑定？",
+    ),
+    (
+        "重启系统",
+        "controller_action host_restart",
+        "触发此按键可能重启电脑，未保存的数据会丢失。确认绑定？",
+    ),
+    (
+        "关闭系统",
+        "controller_action host_poweroff",
+        "触发此按键可能关闭电脑，未保存的数据会丢失。确认绑定？",
+    ),
+];
+
+pub const PLAYER_NUMBER: &str = "controller_action change_player_number";
+
+pub fn player_number(command: &str) -> Option<u8> {
+    let (prefix, val) = command.trim().rsplit_once(' ')?;
+    if !prefix.eq_ignore_ascii_case(PLAYER_NUMBER) {
+        return None;
+    }
+    val.parse::<u8>().ok().filter(|n| (1..=4).contains(n))
+}
+
 pub const SYSTEM: [(&str, &str); 16] = [
     ("截图", "controller_action SCREENSHOT"),
     ("切换手动录制", "controller_action gr_toggle"),
@@ -213,7 +264,7 @@ pub const SYSTEM: [(&str, &str); 16] = [
     ("显示键盘", "controller_action SHOW_KEYBOARD"),
     ("切换放大器", "controller_action toggle_magnifier"),
     ("强制游戏关闭", "controller_action quit_application"),
-    ("更改玩家位置", "controller_action change_player_number"),
+    ("更改玩家位置", PLAYER_NUMBER),
     ("触摸屏原生支持", "controller_action ts_n"),
     ("触摸屏左键点击", "controller_action ts_lc"),
     ("触摸屏右键点击", "controller_action ts_rc"),
@@ -232,9 +283,9 @@ pub const CAMERA: [(&str, &str); 3] = [
     ("朝着输入方向", "controller_action turn_to_face_direction"),
 ];
 
-/// Steam saves the command and both signed coordinates before the VDF
-/// binding's comma-separated name and metadata.
-pub fn mouse_motion(command: &str) -> Option<(&'static str, i32, i32)> {
+/// The optional third integer of MOUSE_POSITION controls whether to restore
+/// the cursor on release. An absent flag is distinct from an explicit zero.
+pub fn mouse_parameters(command: &str) -> Option<(&'static str, i32, i32, Option<bool>)> {
     let mut fields = command.split_whitespace();
     let kind = fields.next()?;
     let action = fields.next()?;
@@ -244,7 +295,39 @@ pub fn mouse_motion(command: &str) -> Option<(&'static str, i32, i32)> {
             .is_some_and(|(k, a)| k.eq_ignore_ascii_case(kind) && a.eq_ignore_ascii_case(action))
     })?;
     let (x, y) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
-    fields.next().is_none().then_some((cmd, x, y))
+    let restore = match fields.next() {
+        None => None,
+        Some("0") => Some(false),
+        Some("1") if cmd == MOUSE_POSITION => Some(true),
+        _ => return None,
+    };
+    fields.next().is_none().then_some((cmd, x, y, restore))
+}
+
+pub fn mouse_motion(command: &str) -> Option<(&'static str, i32, i32)> {
+    mouse_parameters(command).map(|(kind, x, y, _)| (kind, x, y))
+}
+
+pub fn mouse_command(kind: &str, x: i32, y: i32, restore: Option<bool>) -> String {
+    let mut cmd = format!("{kind} {x} {y}");
+    if let Some(value) = restore {
+        cmd.push_str(if kind == MOUSE_POSITION && value { " 1" } else { " 0" });
+    }
+    cmd
+}
+
+#[test]
+fn optional_mouse_restore_is_lossless_and_never_leaks_into_relative_motion() {
+    for (kind, flag) in [(MOUSE_POSITION, None), (MOUSE_POSITION, Some(false)), (MOUSE_POSITION, Some(true)),
+                         (MOUSE_DELTA, None), (MOUSE_DELTA, Some(false))] {
+        let cmd = mouse_command(kind, -240, 75, flag);
+        assert_eq!(mouse_parameters(&cmd), Some((kind, -240, 75, flag)));
+        assert_eq!(mouse_motion(&cmd.to_lowercase()), Some((kind, -240, 75)));
+    }
+    for tail in ["1 more", "2", "0 0", "-1", "false"] {
+        assert!(mouse_parameters(&format!("{MOUSE_POSITION} 1 2 {tail}")).is_none());
+    }
+    assert!(mouse_parameters(&format!("{MOUSE_DELTA} 1 2 1")).is_none());
 }
 
 pub fn mouse_caption(command: &str) -> Option<String> {
@@ -300,6 +383,37 @@ pub fn system_view() -> impl Iterator<Item = (&'static str, &'static str)> {
     SYSTEM.into_iter().chain(CAMERA)
 }
 
+pub fn camera_index(command: &str) -> Option<usize> {
+    let mut words = command.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("controller_action") {
+        return None;
+    }
+    let name = words.next()?;
+    CAMERA.iter().position(|(_, cmd)| {
+        cmd.split_once(' ')
+            .is_some_and(|(_, token)| name.eq_ignore_ascii_case(token))
+    })
+}
+
 pub fn system_view_label(command: &str) -> Option<&'static str> {
-    system_view().find_map(|(label, cmd)| cmd.eq_ignore_ascii_case(command).then_some(label))
+    if let Some(index) = camera_index(command) {
+        return Some(if index == 1 && command.split_whitespace().nth(2).is_some() {
+            "转动视角"
+        } else {
+            CAMERA[index].0
+        });
+    }
+    if player_number(command).is_some() {
+        return Some("更改玩家位置");
+    }
+    let mut words = command.split_whitespace();
+    if words.next().is_some_and(|s| s.eq_ignore_ascii_case("controller_action"))
+        && words.next().is_some_and(|s| s.eq_ignore_ascii_case("set_led")) {
+        return Some("手柄灯光");
+    }
+    system_view()
+        .chain(MEDIA.iter().copied())
+        .chain(DEVICE_ACTIONS.iter().copied())
+        .chain(POWER.iter().map(|&(label,cmd,_)| (label,cmd)))
+        .find_map(|(label, cmd)| cmd.eq_ignore_ascii_case(command).then_some(label))
 }

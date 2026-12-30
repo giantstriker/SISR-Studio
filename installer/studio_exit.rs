@@ -6,20 +6,16 @@ use super::*;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
 
-pub(super) const FOREGROUND: u32 = 0x10000;
 pub(super) const CANCELLED: &str = "已取消安装";
 const BUDGET: Duration = Duration::from_secs(30);
 const STARTUP_GRACE: Duration = Duration::from_millis(1500);
 const GW_OWNER: u32 = 4;
 const WAIT_TIMEOUT: u32 = 258;
-const SW_RESTORE: i32 = 9;
 
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetClassNameW(window: HWND, buf: *mut u16, max: i32) -> i32;
     fn IsWindowEnabled(window: HWND) -> i32;
-    fn IsIconic(window: HWND) -> i32;
-    fn ShowWindowAsync(window: HWND, how: i32) -> i32;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +34,7 @@ impl Wait {
         true
     }
 
-    fn finish<T>(&mut self, result: Result<T, String>) -> Result<T, String> {
+    pub(super) fn finish<T>(&mut self, result: Result<T, String>) -> Result<T, String> {
         // Close the cancellation window and consume the last cancellation
         // atomically before driver recovery / file publication may begin.
         if std::mem::replace(self, Self::Idle) == Self::Cancelling {
@@ -208,25 +204,27 @@ pub(super) fn ensure_helpers_idle(target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn wait_helpers(hwnd: usize, target: &Path) -> Result<(), String> {
+pub(super) fn wait_helpers(report: &Reporter, target: &Path) -> Result<(), String> {
     let apps = helpers(target)?;
-    let start = Instant::now();
-    let mut previous = None;
-    loop {
-        let mut pending = false;
-        for app in &apps {
-            pending |= !app.exited()?;
-        }
-        if !pending || start.elapsed() >= Duration::from_secs(15) {
-            return ensure_helpers_idle(target);
-        }
-        let left = 15u64.saturating_sub(start.elapsed().as_secs());
-        if previous != Some(left) {
-            previous = Some(left);
-            post_progress(hwnd, 31, &format!("等待手柄组件自行退出 · 剩余 {left} 秒"));
-        }
-        std::thread::sleep(Duration::from_millis(125));
+    if apps.is_empty() {
+        return ensure_helpers_idle(target);
     }
+    report.waiting(Step::Helpers, |cancelled| {
+        let start = Instant::now();
+        loop {
+            if cancelled() {
+                return Err(CANCELLED.into());
+            }
+            let mut pending = false;
+            for app in &apps {
+                pending |= !app.exited()?;
+            }
+            if !pending || start.elapsed() >= Duration::from_secs(15) {
+                return ensure_helpers_idle(target);
+            }
+            std::thread::sleep(Duration::from_millis(125));
+        }
+    })
 }
 
 #[derive(Default)]
@@ -317,34 +315,14 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
     1
 }
 
-#[derive(PartialEq, Eq, Debug)]
-enum Step {
-    Restore,
-    Recheck,
-    Close,
-}
-
-fn next_step(hidden: bool, restoring: Option<Duration>) -> Step {
-    if !hidden {
-        return Step::Close;
-    }
-    match restoring {
-        None => Step::Restore,
-        Some(elapsed) if elapsed < STARTUP_GRACE => Step::Recheck,
-        // A background-only version can intentionally keep its window hidden.
-        // Its own close callback still makes the save / exit decision.
-        Some(_) => Step::Close,
-    }
-}
-
-fn request_close(
-    app: &Instance,
-    window: HWND,
-    reveal: bool,
-    restoring: &mut std::collections::HashMap<(u32, HWND), Instant>,
-) -> Result<bool, String> {
+// Do not bring a minimized or hidden Studio to the foreground. Recheck
+// its identity and all open dialogs before posting a single ordinary close.
+fn request_close(app: &Instance, window: HWND) -> Result<(), String> {
     if app.exited()? {
-        return Ok(true);
+        return Ok(());
+    }
+    if Windows::inspect(app.pid)?.eligible()? != Some(window) {
+        return if app.exited()? { Ok(()) } else { Err("Studio 窗口已变化，请先退出后重试。".into()) };
     }
     let mut pid = 0;
     unsafe {
@@ -354,20 +332,6 @@ fn request_close(
                 "Studio 窗口状态已改变（PID {}）。请处理保存提示后重试。",
                 app.pid
             ));
-        }
-        // ShowWindowAsync is queued on a different thread. A WM_CLOSE posted
-        // in the same pass can arrive first. Re-enumerate (including dialogs)
-        // before sending it. All instances continue to share the same deadline.
-        let key = (app.pid, window);
-        let hidden = reveal && (IsWindowVisible(window) == 0 || IsIconic(window) != 0);
-        match next_step(hidden, restoring.get(&key).map(Instant::elapsed)) {
-            Step::Restore => {
-                ShowWindowAsync(window, SW_RESTORE);
-                restoring.insert(key, Instant::now());
-                return Ok(false);
-            }
-            Step::Recheck => return Ok(false),
-            Step::Close => {}
         }
         if PostMessageW(window, WM_CLOSE, 0, 0) == 0 {
             let error = std::io::Error::last_os_error();
@@ -379,28 +343,21 @@ fn request_close(
             }
         }
     }
-    Ok(true)
+    Ok(())
 }
 
-fn timeout_message(pid: u32, budget: Duration) -> String {
-    format!(
-        "Studio 未在 {} 秒内退出（PID {pid}）。\n请检查 Studio 保存提示，等手柄恢复完成后重试。\n未强制结束进程，也未替换安装文件。",
-        budget.as_secs()
-    )
+fn timeout_message(pid: u32) -> String {
+    format!("Studio 未能正常退出（PID {pid}）。请先在 Studio 中处理保存提示，再重试安装。")
 }
 
 fn wait_for_exit(
     apps: &[Instance],
     budget: Duration,
-    reveal: bool,
     cancelled: impl Fn() -> bool,
-    mut progress: impl FnMut(u64),
 ) -> Result<Option<HWND>, String> {
     let mut evidence = legacy::Evidence::default();
     let start = Instant::now();
     let mut requested = Vec::new();
-    let mut restoring = std::collections::HashMap::new();
-    let mut previous = None;
     loop {
         if cancelled() {
             return Err(CANCELLED.into());
@@ -428,25 +385,19 @@ fn wait_for_exit(
         };
         let elapsed = start.elapsed();
         if elapsed >= budget {
-            if reveal
-                && budget == BUDGET
+            if budget == BUDGET
                 && apps.len() == 1
                 && requested.contains(&pid)
                 && let Some(window) = evidence.candidate()
             {
                 return Ok(Some(window));
             }
-            return Err(timeout_message(pid, budget));
+            return Err(timeout_message(pid));
         }
         if requested.is_empty() && windows.is_empty() && elapsed >= STARTUP_GRACE {
             return Err(format!(
                 "Studio 后台进程仍在运行（PID {pid}），但没有可安全关闭的主窗口。\n请等待后台清理完成，再重试。若持续出现，请保存其他工作并重启 Windows。"
             ));
-        }
-        let left = budget.as_secs().saturating_sub(elapsed.as_secs());
-        if previous != Some(left) {
-            progress(left);
-            previous = Some(left);
         }
         // Validate the complete set first and post at most one close per
         // window. Child brokers with no UI exit when their parent releases.
@@ -454,9 +405,8 @@ fn wait_for_exit(
             if cancelled() {
                 return Err(CANCELLED.into());
             }
-            if request_close(app, window, reveal, &mut restoring)? {
-                requested.push(app.pid);
-            }
+            request_close(app, window)?;
+            requested.push(app.pid);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -483,57 +433,25 @@ fn consent_text(apps: &[Instance]) -> String {
         .collect::<Vec<_>>()
         .join("、");
     format!(
-        "此目录有 {} 个 Studio 进程（PID {ids}），主窗口可能已隐藏。\n\n是否请求这些实例正常退出并继续安装？请先保存更改。若出现保存提示，请在 Studio 中确认。\n\n本次只请求正常退出。取消等待将停止安装，已发送的退出请求无法撤回。",
-        apps.len()
+        "请先保存布局。继续后将请求 Studio 正常退出，手柄输出会暂时断开。\r\n\r\n进程 ID  {ids}"
     )
 }
 
-pub(super) fn close(hwnd: usize, target: &Path) -> Result<bool, String> {
+pub(super) fn close(report: &Reporter, target: &Path) -> Result<bool, String> {
     let apps = instances(target)?;
     // Reject an unrelated active helper before asking any Studio to exit.
     let _ = helpers(target)?;
     if apps.is_empty() {
         return Ok(false);
     }
-    let text = consent_text(&apps);
-    let answer = unsafe {
-        MessageBoxW(
-            hwnd as HWND,
-            wide(&text).as_ptr(),
-            wide("关闭正在运行的 SISR Studio").as_ptr(),
-            MB_YESNO | MB_ICONWARNING | FOREGROUND,
-        )
-    };
-    if answer != IDYES {
+    if !report.confirm(flow::Question::Close(consent_text(&apps))) {
         return Err(CANCELLED.into());
     }
     confirm_set(&apps, &instances(target)?)?;
-    state().lock().unwrap().wait = Wait::Active;
-    let result = wait_for_exit(
-        &apps,
-        BUDGET,
-        true,
-        || state().lock().unwrap().wait == Wait::Cancelling,
-        |secs| {
-            let text = format!("等待 Studio 退出 · 剩余 {secs} 秒，请确认保存提示");
-            post_progress(hwnd, 25 + ((BUDGET.as_secs() - secs) / 5) as i32, &text);
-        },
-    );
-    let result = state().lock().unwrap().wait.finish(result);
-    let result = result.and_then(|candidate| match candidate {
-        Some(window) => legacy::offer(hwnd, target, &apps[0], window),
-        None => Ok(()),
-    });
-    post_progress(
-        hwnd,
-        if result.is_ok() { 30 } else { 0 },
-        if result.is_ok() {
-            "正在确认退出状态..."
-        } else {
-            "正在清理临时文件..."
-        },
-    );
-    result.map(|_| true)
+    if let Some(window) = report.waiting(Step::Waiting, |cancelled| wait_for_exit(&apps, BUDGET, cancelled))? {
+        legacy::offer(report, target, &apps[0], window)?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -609,22 +527,6 @@ mod tests {
     }
 
     #[test]
-    fn asynchronous_restore_is_rechecked_before_posting_close() {
-        assert_eq!(next_step(false, None), Step::Close);
-        assert_eq!(next_step(true, None), Step::Restore);
-        assert_eq!(next_step(true, Some(Duration::ZERO)), Step::Recheck);
-        assert_eq!(
-            next_step(true, Some(Duration::from_millis(250))),
-            Step::Recheck
-        );
-        assert_eq!(
-            next_step(false, Some(Duration::from_millis(300))),
-            Step::Close
-        );
-        assert_eq!(next_step(true, Some(STARTUP_GRACE)), Step::Close);
-    }
-
-    #[test]
     fn cancelled_or_failed_wait_cannot_commit_even_if_process_just_exited() {
         let mut state = Wait::Idle;
         assert!(!state.cancel());
@@ -637,11 +539,11 @@ mod tests {
         assert!(state.finish::<()>(Err("timeout".into())).is_err());
         assert!(!state.cancel());
         assert_eq!(
-            wait_for_exit(&[], BUDGET, false, || false, |_| panic!("no wait")),
+            wait_for_exit(&[], BUDGET, || false),
             Ok(None)
         );
         assert_eq!(
-            wait_for_exit(&[], BUDGET, false, || true, |_| panic!("no wait")),
+            wait_for_exit(&[], BUDGET, || true),
             Err(CANCELLED.into())
         );
     }
@@ -690,6 +592,7 @@ mod tests {
         loop {
             if unsafe { PeekMessageW(&mut msg, window, WM_CLOSE, WM_CLOSE, 1) } != 0 {
                 assert_eq!(msg.message, WM_CLOSE);
+                assert_eq!(unsafe { IsWindowVisible(window) }, 0);
                 assert!(received.is_none(), "duplicate close request");
                 received = Some(Instant::now());
             }
@@ -794,7 +697,7 @@ mod tests {
                 assert!(confirm_set(&apps, &apps[..1]).is_ok());
                 late = Some(next);
             }
-            let result = wait_for_exit(&apps, budget, false, || false, |_| {});
+            let result = wait_for_exit(&apps, budget, || false);
             if mode == "accept" {
                 assert_eq!(result.unwrap(), None);
             } else {

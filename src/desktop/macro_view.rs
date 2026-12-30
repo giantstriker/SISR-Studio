@@ -58,7 +58,7 @@ fn track_width(frame_width: i32) -> i32 {
     dialog_width(frame_width) - FIRST_BLOCK - RIGHT_INSET
 }
 
-fn toolbar(f: &mut Frame, u: &Studio, d: &timeline::Timeline, x: i32, y: i32, w: i32) {
+fn toolbar(f: &mut Frame, u: &Studio, d: &timeline::Timeline, x: i32, y: i32, w: i32, target: i32) {
     let left = x + 68;
     let right = x + w - 18;
     let rows = [y + 41, y + 74, y + 107];
@@ -120,13 +120,17 @@ fn toolbar(f: &mut Frame, u: &Studio, d: &timeline::Timeline, x: i32, y: i32, w:
         t,
         right - left - 638,
         27,
-        if d.composing() {
+        if target == 1 {
+            "从下方选新按键，替换选中组的第一个按键。"
+        } else if target == 2 {
+            "从下方选按键，与选中组里的按键同时按下。"
+        } else if d.composing() {
             "连续选键加入同一组，点「完成多键」结束。"
         } else {
             "点选下方按键，自动添加按下和抬起动作。"
         },
         12,
-        if d.composing() { CYAN } else { DIM },
+        if d.composing() || target != 0 { CYAN } else { DIM },
     );
     f.text(
         left + 233,
@@ -185,23 +189,17 @@ fn toolbar(f: &mut Frame, u: &Studio, d: &timeline::Timeline, x: i32, y: i32, w:
     );
 }
 
-fn palettes(desk: &Desk, f: &mut Frame, mode: i32, x: i32, y: i32, w: i32, h: i32) {
+pub(super) fn palettes(desk: &Desk, f: &mut Frame, mode: i32, x: i32, y: i32, w: i32, h: i32) {
     let gap = 16;
-    let available = w - 36 - gap * 3;
+    let available = w - gap * 3;
     let pad = available * 24 / 100;
     let mouse = available * 15 / 100;
     let numpad = available * 11 / 100;
     let keyboard = available - pad - mouse - numpad;
-    let mut left = x + 18;
-    let top = y + 478;
-    let height = h - 478 - 74;
-    for (tab, title, width) in [
-        (2, "手柄", pad),
-        (0, "键盘", keyboard),
-        (3, "数字键盘", numpad),
-        (1, "鼠标", mouse),
-    ] {
-        f.text(left, top - 27, width, 23, title, 12, CYAN).bold = true;
+    let mut left = x;
+    let top = y;
+    let height = h;
+    for (tab, width) in [(2,pad),(0,keyboard),(3,numpad),(1,mouse)] {
         palette::draw(
             f,
             mode,
@@ -216,7 +214,7 @@ fn palettes(desk: &Desk, f: &mut Frame, mode: i32, x: i32, y: i32, w: i32, h: i3
 }
 
 impl Desk {
-    pub(super) fn macro_view(&self, f: &mut Frame, u: &Studio, d: &timeline::Timeline) {
+    pub(super) fn macro_view(&self, f: &mut Frame, u: &Studio, d: &timeline::Timeline, p: &Profile) {
         let (w, h) = (dialog_width(f.w), (f.h - 14).clamp(706, 786));
         let (x, y) = ((f.w - w) / 2, (f.h - h) / 2);
         let right = x + w - 18;
@@ -269,18 +267,7 @@ impl Desk {
         )
         .align = 2;
         let localized = u.get_language_revision() != 0;
-        let sw = f.text(
-            right - if localized { 525 } else { 506 },
-            y + 8,
-            if localized { 156 } else { 146 },
-            27,
-            "延长序列（不稳定）",
-            13,
-            if d.extended() { 0xffbf67 } else { INK },
-        );
-        sw.action = "ma:16".into();
-        f.toggle(right - 365, y + 12, d.extended(), "ma:16");
-        toolbar(f, u, d, x, y, w);
+        toolbar(f, u, d, x, y, w, self.key_mode);
         f.boxy(x + 18, track, w - 36, 306, 0x192531);
         let start = u.get_lane().max(0) as usize / 4 * 4;
         if lanes.len() > 4 {
@@ -426,7 +413,7 @@ impl Desk {
                 0xffbc55,
             );
         }
-        palettes(self, f, output_mode(u), x, y, w, h);
+        self.bottom_commands(f, u, p, (x+18, y+446, w-36, h-446-74));
         f.text(
             x + 18, y + h - 70, w - 36, 23,
             "未设 = Steam 未写入此项    ·    旧值 = 旧版字段未生效，请选关或开    ·    混合 = 本行设置不同    ·    修改仅影响本序列。",
@@ -446,195 +433,10 @@ impl Desk {
             12,
             DIM,
         );
-        f.btn(right - 258, y + h - 43, 86, 32, "取消", "dismiss", KEY);
+        f.btn(right - 258, y + h - 43, 86, 32, "取消", "ma:1", KEY);
         f.btn(right - 164, y + h - 43, 164, 32, "保存宏到布局", "ma:2", BLUE);
     }
 
-    pub(super) fn picker(&self, f: &mut Frame, u: &Studio) {
-        let (x, y) = f.dialog(940, 640, "选择指令");
-        f.tile(x + 1, y + 1, 938, 89, BASE);
-        f.text(x + 19, y + 7, 215, 37, "选择指令", 16, WHITE).bold = true;
-        let value = u
-            .get_rows()
-            .row_data(u.get_selected() as usize)
-            .map_or("未绑定".to_string(), |b| {
-                mapping_caption(output_mode(u), &b.output)
-            });
-        let selected_input = u.get_input_name();
-        let key = NAMES
-            .iter()
-            .position(|n| *n == selected_input.as_str())
-            .map_or_else(
-                || if selected_input.is_empty() { "按键" } else { selected_input.as_str() },
-                |i| glyph(input_mode(u), i),
-            );
-        f.btn(
-            x + 95,
-            y + 15,
-            135,
-            23,
-            format!("{key} · 当前：{value}"),
-            "",
-            ROW,
-        )
-        .font = 11;
-        f.text(x + 685, y + 12, 48, 28, "显示名", 12, DIM);
-        if self.edit.is_empty() {
-            f.field(x + 737, y + 13, 148, 28);
-        }
-        f.icon(x + 892, y + 8, 38, 38, "\u{e711}", "dismiss", DIM);
-        f.tile(x + 1, y + 52, 938, 1, EDGE);
-        let mut dx = 13;
-        for (i, s) in ["手柄", "键盘", "数字键盘", "鼠标", "操作集", "系统 / 视角"]
-            .iter()
-            .enumerate()
-        {
-            let width = if u.get_language_revision() != 0 {
-                [85, 85, 85, 75, 96, 118][i]
-            } else {
-                [54, 54, 80, 54, 67, 106][i]
-            };
-            let a = f.btn(x + dx, y + 54, width, 34, s, format!("picktab:{i}"), BASE);
-            a.ink = col(if self.sub == i { WHITE } else { DIM });
-            if self.sub == i {
-                f.tile(x + dx, y + 88, width, 2, BLUE);
-            }
-            dx += width;
-        }
-        f.tile(x + 1, y + 90, 938, 54, SURF);
-        let filter = if self.filter.is_empty() {
-            "搜索按键或指令，例如空格、Shift、滚轮或截图…"
-        } else {
-            &self.filter
-        };
-        let btn = f.btn(
-            x + 19,
-            y + 101,
-            if self.sub == 1 { 719 } else { 901 },
-            32,
-            format!("    {filter}"),
-            "picksearch",
-            INPUT,
-        );
-        btn.align = 0;
-        btn.verbatim = !self.filter.is_empty();
-        btn.font = 12;
-        btn.ink = col(DIM);
-        if self.sub == 1 {
-            f.btn(
-                x + 752,
-                y + 102,
-                169,
-                30,
-                if self.listen {
-                    "按下任意键…"
-                } else {
-                    "●  从键盘录入"
-                },
-                "listen",
-                KEY,
-            )
-            .font = 12;
-        }
-        f.tile(x + 1, y + 144, 938, 441, BG);
-        let mode = output_mode(u);
-        if !self.filter.is_empty() {
-            let filter = self.filter.to_lowercase();
-            let choices = all_choices(mode);
-            let keys = choices
-                .iter()
-                .enumerate()
-                .map(|(n, (label, cmd))| (label.as_str(), cmd.as_str(), format!("key:{n}")));
-            let special = picker::system_view()
-                .enumerate()
-                .map(|(n, (label, cmd))| (label, cmd, format!("syscmd:{n}")));
-            for (index, (label, _, action)) in keys
-                .chain(special)
-                .filter(|(label, cmd, _)| format!("{label} {cmd}").to_lowercase().contains(&filter))
-                .take(60)
-                .enumerate()
-            {
-                let i = index as i32;
-                f.btn(
-                    x + 18 + i % 6 * 151,
-                    y + 164 + i / 6 * 38,
-                    146,
-                    33,
-                    label,
-                    action,
-                    KEY,
-                );
-            }
-        } else {
-            match self.sub {
-                0 => {
-                    let ((ax, ay, aw, ah), rects) = picker_pad_layout(mode);
-                    let t = f.tile(x + ax, y + ay, aw, ah, 0);
-                    t.kind = 1;
-                    t.photo = self.artwork(
-                        mode as usize,
-                        (aw as f32 * u.window().scale_factor()).round() as u32,
-                    );
-                    let choices = all_choices(mode);
-                    for (i, (bx, by, ww, hh)) in rects.into_iter().enumerate() {
-                        let a = f.btn(
-                            x + bx,
-                            y + by,
-                            ww,
-                            hh,
-                            &choices[key_index(2, i)].0,
-                            format!("key:{}", key_index(2, i)),
-                            ROW,
-                        );
-                        a.radius = if ww >= 70 || i >= 12 { 4 } else { hh / 2 };
-                        a.edge = col(0x465361);
-                        a.font = if (10..12).contains(&i) { 11 } else { 12 };
-                        a.bold = true;
-                    }
-                }
-                5 => system_view::grid(f, x + 38, y + 195, 864, ""),
-                _ => {
-                    if self.sub == 1 {
-                        f.boxy(x + 38, y + 220, 864, 295, SURF).edge = col(KEY);
-                    } else if self.sub == 2 {
-                        f.boxy(x + 221, y + 215, 498, 302, SURF).edge = col(KEY);
-                    } else if self.sub == 3 {
-                        palette::mouse_art(f, x + 331, y + 207, 170);
-                    }
-                    for (j, &(label, _, dx, dy, ww, hh)) in
-                        picker::TABS[self.sub].iter().enumerate()
-                    {
-                        let a = f.btn(
-                            x + dx,
-                            y + dy,
-                            ww,
-                            hh,
-                            label,
-                            format!("special:{j}"),
-                            0x252b35,
-                        );
-                        a.edge = col(0x454b57);
-                        a.font = 12;
-                        a.bold = true;
-                    }
-                }
-            }
-        }
-        f.tile(x + 1, y + 585, 938, 54, BASE);
-        f.btn(x + 20, y + 597, 116, 30, "移除 / 清空指令", "clear", KEY)
-            .ink = col(0xe75b3d);
-        f.text(
-            x + 215,
-            y + 592,
-            490,
-            40,
-            "选择指令后立即应用。如需设置参数，请在提示中确认。按 Esc 关闭。",
-            11,
-            DIM,
-        )
-        .align = 1;
-        f.btn(x + 859, y + 597, 61, 30, "取消", "dismiss", KEY);
-    }
 }
 
 type Lanes = [(u32, Vec<(String, u32)>)];
@@ -724,6 +526,7 @@ pub(super) fn wire_gestures(w: &Studio, desk: Rc<RefCell<Desk>>, state: State) {
             return;
         }
         let mut d = desk.borrow_mut();
+        d.cancel_block_choice();
         let mut moved = false;
         {
             let mut t = d.timeline.borrow_mut();

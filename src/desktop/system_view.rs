@@ -1,77 +1,40 @@
-//! Shared Steam system and camera bindings for the quick and full pickers.
+//! The side pane and the timeline share the same list of Steam commands.
 use super::*;
 
-pub(super) fn dialog(f: &mut Frame, u: &Studio, p: &Profile) {
-    let (x, y) = f.dialog(852, 482, "系统 / 视角");
-    let current = p
-        .command_label(u.get_set_index() as usize, u.get_selected() as usize)
-        .0;
-    let output_name = u
-        .get_rows()
-        .row_data(u.get_selected() as usize)
-        .map(|row| mapping_caption(output_mode(u), &row.output))
-        .unwrap_or_else(|| "未绑定".into());
-    let name = input_title(input_mode(u), &u.get_input_name());
-    let press = edit::LABELS[u.get_trigger_index().clamp(0, 5) as usize];
-    f.text(
-        x + 20,
-        y + 43,
-        400,
-        24,
-        format!("{name}    ·    {press}"),
-        13,
-        INK,
-    );
-    f.text(
-        x + 420,
-        y + 43,
-        412,
-        24,
-        format!("当前输出    {output_name}"),
-        12,
-        DIM,
-    )
-    .align = 2;
-    grid(f, x + 20, y + 78, 812, &current);
-    f.tile(x + 20, y + 422, 812, 1, EDGE);
-    f.text(
-        x + 20,
-        y + 436,
-        690,
-        30,
-        "选择指令即可绑定到当前按键。按 Esc 取消。",
-        12,
-        DIM,
-    );
-    f.btn(x + 742, y + 436, 90, 30, "取消", "dismiss", KEY);
-}
-
-pub(super) fn grid(f: &mut Frame, x: i32, y: i32, w: i32, selected: &str) {
-    for (label, dy) in [("系统指令", 0), ("视角指令", 243)] {
-        f.text(x, y + dy, 80, 25, label, 14, CYAN).bold = true;
-        f.tile(x + 72, y + dy + 13, w - 72, 1, EDGE);
-    }
+pub(super) fn grid(f: &mut Frame, (x, y, w, h): (i32, i32, i32, i32), selected: &str) {
+    let columns = if w > 600 { 4usize } else { 2 };
+    let rows = picker::SYSTEM.len().div_ceil(columns) as i32;
+    let pitch = ((h - 5) / (rows + 1)).clamp(22, 48);
+    let y = y + (h - (rows + 1) * pitch - 5).max(0) / 2;
     for (i, (label, command)) in picker::system_view().enumerate() {
         let camera = i >= picker::SYSTEM.len();
-        let (cols, j, top, height) = if camera {
-            (3, (i - picker::SYSTEM.len()) as i32, 278, 50)
+        let (cols, j, top) = if camera {
+            (3, (i - picker::SYSTEM.len()) as i32, rows * pitch + 5)
         } else {
-            (4, i as i32, 35, 42)
+            (columns as i32, i as i32, 0)
         };
+        let height = pitch - 4;
         let col_id = j % cols;
-        let start = col_id * (w + 8) / cols;
-        let end = (col_id + 1) * (w + 8) / cols - 8;
-        let active = selected.eq_ignore_ascii_case(command);
+        let start = col_id * (w + 5) / cols;
+        let end = (col_id + 1) * (w + 5) / cols - 5;
+        let active = selected.eq_ignore_ascii_case(command)
+            || (camera && picker::camera_index(selected) == Some(i - picker::SYSTEM.len()))
+            || (command == picker::PLAYER_NUMBER && picker::player_number(selected).is_some());
+        let label = if active && camera {
+            picker::system_view_label(selected).unwrap_or(label)
+        } else {
+            label
+        };
         let button = f.btn(
             x + start,
-            y + top + (j / cols) * (height + 8),
+            y + top + (j / cols) * pitch,
             end - start,
             height,
             label,
             format!("syscmd:{i}"),
             if active { BLUE } else { 0x303b49 },
         );
-        button.font = 13;
+        button.font = if w > 600 { 13 } else { 12 };
         button.bold = active || camera;
         if !active && command == "controller_action quit_application" {
             button.ink = col(0xffb197);

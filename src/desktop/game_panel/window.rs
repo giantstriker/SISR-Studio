@@ -27,6 +27,138 @@ thread_local! {
     static BINDING: Cell<u32> = const { Cell::new(DEFAULT) };
 }
 
+const STOP_ID: i32 = ID + 2;
+const STOP_KEY: u32 = 0x79; // F10
+thread_local! {
+    static BRAKE: std::cell::RefCell<Option<Brake>> = const { std::cell::RefCell::new(None) };
+}
+pub(in crate::desktop) fn emergency_key() -> u32 { BRAKE.with_borrow(|v| v.as_ref().map_or(0, |b| b.code)) }
+pub(super) fn requested() -> bool { BRAKE.with_borrow(|v| v.as_ref().is_some_and(Brake::requested)) }
+
+pub(crate) fn start_brake(u: &Studio, pref: Option<u64>) {
+    let code = pref.and_then(|n| u32::try_from(n).ok()).filter(|&n| valid_stop(n));
+    BRAKE.replace(code.and_then(|n| Brake::start(u,Some(n))).or_else(|| Brake::start(u,None)));
+}
+
+pub(in crate::desktop) fn assign_stop(u: &Studio, text: &str, mods: i32) -> Result<(),String> {
+    let code = parse_key(Some((text,mods)))?;
+    if !valid_stop(code) || code == BINDING.get() { return Err("请换一个不与浮窗或编辑快捷键冲突的组合".into()); }
+    if code == emergency_key() { return Ok(()); }
+    let next = Brake::start(u,Some(code)).ok_or("快捷键被占用，请重新设置")?;
+    super::super::update_setting(&super::super::root().join("Data"), "MappingStopShortcut", code.into())?;
+    BRAKE.replace(Some(next));
+    Ok(())
+}
+
+fn valid_stop(code: u32) -> bool {
+    let key = code >> 16;
+    let mods = code & 0xffff;
+    valid(code) && !(mods == MOD_CONTROL && matches!(key, 65|67|86|88|89|90|83))
+        && !(mods == MOD_ALT && key == 115)
+}
+
+#[test]
+fn emergency_custom_shortcuts() {
+    assert!(valid_stop(parse_key(Some(("K",3))).unwrap()));
+    assert!(!valid_stop(parse_key(Some(("s",2))).unwrap()));
+    assert!(!valid_stop(65 << 16));
+    assert!(stop_message(75 << 16 | 3, STOP_ID as usize, (75 << 16) | 3));
+}
+
+
+fn stop_message(key: u32, w: usize, l: isize) -> bool {
+    w == STOP_ID as usize && (l as u32 >> 16) == key >> 16
+        && l as u32 & 0xffff & !MOD_NOREPEAT == key & 7
+}
+
+fn claim_stop(overlay: u32, mut register: impl FnMut(u32) -> bool) -> u32 {
+    [STOP_KEY, 0x78, 0x76, 0x7a].into_iter()
+        .find(|&key| (key << 16 | MODS) != overlay && register(key)).unwrap_or(0)
+}
+
+#[test]
+fn emergency_fallback_skips_busy_keys_and_overlay() {
+    let key = claim_stop(0x78 << 16 | MODS, |k| k != STOP_KEY);
+    assert_eq!(key, 0x76);
+    assert_eq!(claim_stop(DEFAULT, |_| false), 0);
+    let msg = ((key << 16) | MODS) as isize;
+    assert!(stop_message(key << 16 | MODS, STOP_ID as usize, msg));
+    assert!(!stop_message(key << 16 | MODS, ID as usize, msg));
+    assert!(!stop_message(key << 16 | MODS, STOP_ID as usize, msg ^ MOD_CONTROL as isize));
+    assert!(!stop_message(key << 16 | MODS, STOP_ID as usize, DEFAULT as isize));
+}
+
+// The emergency key has its own blocking message queue, independent of the overlay HWND.
+pub(super) struct Brake {
+    code: u32,
+    tid: u32,
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl Brake {
+    pub(super) fn start(u: &Studio, custom: Option<u32>) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = pending.clone();
+        let ui = u.as_weak();
+        let overlay = BINDING.get();
+        let worker = std::thread::Builder::new().name("mapping-stop".into()).spawn(move || unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+            let tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+            let key = if let Some(code) = custom {
+                if code != overlay && RegisterHotKey(null_mut(), STOP_ID, (code & 7) | MOD_NOREPEAT, code >> 16) != 0 { code } else { 0 }
+            } else {
+                match claim_stop(overlay, |k| RegisterHotKey(null_mut(), STOP_ID, MODS | MOD_NOREPEAT, k) != 0) {
+                    0 => 0, k => k << 16 | MODS,
+                }
+            };
+            if tx.send((tid,key)).is_ok() && key != 0 {
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    if msg.message == WM_HOTKEY && stop_message(key, msg.wParam, msg.lParam) {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                        let event = flag.clone();
+                        let _ = ui.upgrade_in_event_loop(move |u| {
+                            if consume_press(&event) { u.invoke_operate("mappingtoggle".into(),0); }
+                        });
+                    }
+                }
+            }
+            if key != 0 { UnregisterHotKey(null_mut(), STOP_ID); }
+        }).ok()?;
+        let (tid,key) = rx.recv().ok()?;
+        if key == 0 { return None; }
+        Some(Self {code:key,tid,pending,worker})
+    }
+
+    pub(super) fn requested(&self) -> bool {
+        consume_press(&self.pending)
+    }
+}
+
+// MOD_NOREPEAT suppresses key repeats. The timer and callback share one event.
+fn consume_press(flag: &std::sync::atomic::AtomicBool) -> bool {
+    flag.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+#[test]
+fn one_toggle_per_press_even_when_timer_and_callback_both_run() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let pending = AtomicBool::new(false);
+    for _ in 0..1000 {
+        pending.store(true, Ordering::Release);
+        assert!(consume_press(&pending));
+        assert!(!consume_press(&pending));
+    }
+}
+
+impl Drop for Brake {
+    fn drop(&mut self) {
+        if !self.worker.is_finished() { unsafe { PostThreadMessageW(self.tid, WM_QUIT, 0, 0); } }
+    }
+}
+
 fn valid(code: u32) -> bool {
     let key = code >> 16;
     let mods = code & 0xffff;
@@ -51,17 +183,27 @@ fn modifiers() -> u32 {
 }
 
 pub(super) fn label() -> String {
+    display_key(shortcut_key() << 16 | modifiers())
+}
+
+pub(in crate::desktop) fn display_key(code: u32) -> String {
     let mut s = String::new();
     for (bit, name) in [(2, "Ctrl + "), (1, "Alt + "), (4, "Shift + ")] {
-        if modifiers() & bit != 0 { s.push_str(name); }
+        if code & bit != 0 { s.push_str(name); }
     }
-    let key = shortcut_key();
+    let key = code >> 16;
     if key >= 112 { s.push_str(&format!("F{}", key - 111)); }
     else { s.push(key as u8 as char); }
     s
 }
 
 pub(in crate::desktop) fn assign(input: Option<(&str, i32)>) -> Result<(), String> {
+    let code = parse_key(input)?;
+    if code == emergency_key() { return Err("快捷键被占用，请重新设置".into()); }
+    save_overlay(code)
+}
+
+fn parse_key(input: Option<(&str, i32)>) -> Result<u32,String> {
     let code = if let Some((text, mods)) = input {
         use slint::platform::Key;
         let keys = [Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6,
@@ -78,6 +220,10 @@ pub(in crate::desktop) fn assign(input: Option<(&str, i32)>) -> Result<(), Strin
     if !valid(code) {
         return Err("请使用 Ctrl 或 Alt 加字母、数字，或 F1–F11".into());
     }
+    Ok(code)
+}
+
+fn save_overlay(code:u32) -> Result<(),String> {
     // Probe without disturbing the previous preference or claiming a global
     // shortcut while the user is outside a game.
     unsafe {
@@ -94,6 +240,7 @@ pub(in crate::desktop) fn assign(input: Option<(&str, i32)>) -> Result<(), Strin
 
 #[test]
 fn shortcut_validation_and_restore() {
+    assert!(valid_stop(STOP_KEY << 16 | MODS));
     let old = BINDING.get();
     for code in [0, 65 << 16, (65 << 16) | 4, (65 << 16) | 8, 123 << 16, u64::MAX] {
         load_shortcut(Some(code));
@@ -950,6 +1097,17 @@ mod tests {
     }
 
     fn check_window(u: Studio) {
+        {
+            let brake = Brake::start(&u,None).expect("no emergency key available");
+            let msg = brake.code as isize;
+            assert_ne!(unsafe { PostThreadMessageW(brake.tid, WM_HOTKEY, STOP_ID as usize, msg) }, 0);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !brake.pending.load(std::sync::atomic::Ordering::Acquire) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(brake.requested());
+        }
         let mut key = Shortcut::new(&u).expect("Slint window handle not ready");
         let host = key.host;
         let game = fake();

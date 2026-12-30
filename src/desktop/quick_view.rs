@@ -25,12 +25,17 @@ impl Desk {
             offset = 8;
         } else if let Some(g) = behavior::source(&input) {
             offset = if g.contains("触控板") { 39 } else { 8 };
-            if behavior::header(f, u, profile, x, g) {
+            if behavior::header(self, f, u, profile, x, g) {
                 return;
             }
         } else {
-            f.text(x, 106, 374, 29, input_title(mode, &input), 17, WHITE)
+            let trigger = matches!(input.as_str(), "左扳机" | "右扳机");
+            f.text(x, 106, if trigger { 240 } else { 374 }, 29, input_title(mode, &input), 17, WHITE)
                 .bold = true;
+            // Trigger travel is a separate analog control, specific to LT/RT.
+            if trigger {
+                f.btn(x + 248, 106, 120, 28, "扳机指令", "layoutedit:trigger", KEY).font = 12;
+            }
             f.icon(x + 381, 106, 30, 30, "\u{e711}", "closequick", DIM)
                 .font = 10;
             let set = u
@@ -51,6 +56,10 @@ impl Desk {
                 DIM,
             ).verbatim=u.get_layout_loaded();
         }
+        if input == "陀螺仪" && u.get_gyro() == 6 {
+            f.btn(x + 204, 102, 170, 28, "编辑十字键方向指令", "gyrodir:上", BLUE);
+        }
+        let first = f.v.len();
         if input == "陀螺仪" {
             let ms_on = crate::motion_ms::enabled();
             f.text(x + 3, 161, 130, 24, "陀螺仪行为", 13, WHITE).bold = true;
@@ -113,48 +122,13 @@ impl Desk {
             zero.font = 12;
             zero.ink = col(if calibrated { GREEN } else { CYAN });
             if u.get_gyro() > 0 {
-                if u.get_gyro() == 6 {
-                    f.btn(
-                        x + 204,
-                        102,
-                        170,
-                        28,
-                        "编辑十字键方向指令",
-                        "gyrodir:上",
-                        BLUE,
-                    );
-                }
                 let set = u.get_set_index() as usize;
                 gyro::draw(f, profile, set, gyro::source(u), x + 3, 370, 403);
                 let y = 376 + gyro::HEIGHT;
                 gyro::draw_behavior(f, profile, set, x + 3, y, 403);
-                let adv_label = if ms_on && matches!(u.get_gyro(), 1 | 2 | 3 | 5) {
-                    "    MS 空间与曲线"
-                } else {
-                    "    高级设置"
-                };
-                f.btn(x + 3, y + 34, 198, 30, adv_label, "advanced:gyro", KEY);
-                f.icon(x + 36, y + 34, 24, 30, "\u{e713}", "advanced:gyro", CYAN);
-                f.btn(
-                    x + 207,
-                    y + 34,
-                    199,
-                    30,
-                    "Steam 进阶布局  ↗",
-                    "native",
-                    BLUE,
-                );
-            } else {
-                f.btn(
-                    x + 3,
-                    413,
-                    403,
-                    30,
-                    "在 Steam 中打开进阶布局  ↗",
-                    "native",
-                    BLUE,
-                );
             }
+            let y = if u.get_gyro() > 0 { 376 + gyro::HEIGHT + 35 } else { 373 };
+            self.draw_inline(f, u, first, 156, y);
             return;
         }
         let mut populated = [false; 6];
@@ -269,16 +243,16 @@ impl Desk {
             .command_label(u.get_set_index() as usize, u.get_selected() as usize)
             .0;
         let top = y + 38;
-        // Leave room for action-set, record, macro and native layout controls
+        // Leave room for action-set, record, macro and local layout controls
         // even with a chord modifier and the touchpad header at minimum size.
-        let height = (f.h - 65 - top - 132).clamp(140, 208);
+        let height = (f.h - 65 - top - 132).clamp(140, 208).min(f.h - 65 - top - 104);
         let area = (x + 2, top, 406, height);
         palette::draw(
             f, target_mode, u.get_category(), area, &current,
             self.art[target_mode as usize].clone(), palette::Surface::Quick,
         );
         let y = top + height + 2;
-        let tight = y + 172 > f.h - 65;
+        let tight = y + 138 > f.h - 65;
         let pair = profile
             .held_switch(u.get_set_index() as usize, &input)
             .map(|(_, target, _)| {
@@ -326,21 +300,16 @@ impl Desk {
             KEY,
         ).font = 12;
         f.btn(x + 207, edit_y, 198, 28, "系统 / 视角", "qsystem", KEY).font = 12;
-        f.btn(
-            x + 3,
-            y + if tight { 99 } else { 114 },
-            403,
-            29,
-            "在 Steam 中打开进阶布局  ↗",
-            "native",
-            BLUE,
-        );
+        if !self.inline.group().is_empty() {
+            self.draw_inline(f, u, first, 155 + offset, edit_y + 37);
+            return;
+        }
         if tight {
             return;
         }
         f.text(
             x + 2,
-            y + 149,
+            y + 114,
             406,
             22,
             if document::copy_only(u) {

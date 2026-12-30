@@ -31,8 +31,9 @@ def check_game_panel(folder):
         assert frames[name].getpixel((290, 0)) == accent
         assert frames[name].getpixel((1, 95)) == accent
         assert frames[name].getpixel((1152, 22)) == (35, 40, 50)
-    assert frames['-quick'].getpixel((985, 164)) == accent
-    assert frames[''].getpixel((985, 164)) != accent
+    # The press tabs sit below the shared mode shift controls.
+    assert frames['-quick'].getpixel((985, 202)) == accent
+    assert frames[''].getpixel((985, 202)) != accent
     for name in ('-choice', '-pending'):
         assert frames[name].getpixel((290, 0)) != accent
         assert frames[name].getpixel((474, 319)) == accent
@@ -79,7 +80,7 @@ def stick_results(stick):
     assert Counter(lines[i] for i in runs) == Counter(required), 'Incomplete stick matrix'
     analog = 'analog_samples=10 angles + travel + L3/R3 + recenter PASS'
     assert lines.count(analog) == len(runs) and all(i+1 < len(lines) and lines[i+1] == analog for i in runs)
-    assert 'Steam native layout entry PASS' in lines
+    assert 'Studio layout settings PASS' in lines
     assert lines.count('System/camera 19 commands + six activators + four mapping panels + byte-exact undo PASS') == 1, 'Missing mapping UI checks'
     assert 'VDF 8 directional bindings + byte-exact undo PASS' in lines
     assert lines.count('Extended delays + limits + manual recovery + undo + stale selection PASS') == 1, 'Missing extended macro checks'
@@ -102,6 +103,7 @@ def verify(dist, out, rendered, reference):
     results = {'zip_sha256': artifact['sha256'], 'setup_sha256': artifact['setup_sha256'],
                'package_files': len(files), 'reference_states': 0, 'ui_comparison': 'skipped-no-reference'}
     env = os.environ.copy()
+    env['SISR_QA_HINTS'] = '1'
     env['PATH'] = os.pathsep.join(str(Path(env['SYSTEMROOT']) / folder) for folder in ['System32',''])
     for k in list(env):
         if k.upper().startswith(('DOTNET_', 'COREHOST_', 'COMPLUS_')):
@@ -161,6 +163,11 @@ def verify(dist, out, rendered, reference):
             if panic.exists(): raise RuntimeError(panic.read_text(encoding='utf-8'))
             if ret.returncode: print(ret.stderr[-400:],ret.stdout[-300:],sorted([(x.stat().st_mtime,x.name) for x in folder.rglob("*.png")])[-3:])
             ret.check_returncode()
+        hints = folder/'qa-hints.log'
+        results['hint_controls'] = release_checks['check_ui_hints'](hints, (
+            'applyfile', 'reveal', 'revealbackup', 'openlayoutdir', 'import', 'create',
+            'trash', 'confirmdelete', 'field:gyro_speed_deadzone', 'field:position_x'))
+        copyfile(hints, out/'qa-hints.log')
         assert sha256(exe.read_bytes()).hexdigest() == expected_exe
         results['isolated_qa_process'] = True
         for path, payload in legacy.items():
@@ -260,11 +267,19 @@ def verify(dist, out, rendered, reference):
             results['signal_overflow_hover']=True
         for state in ('contact', 'click', 'dual'):
             with Image.open(folder/'visual-tests'/f'touch-{state}.png') as frame:
-                def rgb(x,y):
-                    return frame.getpixel((x,y))[:3]
+                # The shifted stick occupies a row beneath the pad in this fixture.
+                # Check each surface independently, away from borders and touch dots.
                 expected = (18,167,251) if state == 'click' else (34,87,117)
-                assert rgb(524,380) == rgb(526,405) == rgb(1000,220) == expected, state
-                assert (rgb(620,380) == expected) == (state == 'dual'), state
+                for part, box, color in (
+                    ('left', (520,312,570,346), expected),
+                    ('right', (585,312,635,346), expected if state == 'dual' else (12,19,28)),
+                    ('whole', (520,357,634,374), expected),
+                    ('preview', (993,240,1102,291), expected),
+                ):
+                    patch = frame.crop(box).convert('RGB')
+                    filled = sum(pixel == color for pixel in patch.getdata())
+                    assert filled >= patch.width * patch.height * 0.8, (state, part, filled)
+        results['touch_feedback'] = ['contact', 'click', 'dual']
         # Never compare stale output files left by an earlier run.
         if reference is not None:
             results.update(ui['compare'](reference, fresh, out/'UI.csv'))

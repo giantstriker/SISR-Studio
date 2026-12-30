@@ -1,0 +1,497 @@
+//! Direct manipulation of a single source's alternate behavior. Picking a
+//! button/behavior is a draft. Only the last step writes an undoable change.
+use super::*;
+use crate::{
+    advanced::{layout, menus},
+    i18n::tr,
+    profile::Shift,
+};
+use layout_editor::Selection;
+mod diagram;
+mod view;
+pub(super) use diagram::Diagram;
+pub(super) use view::badge;
+
+#[derive(Default)]
+pub(super) struct Panel {
+    pending: Option<Draft>,
+}
+
+struct Draft {
+    version: u64,
+    set: usize,
+    source: &'static str,
+    pane: Pane,
+    key: Option<&'static str>,
+    mode: Option<usize>,
+    options: Vec<Choice>,
+    first: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    Sources,
+    Ready,
+    Key,
+    Mode,
+    Remove,
+}
+
+enum Choice {
+    Mode(&'static str, &'static str),
+    Menu(String, String),
+}
+
+fn areas() -> impl Iterator<Item = (&'static str, &'static str)> {
+    layout::SOURCES
+        .iter()
+        .copied()
+        .filter(|(s, _)| layout::shiftable(s))
+}
+fn area(s: &str) -> Option<&'static str> {
+    areas().find(|(key, _)| *key == s).map(|(key, _)| key)
+}
+fn enabled<'a>(u: &Studio, p: &'a Profile) -> &'a [Shift] {
+    p.sets
+        .get(u.get_set_index() as usize)
+        .map_or(&[], |s| &s.shifts)
+}
+fn options(root: &crate::vdf::Entry, source: &str) -> Vec<Choice> {
+    let mut items: Vec<_> = layout::modes(source)
+        .into_iter()
+        .filter(|(key, _)| *key != "disabled")
+        .map(|(key, label)| Choice::Mode(key, label))
+        .collect();
+    for menu in root
+        .all("group")
+        .filter(|g| advanced::menu(g) && layout::menu_source(source, g.text("mode")))
+    {
+        items.push(Choice::Menu(
+            menu.text("id").into(),
+            menus::title(menu).to_owned(),
+        ));
+    }
+    items
+}
+
+impl Draft {
+    fn new(
+        p: &Profile,
+        version: u64,
+        set: usize,
+        source: &'static str,
+        pane: Pane,
+    ) -> Result<Self, String> {
+        let current = p
+            .sets
+            .get(set)
+            .ok_or("无效操作集")?
+            .shifts
+            .iter()
+            .find(|s| s.source == source);
+        let key = current.and_then(|shift| {
+            let [key] = shift.modifiers.as_slice() else {
+                return None;
+            };
+            layout::MODIFIERS.iter().copied().find(|&name| name == key)
+        });
+        let mut choices = vec![];
+        let mut mode = None;
+        // Reassigning only a key needs no parse or menu enumeration. Resolve
+        // both the choices and any selected menu from a single snapshot.
+        if pane == Pane::Mode || (pane == Pane::Key && current.is_none()) {
+            let root = crate::vdf::read(&p.text)?;
+            choices = options(&root, source);
+            if let Some(shift) = current {
+                if shift.menu.is_some() {
+                    let group = layout::by_id(&root, &shift.id)?;
+                    if let Some(menu) = menus::resolve(&root, group) {
+                        mode = choices
+                            .iter()
+                            .position(|c| matches!(c, Choice::Menu(id,_) if id==menu.text("id")));
+                    }
+                } else {
+                    mode = choices
+                        .iter()
+                        .position(|c| matches!(c, Choice::Mode(id,_) if *id==shift.mode));
+                }
+            } else if choices.len() == 1 {
+                mode = Some(0);
+            }
+        }
+        Ok(Self {
+            version,
+            set,
+            source,
+            pane,
+            key,
+            mode,
+            options: choices,
+            first: mode.unwrap_or(0) / view::PAGE * view::PAGE,
+        })
+    }
+}
+
+impl Panel {
+    pub(super) fn behavior(&self, index: usize) -> Option<&'static str> {
+        match self.pending.as_ref()?.options.get(index)? {
+            Choice::Mode(mode, _) => Some(mode),
+            Choice::Menu(..) => None,
+        }
+    }
+    pub(super) fn clear(&mut self) {
+        self.pending = None;
+    }
+    pub(super) fn stale(&self, u: &Studio, v: u64) -> bool {
+        !self
+            .pending
+            .as_ref()
+            .is_some_and(|d| d.version == v && d.set == u.get_set_index() as usize)
+    }
+}
+
+fn representative(u: &Studio, state: &State, source: &str) {
+    if layout::source_key(&u.get_input_name()) == source {
+        return;
+    }
+    let name = match source {
+        "button_diamond" => "下方键",
+        "dpad" => "方向上",
+        "joystick" | "right_joystick" => {
+            let g = if source == "joystick" {
+                "左摇杆"
+            } else {
+                "右摇杆"
+            };
+            let mode = state
+                .borrow()
+                .profile
+                .quick_mode(u.get_set_index() as usize, g)
+                .unwrap_or_default();
+            u.invoke_hot(behavior::selection(g, &mode, "").into());
+            return;
+        }
+        "gyro" => "陀螺仪",
+        "left_trigger" => "左扳机",
+        "right_trigger" => "右扳机",
+        "left_trackpad" => "左触控板",
+        "center_trackpad" => "中触控板",
+        "right_trackpad" => "触控板",
+        _ => return,
+    };
+    u.invoke_hot(name.into());
+}
+
+impl Desk {
+    fn leave_shift(&mut self) {
+        self.shifts.clear();
+        self.popup.clear();
+    }
+
+    fn current_area(&self, u: &Studio) -> Option<&'static str> {
+        if self.commands_open() && self.key_mode == 4 {
+            return self
+                .layout
+                .as_ref()?
+                .selected_shift()
+                .and_then(|(s, _)| area(s));
+        }
+        area(layout::source_key(&u.get_input_name()))
+    }
+
+    pub(super) fn open_shift_panel(
+        &mut self,
+        u: &Studio,
+        state: &State,
+        name: &str,
+    ) -> Result<(), String> {
+        let source = area(name).ok_or("此输入不支持模式切换")?;
+        let set = u.get_set_index() as usize;
+        let e = state.borrow();
+        if set >= e.profile.base_set_count() {
+            return Err("请选择唯一的基础操作集".into());
+        }
+        let pane = if enabled(u, &e.profile).iter().any(|s| s.source == source) {
+            Pane::Mode
+        } else {
+            Pane::Ready
+        };
+        let draft = Draft::new(&e.profile, e.version, set, source, pane)?;
+        drop(e);
+        self.clear_layout(u);
+        representative(u, state, source);
+        self.shifts.pending = Some(draft);
+        self.popup = "shift".into();
+        Ok(())
+    }
+
+    pub(super) fn shift_action(
+        &mut self,
+        u: &Studio,
+        state: &State,
+        k: &str,
+        v: &str,
+    ) -> Result<bool, String> {
+        if self.popup == "shift" {
+            if self.shifts.stale(u, state.borrow().version)
+                || !u.get_layout_loaded()
+                || u.get_stale_mapping()
+            {
+                self.leave_shift();
+                return Ok(k == "shift");
+            }
+            if matches!(k, "dismiss" | "escape" | "cancelentry") || (k == "shift" && v == "cancel")
+            {
+                self.leave_shift();
+                return Ok(true);
+            }
+            if matches!(k, "pageup" | "pagedown") {
+                return self.choose_shift(u, state, if k == "pageup" { "up" } else { "down" });
+            }
+            // While choosing a key, also accept a click on the real controller
+            // drawing. No change to the normal command on that key.
+            if let Some(d) = self.shifts.pending.as_mut()
+                && (d.pane == Pane::Key || (d.pane == Pane::Mode && d.key.is_none()))
+            {
+                let picked = match k {
+                    "pad" => v.parse::<usize>().ok().and_then(|i| NAMES.get(i).copied()),
+                    "source" => Some(v),
+                    "qpad" => Some("左触控板"),
+                    "qcenter" => Some("中触控板"),
+                    _ => None,
+                };
+                if let Some(key) = picked.filter(|b| layout::MODIFIERS.contains(b)) {
+                    // The diagram is an explicit shortcut to the modifier tab.
+                    d.pane = Pane::Key;
+                    return self.choose_shift(u, state, &format!("button:{key}"));
+                }
+            }
+            if k == "shift" && !v.starts_with("input:") && !v.starts_with("open:") && v != "areas" {
+                return self.choose_shift(u, state, v);
+            }
+            if k == "block" {
+                return Ok(true);
+            }
+            self.leave_shift();
+        }
+        if k != "shift" {
+            return Ok(false);
+        }
+        if u.get_page() != 0
+            || u.get_stale_mapping()
+            || !self.edit.is_empty()
+            || u.get_timeline()
+            || !u.get_layout_loaded()
+        {
+            return Ok(true);
+        }
+        let (op, name) = v.split_once(':').unwrap_or((v, ""));
+        let (name, part) = name.split_once(':').unwrap_or((name, "0"));
+        let Some(source) = area(name).or_else(|| (op == "areas").then_some("button_diamond"))
+        else {
+            return Ok(true);
+        };
+        if matches!(op, "toggle" | "key" | "mode") && self.current_area(u) != Some(source) {
+            return Ok(true);
+        }
+        // A queued click from an old frame must not start a new shift
+        // after the user has switched it off or cancelled the draft.
+        if matches!(op, "key" | "mode")
+            && !enabled(u, &state.borrow().profile)
+                .iter()
+                .any(|s| s.source == source)
+        {
+            return Ok(true);
+        }
+        if self.commands_open()
+            && (self.key_mode == 0
+                || self
+                    .layout
+                    .as_ref()
+                    .and_then(|e| e.selected_shift())
+                    .is_some())
+        {
+            self.clear_layout(u);
+        }
+        if !self.popup.is_empty() {
+            return Ok(true);
+        }
+        self.listen = false;
+        let e = state.borrow();
+        let set = u.get_set_index() as usize;
+        if set >= e.profile.base_set_count() {
+            return Ok(true);
+        }
+        let active = enabled(u, &e.profile).iter().any(|s| s.source == source);
+        let pane = match op {
+            "areas" => Pane::Sources,
+            "toggle" if active => Pane::Remove,
+            "toggle" | "key" => Pane::Key,
+            "mode" => Pane::Mode,
+            "input" | "open" if active => {
+                let Ok(part @ 0..=4) = part.parse::<usize>() else {
+                    return Ok(true);
+                };
+                drop(e);
+                if op == "open" {
+                    self.open_shift_panel(u, state, source)?;
+                    return Ok(true);
+                }
+                self.open_layout(u, state, &format!("shift:{source}"))?;
+                u.set_input_name("".into());
+                u.set_selected(-1);
+                self.focus_shift_key(u, state, part, 0)?;
+                return Ok(true);
+            }
+            _ => return Ok(true),
+        };
+        self.shifts.pending = Some(Draft::new(&e.profile, e.version, set, source, pane)?);
+        // Selecting an already bound input calls back into the editor.
+        drop(e);
+        if op != "areas" && u.get_input_name().is_empty() {
+            representative(u, state, source);
+        }
+        self.popup = "shift".into();
+        Ok(true)
+    }
+
+    fn choose_shift(&mut self, u: &Studio, state: &State, v: &str) -> Result<bool, String> {
+        let Some(d) = self.shifts.pending.as_mut() else {
+            return Ok(true);
+        };
+        let (op, name) = v.split_once(':').unwrap_or((v, ""));
+        let (source, set) = (d.source, d.set);
+        if d.pane == Pane::Sources {
+            if op == "area"
+                && let Some(src) = area(name)
+            {
+                let e = state.borrow();
+                if src == "left_gyro" {
+                    // This source has no physical hit area on a single gyro pad.
+                    let pane = if enabled(u, &e.profile).iter().any(|s| s.source == src) {
+                        Pane::Mode
+                    } else {
+                        Pane::Ready
+                    };
+                    *d = Draft::new(&e.profile, e.version, set, src, pane)?;
+                } else {
+                    drop(e);
+                    self.leave_shift();
+                    representative(u, state, src);
+                }
+            }
+            return Ok(true);
+        }
+        let selection = Selection::read(u);
+        let active = enabled(u, &state.borrow().profile)
+            .iter()
+            .any(|s| s.source == source);
+        if op == "toggle" && name == source {
+            if d.pane == Pane::Ready && !active {
+                let e = state.borrow();
+                *d = Draft::new(&e.profile, e.version, set, source, Pane::Key)?;
+            } else if active && d.pane != Pane::Remove {
+                d.pane = Pane::Remove;
+            } else {
+                self.leave_shift();
+            }
+            return Ok(true);
+        }
+        if d.pane == Pane::Ready {
+            return Ok(true);
+        }
+        if matches!(op, "key" | "mode") && name == source {
+            let pane = if op == "key" { Pane::Key } else { Pane::Mode };
+            if d.options.is_empty() && (pane == Pane::Mode || !active) {
+                let e = state.borrow();
+                *d = Draft::new(&e.profile, e.version, set, source, pane)?;
+            } else {
+                d.pane = pane;
+            }
+            return Ok(true);
+        }
+        if d.pane == Pane::Remove {
+            if op != "remove" || !active {
+                return Ok(true);
+            }
+            apply_change(u, state, set, |p| p.set_mode_shift(set, source, "", ""))?;
+        } else {
+            match op {
+                "up" | "down" if d.pane == Pane::Mode => {
+                    if op == "up" {
+                        d.first = d.first.saturating_sub(view::PAGE);
+                    } else if d.first + view::PAGE < d.options.len() {
+                        d.first += view::PAGE;
+                    }
+                    return Ok(true);
+                }
+                "button" if d.pane == Pane::Key => {
+                    let Some(&key) = layout::MODIFIERS.iter().find(|&&k| k == name) else {
+                        return Ok(true);
+                    };
+                    if active {
+                        apply_change(u, state, set, |p| p.rebind_shift(set, source, key))?;
+                    } else {
+                        d.key = Some(key);
+                        if d.mode.is_none() {
+                            return Ok(true);
+                        }
+                    }
+                }
+                "choose" if d.pane == Pane::Mode => {
+                    let Ok(index) = name.parse::<usize>() else {
+                        return Ok(true);
+                    };
+                    if !(d.first..d.first + view::PAGE).contains(&index) {
+                        return Ok(true);
+                    }
+                    let Some(choice) = d.options.get(index) else {
+                        return Ok(true);
+                    };
+                    if active {
+                        if Some(index) != d.mode {
+                            apply_change(u, state, set, |p| {
+                                let zone = layout::Zone::Source(source.into(), true);
+                                match choice {
+                                    Choice::Mode(mode, _) => {
+                                        zone.retarget_shift(p, set, mode, None)
+                                    }
+                                    Choice::Menu(id, _) => {
+                                        zone.retarget_shift(p, set, "reference", Some(id))
+                                    }
+                                }
+                            })?;
+                        }
+                    } else {
+                        d.mode = Some(index);
+                        if d.key.is_none() {
+                            return Ok(true);
+                        }
+                    }
+                }
+                _ => return Ok(true),
+            }
+            if !active {
+                let (Some(key), Some(target)) = (d.key, d.mode.and_then(|i| d.options.get(i)))
+                else {
+                    return Ok(true);
+                };
+                apply_change(u, state, set, |p| {
+                    let next = match target {
+                        Choice::Mode(mode, _) => p.set_mode_shift(set, source, key, mode)?,
+                        Choice::Menu(id, _) => p.shift_to_menu(set, source, key, id)?,
+                    };
+                    if !next.sets[set].shifts.iter().any(|s| {
+                        s.source == source && s.modifiers.len() == 1 && s.modifiers[0] == key
+                    }) {
+                        return Err("激活键未生效，已保留原有映射".into());
+                    }
+                    Ok(next)
+                })?;
+            }
+        }
+        self.leave_shift();
+        selection.restore(u);
+        Ok(true)
+    }
+}

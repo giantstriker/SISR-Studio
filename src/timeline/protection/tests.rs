@@ -203,3 +203,48 @@ fn changing_other_bindings_does_not_revoke_a_clamped_macro() {
     rules.retain_after_edit(&original, &clip);
     assert!(rules.0.is_empty());
 }
+
+#[test]
+fn global_switch_is_the_only_source_of_delay_permission() {
+    let (text, clipped, rules) = sample(2500, 60_000);
+    for raw in [&text, &clipped] {
+        let profile = Profile::parse(raw.clone()).unwrap();
+        for set in 0..2 {
+            for allow in [true, false, true] {
+                let mut d = Timeline::load(&profile, set, 0).unwrap();
+                rules.open_for_settings(&mut d, &profile.sets[set].id, allow);
+                assert_eq!(d.extended(), allow);
+                assert_eq!(d.delay_ms("60000").is_ok(), allow);
+                assert_eq!(d.recoverable(), allow && set == 0 && raw == &clipped);
+                if !allow {
+                    assert!(d.recover_original(&profile).is_err());
+                }
+                assert_eq!(&profile.text, raw, "opening a macro changed the layout");
+            }
+        }
+    }
+}
+
+#[test]
+fn only_long_sequences_require_protection() {
+    for (start, end) in [(0, 0), (999, 10), (1000, 1000), (1001, 0), (0, 60_000)] {
+        let (_, _, rules) = sample(start, end);
+        assert_eq!(
+            rules.0.len(),
+            usize::from(start > NORMAL_DELAY || end > NORMAL_DELAY)
+        );
+    }
+    let (text, _, rules) = sample(4500, 3500);
+    let p = Profile::parse(text).unwrap();
+    let mut d = Timeline::load(&p, 0, 0).unwrap();
+    rules.open_for_settings(&mut d, &p.sets[0].id, true);
+    d.lanes[0] = vec![Down(0), Delay(200), Up(0)];
+    let short = d.compile().unwrap();
+    assert!(
+        rules
+            .revised(&d, &p.sets[0].id, &short.text)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+}

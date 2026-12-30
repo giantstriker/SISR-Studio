@@ -105,6 +105,19 @@ fn set(s: State) {
 fn fresh(s: &Sample) -> Option<RawSample> {
     s.lock().ok()?.latest()
 }
+// Emergency pause disconnects the Steam-facing controller without changing drivers.
+static INPUT_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn input_stopped() -> bool {
+    INPUT_STOPPED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn stop_input(stop: bool) {
+    INPUT_STOPPED.store(stop, std::sync::atomic::Ordering::Release);
+    if stop { invalidate_output(); }
+    super::nudge_scan();
+}
+
 pub(crate) fn attached() -> bool {
     checked_paths(INTERFACE, std::ptr::null()).is_none_or(|paths| !paths.is_empty())
 }
@@ -284,6 +297,7 @@ impl Direct {
         Ok(())
     }
     pub(super) fn scan(&mut self, other: Option<bool>) {
+        if input_stopped() { return; }
         const NATIVE: &str = "hidhide-only";
         if super::switcher::is_hidhide_only()
             && (super::mapped::source_bridge() || super::switcher::taking())
@@ -525,7 +539,7 @@ fn consume(
     let _reader_guard = super::switcher::reader_lock()?;
     let _phys_guard = PhysicalGuard;
     let mut paddles = paddles::Feed::default();
-    let live = || sink.strong_count() > 0 && !super::switcher::restoring()
+    let live = || !input_stopped() && sink.strong_count() > 0 && !super::switcher::restoring()
         && !super::switcher::is_hidhide_only();
     if !live() { return Ok(()) }
     let mut neutral = [0u8; 64];
@@ -746,7 +760,7 @@ fn consume_hidhide(sink: &Weak<Mutex<super::PreviewWindow>>) -> Result<(), Strin
     let _reader_guard = super::switcher::reader_lock()?;
     let _phys_guard = PhysicalGuard;
     let mut paddles = paddles::Feed::default();
-    let live = || sink.strong_count() > 0 && !super::switcher::restoring()
+    let live = || !input_stopped() && sink.strong_count() > 0 && !super::switcher::restoring()
         && super::switcher::is_hidhide_only() && super::switcher::taking();
     if !live() { return Ok(()) }
     let mut neutral = [0u8; 64];

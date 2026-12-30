@@ -229,7 +229,7 @@ impl Desk {
                     continue;
                 }
                 if yy + 54 > y + 429 && yy < f.h - 29 {
-                    let (lo, hi, default) = advanced::bounds(key);
+                    let (lo, hi, default) = advanced::timing_bounds(key, act == 1);
                     let val = p
                         .read_setting(set, row, "", key)
                         .and_then(|v| v.parse::<i32>().ok())

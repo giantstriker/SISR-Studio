@@ -275,14 +275,20 @@ impl Rules {
     }
 
     pub(super) fn revised(&self, d: &Timeline, preset: &str, raw: &str) -> Result<Self, String> {
-        if !d.extended && !d.was_extended {
+        // A global editing preference must never make ordinary bindings
+        // dependent on a protection file or unique slot identifiers.
+        let protect = d.extended
+            && d.times()?.iter().any(|&(_, start, duration)| {
+                start > super::NORMAL_DELAY || duration > super::NORMAL_DELAY
+            });
+        if !protect && !d.was_extended {
             return Ok(self.clone());
         }
         let target = Target::locate(d, preset).ok_or("无法唯一定位此宏，请检查操作集和输入组")?;
         let mut next = self.clone();
         let rules = Arc::make_mut(&mut next.0);
         rules.retain(|r| r.target != target);
-        if d.extended {
+        if protect {
             let snapshot = document(raw)
                 .and_then(|root| target.snapshot(&root))
                 .ok_or("此宏的组、触发器或延迟设置存在歧义，未启用保护")?;
@@ -295,7 +301,14 @@ impl Rules {
         Ok(next)
     }
 
-    pub(super) fn open(&self, d: &mut Timeline, preset: &str) {
+    pub(super) fn open_for_settings(&self, d: &mut Timeline, preset: &str, allow_long: bool) {
+        d.extended = allow_long;
+        if allow_long {
+            self.open(d, preset);
+        }
+    }
+
+    fn open(&self, d: &mut Timeline, preset: &str) {
         if self.0.is_empty() {
             return;
         }

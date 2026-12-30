@@ -228,6 +228,7 @@ impl Desk {
         Ok(())
     }
     pub(super) fn prompt(&mut self, u: &Studio, cmd: &str, title: &str, value: &str) {
+        if self.commands_open() { self.command_name = u.get_entry().to_string(); }
         self.edit_cmd = cmd.into();
         self.edit = title.into();
         u.set_entry(value.into())
@@ -235,14 +236,18 @@ impl Desk {
     pub(super) fn prompt_mouse(&mut self, u: &Studio, state: &State, label: &str, cmd: &str) {
         // The active mapping is independent of the command dialog's last tab.
         // Never borrow coordinates from another action or an unrelated macro.
-        let current = if !u.get_timeline() && self.key_mode != 3 && u.get_selected() >= 0 {
+        let current = if self.key_mode == 4 {
+            self.layout.as_ref().and_then(|editor|picker::mouse_parameters(editor.pick_text.split(',').next()?.trim()))
+                .filter(|(kind, ..)| *kind==cmd)
+        } else if !u.get_timeline() && self.key_mode != 3 && u.get_selected() >= 0 {
             let profile = &state.borrow().profile;
             let (raw, _) = profile.command_label(u.get_set_index() as usize, u.get_selected() as usize);
-            picker::mouse_motion(&raw).filter(|(kind, ..)| *kind == cmd)
+            picker::mouse_parameters(&raw).filter(|(kind, ..)| *kind == cmd)
         } else {
             None
         };
-        let (x, y) = current.map(|(_, x, y)| (x, y)).unwrap_or_default();
+        let (x, y, restore) = current.map(|(_, x, y, restore)| (x, y, restore)).unwrap_or_default();
+        self.mouse_restore = restore;
         self.listen = false;
         self.prompt(u, cmd, label, &format!("{x}, {y}"));
     }
@@ -257,6 +262,7 @@ impl Desk {
         let row = u.get_selected();
         let name = u.get_input_name();
         let trig = u.get_trigger_index();
+        if self.key_mode==4 {return self.assign_layout(u,state,cmd);}
         if u.get_timeline() {
             let mut t = self.timeline.borrow_mut();
             if self.key_mode == 1 || self.key_mode == 2 {
@@ -272,8 +278,8 @@ impl Desk {
                 u.invoke_hot(name);
             }
         } else {
-            let display = u.get_entry().to_string();
-            let rename = self.popup == "picker" && self.edit.is_empty() && !display.trim().is_empty();
+            let display = if self.edit.is_empty() { u.get_entry().to_string() } else { self.command_name.clone() };
+            let rename = self.commands_open() && !display.trim().is_empty();
             let mut idx = row;
             apply_change(u, state, set, |p| {
                 let next = if row >= 0 {

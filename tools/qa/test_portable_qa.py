@@ -13,7 +13,7 @@ shipping = qa['release_checks']
 
 
 def fixture_log():
-    rows = ['Steam native layout entry PASS', 'VDF 8 directional bindings + byte-exact undo PASS',
+    rows = ['Studio layout settings PASS', 'VDF 8 directional bindings + byte-exact undo PASS',
             'System/camera 19 commands + six activators + four mapping panels + byte-exact undo PASS',
             'Extended delays + limits + manual recovery + undo + stale selection PASS',
             'SDL queue + KBM-only + Steam slot + quick PASS',

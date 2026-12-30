@@ -24,7 +24,7 @@ pub(super) fn check_size(items: &[Rule]) -> Result<(), String> {
     if items.len() > 256
         || serde_json::to_vec(items).map_err(|e| e.to_string())?.len() > MAX_FILE as usize - 4096
     {
-        return Err("此布局的延长设置过多，请缩短宏或关闭部分延长开关".into());
+        return Err("此布局需要保护的长延迟过多，请缩短部分宏".into());
     }
     Ok(())
 }

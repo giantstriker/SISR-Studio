@@ -1,0 +1,633 @@
+use super::*;
+
+const MENUS: [&str; 3] = ["径向菜单", "触摸菜单", "快捷栏"];
+pub(super) fn input_label(u: &Studio, source: &str, key: &str) -> String {
+    input_label_for(input_mode(u), source, key)
+}
+
+pub(super) fn input_label_for(pad: i32, source: &str, key: &str) -> String {
+    let title = match key {
+        "edge" if source.ends_with("_trigger") => "软拉",
+        "click" | "full_pull" if source.ends_with("_trigger") => "全拉",
+        "trigger_analog" => "模拟行程",
+        "soft_pull" => "软拉",
+        "edge" => "外圈指令",
+        "click" => "按下",
+        "touch" => "触摸",
+        "doubletap" => "轻点两次",
+        "button_steam" => "Steam 导航键（取决于客户端）",
+        "button_macro1finger" => "单指手势",
+        "button_macro2finger" => "双指手势",
+        "scroll_clockwise" => "顺时针",
+        "scroll_counterclockwise" => "逆时针",
+        "button_fn_left" => "左功能键",
+        "button_fn_right" => "右功能键",
+        "button_back_left_upper" => "左上背键",
+        "button_back_right_upper" => "右上背键",
+        "button_leftauxcapsense" => "左侧电容触摸",
+        "button_rightauxcapsense" => "右侧电容触摸",
+        "always_on_action" => "始终激活的指令",
+        "dpad_northwest" => "左上",
+        "dpad_northeast" => "右上",
+        "dpad_southwest" => "左下",
+        "dpad_southeast" => "右下",
+        _ => {
+            if let Some(n) = key
+                .strip_prefix("touch_menu_button_")
+                .and_then(|x| x.parse::<usize>().ok())
+            {
+                return if n == 20 {
+                    tr("中心按钮")
+                } else {
+                    format!("{} {}", tr("菜单项"), n.saturating_add(1))
+                };
+            }
+            for (prefix, label) in [
+                ("scroll_wheel_list_", "滚动列表项"),
+                ("button_macro", "设备宏键"),
+            ] {
+                if let Some(n) = key.strip_prefix(prefix).and_then(|s| s.parse::<u32>().ok()) {
+                    return format!("{} {}", tr(label), n.saturating_add(1));
+                }
+            }
+            let name = crate::profile::source(source, key);
+            if name.contains(" · ") {
+                return key.into();
+            }
+            return tr(&input_title(pad, &name));
+        }
+    };
+    tr(title)
+}
+
+fn summary(e: Option<&Entry>) -> String {
+    let mut labels = e
+        .into_iter()
+        .filter_map(|e| e.get("activators"))
+        .flat_map(|a| &a.children)
+        .filter_map(|a| a.get("bindings"))
+        .flat_map(crate::profile::real_bindings)
+        .filter_map(|b| b.value.as_deref())
+        .filter(|raw| !crate::profile::placeholder(raw))
+        .map(|raw| {
+            let mut p = raw.split(',');
+            let cmd = p.next().unwrap_or("").trim();
+            p.next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(cmd)
+        });
+    let Some(first) = labels.next() else {
+        return tr("未绑定");
+    };
+    let rest = labels.count();
+    if rest == 0 {
+        first.to_owned()
+    } else {
+        format!("{first}    +{rest}")
+    }
+}
+
+fn route_name(z: &Zone) -> &str {
+    if let Zone::Source(s, _) = z { s } else { "" }
+}
+
+impl Context<'_> {
+    pub(super) fn source(&self, l: &mut List, z: &Zone) -> Result<()> {
+        let Zone::Source(source, shifted) = z else {
+            return Err("请选择输入组".into());
+        };
+        let g = z.find(self.root, self.pre)?;
+        let mode = g.map_or("disabled", |g| g.text("mode"));
+        let linked = g.and_then(|g| menus::resolve(self.root, g));
+        let displayed = linked.map_or_else(|| mode_name(source, mode), |g| menus::title(g).into());
+        let name = name_of(source);
+        l.header(
+            format!("{name}   ·   {displayed}"),
+            if *shifted {
+                tr("只编辑按住切换键时使用的行为。")
+            } else if source.ends_with("_trigger") {
+                tr("软拉和全拉独立触发。模拟输出、阈值和曲线在扳机设置中调整。")
+            } else {
+                tr("点选输入可编辑多种按法、指令和各自的触发参数。")
+            },
+        );
+        if layout::SOURCES.iter().any(|s| s.0 == source) {
+            if *shifted {
+                l.tabs
+                    .push(Button::new(tr("模式切换"), Op::Shift(source.clone())));
+            } else {
+                l.tabs.push(Button::to("选择行为", Page::Modes(z.clone())));
+            }
+        }
+        let quick = !advanced::quick_modes(source).is_empty();
+        if let Some(menu) = linked {
+            l.tabs
+                .push(Button::to("编辑菜单", Page::Menu(menu.text("id").into())).highlight());
+        } else if g.is_some() || !quick && !source.contains("gyro") {
+            let label = if source.ends_with("_trigger") {
+                "扳机设置"
+            } else {
+                "行为参数"
+            };
+            l.tabs
+                .push(Button::to(label, Page::Settings(z.node())).highlight());
+        }
+        if !*shifted && layout::shiftable(source) {
+            l.tabs
+                .push(Button::new(tr("模式切换"), Op::Shift(source.clone())));
+            if layout::menu_source(source, "radial_menu")
+                || layout::menu_source(source, "touch_menu")
+            {
+                l.tabs
+                    .push(Button::to("虚拟菜单", Page::Menus(Some(source.clone()))));
+            }
+        }
+        if linked.is_some() {
+            l.row(
+                tr("共享菜单"),
+                tr("对此菜单的修改会影响使用它的其他输入。"),
+                vec![],
+            );
+            if let Some(g) = linked {
+                for (k, slot) in menus::slots(g) {
+                    let n = Zone::Menu(g.text("id").into())
+                        .node()
+                        .child("inputs")
+                        .child(&slot.name);
+                    l.link(
+                        input_label(self.u, "", &format!("touch_menu_button_{k}")),
+                        summary(Some(slot)),
+                        Page::Input(n),
+                    );
+                }
+            }
+            return Ok(());
+        }
+        if g.is_none() && (quick || source.contains("gyro")) || mode == "disabled" && g.is_some() {
+            l.link(
+                tr("选择输入行为"),
+                tr("启用后可配置该输入的参数和指令。"),
+                Page::Modes(z.clone()),
+            );
+            return Ok(());
+        }
+        if quick || source.contains("gyro") || source.ends_with("_trigger") {
+            if !layout::game_actions(self.root, self.pre).is_empty()
+                || g.is_some_and(|g| g.get("gameactions").is_some())
+            {
+                l.tabs.push(Button::to("游戏动作", Page::Analog(z.clone())));
+            }
+        }
+        let fallback = match source.as_str() {
+            "left_trigger" | "right_trigger" => "trigger",
+            "button_diamond" => "four_buttons",
+            "switch" => "switches",
+            "dpad" => "dpad",
+            _ => mode,
+        };
+        let mode = if g.is_none() { fallback } else { mode };
+        let inputs = z.node().child("inputs");
+        let section = g.and_then(|g| g.get("inputs"));
+        let actual = section
+            .into_iter()
+            .flat_map(|e| row_paths(&inputs, e))
+            .collect::<Vec<_>>();
+        let mut items = Vec::new();
+        for key in layout::inputs(source, mode) {
+            let aliases = |k: &str| {
+                crate::profile::source(source, k) == crate::profile::source(source, key)
+                    && crate::profile::active_key(source, mode, &k.to_ascii_lowercase())
+            };
+            if !actual
+                .iter()
+                .any(|(_, e)| e.name.eq_ignore_ascii_case(key) || aliases(&e.name))
+            {
+                items.push((inputs.child(key), None));
+            }
+        }
+        for (n, e) in actual {
+            if e.value.is_none() {
+                items.push((n, Some(e)));
+            }
+        }
+        let order = layout::inputs(source, mode);
+        items.sort_by_key(|(n, _)| {
+            let alias = match n.key() {
+                "soft_pull" if source.ends_with("_trigger") => "edge",
+                "full_pull" if source.ends_with("_trigger") => "click",
+                k => k,
+            };
+            order
+                .iter()
+                .position(|k| alias.eq_ignore_ascii_case(k))
+                .unwrap_or(usize::MAX)
+        });
+        for (n, entry) in items {
+            let mut label = input_label(self.u, source, n.key());
+            if n.pos() > 0 {
+                label.push_str(&format!("  #{}", n.pos() + 1));
+            }
+            if !crate::profile::active_key(source, mode, &n.key().to_ascii_lowercase()) {
+                label.push_str(&format!("  ·  {}", tr("未激活")));
+            }
+            let mut detail = summary(entry);
+            if entry.is_none_or(|s| s.children.is_empty()) && n.key() == "trigger_analog" {
+                detail = tr("按行程输出模拟值");
+            }
+            l.link(label, detail, Page::Input(n));
+        }
+        if l.rows.is_empty() {
+            l.link(
+                tr("行为参数"),
+                tr("此行为主要使用连续输入。"),
+                Page::Settings(z.node()),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn modes(&self, l: &mut List, z: &Zone) -> Result<()> {
+        let source = route_name(z);
+        let group = z.find(self.root, self.pre)?;
+        let current = group.map_or("disabled", |g| g.text("mode"));
+        l.header(
+            format!("{}   ·   {}", name_of(source), tr("选择行为")),
+            tr("休眠的行为保留在布局中，可随时切回。"),
+        );
+        for (key, label) in layout::modes(source) {
+            // Removing a mode shift has a separate confirmation. Never
+            // present "Off" as a reversible change of an alternate's mode.
+            if key == "disabled" && matches!(z, Zone::Source(_, true)) {
+                l.row(
+                    tr("模式切换"),
+                    tr("松开后恢复原来的映射。"),
+                    vec![Button::delete(
+                        "解除此模式切换？",
+                        Edit::Mode(z.clone(), "disabled".into()),
+                    )],
+                );
+                continue;
+            }
+            let next = z.clone();
+            let op = Op::Then(Edit::Mode(z.clone(), key.into()), Page::Source(next));
+            let b = if key == current {
+                Button::new(tr("当前行为"), Op::Back).highlight()
+            } else {
+                Button::new(tr("选择"), op)
+            };
+            l.row(tr(if label == "关闭" { "关" } else { label }), key, vec![b]);
+        }
+        Ok(())
+    }
+
+    fn link_id<'a>(&'a self, pre: &'a Entry, source: &str, shifted: bool) -> Option<&'a str> {
+        let group = Zone::Source(source.into(), shifted)
+            .find(self.root, pre)
+            .ok()??;
+        menus::resolve(self.root, group).map(|m| m.text("id"))
+    }
+    pub(super) fn menus(&self, l: &mut List, source: Option<&str>) {
+        l.header(
+            tr("虚拟菜单"),
+            tr("菜单可被多个输入共用。打开菜单可管理按钮、图标和输入关联。"),
+        );
+        for (kind, label) in MENUS.iter().enumerate() {
+            if source.is_some_and(|s| {
+                !layout::can_create_menu(s, ["radial_menu", "touch_menu", "hotbar"][kind])
+            }) {
+                continue;
+            }
+            l.tabs.push(Button::new(
+                format!("＋ {}", tr(label)),
+                Op::Prompt(
+                    Ask::NewMenu(kind, source.map(str::to_owned)),
+                    tr("创建虚拟菜单"),
+                    tr(label),
+                ),
+            ));
+        }
+        for (idx, g) in self
+            .root
+            .all("group")
+            .filter(|g| advanced::menu(g))
+            .enumerate()
+        {
+            let id = g.text("id").to_owned();
+            let mut buttons = vec![Button::to("编辑", Page::Menu(id))];
+            if let Some(source) = source {
+                let linked = self.link_id(self.pre, source, false) == Some(g.text("id"));
+                if !linked && !layout::menu_source(source, g.text("mode")) {
+                    continue;
+                }
+                let (cmd, label) = if linked {
+                    ("vmunlink", "解除关联")
+                } else {
+                    ("vmto", "关联")
+                };
+                buttons.push(Button::new(
+                    tr(label),
+                    Op::Then(
+                        Edit::Menu(idx, 0, cmd, source.into()),
+                        Page::Source(Zone::source(source)),
+                    ),
+                ));
+            }
+            l.row(
+                menus::title(g),
+                format!(
+                    "{}   ·   {} {}",
+                    mode_name("", g.text("mode")),
+                    menus::slots(g).len(),
+                    tr("菜单项")
+                ),
+                buttons,
+            );
+        }
+    }
+
+    pub(super) fn menu_view(&self, l: &mut List, id: &str) -> Result<()> {
+        let (idx, g) = self.menu(id)?;
+        let zone = Zone::Menu(id.into());
+        let entries = menus::slots(g);
+        l.header(
+            menus::title(g),
+            tr("所有使用此菜单的输入共享以下设置。删除前请先解除关联。"),
+        );
+        let modify = |cmd| Op::Modify(Edit::Menu(idx, 0, cmd, String::new()));
+        l.tabs
+            .push(Button::to("菜单参数", Page::Settings(zone.node())));
+        l.tabs.push(Button::to("输入关联", Page::Links(id.into())));
+        l.tabs.push(Button::new(
+            tr("重命名"),
+            Op::Prompt(Ask::Name(idx), tr("重命名菜单"), menus::title(g).into()),
+        ));
+        let touch = matches!(g.text("mode"), "touch_menu" | "hotbar" | "hotbar_menu");
+        if touch {
+            l.tabs.push(Button::to("格数", Page::GridSize(id.into())));
+        }
+        let limit = if touch { 16 } else { 20 };
+        if entries.iter().filter(|(i, _)| *i < 20).count() < limit {
+            l.tabs
+                .push(Button::new(tr("＋ 添加菜单项"), modify("vmadd")).highlight());
+        }
+        if g.text("mode") == "radial_menu" && !entries.iter().any(|(i, _)| *i == 20) {
+            l.tabs
+                .push(Button::new(tr("添加中心按钮"), modify("vmcenter")));
+        }
+        for (pos, (_, slot)) in entries.iter().enumerate() {
+            let n = zone.node().child("inputs").child(&slot.name);
+            let edit = |cmd| Edit::Menu(idx, pos, cmd, String::new());
+            let mut controls = vec![Button::to("编辑", Page::Input(n))];
+            if pos > 0 && entries[pos].0 < 20 {
+                controls.push(Button::new("↑", Op::Modify(edit("vmup"))));
+            }
+            if entries.get(pos + 1).is_some_and(|(i, _)| *i < 20) {
+                controls.push(Button::new("↓", Op::Modify(edit("vmdown"))));
+            }
+            controls.push(Button::delete("删除此菜单项及其指令？", edit("vmremove")));
+            l.row(
+                input_label(self.u, "", &slot.name),
+                summary(Some(slot)),
+                controls,
+            );
+        }
+        l.row(
+            tr("删除菜单"),
+            tr("仍被使用的菜单不会被删除。"),
+            vec![Button::delete(
+                "永久移除此虚拟菜单？",
+                Edit::Menu(idx, 0, "vmdel", String::new()),
+            )],
+        );
+        Ok(())
+    }
+
+    pub(super) fn grid_size(&self, l: &mut List, id: &str) -> Result<()> {
+        let (idx, g) = self.menu(id)?;
+        l.header(
+            tr(if g.text("mode") == "touch_menu" {
+                "触摸菜单格数"
+            } else {
+                "快捷栏格数"
+            }),
+            tr("缩小时仅移除多出的空格，保留已绑定的指令。"),
+        );
+        let count = g
+            .get("settings")
+            .and_then(|s| s.text("touch_menu_button_count").parse::<usize>().ok());
+        for size in std::iter::once(0).chain(menus::TOUCH_SIZES.iter().copied()) {
+            let label = if size == 0 {
+                tr("随绑定数量调整")
+            } else {
+                format!("{size}  {}", tr("格"))
+            };
+            let selected = count == Some(size);
+            let button = Button::new(
+                tr(if selected { "已选" } else { "选择" }),
+                Op::Modify(Edit::Menu(idx, size, "vmgrid", String::new())),
+            );
+            l.row(
+                label,
+                "",
+                vec![if selected { button.highlight() } else { button }],
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn links(&self, l: &mut List, id: &str) -> Result<()> {
+        let (idx, g) = self.menu(id)?;
+        l.header(
+            menus::title(g),
+            tr("在当前操作集中关联或解除关联。其他操作集请分别切换后修改。"),
+        );
+        // Keep the common stick and pad targets first.
+        let choices = layout::SOURCES
+            .iter()
+            .filter(|s| !advanced::quick_modes(s.0).is_empty())
+            .chain(
+                layout::SOURCES
+                    .iter()
+                    .filter(|s| advanced::quick_modes(s.0).is_empty()),
+            );
+        for &(source, title) in choices {
+            let linked = self.link_id(self.pre, source, false) == Some(g.text("id"));
+            if !linked && !layout::menu_source(source, g.text("mode")) {
+                continue;
+            }
+            let (cmd, label) = if linked {
+                ("vmunlink", "解除关联")
+            } else {
+                ("vmto", "关联")
+            };
+            let b = Button::new(
+                tr(label),
+                Op::Modify(Edit::Menu(idx, 0, cmd, source.into())),
+            );
+            l.row(
+                tr(title),
+                if linked {
+                    tr("已关联")
+                } else {
+                    tr("未关联")
+                },
+                vec![if linked { b.highlight() } else { b }],
+            );
+        }
+        for (i, set) in self.p.sets.iter().enumerate() {
+            let Ok(pre) = layout::preset(self.root, self.p, i) else {
+                continue;
+            };
+            for &(source, label) in layout::SOURCES {
+                if i != self.set && self.link_id(pre, source, false) == Some(id) {
+                    l.row(crate::i18n::set_title(&set.title), tr(label), vec![]);
+                }
+                if self.link_id(pre, source, true) == Some(id) {
+                    let note = format!("{}  ·  {}", tr(label), tr("模式切换"));
+                    let buttons = if i == self.set {
+                        vec![Button::new(tr("模式切换"), Op::Shift(source.into())).highlight()]
+                    } else {
+                        vec![]
+                    };
+                    l.row(crate::i18n::set_title(&set.title), note, buttons);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cursor_title(&self, n: usize) -> String {
+        match n {
+            0 => tr("不切换"),
+            1 => tr("上一个操作集"),
+            _ => self
+                .p
+                .sets
+                .get(n - 2)
+                .map(|s| crate::i18n::set_title(&s.title))
+                .unwrap_or_default(),
+        }
+    }
+    pub(super) fn cursor(&self, l: &mut List, kind: usize) {
+        l.header(
+            tr("按光标状态切换"),
+            tr(if kind == 0 {
+                "光标显示时"
+            } else {
+                "光标隐藏时"
+            }),
+        );
+        let current = self.p.cursor()[kind] as usize;
+        for n in 0..self.p.base_set_count() + 2 {
+            let b = Button::new(tr("选择"), Op::Then(Edit::Cursor(kind, n), Page::Global));
+            l.row(
+                self.cursor_title(n),
+                "",
+                vec![if current == n { b.highlight() } else { b }],
+            );
+        }
+    }
+    pub(super) fn global(&self, l: &mut List) {
+        l.header(
+            tr("按光标状态切换"),
+            tr("在游戏中显示或隐藏鼠标光标时，自动切换到指定的操作集。"),
+        );
+        let cursor = self.p.cursor();
+        for (k, label) in ["光标显示时", "光标隐藏时"].iter().enumerate() {
+            l.link(
+                tr(label),
+                self.cursor_title(cursor[k] as usize),
+                Page::Cursor(k),
+            );
+        }
+        // Never offer an empty settings screen. Keep real legacy overrides
+        // reachable only in files which already contain an editable value.
+        for (zone, label, note) in [
+            (Zone::Layout, "布局设置", tr("所有操作集共用")),
+            (
+                Zone::Preset,
+                "操作集设置",
+                crate::i18n::set_title(&self.p.sets[self.set].title),
+            ),
+        ] {
+            let n = zone.node();
+            if self.get(&n.child("settings")).is_some_and(|s| {
+                s.children.iter().any(|e| {
+                    let key = e.name.to_ascii_lowercase();
+                    !catalog::preserve_only(&key)
+                        && catalog::existing(&key).is_some()
+                        && e.value.as_deref().is_some_and(|v| v.parse::<i64>().is_ok())
+                        && !crate::motion_ms::owns_layout_key("", &key)
+                })
+            }) {
+                l.link(tr(label), note, Page::Settings(n));
+            }
+        }
+        if let Some(g) = self
+            .pre
+            .get("switch_bindings")
+            .and_then(|s| s.get("bindings"))
+        {
+            let parent = Zone::Preset
+                .node()
+                .child("switch_bindings")
+                .child("bindings");
+            for (node, e) in row_paths(&parent, g) {
+                if let Some(v) = &e.value {
+                    l.row(
+                        input_label(self.u, "switch", &e.name),
+                        v,
+                        vec![Button::new(tr("选择指令"), Op::Pick(Fire::Legacy(node)))],
+                    );
+                }
+            }
+        }
+    }
+    pub(super) fn other(&self, l: &mut List) {
+        l.header(
+            tr("其他输入"),
+            tr("查看特殊设备按键和布局中已有的其他输入源。"),
+        );
+        for label in [
+            "switch",
+            "left_trackpad",
+            "center_trackpad",
+            "right_trackpad",
+            "left_gyro",
+        ] {
+            l.link(name_of(label), label, Page::Source(Zone::source(label)));
+        }
+        for link in self
+            .pre
+            .get("group_source_bindings")
+            .into_iter()
+            .flat_map(|e| &e.children)
+        {
+            let Some(value) = &link.value else { continue };
+            let Some(name) = value.split_whitespace().next() else {
+                continue;
+            };
+            if !value
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|s| s == "active")
+            {
+                continue;
+            }
+            let shift = value.split_whitespace().nth(2) == Some("modeshift");
+            if !shift && layout::SOURCES.iter().any(|s| s.0 == name) {
+                continue;
+            }
+            l.link(
+                name_of(name),
+                if shift {
+                    tr("模式切换")
+                } else {
+                    value.clone()
+                },
+                Page::Source(Zone::Source(name.into(), shift)),
+            );
+        }
+    }
+}

@@ -10,7 +10,7 @@ fn boundary(t: &Tile, w: i32, h: i32) -> bool {
 }
 
 fn eligible(t: &Tile, w: i32, h: i32) -> bool {
-    if t.x < 0 || t.y < 0 || t.x + t.w > w + 1 || t.y + t.h > h + 1 || t.h < 12 || t.w < 12 {
+    if t.crop_top > 0 || t.crop_bottom > 0 || t.x < 0 || t.y < 0 || t.x + t.w > w + 1 || t.y + t.h > h + 1 || t.h < 12 || t.w < 12 {
         return false;
     }
     !matches!(t.kind, 2 | 4 | 14 | 15 | 19)
@@ -99,7 +99,7 @@ pub(super) fn validate(u: &Studio, f: &Frame) {
         let i = hover as usize;
         if !f.v.get(i).is_some_and(|t| {
             u.get_tiles().row_data(i).is_some_and(|old| {
-                (old.x, old.y, &old.action, &old.label) == (t.x, t.y, &t.action, &t.label)
+                (old.x, old.y, old.w, old.h, &old.action, &old.label, &old.help_key) == (t.x, t.y, t.w, t.h, &t.action, &t.label, &t.help_key)
             })
         }) || ((u.get_modal() || u.get_panel_prompt() != 0 || u.get_timeline())
             && f.v

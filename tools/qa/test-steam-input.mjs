@@ -539,34 +539,34 @@ test('path match without positive selection is insufficient',async()=>{
     }
 });
 
-test('native editor opens for the pinned game or Studio without selecting or saving a VDF', async () => {
+test('the retired editor command cannot open, retarget, read or write on either route', async () => {
     const virtual={unVendorID:0x054c,unProductID:0x09cc,strSerialNumber:'020bf619a500',nControllerIndex:7};
-    for (const [app,mode,index] of [[518030,null,3],[2970255736,1,7]]) {
-        const calls=[];
-        const editor={EnsureEditingConfiguration:(a,i)=>calls.push(['ensure',a,i])};
+    for (const [app,mode] of [[518030,null],[2970255736,1]]) {
+        const reject=()=>assert.fail('opened or touched a Steam editor');
+        const editor={EnsureEditingConfiguration:reject,ReloadEditingConfiguration:reject};
         const {window,reads,writes,bridge}=setup({controllerList:[device,virtual],editor});
-        window.SteamClient.Apps={ShowControllerConfigurator:a=>calls.push(['show',a])};
-        const result=await bridge(app,{openEditor:true},mode);
-        assert.ok(result.requested && result.targeted);
-        assert.deepEqual(calls,[['ensure',app,index],['show',app]]);
+        window.SteamClient.Apps={ShowControllerConfigurator:reject};
+        const result=await bridge(app,{...choice,openEditor:true,refreshSaved:true},mode);
+        assert.equal(result.requested,false);
+        assert.equal(result.applied,false);
         assert.deepEqual([reads,writes],[[],[]]);
     }
 });
 
 test('native editor protects unfinished Steam edits and reports unavailable UI',async()=>{
-    const {window,bridge}=setup({editor:{m_nEditNumber:3,m_nLastSavedEditNumber:2}});
+    const {window,bridge}=setup({editor:{EditingConfigurationAppId:42,m_nEditNumber:3,m_nLastSavedEditNumber:2}});
     assert.equal((await bridge(42,{openEditor:true})).requested,false);
     window.SteamClient.Apps={ShowControllerConfigurator:()=>assert.fail('must not replace draft')};
-    assert.equal((await bridge(42,{openEditor:true})).editorBusy,true);
+    assert.equal((await bridge(42,{checkEditor:true})).editorBusy,true);
 });
 
-test('no matching output opens app settings without assigning the physical pad',async()=>{
+test('no matching output never opens app settings or assigns the physical pad',async()=>{
     const {window,bridge}=setup({controllerList:[device],editor:{EnsureEditingConfiguration:()=>assert.fail()}});
     const calls=[];
     window.SteamClient.Apps={ShowControllerConfigurator:a=>calls.push(a)};
     const result=await bridge(42,{openEditor:true},1);
-    assert.ok(result.requested && !result.targeted);
-    assert.deepEqual(calls,[42]);
+    assert.equal(result.requested,false);
+    assert.deepEqual(calls,[]);
 });
 
 test('enabled override still requires the physical device, never the virtual or remote pad',async()=>{
@@ -677,7 +677,7 @@ test("closed desktop configurator with cached app ID accepts new T layout, live 
     editor.m_nLastSavedEditNumber++;
     assert.equal((await bridge(42,choice)).verified,true);
     await bridge(42,{openEditor:true,refreshSaved:true});
-    assert.equal(refreshes,1);
+    assert.equal(refreshes,0);
 });
 
 test('a live editor on the other controller cannot be retargeted by reopen',async()=>{
@@ -687,8 +687,8 @@ test('a live editor on the other controller cannot be retargeted by reopen',asyn
         ReloadEditingConfiguration:()=>calls.push("reload")});
     const {bridge,window}=setup({editor});
     window.SteamClient.Apps={ShowControllerConfigurator:()=>calls.push("show")};
-    const result=await bridge(42,{openEditor:true,refreshSaved:true});
-    assert.equal(result.editorBusy,true);
+    assert.equal((await bridge(42,{openEditor:true,refreshSaved:true})).requested,false);
+    assert.equal((await bridge(42,{checkEditor:true})).editorBusy,true);
     assert.deepEqual(calls,[]);
 });
 test('production requests require a usable editor guard and preserve discovery',async()=>{

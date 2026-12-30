@@ -471,7 +471,7 @@ fn panel_submission() {
                     }
                     1 | 3 | 4 => {
                         let action = match step {
-                            1 => "more",
+                            1 => "sets",
                             3 => "files",
                             _ => "dismiss",
                         };
@@ -483,12 +483,15 @@ fn panel_submission() {
                         d.paint(&u, &state.borrow().profile);
                         if step == 4 {
                             assert!(d.popup.is_empty());
+                        } else {
+                            assert_eq!(d.popup, action);
                         }
                         action
                     }
                     2 => {
                         d.action(&u, &state, "dismiss", 0).unwrap();
                         d.paint(&u, &state.borrow().profile);
+                        assert!(d.popup.is_empty());
                         "unmenu"
                     }
                     5 => {

@@ -47,7 +47,10 @@ impl Profile {
             "右触控板" => "触控板",
             _ => name,
         };
-        if let Some(next) = self.editable_group(set, name)? {
+        let owner = if trigger == 0 && cmd.starts_with("mode_shift ") && crate::profile::shift_key(name).is_some() {
+            "switch"
+        } else { name };
+        if let Some(next) = self.editable_group(set, owner)? {
             return next.add_prepared(set, name, trigger, cmd);
         }
         self.add_prepared(set, name, trigger, cmd)
@@ -67,12 +70,12 @@ impl Profile {
             .ok_or("操作集不可用")?;
         let links = preset.get("group_source_bindings").ok_or("没有输入组")?;
         let typ = TRIGGERS.get(trigger).ok_or("请选择触发方式")?;
-        let binding = format!("\"binding\" {}", quote(&format!("{cmd}, , ")));
+        let binding = format!("\"binding\" {}", crate::profile::binding_token(cmd));
         let mut act = format!("\"{typ}\" {{ \"bindings\" {{ {binding} }} \"settings\" {{ }} }}");
         if trigger == 5 {
             act = act.replace(
                 "\"settings\" { }",
-                "\"settings\" { \"chord_button\" \"left_bumper\" }",
+                "\"settings\" { \"gyro_ratchet_button_mask\" \"8\" }",
             );
         }
         let mode_shift = trigger == 0 && cmd.starts_with("mode_shift ");
@@ -112,10 +115,15 @@ impl Profile {
                 "scroll_clockwise",
                 "scroll_counterclockwise",
                 "click",
+                "edge",
                 "touch",
             ];
-            let key = g
-                .get("inputs")
+            let key = if mode_shift && let Some(key) = crate::profile::shift_key(name) {
+                if group != "switch" { continue; }
+                Some(key)
+            } else {
+                if group == "switch" && crate::profile::shift_key(name).is_some() { continue; }
+                g.get("inputs")
                 .and_then(|inputs| {
                     inputs
                         .children
@@ -132,26 +140,28 @@ impl Profile {
                             && source(group, k) == name
                             && match *k {
                                 "button_a" | "button_b" | "button_x" | "button_y" => {
-                                    group == "button_diamond" || group.ends_with("trackpad")
+                                    matches!(group,"button_diamond"|"dpad"|"joystick"|"right_joystick") || group.ends_with("trackpad")
                                 }
                                 "button_back_left" | "button_back_right" | "button_capture" | "button_escape"
                                 | "button_menu" | "left_bumper" | "right_bumper" => {
                                     group == "switch"
                                 }
                                 "touch" => group.contains("trackpad"),
+                                "edge" => group.ends_with("_trigger"),
                                 "click" => {
                                     group.contains("joystick")
                                         || group.contains("trackpad")
                                         || group.contains("trigger")
                                 }
                                 _ => {
-                                    matches!(group, "dpad" | "gyro")
+                                    matches!(group, "dpad" | "gyro" | "button_diamond")
                                         || crate::stick::SOURCES.contains(&group)
                                         || group.ends_with("trackpad")
                                 }
                             }
                     })
-                });
+                })
+            };
             let Some(key) = key else { continue };
             if root.all("preset").any(|p| {
                 p.text("id") != id

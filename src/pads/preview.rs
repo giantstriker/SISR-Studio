@@ -214,6 +214,7 @@ pub(super) fn physical_candidate(
 }
 
 pub(crate) fn clear_source(w: &Studio) {
+    w.set_shift_held(0);
     display_axes(w, [0; 4]);
     display_touch(w, Touch::default());
     w.set_pressed(ModelRc::from([false; stick::COUNT].as_slice()));

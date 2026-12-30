@@ -126,7 +126,11 @@ pub fn wire(
             });
             return;
         }
-        if !smoke_preview && crate::hid::switcher::blocks_output() {
+        let editing_paused = ui.get_paused() && !ui.get_running() && !ui.get_stopping()
+            && crate::hid::winusb::input_stopped() && crate::hid::mapped::source_bridge()
+            && !crate::hid::switcher::transitioning() && !crate::hid::switcher::restoring()
+            && !crate::hid::switcher::recovery_pending();
+        if !smoke_preview && !editing_paused && crate::hid::switcher::blocks_output() {
             notify(&ui, 0, "正在切换 GIH 屏蔽，请稍候");
             return;
         }
@@ -289,6 +293,9 @@ pub fn wire(
             }
             finish();
             if !game && ui.get_mode() == mode {
+                if ui.get_paused_device() >= 0 {
+                    ui.set_paused_device(crate::ps::wanted(mode));
+                }
                 let data_dir = root().join("Data");
                 // Persist confirmed requests in UI order; a detached worker could
                 // overwrite a later successful selection during rapid switching.

@@ -4,6 +4,8 @@ use crate::{
     vdf::{Entry, quote, read},
 };
 use std::ops::Range;
+pub(crate) mod layout;
+pub(crate) mod menus;
 mod quick;
 pub use quick::quick_modes;
 pub(crate) const GYRO_MASK: &str = "gyro_ratchet_button_mask";
@@ -40,8 +42,8 @@ fn src(n: &str) -> &str {
     match n {
         "下方键" | "上方键" | "左方键" | "右方键" => "button_diamond",
         "菜单" | "返回" | "左肩键" | "右肩键" | "左背键" | "右背键" | "截屏键" => "switch",
-        "左扳机" => "left_trigger",
-        "右扳机" => "right_trigger",
+        "左扳机" | "左扳机软拉" => "left_trigger",
+        "右扳机" | "右扳机软拉" => "right_trigger",
         n if n.starts_with("左摇杆") => "joystick",
         n if n.starts_with("右摇杆") => "right_joystick",
         "触控板" => "right_trackpad",
@@ -72,15 +74,22 @@ pub const MODES: [(&str, &str); 16] = [
     ("trigger", "扳机"),
 ];
 pub fn bounds(key: &str) -> (i32, i32, i32) {
+    timing_bounds(key, false)
+}
+
+// These limits are for ordinary activator controls. Timeline experiment
+// values and pre-existing overrides must not be clipped when loading a VDF.
+pub(crate) fn timing_bounds(key: &str, double: bool) -> (i32, i32, i32) {
     match key {
-        "repeat_rate" => (20, 500, 90),
+        "repeat_rate" => (10, 1000, 100),
+        "delay_end" if double => (0, 100, 0),
         "long_press_time" => (100, 3000, 325),
-        "double_tap_time" => (100, 1000, 325),
+        "double_tap_time" => (80, 1000, 190),
         "haptic_intensity" => (0, 3, 1),
         _ => (0, 1000, 0),
     }
 }
-fn alias(k: &str) -> &str {
+pub(crate) fn alias(k: &str) -> &str {
     match k {
         "hold_repeats" => "hold_repeat",
         "delay_start" => "start_delay",
@@ -155,7 +164,7 @@ pub fn controls(group: &str) -> &'static [(&'static str, &'static str, i32, i32)
         ],
     }
 }
-fn menu(g: &Entry) -> bool {
+pub(crate) fn menu(g: &Entry) -> bool {
     matches!(
         g.text("mode"),
         "radial_menu" | "touch_menu" | "hotbar" | "hotbar_menu"
@@ -226,7 +235,7 @@ impl Profile {
                 .ok_or("输入源指向不存在的组")?;
             let forced_mode = forced_mode.filter(|m| {
                 !(*m == "dpad"
-                    && source.ends_with("trackpad")
+                    && (source.ends_with("trackpad") || crate::stick::SOURCES.contains(&source))
                     && matches!(group.text("mode"), "four_buttons" | "2dscroll"))
             });
             if let Some(mode) = forced_mode.filter(|m| *m != group.text("mode")) {
@@ -372,7 +381,7 @@ impl Profile {
                     | "haptic_intensity"
             )
         {
-            let (lo, hi, _) = bounds(k);
+            let (lo, hi, _) = timing_bounds(k, e.name.eq_ignore_ascii_case("double_press"));
             if !v.parse::<i32>().is_ok_and(|n| (lo..=hi).contains(&n)) {
                 return Err(format!("可用范围为 {lo}–{hi}"));
             }
@@ -394,6 +403,27 @@ impl Profile {
                     .filter(|v| v.value.is_some())
                     .map(|v| (v.key_start..v.span.end, String::new())),
             );
+            return change(self, edits);
+        }
+        // The quick picker still sends a button name. Encode a native
+        // mask on new edits, as in the multi-button editor. Old layouts
+        // remain untouched until this particular modifier is changed.
+        if g.is_empty() && k == "chord_button" {
+            let mask=layout::modifier_mask(v).ok_or("无法识别修饰键")?.to_string();
+            let Some(o) = e.get("settings") else {
+                return change(self,vec![append(e,format!("{} {{ {} {} }}",quote("settings"),quote(GYRO_MASK),quote(&mask)))]);
+            };
+            if e.all("settings").count() != 1 || o.value.is_some()
+                || [k, GYRO_MASK].iter().any(|key| {
+                    o.all(key).count() > 1 || o.get(key).is_some_and(|item| item.value.is_none())
+                })
+            {
+                return Err("修饰键重复或格式异常，已保留原设置".into());
+            }
+            let mut edits = vec![set(o, GYRO_MASK, &mask)];
+            if let Some(old) = o.get(k) {
+                edits.push((old.key_start..old.span.end, String::new()));
+            }
             return change(self, edits);
         }
         if src(g) == "gyro" && k == GYRO_MASK {
@@ -696,172 +726,6 @@ impl Profile {
         );
         change(self, vec![append(&root, preset), layer])
     }
-    pub fn menus(&self) -> Vec<(String, Vec<String>)> {
-        let Ok(root) = read(&self.text) else {
-            return vec![];
-        };
-        root.all("group")
-            .filter(|g| menu(g))
-            .map(|g| {
-                let name = g
-                    .get("settings")
-                    .map(|s| s.text("virtual_menu_name"))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("虚拟菜单");
-                let items = g
-                    .get("inputs")
-                    .into_iter()
-                    .flat_map(|e| e.children.iter())
-                    .filter(|e| e.name.starts_with("touch_menu_button_"))
-                    .enumerate()
-                    .map(|(i, e)| {
-                        let b = e
-                            .get("activators")
-                            .and_then(|a| a.children.first())
-                            .and_then(|a| a.get("bindings"))
-                            .map(|l| l.text("binding"))
-                            .unwrap_or("")
-                            .split(',')
-                            .next()
-                            .unwrap_or("");
-                        format!("{}    {}", i + 1, if b.is_empty() { "添加指令" } else { b })
-                    })
-                    .collect();
-                (name.to_string(), items)
-            })
-            .collect()
-    }
-    pub fn virtual_edit(
-        &self,
-        set_idx: usize,
-        idx: usize,
-        j: usize,
-        action: &str,
-        arg: &str,
-    ) -> Result<Self, String> {
-        let root = read(&self.text)?;
-        if action == "newmenu" {
-            let kind = ["radial_menu", "touch_menu", "hotbar"]
-                .get(idx)
-                .ok_or("未知菜单类型")?;
-            let mode = [1, 0, 2][idx];
-            let id = next(&root, "group")?;
-            let buttons = (0..4)
-                .map(|i| format!("\"touch_menu_button_{i}\" {{ \"activators\" {{}} }} "))
-                .collect::<String>();
-            let raw = format!(
-                "\"group\" {{ \"id\" \"{id}\" \"mode\" \"{kind}\" \"inputs\" {{ {buttons} }} \"settings\" {{ \"virtual_mode\" \"{mode}\" \"virtual_menu_name\" {} \"touch_menu_button_count\" \"4\" \"touch_menu_opacity\" \"85\" \"touch_menu_scale\" \"55\" }} }}",
-                quote(arg)
-            );
-            return change(self, vec![append(&root, raw)]);
-        }
-        let g = root
-            .all("group")
-            .filter(|g| menu(g))
-            .nth(idx)
-            .ok_or("请选择虚拟菜单")?;
-        let id = g.text("id");
-        let settings = g.get("settings").ok_or("缺少菜单信息")?;
-        let inputs = g.get("inputs").ok_or("菜单输入组不存在")?;
-        let slots = inputs
-            .children
-            .iter()
-            .filter(|e| e.name.starts_with("touch_menu_button_"))
-            .collect::<Vec<_>>();
-        let n = slots.len();
-        let mut edits = vec![];
-        match action {
-            "vmrename" => edits.push(set(settings, "virtual_menu_name", arg)),
-            "vmdel" => {
-                edits.push((g.key_start..g.span.end, "".into()));
-                for p in root.all("preset") {
-                    if let Some(l) = p.get("group_source_bindings").and_then(|l| l.get(id)) {
-                        edits.push((l.key_start..l.span.end, "".into()))
-                    }
-                }
-            }
-            "vmto" => {
-                if !quick_modes(arg).is_empty() {
-                    return self.link_menu(set_idx, arg, idx);
-                }
-                let links = self.links(&root, set_idx)?;
-                for l in &links.children {
-                    if l.name != id && l.value.as_deref() == Some(&format!("{arg} active")) {
-                        edits.push((l.span.clone(), quote(&format!("{arg} inactive"))));
-                    }
-                }
-                edits.push(set(links, id, &format!("{arg} active")))
-            }
-            "vmadd" => {
-                edits.push(append(
-                    inputs,
-                    format!("\"touch_menu_button_{n}\" {{ \"activators\" {{ }} }}"),
-                ));
-                edits.push(set(
-                    settings,
-                    "touch_menu_button_count",
-                    &(n + 1).to_string(),
-                ))
-            }
-            _ => {
-                let a = slots.get(j).ok_or("请选择菜单按钮")?;
-                match action {
-                    "vmremove" => {
-                        edits.push((a.key_start..a.span.end, "".into()));
-                        for (k, b) in slots.iter().enumerate().skip(j + 1) {
-                            edits.push((
-                                b.key_start..b.span.start,
-                                format!("\"touch_menu_button_{}\" ", k - 1),
-                            ))
-                        }
-                        edits.push(set(
-                            settings,
-                            "touch_menu_button_count",
-                            &(n - 1).to_string(),
-                        ))
-                    }
-                    "vmup" | "vmdown" => {
-                        let k = if action == "vmup" {
-                            j.saturating_sub(1)
-                        } else {
-                            (j + 1).min(n - 1)
-                        };
-                        if j != k {
-                            let b = slots[k];
-                            edits.extend([
-                                (a.span.clone(), self.text[b.span.clone()].into()),
-                                (b.span.clone(), self.text[a.span.clone()].into()),
-                            ])
-                        }
-                    }
-
-                    "vmpick" => {
-                        let val = format!("{arg}, , ");
-                        if let Some(b) = a
-                            .get("activators")
-                            .and_then(|x| x.get("Full_Press"))
-                            .and_then(|x| x.get("bindings"))
-                            .and_then(|x| x.get("binding"))
-                        {
-                            edits.push((b.span.clone(), quote(&val)));
-                        } else {
-                            let act = format!(
-                                "\"Full_Press\" {{ \"bindings\" {{ \"binding\" {} }} }}",
-                                quote(&val)
-                            );
-                            edits.push(if let Some(acts) = a.get("activators") {
-                                append(acts, act)
-                            } else {
-                                append(a, format!("\"activators\" {{ {act} }}"))
-                            })
-                        }
-                    }
-                    _ => return Err("未知菜单操作".into()),
-                }
-            }
-        }
-        change(self, edits)
-    }
 }
 
 #[cfg(test)]
@@ -898,6 +762,8 @@ mod test {
         assert_eq!(m[0].0, "更新");
         assert_eq!(m[0].1.len(), 5);
         assert!(m[0].1[1].contains("key_press Z"));
+        assert!(p.virtual_edit(0, 0, 0, "vmdel", "").is_err());
+        let p = p.virtual_edit(0, 0, 0, "vmunlink", "joystick").unwrap();
         assert_eq!(
             p.virtual_edit(0, 0, 0, "vmdel", "").unwrap().menus().len(),
             0

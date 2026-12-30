@@ -2093,6 +2093,12 @@ fn required_base_pairs(mode: &str) -> Option<&'static [(&'static str, &'static s
     }
 }
 
+pub(crate) fn owns_layout_key(mode: &str, key: &str) -> bool {
+    enabled() && required_base_pairs(mode).is_some_and(|common| {
+        common.iter().chain(extra_base_pairs(mode)).any(|(k, _)| k.eq_ignore_ascii_case(key))
+    })
+}
+
 fn extra_base_pairs(mode: &str) -> &'static [(&'static str, &'static str)] {
     match mode {
         "gyro_to_mouse" => BASE_MOUSE_EXTRA,

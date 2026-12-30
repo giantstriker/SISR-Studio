@@ -15,9 +15,11 @@ If you're unsure, start with Global. All you need for the exercise below is one 
 ## 1. Install Studio and connect a controller
 
 1. On the [release page](https://github.com/giantstriker/SISR-Studio/releases/latest), expand **Assets** and download **SISR-Studio-Setup-win-x64.exe** for 64-bit Windows.
-2. Run the installer. Leave the option to add Studio to your Steam library as a non-Steam game checked. Sign in to Steam and launch **SISR Studio** from your library.
-3. Connect one controller by USB or pair it in Windows Bluetooth settings. Open **Bindings**. Press a face button and move a stick. If the matching controls on the diagram respond, Studio is receiving your input.
-4. Open **Components**. Global mode requires USB/IP. Follow the prompts if it's missing. To apply layouts to Steam, enable Steam layout sync. This enables local debugging in Steam. Save your game progress, restart Steam when prompted, then reopen Studio from your library.
+2. Choose an installation folder and select **Start installation**. Setup keeps existing drivers and installs missing ones. Use **Driver settings** only to reinstall a driver.
+3. On the completion screen, select **Copy path**. In Steam, choose **Add a Game → Add a Non-Steam Game → Browse**. Paste the path in the file name box, open it and add the program. Skip this step if your library already has a shortcut to the same file.
+4. In your Steam library, open **SISR Studio → Properties → Controller**, enable Steam Input, and launch Studio from the library. **Launch Options can stay empty.** You can skip **Copy arguments** in the installer. If your existing shortcut already has `--engine --studio-relay`, you can keep it.
+5. Connect one controller by USB or pair it in Windows Bluetooth settings. Open **Bindings**. Press a face button and move a stick. If the matching controls on the diagram respond, Studio is receiving your input.
+6. Open **Components**. Global mode requires USB/IP. Follow the prompts if it's missing. To apply layouts to Steam, enable Steam layout sync. This enables local debugging in Steam. Save your game progress, restart Steam when prompted, then reopen Studio from your library.
 
 Choose **Settings → Theme** for **Steam** (dark blue), **Mist** (translucent panels), or **Eclipse** (graphite and amber). Theme and language changes apply immediately in both the main window and the in-game panel. Click **Save settings** after changing folders or the number of backups. If you have custom layouts, start with **Backups → Back up all**.
 
@@ -26,7 +28,7 @@ Choose **Settings → Theme** for **Steam** (dark blue), **Mist** (translucent p
 <details>
 <summary>Using the portable ZIP or can't find Studio in Steam?</summary>
 
-Extract the entire ZIP first if you downloaded the portable version. Search your Steam library for SISR Studio. If it's missing, choose **Add a Game → Add a Non-Steam Game → Browse** and select `SISR Studio.exe` in the installed or extracted folder. Open the shortcut’s properties, enter `--engine --studio-relay` in **Launch Options**, enable Steam Input under **Controller**, then launch Studio from the library.
+Extract the entire ZIP first if you downloaded the portable version. Search your Steam library for SISR Studio. If it's missing, choose **Add a Game → Add a Non-Steam Game → Browse** and select `SISR Studio.exe` in the installed or extracted folder. Open **Properties → Controller** for the shortcut, enable Steam Input, leave **Launch Options** empty, and launch Studio from the library.
 
 </details>
 
@@ -43,6 +45,26 @@ Look below the controller for the two rear buttons on DualSense Edge, the Captur
 With HidHide or GIH active, the bottom left shows your physical controller, the relay Steam reads and the virtual output sent to the game. Supported PS and Switch controllers use a matching relay model. Xbox pads use an Xbox 360 compatible relay. When changing pads, let the relay reconnect. Unrecognized generic pads keep the existing compatibility mode.
 
 Open the layout menu at the top left. To keep your original layout, note its name and choose **Create default gamepad layout… → Standard gamepad**. Name the new layout “Practice” and select **Create and apply**. You can switch back after the exercise.
+
+### Compare and change bindings
+
+In **Bindings**, check the layout and action set first. Click a control on the diagram and choose a command on the right. In a macro, use the choices below the timeline. Double-click a block to edit it there. Pause the pointer over an unfamiliar feature to see what it does, which controls it affects and when it applies.
+
+- **Compare action sets.** Open **Overview** and read across a row to compare the same button in different sets. A dash means unassigned. Browsing keeps the current set. To edit, go back to the diagram and pick a set from the toolbar.
+- **Switch sets with the pointer.** In **Layout and action sets**, choose the set used when the pointer appears and when it disappears. For example, switch to menu controls when the pointer appears and return to combat when it disappears.
+- **Remap a button.** Select a button on the controller and choose a press type, such as a double press or a long press. Pick the output on the right. Open **Macro / Multi-bind** for simultaneous commands or a timed sequence.
+- **Return the pointer on release.** Under **Mouse → Move to (X, Y)**, enter the coordinates and turn on **Return cursor on release**. Choose **Unset** to leave this choice out of the layout.
+- **Adjust a camera command.** Under **More commands**, choose **Edit settings** next to the command, adjust its values and select **Save command**. Custom settings for **Rotate view** and **Face input direction** are experimental. Try them on a copy of the layout in your game first.
+- **Tune a stick, touchpad or gyro.** Select the control on the diagram and choose a behavior. Scroll down the right panel with the mouse wheel, drag the scrollbar or use Page Up and Page Down. Drag a slider or click its value to type an exact number. Choose **Unset** to let Steam decide that setting again.
+- **Set a mouse region.** Click the outer ring of the right stick, then select **Mouse region** under **Behavior**. Choose **Show guides** to check the screen position. Scroll down to adjust the position and size.
+- **Use a two-stage trigger.** Select **Left trigger** and open **Trigger bindings** to assign separate commands to **Soft pull** and **Full pull**. Back in the right panel, scroll down to adjust the soft pull threshold. Keep **Analog output** enabled if a game needs gradual acceleration or braking.
+- **Use the right stick as a D-pad while holding a bumper.** Click the outer ring of the right stick on the controller. Turn on **Mode shift** at the top right of the mapping panel. Two buttons appear. Under **Modifier**, choose a bumper or click it on the controller diagram. Click **When held** and select **D-pad**. Click the new controls outside the controller to assign actions while the bumper is held. The original controls keep their regular bindings. Use **Modifier** to change just the button or **When held** to change just the behavior. Release the bumper to return to normal. Confirming removal deletes the alternate bindings. Press Ctrl+Z to undo.
+- **Create a menu.** In **Virtual menu**, create a radial menu, touch menu or hotbar, assign commands to its items and use **Input links** to link it to a stick or trackpad. Edits affect every input sharing that menu. Unlink the menu before deleting it.
+- **Use longer macro delays.** Turn on **Settings → Extra features → Extended sequences (experimental)**. Across all layouts, start delays and hold times can each reach 60 seconds per group. Live sync can try to restore shortened delays. Turning it off pauses recovery and keeps existing times. Steam may limit playback, so try it in your game first.
+
+**Unset** means the file has no value for this setting. The **Unset** button removes just that value. Some options depend on the controller, behavior or game. Look under **Game actions** for actions supplied by the game. Studio keeps existing action set layers and unrecognized settings.
+
+Choose **Done** to return to your layout. Your usual sync settings still apply. Check the status after using **Apply to Steam**. The Steam controller layout window can stay closed throughout.
 
 ### Use the PS4 touchpad as the Xbox A button
 

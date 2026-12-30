@@ -1019,6 +1019,10 @@ impl Pads {
                 }
             }
             down[17] = touch.click;
+            let held = shift_buttons(&down, touch.halves(), self.extra_buttons);
+            if w.get_shift_held() != held {
+                w.set_shift_held(held);
+            }
             if touch != self.touch || self.ticks == 1 {
                 display_touch(w, touch);
                 self.touch = touch;
@@ -1069,6 +1073,10 @@ impl Pads {
                 }
                 self.preview_source = Some(source);
             }
+            if w.get_paused_input() >= 0 && (w.get_game_mode() ||
+                (!crate::hid::winusb::input_stopped() && w.get_running() && detected_controller(w).is_some())) {
+                w.set_paused_input(-1);
+            }
             if w.get_gyro_available() != gyro_available {
                 w.set_gyro_available(gyro_available);
             }
@@ -1102,6 +1110,54 @@ impl Drop for Pads {
         }
     }
 }
+// Bits 0..16 match the physical button indices. Keep touch and click separate.
+pub(crate) fn shift_bit(name: &str) -> i32 {
+    let bit = match name {
+        "左触控板触摸" => 17,
+        "右触控板触摸" => 18,
+        "中触控板触摸" => 19,
+        "左触控板" => 20,
+        "触控板" | "右触控板" => 21,
+        "中触控板" => 22,
+        "左背键" => 23,
+        "右背键" => 24,
+        "左扳机软拉" => 15,
+        "右扳机软拉" => 16,
+        _ => match NAMES[..17].iter().position(|&n| n == name) {
+            Some(i) => i,
+            None => return 0,
+        },
+    };
+    1 << bit
+}
+
+fn shift_buttons(keys: &[bool], [left, right]: [bool; 2], extra: u32) -> i32 {
+    let mut mask = 0;
+    for (i, &down) in keys[..17].iter().enumerate() {
+        if down { mask |= 1 << i; }
+    }
+    let click = keys[17];
+    for (i, down) in [left, right, left || right, left && click, right && click, click,
+        extra & 0xa0 != 0, extra & 0x140 != 0].into_iter().enumerate() {
+        if down { mask |= 1 << (17 + i); }
+    }
+    mask
+}
+
+#[test]
+fn shift_preview_separates_touch_from_click_and_release() {
+    let mut keys = [false; stick::COUNT];
+    keys[8] = true;
+    let mask = shift_bit("右触控板触摸");
+    assert_eq!(mask & shift_buttons(&keys, [false, false], 0), 0);
+    let held = shift_buttons(&keys, [false, true], 0);
+    assert_ne!(mask & held, 0);
+    assert_eq!((shift_bit("触控板") | shift_bit("左触控板触摸")) & held, 0);
+    keys[17] = true;
+    assert_ne!(shift_bit("触控板") & shift_buttons(&keys, [false, true], 0), 0);
+    assert_eq!(mask & shift_buttons(&keys, [false, false], 0), 0);
+}
+
 pub const NAMES: [&str; stick::COUNT] = [
     "下方键",
     "右方键",

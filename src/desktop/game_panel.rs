@@ -4,8 +4,8 @@
 mod session_test;
 mod view;
 mod window;
-pub(crate) use window::{has_focus, load_shortcut};
-pub(super) use window::assign;
+pub(crate) use window::{has_focus, load_shortcut, start_brake};
+pub(super) use window::{assign, emergency_key, display_key, assign_stop};
 
 use super::{Desk, State, Studio, cancel_pointer};
 use crate::{
@@ -417,6 +417,9 @@ pub(crate) fn wire(u: &Studio, d: &Rc<RefCell<Desk>>, state: &State) -> Rc<slint
         else {
             return;
         };
+        if window::requested() {
+            u.invoke_operate("mappingtoggle".into(), 0);
+        }
         if Instant::now() >= next_cover_check {
             let covered = window::covered(&u);
             if u.get_covered() != covered { u.set_covered(covered); }
@@ -480,7 +483,7 @@ pub(crate) fn wire(u: &Studio, d: &Rc<RefCell<Desk>>, state: &State) -> Rc<slint
         }
         if desk.try_borrow().is_ok_and(|d| d.custom_return.is_none()) {away=None;}
         if u.get_panel_recording() || !u.get_panel_enabled() || !u.get_startup_check().is_empty() {
-            key = None;
+            if let Some(k) = key.as_mut() { k.enable(false); }
             candidate = None;
             pace(idle);
             if u.get_panel_conflict() {
@@ -531,9 +534,7 @@ pub(crate) fn wire(u: &Studio, d: &Rc<RefCell<Desk>>, state: &State) -> Rc<slint
             pace(idle);
             return;
         };
-        if key.is_none() {
-            key = Shortcut::new(&u);
-        }
+        if key.is_none() { key = Shortcut::new(&u); }
         let Some(k) = key.as_mut() else {
             u.set_panel_conflict(true);
             return;

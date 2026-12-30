@@ -9,25 +9,6 @@ const PADS: [(&str, &str); 3] = [
     ("中触控板", "中 · 整板"),
     ("触控板", "右"),
 ];
-const MODIFIERS: [&str; 16] = [
-    "左肩键",
-    "右肩键",
-    "下方键",
-    "右方键",
-    "左方键",
-    "上方键",
-    "左摇杆按下",
-    "右摇杆按下",
-    "左扳机",
-    "右扳机",
-    "菜单",
-    "返回",
-    "方向上",
-    "方向下",
-    "方向左",
-    "方向右",
-];
-
 pub(super) fn source(input: &str) -> Option<&'static str> {
     // A stick click is a normal button even when its movement opens a virtual menu.
     if matches!(input, "左摇杆按下" | "右摇杆按下") {
@@ -82,13 +63,13 @@ fn label(g: &str, mode: &str) -> &'static str {
         .map(|(_, s)| *s)
         .unwrap_or("自定义行为")
 }
-pub(super) fn header(f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) -> bool {
+pub(super) fn header(desk: &Desk, f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) -> bool {
     let i = u.get_set_index() as usize;
     let is_pad = g.contains("触控板");
     let name = title(g);
     let input = u.get_input_name();
-    let mode = p.quick_mode(i, g).unwrap_or_default();
-    let linked = p.linked_menu(i, g);
+    let mode = desk.inline.quick.clone().unwrap_or_default();
+    let linked = desk.inline.linked;
     let caption = if let Some(n) = linked {
         p.menus()
             .get(n)
@@ -99,37 +80,16 @@ pub(super) fn header(f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) ->
     };
     f.btn(x, 103, 111, 28, format!("{name}  ▼"), "qdevice", ROW)
         .bold = true;
-    let mode_title = if p.mode_shift(i, g).is_some() {
-        "行为 ＋ 切换"
-    } else {
-        "行为"
-    };
     f.btn(
         x + 115,
         103,
-        189,
+        261,
         28,
-        format!("{mode_title}  ·  {caption}    ▼"),
+        format!("行为  ·  {caption}    ▼"),
         "qbehavior",
         KEY,
     )
     .ink = col(CYAN);
-    f.icon(
-        x + 307,
-        103,
-        32,
-        28,
-        "\u{e713}",
-        if linked.is_some() {
-            "native"
-        } else {
-            "qsettings"
-        },
-        DIM,
-    );
-    if linked.is_none() && motion::supported(&mode) {
-        f.icon(x + 343, 103, 32, 28, "\u{e713}", "qadvanced", CYAN);
-    }
     f.icon(x + 381, 103, 30, 28, "\u{e711}", "closequick", DIM)
         .font = 10;
     if is_pad {
@@ -167,7 +127,7 @@ pub(super) fn header(f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) ->
         && let Some((name, items)) = p.menus().get(n)
     {
         f.text(x, 144 + offset, 315, 28, name, 14, WHITE).bold = true;
-        f.btn(x + 315, 144 + offset, 88, 27, "Steam 编辑", "native", KEY);
+        f.btn(x + 315, 144 + offset, 88, 27, "编辑菜单", "layoutedit:linked", KEY);
         let count = ((f.h - 288 - offset) / 36).max(1) as usize;
         for (j, item) in items.iter().enumerate().take(count) {
             let y = 182 + offset + j as i32 * 36;
@@ -176,7 +136,7 @@ pub(super) fn header(f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) ->
         }
         let y = 188 + offset + items.len().min(count) as i32 * 36;
         if items.len() > count {
-            f.btn(x, y, 403, 30, "在 Steam 中查看全部菜单项  ↗", "native", KEY);
+            f.btn(x, y, 403, 30, "全部菜单项", "layoutedit:linked", KEY);
         } else {
             f.btn(x, y, 403, 30, "＋ 添加菜单项", "qadd", KEY);
         }
@@ -189,13 +149,9 @@ pub(super) fn header(f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) ->
         "disabled" | "" => 3,
         _ => 0,
     };
-    let action = if lane == 3 {
-        "qbehavior"
-    } else if linked.is_none() && motion::supported(&mode) {
-        "qadvanced"
-    } else {
-        "qsettings"
-    };
+    let first = f.v.len();
+    let top = 138 + offset;
+    let action = if lane == 3 { "qbehavior" } else { "" };
     let diagram = f.btn(x, 144 + offset, 140, 108, "", action, INPUT);
     diagram.kind = if is_pad { 12 } else { 11 };
     diagram.pad = if is_pad {
@@ -240,65 +196,14 @@ pub(super) fn header(f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) ->
     f.text(x + 154, 144 + offset, 252, 31, &caption, 16, WHITE)
         .bold = true;
     f.text(x + 154, 176 + offset, 252, 24, hint, 12, INK);
-    if linked.is_none() && motion::supported(&mode) {
-        f.btn(
-            x + 154,
-            214 + offset,
-            249,
-            31,
-            "    高级设置",
-            "qadvanced",
-            KEY,
-        );
-        f.icon(x + 228, 214 + offset, 24, 31, "\u{e713}", "qadvanced", CYAN);
-    } else {
-        f.btn(
-            x + 154,
-            214 + offset,
-            249,
-            31,
-            if lane == 3 {
-                "选择行为"
-            } else if is_pad {
-                "触控板设置"
-            } else {
-                "摇杆设置"
-            },
-            action,
-            KEY,
-        );
+    f.text(x + 154, 206 + offset, 248, 22, format!("正在编辑  ·  {set}"), 12, CYAN);
+    if lane == 3 {
+        f.btn(x + 154, 229 + offset, 249, 26, "选择行为", action, KEY);
     }
-    f.text(
-        x,
-        262 + offset,
-        404,
-        24,
-        format!("正在编辑  ·  {set}"),
-        12,
-        CYAN,
-    );
-    f.text(
-        x,
-        287 + offset,
-        406,
-        23,
-        if i == 0 {
-            "编辑时不会自动切换 Steam 当前使用的操作集。"
-        } else {
-            "请先在 Steam 中触发操作集切换，再测试此行为。"
-        },
-        12,
-        DIM,
-    );
-    let mut y = 321 + offset;
-    if matches!(mode.as_str(), "joystick_mouse" | "absolute_mouse") {
-        let value = sensitivity(p, i, g);
-        f.text(x, y, 150, 32, "鼠标灵敏度", 13, WHITE);
-        f.btn(x + 152, y, 38, 32, "−", "qsens:0", KEY);
-        f.btn(x + 194, y, 86, 32, value, "", INPUT);
-        f.btn(x + 284, y, 38, 32, "＋", "qsens:1", KEY);
-        f.btn(x + 326, y, 77, 32, "设为 100", "qsens:2", ROW);
-        y += 45;
+    let mut y = 259 + offset;
+    if i != 0 {
+        f.text(x, y, 403, 23, "请先在 Steam 中触发操作集切换，再测试此行为。", 12, DIM);
+        y += 26;
     }
     if lane != 3 && (is_pad || lane == 1 || lane == 2) {
         f.text(
@@ -359,22 +264,8 @@ pub(super) fn header(f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) ->
         );
         y += 35;
     }
-    f.btn(
-        x,
-        y + 5,
-        403,
-        30,
-        "在 Steam 中打开进阶布局  ↗",
-        "native",
-        KEY,
-    );
+    desk.draw_inline(f, u, first, top, y);
     true
-}
-
-fn sensitivity(p: &Profile, i: usize, g: &str) -> i32 {
-    p.read_setting(i, 0, g, "sensitivity")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(100)
 }
 
 pub(super) fn draw_option(f: &mut Frame, x: i32, y: i32, width: i32, h: i32, text: &str, id: &str) {
@@ -393,10 +284,9 @@ pub(super) fn draw_option(f: &mut Frame, x: i32, y: i32, width: i32, h: i32, tex
         "单一按键" | "方向性滑动" => "\u{e815}",
         _ if id == "qnew:1" => "\u{e80a}",
         _ if id == "qnew:2" => "\u{e8fd}",
-        _ if id == "qshift" => "\u{e8ab}",
         _ => "\u{e8bc}",
     };
-    if matches!(id, "qnew:0" | "qshift") {
+    if id == "qnew:0" {
         f.tile(x + 7, y, width - 14, 1, 0x384452);
     }
     let a = f.btn(
@@ -441,7 +331,6 @@ pub(super) fn options(
     u: &Studio,
     g: &str,
     kind: &str,
-    modifier: usize,
 ) -> Vec<(String, String)> {
     let i = u.get_set_index() as usize;
     let mut list = vec![];
@@ -463,64 +352,24 @@ pub(super) fn options(
                 }
             }
         }
-        "qshift" => {
-            let shift = p.mode_shift(i, g);
-            if shift.is_some() {
-                list.push(("移除模式切换".into(), "qclearshift".into()));
-            }
-            for (n, b) in MODIFIERS.iter().enumerate() {
-                let mark = if shift.as_ref().is_some_and(|(button, _)| button == *b) {
-                    "✓  "
-                } else {
-                    ""
-                };
-                list.push((
-                    format!("{mark}按住 {} 时  ›", input_title(input_mode(u), b)),
-                    format!("qmod:{n}"),
-                ));
-            }
-        }
         "qlink" => {
             for (n, (name, _)) in p.menus().iter().enumerate() {
                 list.push((name.clone(), format!("qlinkto:{n}")));
             }
         }
         _ => {
-            let alt = kind == "qalt";
             let current = p.quick_mode(i, g).unwrap_or_default();
-            let shift = p.mode_shift(i, g);
             for (n, (key, name)) in advanced::quick_modes(g).iter().enumerate() {
-                let active = if alt {
-                    shift.as_ref().is_some_and(|(button, v)| {
-                        MODIFIERS.get(modifier).copied() == Some(button.as_str()) && v == key
-                    })
-                } else {
-                    *key == current
-                };
                 list.push((
-                    format!("{}  {name}", if active { "✓" } else { "　" }),
-                    format!("{}:{n}", if alt { "qaltvalue" } else { "qvalue" }),
+                    format!("{}  {name}", if *key == current { "✓" } else { "　" }),
+                    format!("qvalue:{n}"),
                 ));
             }
-            if !alt {
-                for (n, t) in VIRTUAL.iter().enumerate() {
-                    list.push((format!("＋  创建{t}…"), format!("qnew:{n}")));
-                }
-                if !p.menus().is_empty() {
-                    list.push(("使用现有虚拟菜单  ›".into(), "qlink".into()));
-                }
-                list.push((
-                    if let Some((b, m)) = shift {
-                        format!(
-                            "模式切换 · {} / {}  ›",
-                            input_title(input_mode(u), &b),
-                            label(g, &m)
-                        )
-                    } else {
-                        "创建模式切换  ›".into()
-                    },
-                    "qshift".into(),
-                ));
+            for (n, t) in VIRTUAL.iter().enumerate() {
+                list.push((format!("＋  创建{t}…"), format!("qnew:{n}")));
+            }
+            if !p.menus().is_empty() {
+                list.push(("使用现有虚拟菜单  ›".into(), "qlink".into()));
             }
         }
     }
@@ -565,7 +414,7 @@ impl Desk {
                 .ok_or("请先绑定虚拟菜单")
         };
         match k {
-            "qbehavior" | "qdevice" | "qshift" | "qlink" => {
+            "qbehavior" | "qdevice" | "qlink" => {
                 self.group = g.into();
                 *menu = k.into();
             }
@@ -594,52 +443,9 @@ impl Desk {
                     *menu = "picker".into();
                 }
             }
-            "qsens" => {
-                self.change_behavior(u, state, i, g, |p| {
-                    if !matches!(
-                        p.quick_mode(i, g).as_deref(),
-                        Some("joystick_mouse" | "absolute_mouse")
-                    ) {
-                        return Err("请先选择鼠标行为".into());
-                    }
-                    let current = sensitivity(p, i, g);
-                    let value = match j {
-                        0 => current.saturating_sub(5),
-                        1 => current.saturating_add(5),
-                        _ => 100,
-                    }
-                    .clamp(1, 1000);
-                    p.write_setting(i, 0, g, "sensitivity", &value.to_string())
-                })?;
-            }
-            "qsettings" | "qadvanced" => {
-                self.motion_advanced = k == "qadvanced";
-                if state.borrow().profile.describe_group(i, g).is_none() {
-                    return Err("请先选择输入行为".into());
-                }
-                self.group = g.into();
-                *menu = "group".into()
-            }
-            "qvalue" | "qaltvalue" => {
+            "qvalue" => {
                 let (key, _) = advanced::quick_modes(g).get(j).ok_or("无法识别输入行为")?;
-                let trigger = MODIFIERS
-                    .get(self.quick_modifier)
-                    .copied()
-                    .unwrap_or("左肩键");
-                self.change_behavior(u, state, i, g, |p| {
-                    if k == "qvalue" {
-                        p.set_quick_mode(i, g, key)
-                    } else {
-                        p.set_mode_shift(i, g, trigger, key)
-                    }
-                })?;
-            }
-            "qclearshift" => {
-                self.change_behavior(u, state, i, g, |p| p.set_mode_shift(i, g, "", ""))?
-            }
-            "qmod" => {
-                self.quick_modifier = j;
-                *menu = "qalt".into();
+                self.change_behavior(u, state, i, g, |p| p.set_quick_mode(i, g, key))?;
             }
             "qnew" => {
                 let name = VIRTUAL.get(j).ok_or("菜单类型无效")?;

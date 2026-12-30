@@ -82,23 +82,28 @@ impl Desk {
         // These switches are not part of the front-face illustration.
         // Keep them accessible in either the main window or the overlay.
         use crate::controller::Controller;
-        let extra: &[&str] = match crate::pads::detected_controller(u) {
+        let extra: &[&str] = match input_controller(u) {
             Some(Controller::Edge) => &["左背键", "右背键"],
             Some(Controller::Switch2) => &["左背键", "截屏键", "右背键"],
             Some(Controller::Switch) => &["截屏键"],
             _ => &[],
         };
         let input = u.get_input_name();
-        let quick = !input.is_empty();
+        let quick = !input.is_empty() || self.right_commands(u) || self.popup == "shift";
         let w = f.w - 189 - if quick { 435 } else { 0 };
         let top = if !quick && u.get_panel_app() == 0 && u.get_first_visit() {
             guidance::welcome(f);
             205
         } else { 141 };
+        let can_shift = u.get_layout_loaded() && (u.get_set_index() as usize) < profile.base_set_count();
+        let items = if can_shift {
+            profile.sets[u.get_set_index() as usize].shifts.as_slice()
+        } else { &[] };
+        let floor = f.h - 131 - if extra.is_empty() { 0 } else { 48 };
+        let diagram = shift_view::Diagram::new(items, floor - top);
         let art_h = f.h - 95 - top;
-        let h = art_h - if extra.is_empty() { 0 } else { 48 };
+        let h = floor - top + 36;
         let cx = 189 + w / 2;
-        let cy = top + 1 + h / 2;
         let reference = w + if quick { 96 } else { 0 };
         let avail = reference - 2 * (reference * 16 / 100).clamp(94, 146);
         let scale = (avail as f64 / 560.)
@@ -109,6 +114,7 @@ impl Desk {
         // columns once, keeping larger hit targets in a narrow drawer.
         let gutter = if w < 650 { 108 } else { 130 };
         let scale = scale.min(((w - 2 * (gutter + 6)) as f64 / 448.).max(0.40));
+        let (scale, cy) = diagram.fit(mode, scale, top, floor - top);
         let shoulder_h=((23. * scale).round() as i32).max(19);
         let px = |a: f64| cx + ((a - 280.) * scale).round() as i32;
         let py = |a: f64| cy + ((a - 190.) * scale).round() as i32;
@@ -290,8 +296,9 @@ impl Desk {
             let ex = if right { 189 + w - gutter } else { 189 + gutter };
             let label_width=gutter.min(116)-8;
             let sign = if right { 1 } else { -1 };
-            let lanes = leader_rows(side.iter().map(|p| p.1 + offset(p.3)).collect(), 6, f.h, top + 16);
-            let labels = leader_rows(lanes.clone(), 33, f.h, top + 16);
+            let limit = if items.is_empty() { f.h } else { floor + 131 - diagram.below };
+            let lanes = leader_rows(side.iter().map(|p| p.1 + offset(p.3)).collect(), 6, limit, top + 16 + diagram.above);
+            let labels = leader_rows(lanes.clone(), 33, limit, top + 16 + diagram.above);
             let rail = side.iter().zip(&lanes)
                 .map(|(p, y)| ((p.2 - ex).abs() - (p.1 - y).abs() - 3).max(1))
                 .min().unwrap().min(82);
@@ -352,6 +359,12 @@ impl Desk {
         }
         // Paint the hit areas over leader lines so that a lit direction stays legible.
         f.v[pad_start..].rotate_left(pad_end - pad_start);
+        let end = f.v.len();
+        diagram.draw(
+            f, u, (189, top, w, floor), end - (pad_end - pad_start)..end,
+            (px(452.), py(if mode == 1 { 264. } else { 297. })),
+            self.layout.as_ref().and_then(|e| e.selected_shift()),
+        );
         if mode != 0 || u.get_gyro_available() || crate::motion_ms::enabled() {
             let (gx, gy) = (px(452.), py(if mode == 1 { 264. } else { 297. }));
             let s = ((40. * scale).round() as i32).max(21);
@@ -405,6 +418,7 @@ impl Desk {
             .map(|r| r.source)
             .collect::<std::collections::HashSet<_>>()
             .len();
+        let area_button = can_shift && self.popup != "shift" && !self.right_commands(u);
         let base = (205
             + 55
             + set
@@ -428,15 +442,18 @@ impl Desk {
         f.text(
             base,
             f.h - 131,
-            (189 + w - base - if quick { 10 } else { 330 }).min(450),
+            (189 + w - base - if quick { 10 } else { 330 } - if area_button { 128 } else { 0 }).clamp(1,450),
             30,
             format!("·  此布局已绑定 {num} 个输入"),
             11,
             DIM,
         );
+        if area_button {
+            f.btn(189 + w - 126, f.h - 128, 116, 24, "选择切换区域", "shift:areas", ROW).font=11;
+        }
         if !quick {
             f.text(
-                f.w - 320,
+                f.w - 320 - if area_button { 128 } else {0},
                 f.h - 131,
                 304,
                 30,
@@ -452,8 +469,8 @@ impl Desk {
             line.seq = row as i32;
             f.tile(189, f.h - offset, w, 1, EDGE);
         }
-        if quick {
-            self.quick(f, u, profile);
+        if quick && !self.right_commands(u) && self.popup != "shift" {
+            self.mapping_panel(f, u, profile, Self::quick);
         }
     }
 }

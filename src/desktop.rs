@@ -5,9 +5,11 @@ mod associations;
 mod backup_lists;
 mod behavior;
 mod components;
+mod command_panel;
 mod controller_view;
 mod document;
 mod guidance;
+mod hints;
 mod focus;
 mod clipboard;
 mod credits;
@@ -18,6 +20,7 @@ mod gyro;
 mod gyro_extra;
 mod gyro_fields;
 mod layout_actions;
+mod layout_editor;
 pub(crate) mod library;
 mod mapping_keys;
 mod macro_view;
@@ -36,6 +39,7 @@ mod region_guide;
 mod region_pixels;
 mod rumble;
 mod shell_view;
+mod shift_view;
 mod snapshot_panes;
 mod stick_fields;
 mod system_view;
@@ -209,8 +213,10 @@ impl Frame {
     }
 }
 // Center each congested run around its anchors while preserving order.
-fn leader_rows(mut rows: Vec<i32>, spacing: i32, height: i32, top: i32) -> Vec<i32> {
-    let bottom = height - 149;
+fn leader_rows(rows: Vec<i32>, spacing: i32, height: i32, top: i32) -> Vec<i32> {
+    spaced_positions(rows, spacing, top, height - 149)
+}
+fn spaced_positions(mut rows: Vec<i32>, spacing: i32, top: i32, bottom:i32) -> Vec<i32> {
     let gap = spacing.min((bottom - top) / (rows.len() as i32 - 1).max(1));
     let mut blocks: Vec<(i32, i32)> = Vec::new();
     for (i, y) in rows.iter().enumerate() {
@@ -265,9 +271,14 @@ pub(super) enum CopiedLayout {
 
 #[derive(Default)]
 pub struct Desk {
+    layout: Option<Box<layout_editor::Layout>>,
+    summary: Option<Box<layout_editor::Overview>>,
+    shifts: shift_view::Panel,
+    inline: layout_editor::Inline,
     pages: library::Pages,
     reader: library::Reader,
     pub(crate) background_scan: bool,
+    pub(crate) fixture_settings: Option<PathBuf>,
     tiles: Rc<tiles::Tiles>,
     spare_tiles: Vec<Tile>,
     scope: Option<Box<motion_view::Monitor>>,
@@ -288,16 +299,15 @@ pub struct Desk {
     removal: Option<Removal>,
     timeline: Rc<RefCell<timeline::Timeline>>,
     edit_cmd: String,
+    mouse_restore: Option<bool>,
     copied: Option<usize>,
     clipboard: Option<CopiedLayout>,
     selected_backup: Option<PathBuf>,
     selected_current: Option<PathBuf>,
     context_set: Option<usize>,
-    quick_modifier: usize,
     pending_mode: Rc<std::cell::Cell<Option<(i32,u64)>>>,
     live: Rc<RefCell<steam::Sync>>,
     access: access::Panel,
-    native_editor: Option<std::thread::JoinHandle<Result<bool, String>>>,
     scroll: i32,
     motion_choice: String,
     motion_advanced: bool,
@@ -310,6 +320,8 @@ pub struct Desk {
     edit: String,
     active: usize,
     sub: usize,
+    command_page: usize,
+    command_name: String,
     filter: String,
     group: String,
     folder: i32,
@@ -343,8 +355,6 @@ pub struct Desk {
     snapshot_files: Vec<std::path::PathBuf>,
     option: String,
     modifier: usize,
-    showing: [i32; 2],
-    inline_cursor: bool,
     key_mode: i32,
     preview: Option<macro_view::Preview>,
     listen: bool,
@@ -460,7 +470,31 @@ pub(crate) fn output(o: &str) -> String {
 }
 impl Desk {
     fn paint(&mut self, u: &Studio, p: &Profile) {
+        if u.get_stale_mapping() || u.get_page()!=0 || !u.get_layout_loaded() {
+            self.shifts.clear();
+            if self.popup=="shift" {self.popup.clear();}
+        } else if self.popup!="shift" {
+            self.shifts.clear();
+        }
+        if self.popup == "overview" {
+            if u.get_stale_mapping() || u.get_page() != 0 || !u.get_layout_loaded() || self.summary.is_none() {
+                self.popup.clear();
+            } else if let Some(view) = &mut self.summary {
+                view.resize(u.get_frame_w());
+            }
+        }
+        if self.popup != "overview" { self.summary = None; }
+        if self.layout.is_some() && (u.get_page()!=0 || !(self.popup=="layoutedit" || self.key_mode==4 && self.popup=="picker")) {
+            self.layout=None;
+            if self.key_mode==4{
+                self.key_mode=0;
+                self.listen=false;
+            }
+            if self.popup=="layoutedit"{self.popup.clear();}
+        }
+        if let Some(editor)=self.layout.as_mut(){editor.collect_icons();}
         if u.get_stale_mapping() {
+            if self.layout.is_some() { self.clear_layout(u); }
             self.popup.clear();
             self.filter.clear();
             self.motion_choice.clear();
@@ -489,6 +523,11 @@ impl Desk {
             glass.kind = 2;
             glass.photo = self.backdrop.image(w, h, theme);
         }
+        self.inline.prepare(u, p, self.ms_selected_pt);
+        if !self.edit.is_empty() && self.edit_cmd.starts_with("inumber:") && self.inline_number().is_none() {
+            self.edit.clear();
+            u.set_entry("".into());
+        }
         self.shell(&mut f, u);
         if u.get_page() == 0 {
             self.toolbar(&mut f, u);
@@ -503,11 +542,13 @@ impl Desk {
         if self.guide.enabled {
             self.guide.values = if self.popup == "group" && self.motion_advanced && u.get_page()==0 {
                 motion::region_values(p, u.get_set_index() as usize, &self.group)
+            } else if self.popup.is_empty() && self.inline.region() {
+                motion::region_values(p, u.get_set_index() as usize, self.inline.group())
             } else { None };
             if self.guide.values.is_none() { self.guide.enabled=false; }
             self.guide.refresh(u);
         }
-        if !u.get_layout_loaded() && matches!(self.popup.as_str(), "sets"|"setmenu"|"cursor"|"pickdelete"|"fromset") {
+        if !u.get_layout_loaded() && matches!(self.popup.as_str(), "sets"|"setmenu"|"pickdelete"|"fromset") {
             self.popup.clear();
             self.context_set = None;
         }
@@ -516,20 +557,28 @@ impl Desk {
         } else {
             self.preview = None;
         }
-        if self.ms_reset.is_some() && (self.popup != "group" || self.group != "gyro"
+        if self.ms_reset.is_some() && ((self.popup != "group" || self.group != "gyro")
+            && !(self.popup.is_empty() && self.inline.ms())
             || !matches!(u.get_gyro(), 1 | 2 | 3 | 5) || !crate::motion_ms::enabled())
         {
             self.ms_reset = None;
         }
         self.overlays(&mut f, u, p);
+        if self.popup.is_empty() && let Some(target) = &self.ms_reset {
+            ms_gyro_ui::draw_reset_modal(&mut f, target);
+        }
         if self.ms_calib_open {
             let (w, h) = (f.w, f.h);
             ms_gyro_ui::draw_calib_modal(&mut f, w, h);
         }
         if u.get_panel_prompt() != 0 { game_panel::prompt(&mut f, u); }
-        u.set_modal(self.ms_calib_open || !self.popup.is_empty() || !self.edit.is_empty());
+        u.set_choosing_command(self.commands_open());
+        u.set_modal(self.ms_calib_open || self.ms_reset.is_some() || (!self.popup.is_empty() && !self.commands_open() && self.popup!="shift") || !self.edit.is_empty());
         u.set_block_sync(self.ms_calib_open || self.ms_reset.is_some()
+            || self.key_mode == 4
+            || (self.commands_open() && (self.sub == 5 || self.key_mode == 3))
             || popup_blocks_live_sync(&self.popup, &self.edit));
+        u.set_vscroll_top(0);
         if self.popup == "group" && !self.ms_calib_open && self.ms_reset.is_none() && self.edit.is_empty()
             && let Some(max) = self.motion_max(p, u)
             && max > 0
@@ -537,6 +586,12 @@ impl Desk {
             u.set_vscroll_max(max);
             u.set_vscroll_pos(self.menu_scroll.clamp(0, max));
             u.set_vscroll_view((u.get_frame_h() - 80).max(200));
+        } else if self.inline_scrollable(u) {
+            let (top, view, max) = self.inline.viewport();
+            u.set_vscroll_top(top);
+            u.set_vscroll_view(view);
+            u.set_vscroll_max(max);
+            u.set_vscroll_pos(self.inline.pos());
         } else {
             u.set_vscroll_max(0);
             u.set_vscroll_pos(0);
@@ -568,7 +623,6 @@ pub(crate) fn popup_blocks_live_sync(popup: &str, edit: &str) -> bool {
                 | "nsmodels"
                 | "mode"
                 | "pickdelete"
-                | "qsystem"
         )
 }
 
@@ -637,18 +691,36 @@ const CHORD: [(&str, usize); 17] = [
 ];
 
 fn chord_key(p: &Profile, set: usize, row: usize) -> Option<&str> {
-    p.sets.get(set)?.rows.get(row)?.chord_button.as_deref()
+    let b = p.sets.get(set)?.rows.get(row)?;
+    let key = b.chord_button.as_deref();
+    if let Some(mask) = b.chord_mask.or_else(|| key.and_then(modifier_mask)) {
+        return CHORD.iter().find_map(|(k, _)| (modifier_mask(k) == Some(mask)).then_some(*k));
+    }
+    key
 }
 
-fn current_modifier<'a>(u: &Studio, p: &'a Profile, draft: usize) -> &'a str {
+use crate::advanced::layout::modifier_mask;
+
+fn current_modifier(u: &Studio, p: &Profile, draft: usize) -> String {
     let mode = input_mode(u);
+    if let Some(mask) = p.sets.get(u.get_set_index() as usize)
+        .and_then(|s| s.rows.get(u.get_selected() as usize))
+        .and_then(|b| b.chord_mask)
+    {
+        if let Some(j) = CHORD.iter().position(|(k, _)| modifier_mask(k) == Some(mask)) {
+            return modifier_label(mode, j).into();
+        }
+        return crate::i18n::tr(match mask.count_ones() {
+            0 => "无", 1 => "其他修饰键", _ => "多个修饰键",
+        });
+    }
     let Some(key) = chord_key(p, u.get_set_index() as usize, u.get_selected() as usize) else {
-        return modifier_label(mode, draft);
+        return modifier_label(mode, draft).into();
     };
     // Steam can use modifiers not present in the quick menu. Preserve the key.
     CHORD.iter()
         .position(|(name, _)| name.eq_ignore_ascii_case(key))
-        .map_or(key, |j| modifier_label(mode, j))
+        .map_or(key, |j| modifier_label(mode, j)).into()
 }
 
 fn modifier_label(mode: i32, modifier: usize) -> &'static str {
@@ -821,8 +893,9 @@ fn group_label(n: &str) -> &'static str {
     match n {
         "左摇杆按下" => "左摇杆 (Left Joystick)",
         "右摇杆按下" => "右摇杆 (Right Joystick)",
-        "左扳机" => "左扳机 (Left Trigger)",
-        "右扳机" => "右扳机 (Right Trigger)",
+        "左扳机" | "左扳机软拉" => "左扳机 (Left Trigger)",
+        "右扳机" | "右扳机软拉" => "右扳机 (Right Trigger)",
+        key if key.starts_with("陀螺仪") => "陀螺仪",
         "触控板" => "右触控板 (Right Trackpad)",
         key if key.starts_with("右触控板") => "右触控板 (Right Trackpad)",
         "左肩键" | "右肩键" => "肩键 (Bumpers)",
@@ -849,6 +922,10 @@ struct Preferences {
     log: String,
 }
 static PREFS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn extends_sequences(prefs: &serde_json::Value) -> bool {
+    prefs["ExtendedSequences"].as_bool().unwrap_or(false)
+}
 
 pub fn prefs() -> serde_json::Value {
     let _g = PREFS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1242,19 +1319,35 @@ pub fn ns_choice() -> i32 {
 }
 // No physical controller (or several ambiguous ones) keeps the existing
 // offline editor preview. Never change the actual output to draw an input.
+fn editor_pad(live: Option<crate::controller::Controller>, saved: i32, game: bool) -> Option<crate::controller::Controller> {
+    live.or_else(|| {
+        if game { return None; }
+        crate::controller::Controller::ALL.get(usize::try_from(saved).ok()?).copied()
+    })
+}
+
+// Only the editor may use the last layout. Connection badges and hardware
+// routing must still reflect the actual reader.
+fn input_controller(u: &Studio) -> Option<crate::controller::Controller> {
+    editor_pad(crate::pads::detected_controller(u), u.get_paused_input(), u.get_game_mode())
+}
+
 fn input_mode(u: &Studio) -> i32 {
-    crate::pads::detected_physical_mode(u).unwrap_or_else(|| output_mode(u))
+    input_controller(u).map(|pad| pad.family()).unwrap_or_else(|| output_mode(u))
 }
 
 fn output_mode(u: &Studio) -> i32 {
     if u.get_game_mode() {
         return crate::pads::detected_physical_mode(u).unwrap_or_else(|| u.get_mode());
     }
-    match u.get_target_mode() { n @ 0..=2 => n, _ => u.get_mode() }
+    match u.get_target_mode() {
+        n @ 0..=2 => n,
+        _ => crate::ps::family_of(u.get_paused_device()).unwrap_or_else(|| u.get_mode()),
+    }
 }
 
 /// Shared normalized (0..1000, 0..pad_art_height) anchor coordinates used by both
-/// the main simple-layout controller diagram (`overview`) and the binding picker modal.
+/// the main simple-layout controller diagram (`overview`) and the embedded command palette.
 /// Order: [South, East, West, North, Select, Guide, Start, L3, R3, DpadCenter].
 fn pad_art_height(mode: i32) -> i32 {
     if mode == 1 { 620 } else { 702 }
@@ -1301,7 +1394,7 @@ fn pad_points(mode: i32) -> [(i32, i32); 10] {
     }
 }
 
-/// Computes `(artwork_rect, 16_button_rects)` in picker-local coordinates (relative to modal `(x, y)`),
+/// Computes `(artwork_rect, 16_button_rects)` in controller art coordinates (relative to its origin `(x, y)`),
 /// mirroring the exact coordinate frame of `overview()` so Xbox / PS / NS buttons align with their artwork.
 fn picker_pad_layout(mode: i32) -> ((i32, i32, i32, i32), [(i32, i32, i32, i32); 16]) {
     let cx = 470i32;
@@ -1392,6 +1485,9 @@ fn picker_pad_buttons_align_and_never_overlap_for_all_three_controllers() {
     }
 }
 fn selected_output(u: &Studio) -> i32 {
+    if !u.get_game_mode() && u.get_target_mode() < 0 && crate::ps::family_of(u.get_paused_device()).is_some() {
+        return u.get_paused_device() + 1;
+    }
     crate::ps::wanted(output_mode(u)) + 1
 }
 fn signature(u: &Studio) -> String {
@@ -1416,7 +1512,7 @@ fn signature(u: &Studio) -> String {
                 u.get_virtual_model(),
                 u.get_virtual_readback(),
                 (u.get_physical_count(), u.get_physical_model()),
-                u.get_paused(),
+                (u.get_paused(), u.get_paused_input(), u.get_paused_device(), u.get_stop_recording(), actions::PAUSE.get(), game_panel::emergency_key(), crate::hid::winusb::input_stopped(), crate::hid::mapped::started()),
                 u.get_stopping(),
                 (
                     crate::hid::mapped::source_bridge(),
@@ -1511,13 +1607,14 @@ pub fn wire(
     let st = state.clone();
     let weak = w.as_weak();
     focus::wire(w);
+    hints::wire(w, &desk);
     w.on_operate(move |id, mouse| {
         let Some(u) = weak.upgrade() else { return };
         let Ok(mut desk) = d.try_borrow_mut() else {
             return;
         };
 
-        if u.get_stale_mapping() {
+        if id.as_str() != "mappingtoggle" && u.get_stale_mapping() {
             desk.paint(&u, &st.borrow().profile);
             u.set_status("布局已由外部更新，请重新选择指令".into());
             return;
@@ -1525,13 +1622,13 @@ pub fn wire(
         if let Err(e) = desk.action(&u, &st, id.as_str(), mouse) {
             let action = id.split(':').next().unwrap_or_default();
             match action {
-                "panelkey" | "paneldefault" | "savechanges" | "apply" | "applyreturn" | "guide" | "guidegame" | "theme" | "copyinfo" | "retrylayout" | "revert" | "rumb" | "psmodel" | "gyrokey" | "gyrobehavior" | "msbtn" => notify(&u, -1, e),
+                "mappingtoggle" | "stopkey" | "panelkey" | "paneldefault" | "savechanges" | "apply" | "applyreturn" | "guide" | "guidegame" | "theme" | "copyinfo" | "retrylayout" | "revert" | "rumb" | "psmodel" | "gyrokey" | "gyrobehavior" | "msbtn" => notify(&u, -1, e),
                 a if a.starts_with('q') || a.starts_with("access") => {
                     notify(&u, -1, e)
                 }
                 "delset" => notify(&u, -1, format!("无法删除操作集 · {e}")),
                 "trash" | "confirmdelete" => notify(&u, -1, format!("删除失败 · {e}")),
-                "native" | "openlayoutdir" | "reveal" | "revealbackup" => notify(&u, -1, e),
+                "shift" | "overview" | "layoutedit" | "le" | "openlayoutdir" | "reveal" | "revealbackup" => notify(&u, -1, e),
                 "pick" | "layout" | "snapfile" | "import" | "applyfile" | "create" | "selectgame" | "game" | "global" => {
                     notify(&u, -1, format!("切换配置失败 · {e}"))
                 }
@@ -1548,6 +1645,7 @@ pub fn wire(
     macro_view::wire_gestures(w, desk.clone(), state.clone());
     w.on_drag(move |lane, seq, dest| {
         if let Some(u) = weak.upgrade() {
+            d.borrow_mut().cancel_block_choice();
             u.invoke_macro_action(7, lane);
             u.invoke_macro_action(6, seq);
             if seq != dest {
@@ -1562,7 +1660,12 @@ pub fn wire(
     w.on_vscroll_changed(move |pos| {
         if let Some(u) = weak.upgrade() {
             let mut d = d.borrow_mut();
-            if d.popup == "group" && !d.ms_calib_open && d.ms_reset.is_none() && d.edit.is_empty() {
+            if d.inline_scrollable(&u) {
+                if let Ok(e) = st.try_borrow() && d.inline.scroll_to(pos) {
+                    u.set_hover_slot(-1);
+                    d.paint(&u, &e.profile);
+                }
+            } else if d.popup == "group" && !d.ms_calib_open && d.ms_reset.is_none() && d.edit.is_empty() {
                 let Ok(e) = st.try_borrow() else { return };
                 let max = d.motion_max(&e.profile, &u).unwrap_or(0);
                 let next = pos.clamp(0, max);
@@ -1579,12 +1682,24 @@ pub fn wire(
     let weak = w.as_weak();
     w.on_scrolled(move |x, y, dy| {
         if let Some(u) = weak.upgrade() {
+            u.set_hover_slot(-1);
             if u.get_panel_prompt() != 0 { return; }
             let mut d = d.borrow_mut();
             if !d.edit.is_empty() || d.ms_calib_open || d.ms_reset.is_some() {
                 return;
             }
-            if d.popup == "associations" {
+            if d.inline_scrollable(&u) && x >= u.get_frame_w() - 435 && y >= 97 && y < u.get_frame_h() - 65 {
+                let next = d.inline.pos().saturating_add(dy.saturating_mul(54));
+                if let Ok(e) = st.try_borrow() && d.inline.scroll_to(next) {
+                    d.paint(&u, &e.profile);
+                }
+                return;
+            }
+            if d.popup == "overview" {
+                if let Some(view) = &mut d.summary { view.scroll(&u,dy); }
+            } else if d.popup == "layoutedit" {
+                if let Some(editor) = &mut d.layout { editor.scroll(&u,dy); }
+            } else if d.popup == "associations" {
                 d.links.scroll(dy as isize);
             } else if d.popup == "customgames" {
                 let max = d.custom_games.len().saturating_sub(game_panel::PAGE_SIZE);
@@ -1735,14 +1850,6 @@ pub fn wire(
                 d.last.clear();
             }
             if d.guide.enabled { d.guide.refresh(&u); }
-            if d.native_editor.as_ref().is_some_and(|job| job.is_finished()) {
-                match d.native_editor.take().unwrap().join() {
-                    Ok(Ok(true)) => u.set_status("已请求 Steam 打开当前手柄布局".into()),
-                    Ok(Ok(false)) => notify(&u, 0, "已请求打开 Steam 布局，请在 Steam 中确认手柄选择"),
-                    Ok(Err(e)) => notify(&u, -1, e),
-                    Err(_) => notify(&u, -1, "Steam 布局窗口请求中断"),
-                }
-            }
             if d.installer.as_ref().is_some_and(|t| t.is_finished()) {
                 let result = d
                     .installer
@@ -1783,7 +1890,7 @@ pub fn wire(
                 }
                 access::PollAction::RestartOutputAndSync => {
                     d.live.borrow_mut().scrub_for_mode_switch();
-                    if !u.get_game_mode() {
+                    if !u.get_game_mode() && !crate::hid::winusb::input_stopped() && !matches!(actions::PAUSE.get(), actions::PauseStatus::Resuming(_)) {
                         if u.get_paused() {
                             u.set_paused(false);
                         }
@@ -1821,6 +1928,7 @@ pub fn wire(
                     }
                 }
             }
+            d.poll_resume(&u, &state);
             let mut sig = signature(&u);
             if u.get_page() == rumble::PAGE { sig.push_str(&crate::rumble::status()); }
             if crate::motion_ms::enabled() &&
@@ -1837,10 +1945,15 @@ pub fn wire(
             }
             let Ok(e) = state.try_borrow() else { return };
             let preview_changed = macro_view::Preview::tick(&mut d.preview);
-            if (painted != e.version || d.last != sig || preview_changed || u.get_stale_mapping())
+            let icons_ready = d.layout.as_mut().is_some_and(|editor| editor.collect_icons());
+            if (painted != e.version || d.last != sig || preview_changed || icons_ready || u.get_stale_mapping())
                 && d.edit.is_empty()
                 && (d.popup != "picker" || u.get_stale_mapping())
             {
+                if d.popup == "shift" && d.shifts.stale(&u, e.version) {d.popup.clear();}
+                if d.popup == "overview" && d.summary.as_ref().is_some_and(|s| !s.valid(&u, e.version)) {
+                    d.popup.clear();
+                }
                 d.last = sig;
                 painted = e.version;
                 d.paint(&u, &e.profile)

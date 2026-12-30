@@ -1,6 +1,8 @@
 //! Opt-in navigation and appearance checks for a disposable portable copy.
 //! No access-mode, Steam editor, registration or device actions.
 use super::*;
+mod layout;
+mod inline;
 use slint::{
     Model,
     platform::{Key, PointerEventButton, WindowEvent},
@@ -31,6 +33,7 @@ fn touch_binding(
     w: &Studio,
     state: &Rc<RefCell<Editor>>,
     sample: &Path,
+    resize: &impl Fn(i32,i32),
     redraw: &impl Fn(),
     click: &impl Fn(f32, f32),
     shot: &impl Fn(&str) -> Result<(), Box<dyn std::error::Error>>,
@@ -88,7 +91,7 @@ fn touch_binding(
     assert!(crate::i18n::tr(&single.label).contains(crate::i18n::tr("单一按键").as_str()));
     tap("qvalue:8");
     tap("qbind:中触控板触摸");
-    assert!(w.get_modal() && w.get_input_name() == "中触控板触摸");
+    assert!(!w.get_modal() && !w.get_block_sync() && w.get_input_name() == "中触控板触摸");
     tap("picktab:0");
     let south = format!("key:{}", desktop::key_index(2, 0));
     assert_eq!(tile(&south).label, "A");
@@ -135,7 +138,8 @@ fn touch_binding(
         assert_eq!(profile.sets[0].rows[row].source, "中触控板触摸");
         assert_eq!(profile.command_label(0, row).0, "xinput_button A");
     }
-    shot("ds4-to-xbox-touch-bound.png")
+    shot("ds4-to-xbox-touch-bound.png")?;
+    layout::verify(w, state, sample, resize, redraw, click, shot)
 }
 
 pub(super) fn check(
@@ -155,6 +159,7 @@ pub(super) fn check(
             .starts_with("sisr-ux-qa-")
     );
     assert_eq!(crate::editor_files::root(), dir);
+    desk.borrow_mut().fixture_settings = Some(dir.join("Data"));
     let scale: f32 = std::env::var("SISR_QA_SCALE")
         .unwrap_or_else(|_| "1".to_owned())
         .parse()?;
@@ -209,6 +214,7 @@ pub(super) fn check(
     };
     let has = |id: &str| w.get_tiles().iter().any(|t| t.action == id);
     let bounds = |ids: &[&str]| {
+        assert!(!has("more"), "removed overflow menu is still reachable");
         let mut rects = vec![];
         for &id in ids {
             let t = w
@@ -220,6 +226,9 @@ pub(super) fn check(
                 t.x >= 189 && t.x + t.w <= w.get_frame_w() && t.h >= 19 && t.w >= 18,
                 "out of bounds {id}"
             );
+            if id == "apply" {
+                assert_eq!(t.x + t.w, w.get_frame_w() - 12, "unexpected toolbar gap");
+            }
             for &(x, y, r, b, other) in &rects {
                 assert!(
                     t.x + t.w <= x || t.x >= r || t.y >= b || t.y + t.h <= y,
@@ -239,10 +248,18 @@ pub(super) fn check(
     let init = w.get_theme_index();
     if std::env::var_os("SISR_QA_REOPEN").is_some() {
         assert_eq!(init, 2);
+        assert!(
+            w.get_extended_sequences(),
+            "global macro setting lost on restart"
+        );
         shot("reopened.png")?;
         return Ok(());
     }
     assert_eq!(init, 0);
+    assert!(
+        !w.get_extended_sequences(),
+        "must start with standard timing"
+    );
     // The physical controller and game output may differ during a reconnect.
     let old = (
         w.get_mode(),
@@ -253,6 +270,66 @@ pub(super) fn check(
         w.get_first_visit(),
     );
     let redraw = || desk.borrow_mut().paint_now(w, &state.borrow().profile);
+    // Dispatch real pointer events. A large card must stay absent on a pass-by
+    // and after leaving the control, even if a delayed timer is still pending.
+    let move_to = |x: i32, y: i32| {
+        w.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(x as f32, y as f32),
+        });
+        slint::platform::update_timers_and_animations();
+    };
+    let hover = |id: &str| {
+        let t = tile(id);
+        move_to(t.x + t.w / 2, t.y + t.h / 2);
+    };
+    let dwell = || {
+        std::thread::sleep(std::time::Duration::from_millis(745));
+        slint::platform::update_timers_and_animations();
+    };
+    act("nav:3");
+    redraw();
+    let notice = w.get_notice();
+    w.set_notice("".into());
+    hover("steam_polling");
+    assert_eq!(w.get_help_slot(), -1);
+    move_to(0, 0);
+    dwell();
+    assert_eq!(w.get_help_slot(), -1);
+    hover("extended_sequences");
+    assert_eq!(w.get_help_slot(), -1);
+    dwell();
+    assert!(
+        w.get_help_slot() >= 0,
+        "no hint, hover {} visible {}",
+        w.get_hover_slot(),
+        w.window().is_visible()
+    );
+    assert!(w.get_help_card().what.contains("60") && w.get_notice().is_empty());
+    shot("settings-hint.png")?;
+    tap("extended_sequences");
+    assert!(w.get_extended_sequences() && w.get_help_slot() == -1);
+    assert!(desktop::extends_sequences(&desktop::prefs()));
+    move_to(0, 0);
+    assert_eq!(w.get_help_slot(), -1);
+    act("nav:0");
+    redraw();
+    hover("pad:0");
+    dwell();
+    assert_eq!(
+        w.get_help_slot(),
+        -1,
+        "a basic button should stay uncluttered"
+    );
+    hover("overview");
+    dwell();
+    assert!(w.get_help_slot() >= 0);
+    shot("layout-hint.png")?;
+    tap("overview");
+    assert!(w.get_modal() && has("overview:close") && w.get_help_slot() == -1);
+    act("dismiss");
+    redraw();
+    w.set_notice(notice);
+    assert_eq!(state.borrow().profile.text, original);
     let before_output = (
         w.get_running(),
         w.get_output_active(),
@@ -380,7 +457,7 @@ pub(super) fn check(
                         redraw();
                         right_click(action);
                         assert_eq!(w.get_input_name(), name);
-                        assert!(w.get_modal() && has("picktab:0") && has("picksearch"));
+                        assert!(!w.get_modal() && has("picktab:0") && has("picksearch"));
                         key(Key::Escape);
                         assert!(!w.get_modal());
                         act("closequick");
@@ -412,7 +489,7 @@ pub(super) fn check(
                     assert_eq!(w.get_input_name(), "下方键");
                     shot("ds4-to-xbox-quick.png")?;
                     act("closequick");
-                    touch_binding(w, state, &sample, &redraw, click, shot)?;
+                    touch_binding(w, state, &sample, &resize, &redraw, click, shot)?;
                     assert_eq!(state.borrow().profile.text, original);
                     assert_eq!(fs::read(&sample)?, bytes);
                 }
@@ -452,10 +529,8 @@ pub(super) fn check(
         .profile
         .update_cmd(0, east, "changeact", "5")?
         .write_setting(0, east, "", "chord_button", "button_a")?;
-    assert_eq!(
-        chord.sets[0].rows[east].chord_button.as_deref(),
-        Some("button_a")
-    );
+    assert_eq!(chord.sets[0].rows[east].chord_mask, Some(128));
+    assert!(chord.sets[0].rows[east].chord_button.is_none());
     preview[east].trigger = chord.sets[0].rows[east].trigger.as_str().into();
     let profile = std::mem::replace(&mut state.borrow_mut().profile, chord);
     let restore_chord = Restore(Some(|| {
@@ -528,6 +603,24 @@ pub(super) fn check(
         assert!(!w.get_modal());
         assert_eq!(w.get_theme_index(), idx as i32);
         assert_eq!(state.borrow().profile.text, original);
+        // Selection and hover can change the border, never the title or
+        // description style. Verify the final colors after theme conversion.
+        let look = |key: &str| {
+            let row = w.get_tiles().iter().find(|t| t.help_key == key).unwrap();
+            let tiles = w.get_tiles();
+            let mut text = tiles.iter().filter(|t| {
+                t.x == row.x + 17 && t.y >= row.y && t.y < row.y + row.h && !t.label.is_empty()
+            });
+            let title = text.next().unwrap();
+            let note = text.next().unwrap();
+            (
+                title.ink, title.font, title.bold, note.ink, note.font, note.bold,
+            )
+        };
+        assert_eq!(look("steam_polling"), look("ms_gyro_toggle"));
+        assert_eq!(look("steam_polling"), look("extended_sequences"));
+        assert!(tile("steam_polling").y < tile("ms_gyro_toggle").y);
+        assert!(tile("ms_gyro_toggle").y < tile("extended_sequences").y);
         shot(&format!("{theme}-settings.png"))?;
         if idx == 1 {
             let original_games = std::mem::replace(
@@ -579,15 +672,32 @@ pub(super) fn check(
                 "apply",
                 "savechanges",
                 "sets",
-                "cursor",
+                "layoutedit:global",
+                "layoutedit:menus",
                 "skin:0",
                 "psmodels",
                 "nsmodels",
-                "native",
-                "more",
+                "overview",
             ];
             bounds(&ids);
             shot(&format!("{theme}-{width}.png"))?;
+            if width == 1120 {
+                tap("overview");
+                assert!(has("overview:close") && !has("le:done"));
+                shot(&format!("{theme}-summary.png"))?;
+                tap("overview:close");
+                tap("pad:15");
+                tap("layoutedit:trigger");
+                tap("le:tab:1");
+                assert!(has("le:slide:2") && has("le:next"));
+                shot(&format!("{theme}-layout.png"))?;
+                tap("le:next");
+                tap("le:prev");
+                tap("le:done");
+                act("closequick");
+                assert!(!w.get_modal() && !has("native"));
+                assert_eq!(state.borrow().profile.text, original);
+            }
             if idx == 0 && width == 1120 {
                 let file = w.get_file();
                 w.set_file("SISR Studio • 2026 • Silver City • Controller with very long name and two action sets • 02.vdf".into());

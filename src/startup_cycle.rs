@@ -33,6 +33,7 @@ fn advance(step: Step, game: bool, ready: bool, expired: bool, busy: bool) -> St
 }
 
 fn global(w: &Studio) -> Result<(), String> {
+    if crate::hid::winusb::input_stopped() { return Ok(()); }
     if !engine::steam_session() {
         return Err("全局输出需要从 Steam 启动 SISR Studio".into());
     }

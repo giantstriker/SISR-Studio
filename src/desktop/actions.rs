@@ -1,7 +1,101 @@
 //! Dispatch desktop commands from the current UI state.
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum PauseStatus { Idle, Waiting, Failed, Resuming(std::time::Instant) }
+
+thread_local! {
+    pub(super) static PAUSE: std::cell::Cell<PauseStatus> = const { std::cell::Cell::new(PauseStatus::Idle) };
+}
+
 impl Desk {
+    fn request_resume(&mut self, u: &Studio) -> Result<(),String> {
+        if PAUSE.get() == PauseStatus::Waiting || u.get_stopping() { return Ok(()); }
+        crate::engine::confirm_release_for_retry(u)?;
+        PAUSE.set(PauseStatus::Resuming(std::time::Instant::now()));
+        crate::hid::winusb::stop_input(false);
+        self.prepare_access(u);
+        Ok(())
+    }
+
+    pub(super) fn poll_resume(&mut self, u: &Studio, state: &State) {
+        let PauseStatus::Resuming(since) = PAUSE.get() else { return };
+        if u.get_game_mode() || crate::hid::winusb::input_stopped() {
+            PAUSE.set(PauseStatus::Idle);
+            return;
+        }
+        if crate::hid::switcher::blocks_output() || u.get_stopping() {
+            if since.elapsed() >= std::time::Duration::from_secs(15) {
+                PAUSE.set(PauseStatus::Idle);
+                crate::hid::winusb::stop_input(true);
+                notify(u, -1, "中转手柄未就绪，映射仍暂停，请重新连接后重试");
+            }
+            return;
+        }
+        PAUSE.set(PauseStatus::Idle);
+        self.start_mapping(u, state);
+    }
+
+    fn start_mapping(&mut self, u: &Studio, state: &State) {
+        if let Some(family) = crate::ps::family_of(u.get_paused_device()) {
+            u.set_mode(family);
+        }
+        u.set_paused(false);
+        self.prepare_access(u);
+        if !u.get_running() { u.invoke_toggle(); }
+        if !u.get_running() {
+            u.set_paused(true);
+            crate::hid::winusb::stop_input(true);
+            return;
+        }
+        if let Ok(ed) = state.try_borrow()
+            && ed.base == ed.profile.text
+            && let Some(path) = &ed.path {
+            self.live.borrow_mut().send(u, path, ed.version);
+        }
+        let weak = u.as_weak();
+        std::thread::spawn(move || {
+            if let Err(e) = crate::steam::output_gate(false) {
+                let _ = weak.upgrade_in_event_loop(move |u| {
+                    notify(&u, -1, format!("恢复 Steam 输入状态未确认 · {e}"));
+                });
+            }
+        });
+    }
+
+    fn stop_mapping(&mut self, u: &Studio) {
+        let weak = u.as_weak();
+        if !u.get_game_mode() && u.get_paused_device() < 0 {
+            u.set_paused_device(crate::ps::wanted(output_mode(u)));
+        }
+        PAUSE.set(PauseStatus::Waiting);
+        self.live.borrow_mut().cancel();
+        u.set_paused(true);
+        u.set_sync_result(0);
+        if u.get_running() && !u.get_stopping() { u.invoke_toggle(); }
+        std::thread::spawn(move || {
+            let gate = crate::steam::output_gate(true);
+            if crate::hid::winusb::input_stopped() {
+                let _ = std::fs::write(crate::root().join("Data/mapping-stop.log"),
+                    format!("time={:?} relay_active={} steam_pause_confirmed={}\n",
+                        std::time::SystemTime::now(), crate::hid::mapped::started(), gate.is_ok()));
+            }
+            let _ = weak.upgrade_in_event_loop(move |u| {
+                PAUSE.set(if gate.is_err() { PauseStatus::Failed } else { PauseStatus::Idle });
+                if !u.get_paused() { return; }
+                if let Err(e) = gate {
+                    notify(
+                        &u,
+                        -1,
+                        format!("已请求停止虚拟手柄，Steam 原生映射暂停未确认 · {e}"),
+                    );
+                } else {
+                    notify(&u, 0, "已暂停本应用的 Steam 输入，正在停止虚拟手柄");
+                }
+            });
+        });
+    }
+
     pub(super) fn action(
         &mut self,
         u: &Studio,
@@ -9,6 +103,38 @@ impl Desk {
         id: &str,
         mouse: i32,
     ) -> Result<(), String> {
+        if id == "stoprecord" {
+            u.set_panel_recording(false);
+            u.set_stop_recording(!u.get_stop_recording());
+            return Ok(());
+        }
+        if u.get_stop_recording() {
+            u.set_stop_recording(false);
+            if let Some(text) = id.strip_prefix("stopkey:") {
+                return game_panel::assign_stop(u, text, mouse);
+            }
+        }
+        if id == "mappingtoggle" {
+            if u.get_game_mode() { return Ok(()); }
+            match shell_view::mapping_status(u) {
+                shell_view::MappingStatus::On | shell_view::MappingStatus::Resuming => {
+                    // Capture before stopping the reader: it can clear physical_kind immediately.
+                    if let Some(pad) = crate::pads::detected_controller(u) {
+                        u.set_paused_input(pad as i32);
+                    }
+                    crate::hid::winusb::stop_input(true);
+                    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(std::ptr::null()); }
+                    self.stop_mapping(u);
+                }
+                shell_view::MappingStatus::Stopping => {}
+                _ if u.get_startup_check().is_empty() && !u.get_running() => {
+                    if !crate::engine::steam_session() { return shortcut::start(u); }
+                    self.request_resume(u)?;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         if !u.get_startup_check().is_empty() && !matches!(id, "quit" | "min" | "max") {
             return Ok(());
         }
@@ -21,7 +147,7 @@ impl Desk {
             self.return_after_apply = None;
             if id == "stay" { return Ok(()); }
             if game_panel::prompt_action(u,id) { return Ok(()); }
-            if id.starts_with("nav:") || matches!(id,"game"|"global"|"mode"|"min"|"max"|"quit"|"register"|"open"|"manage:4")
+            if id.starts_with("nav:") || matches!(id,"game"|"global"|"mode"|"min"|"max"|"quit"|"register"|"open")
                 || (id.starts_with("selectgame:") && id != format!("selectgame:{}",u.get_panel_app())) {
                 return Ok(());
             }
@@ -69,7 +195,7 @@ impl Desk {
         if !u.get_layout_loaded()
             && matches!(
                 k,
-                "sets" | "setmenu" | "cursor" | "set" | "pickdelete" | "fromset"
+                "sets" | "setmenu" | "set" | "pickdelete" | "fromset"
             )
         {
             return Ok(());
@@ -129,8 +255,23 @@ impl Desk {
         if k == "rumb" && u.get_page() == rumble::PAGE && self.popup.is_empty() {
             return self.rumble_action(u, k, v);
         }
+        if self.overview_action(u,state,id)? { return Ok(()); }
+        if self.shift_action(u,state,k,v)? { return Ok(()); }
+        if k == "inline" {
+            return self.inline_action(u, state, v);
+        }
+        if self.layout_event(u,state,k,v)? { return Ok(()); }
         if self.popup == "newlayout" {
             return self.template_action(u, state, k, v);
+        }
+        if k == "mousereturn" && !self.edit.is_empty() && self.edit_cmd == picker::MOUSE_POSITION {
+            self.mouse_restore = match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                "unset" => None,
+                _ => return Ok(()),
+            };
+            return Ok(());
         }
         if !self.edit.is_empty() && !matches!(k, "ok" | "escape" | "cancelentry" | "dismiss") {
             return Ok(());
@@ -140,10 +281,9 @@ impl Desk {
         }
         let i = u.get_set_index() as usize;
         if k == "region-guide" {
-            if self.popup == "group"
-                && self.motion_advanced
-                && self.edit.is_empty()
+            if self.edit.is_empty() && (self.popup == "group" && self.motion_advanced
                 && motion::region_values(&state.borrow().profile, i, &self.group).is_some()
+                || self.popup.is_empty() && self.inline.region())
             {
                 self.guide.enabled = !self.guide.enabled;
                 if !self.guide.enabled {
@@ -153,6 +293,7 @@ impl Desk {
             return Ok(());
         }
         let old = self.popup.clone();
+        let ms_panel = old == "group" || (old.is_empty() && self.edit.is_empty() && self.inline.ms());
         let in_group_sync = old == "group"
             && matches!(
                 k,
@@ -185,6 +326,10 @@ impl Desk {
                     | "dismiss"
                     | "escape"
                     | "picktab"
+                    | "cmdpage"
+                    | "layercmd"
+                    | "commandset"
+                    | "listen"
                     | "picksearch"
                     | "key"
                     | "single"
@@ -241,13 +386,18 @@ impl Desk {
             "mnav" | "mlist" | "mslide" | "mvalue" | "mselect" if old == "group" => {
                 self.motion_action(u, state, i, k, v)?
             }
-            "msbtn" if old == "group" && matches!(v, "reset_defaults" | "confirm_defaults") => {
+            "msbtn" if ms_panel && matches!(v, "reset_defaults" | "confirm_defaults") => {
                 self.ms_reset_action(u, &state.borrow().profile, v)?;
             }
-            "mscurve" | "msbtn" if old == "group" => self.ms_extra_action(u, k, v)?,
+            "mscurve" | "msbtn" if ms_panel => self.ms_extra_action(u, k, v)?,
             "pageup" | "pagedown" => {
                 if self.edit.is_empty() && !self.ms_calib_open {
                     let dir = if k == "pageup" { -1 } else { 1 };
+                    if self.inline_scrollable(u) {
+                        let step = (self.inline.viewport().1 - 50).max(1);
+                        self.inline.scroll_to(self.inline.pos() + dir * step);
+                        return Ok(());
+                    }
                     let page_step = (u.get_frame_h() - 120).max(240);
                     let max = match self.popup.as_str() {
                         "group" => {
@@ -284,9 +434,11 @@ impl Desk {
             "escape" | "dismiss" | "cancelentry" => {
                 if !self.edit.is_empty() {
                     self.edit.clear();
-                    u.set_entry("".into())
+                    u.set_entry(if self.commands_open() { self.command_name.as_str() } else { "" }.into())
                 } else if self.listen {
                     self.listen = false
+                } else if k == "escape" && self.popup.is_empty() && self.inline.collapse_choice() {
+                    // Close just the expanded choices, keeping the current control.
                 } else if k == "escape" && had_choice {
                     // Closed only the open dropdown menu inside group settings.
                 } else if !self.popup.is_empty() {
@@ -319,45 +471,10 @@ impl Desk {
                 if u.get_stopping() {
                     return Ok(());
                 }
-                let weak = u.as_weak();
                 if u.get_running() {
-                    self.live.borrow_mut().cancel();
-                    u.set_paused(true);
-                    u.set_sync_result(0);
-                    u.invoke_toggle();
-                    std::thread::spawn(move || {
-                        let gate = crate::steam::output_gate(true);
-                        let _ = weak.upgrade_in_event_loop(move |u| {
-                            if let Err(e) = gate {
-                                notify(
-                                    &u,
-                                    -1,
-                                    format!("已请求停止虚拟手柄，Steam 原生映射暂停未确认 · {e}"),
-                                );
-                            } else {
-                                notify(&u, 0, "已暂停本应用的 Steam 输入，正在停止虚拟手柄");
-                            }
-                        });
-                    });
+                    self.stop_mapping(u);
                 } else {
-                    crate::engine::confirm_release_for_retry(u)?;
-                    u.set_paused(false);
-                    self.prepare_access(u);
-                    u.invoke_toggle();
-                    let ed = state.borrow();
-                    if u.get_running()
-                        && ed.base == ed.profile.text
-                        && let Some(path) = &ed.path
-                    {
-                        self.live.borrow_mut().send(u, path, ed.version);
-                    }
-                    std::thread::spawn(move || {
-                        if let Err(e) = crate::steam::output_gate(false) {
-                            let _ = weak.upgrade_in_event_loop(move |u| {
-                                notify(&u, -1, format!("恢复 Steam 输入状态未确认 · {e}"));
-                            });
-                        }
-                    });
+                    self.request_resume(u)?;
                 }
             }
             "skin" => {
@@ -486,7 +603,7 @@ impl Desk {
                 else {self.running_games=catalog::running_games();}
                 menu = k.into();
             }
-            "more" | "gyroopts" | "actkind" | "vmbind" | "pair" | "fromset" => menu = k.into(),
+            "gyroopts" | "actkind" | "vmbind" | "fromset" => menu = k.into(),
             "sets" => {
                 self.context_set = None;
                 menu = if mouse == 1 { "setmenu" } else { "sets" }.into()
@@ -521,7 +638,9 @@ impl Desk {
                     catalog::select_game(id)?;
                 }
                 let load = || {
+                    if game { u.set_paused_device(-1); u.set_paused_input(-1); }
                     if game && u.get_paused() {
+                        crate::hid::winusb::stop_input(false);
                         u.set_paused(false);
                         std::thread::spawn(|| {
                             let _ = crate::steam::output_gate(false);
@@ -573,18 +692,39 @@ impl Desk {
                 }
             }
             "create" => self.open_template_dialog(u)?,
-            "undo" => {
-                if !u.get_timeline() && !state.borrow().history.is_empty() {
-                    u.invoke_undo()
-                }
-            }
-            "redo" => {
-                if !u.get_timeline() {
+            "undo" | "redo" if !u.get_timeline() => {
+                // A revision redraw clears the input. Keep a scrolled sidebar only
+                // if the same action set and behavior are still being edited.
+                let keep = (old.is_empty() && self.inline.viewport().1 > 0)
+                    .then(|| {
+                        let set = state.borrow().profile.sets.get(i)?.id.clone();
+                        Some((set, u.get_gyro(), layout_editor::Selection::read(u)))
+                    })
+                    .flatten();
+                if k == "undo" {
+                    if !state.borrow().history.is_empty() {
+                        u.invoke_undo();
+                    }
+                } else {
                     let mut e = state.borrow_mut();
                     if e.restore_revision(true)? {
                         e.persist_delays(u);
                         e.draw(u, i);
                         u.set_status("已重做".into());
+                    }
+                }
+                if let Some((set, gyro, selection)) = keep
+                    && u.get_input_name().is_empty()
+                    && u.get_set_index() as usize == i
+                    && (self.inline.group() != "gyro" || u.get_gyro() == gyro)
+                {
+                    let same = {
+                        let e = state.borrow();
+                        e.profile.sets.get(i).is_some_and(|s| s.id == set)
+                            && e.profile.quick_mode(i, self.inline.group()) == self.inline.quick
+                    };
+                    if same {
+                        selection.restore(u);
                     }
                 }
             }
@@ -705,7 +845,7 @@ impl Desk {
                         let protected = e.persist_delays(u);
                         u.invoke_refresh();
                         if matches!(change, crate::sync::Change::Read) {
-                            if !u.get_syncing() { e.delays.cancel(); }
+                            if !u.get_syncing() || !u.get_extended_sequences() { e.delays.cancel(); }
                             self.live.borrow_mut().cancel();
                             u.set_sync_result(0);
                             u.set_status("已加载磁盘上的更新版本，未向 Steam 回写".into());
@@ -754,56 +894,10 @@ impl Desk {
                     u.set_status("已重新载入布局，未提交到 Steam".into());
                 }
             }
-            "native" => {
-                if self.native_editor.is_none() {
-                    let game = u.get_game_mode();
-                    let app = if game {
-                        catalog::selected_game()
-                            .filter(|id| {
-                                *id as i32 == u.get_layout_game_id() && catalog::still_selected(*id)
-                            })
-                            .ok_or("请先选择正在运行的 Steam 游戏")?
-                    } else {
-                        shortcut::id().ok_or("未在 Steam 库中找到本应用的快捷方式")?
-                    };
-                    let mode = (!game).then(|| crate::ps::active(u.get_mode()));
-                    let saved = if u.get_syncing() && (game || u.get_running()) {
-                        let mut ed = state.borrow_mut();
-                        if ed.sync_blocked {
-                            return Err("布局同步已暂停，请先处理冲突".into());
-                        }
-                        if ed.profile.text != ed.base {
-                            if self.live.borrow().editing_in_steam() {
-                                return Err("请先完成 Steam 编辑，当前草稿已保留".into());
-                            }
-                            catalog::save_family(
-                                &mut ed,
-                                game,
-                                u.get_mode(),
-                                &self.settings.backup().join("session"),
-                            )?;
-                            ed.delays.cancel();
-                            ed.persist_delays(u);
-                            ed.draw(u, i);
-                        }
-                        ed.path
-                            .clone()
-                            .filter(|p| catalog::is_current_layout(p, game))
-                            .map(|p| (p, ed.base.clone()))
-                    } else {
-                        None
-                    };
-                    self.live.borrow_mut().protect_native_editor();
-                    self.native_editor = Some(std::thread::spawn(move || {
-                        steam::open_editor(app, mode, saved)
-                    }));
-                    u.set_status("正在请求 Steam 打开控制器布局…".into());
-                }
-            }
             "qcenter" => u.invoke_hot("中触控板".into()),
             "qpad" => u.invoke_hot("左触控板".into()),
-            "qbind" | "qsens" | "qdevice" | "qbehavior" | "qinput" | "qsettings" | "qadvanced"
-            | "qvalue" | "qshift" | "qclearshift" | "qmod" | "qaltvalue" | "qnew" | "qlink"
+            "qbind" | "qdevice" | "qbehavior" | "qinput"
+            | "qvalue" | "qnew" | "qlink"
             | "qlinkto" | "qslot" | "qadd" | "qremove" => {
                 self.behavior_action(u, state, k, v, j, &mut menu)?
             }
@@ -887,21 +981,83 @@ impl Desk {
                 u.set_selected(-1);
                 menu = "picker".into()
             }
-            "qsystem" if !u.get_timeline() && !u.get_input_name().is_empty() => {
+            "qsystem" | "pair" if !u.get_timeline() && !u.get_input_name().is_empty() => {
                 self.listen = false;
                 self.key_mode = 0;
-                menu = k.into()
+                self.sub = if k == "pair" { 4 } else { 5 };
+                self.popup = "picker".into();
+                self.command_page = 0;
+                self.filter.clear();
+                u.set_entry("".into());
             }
-            "syscmd" if matches!(old.as_str(), "qsystem" | "picker") => {
+            "syscmd" if old == "picker" => {
                 let (label, cmd) = v.parse::<usize>().ok()
                     .and_then(|index| picker::system_view().nth(index))
                     .ok_or("无效的系统或视角指令")?;
-                self.assign(u, state, label, cmd)?
+                if cmd == picker::PLAYER_NUMBER {
+                    let current = if self.key_mode == 4 {
+                        self.layout.as_ref().and_then(|editor| {
+                            picker::player_number(editor.pick_text.split(',').next()?)
+                        })
+                    } else if !u.get_timeline() && self.key_mode != 3 && u.get_selected() >= 0 {
+                        picker::player_number(&state.borrow().profile.command_label(i, row).0)
+                    } else { None };
+                    self.listen = false;
+                    self.prompt(u, cmd, "选择 1 至 4 号玩家", &current.unwrap_or(1).to_string());
+                } else if let Some(kind) = picker::camera_index(cmd) {
+                    // A repeated pick must not strip a configured angle, duration or
+                    // direction. Brand new quick mappings retain the old shortcut.
+                    let previous = if self.key_mode == 4 {
+                        self.layout.as_ref().map(|editor| editor.pick_text.to_string())
+                    } else if !u.get_timeline() && self.key_mode != 3 && u.get_selected() >= 0 {
+                        Some(state.borrow().profile.command_label(i, row).0.to_string())
+                    } else { None };
+                    let value = previous.as_deref().and_then(|s| s.split(',').next())
+                        .map(str::trim).filter(|s| picker::camera_index(s) == Some(kind))
+                        .unwrap_or(cmd);
+                    self.assign(u, state, label, value)?
+                } else {
+                    self.assign(u, state, label, cmd)?
+                }
             }
             "picker" => menu = k.into(),
-            "picktab" if j <= picker::TABS.len() => {
+            "picktab" if (old == "picker" || u.get_timeline()) && (j < 6 || j == 6 && u.get_timeline()) => {
+                if old != "picker" {
+                    self.key_mode = 0;
+                    u.set_entry("".into());
+                }
+                self.popup = "picker".into();
+                self.listen = false;
                 self.sub = j;
+                self.command_page = 0;
                 self.filter.clear()
+            }
+            "cmdpage" if old == "picker" => {
+                self.command_page = if v == "next" { self.command_page.saturating_add(1) }
+                    else { self.command_page.saturating_sub(1) };
+            }
+            "commandset" if old == "picker" && self.sub == 4 => {
+                let id = {
+                    let e = state.borrow();
+                    e.profile.sets.get(j).filter(|_| j < e.profile.base_set_count())
+                        .and_then(|s| s.id.parse::<u32>().ok()).and_then(|n| n.checked_add(1))
+                        .ok_or("操作集已变化，请重新选择")?
+                };
+                let flags = if self.key_mode == 4 { "0 0" } else { "1 1" };
+                self.assign(u, state, "切换操作集", &format!("controller_action CHANGE_PRESET {id} {flags}"))?;
+            }
+            "layercmd" if old == "picker" && self.sub == 4 && self.key_mode != 4 => {
+                let (which, id) = v.split_once(':').ok_or("无效指令")?;
+                let index = which.parse::<usize>().ok().filter(|n| (4..=6).contains(n)).ok_or("无效指令")?;
+                {
+                    let e = state.borrow();
+                    let p = &e.profile;
+                    let parent = p.sets.get(i).ok_or("操作集已变化，请重新选择")?;
+                    if !p.layers(&parent.id).iter().any(|(key,_)|key==id) {return Err("操作集层已变化，请重新选择".into());}
+                }
+                let (label,cmd,..) = picker::TABS[4][index];
+                let target = id.parse::<u32>().ok().and_then(|n|n.checked_add(1)).ok_or("编号溢出")?;
+                self.assign(u, state, label, &format!("{cmd} {target}"))?;
             }
             "picksearch" | "search" => self.prompt(u, k, "搜索按键或指令", &self.filter.clone()),
             "key" => {
@@ -923,36 +1079,10 @@ impl Desk {
                     (3, _) if matches!(cmd, picker::MOUSE_POSITION | picker::MOUSE_DELTA) => {
                         self.prompt_mouse(u, state, label, cmd)
                     }
-                    (4, 0..=3) => {
-                        let target = state
-                            .borrow()
-                            .profile
-                            .sets
-                            .get(j)
-                            .ok_or("请先创建对应的操作集")?
-                            .id
-                            .parse::<u32>()
-                            .map_err(|_| "操作集编号无效")?
-                            .checked_add(1)
-                            .ok_or("编号溢出")?;
-                        self.assign(
-                            u,
-                            state,
-                            label,
-                            &format!("controller_action CHANGE_PRESET {target} 1 1"),
-                        )?
-                    }
-                    (4, 4..=6) => {
-                        self.active = j;
-                        menu = "layers".into()
-                    }
+                    (4, 7) if state.borrow().profile.layer.is_some() => self.assign(u,state,label,cmd)?,
+                    (4, _) => return Err("请先选择操作集".into()),
                     _ => self.assign(u, state, label, cmd)?,
                 }
-            }
-            "use_layer" => {
-                let (label, cmd, ..) = picker::TABS[4][self.active];
-                let target = n.checked_add(1).ok_or("编号溢出")?;
-                self.assign(u, state, label, &format!("{cmd} {target}"))?
             }
             "single" => {
                 let target = state.borrow().profile.sets[j]
@@ -1000,30 +1130,6 @@ impl Desk {
                     u.set_selected(-1);
                 }
             }
-            "cursor" => {
-                self.showing = [u.get_shown(), u.get_hidden()];
-                menu = k.into()
-            }
-            "target" => {
-                self.inline_cursor = old.is_empty();
-                if self.inline_cursor {
-                    self.showing = [u.get_shown(), u.get_hidden()];
-                }
-                self.active = j;
-                menu = k.into()
-            }
-            "choosecursor" => {
-                self.showing[self.active] = n;
-                if self.inline_cursor {
-                    u.invoke_cursor(self.active as i32, n);
-                } else {
-                    menu = "cursor".into()
-                }
-            }
-            "cursorok" => apply_change(u, state, i, |p| {
-                p.set_cursor(0, self.showing[0] as usize)?
-                    .set_cursor(1, self.showing[1] as usize)
-            })?,
             "pairto" => u.invoke_pair(n),
             "unpair" => apply_change(u, state, i, |p| p.unpair(i, &u.get_input_name()))?,
             "layer" => {
@@ -1196,7 +1302,8 @@ impl Desk {
             "changeact" => {
                 apply_change(u, state, i, |p| {
                     let q = p.update_cmd(i, row, k, v)?;
-                    if j == 5 {
+                    if j == 5 && p.sets.get(i).and_then(|s| s.rows.get(row))
+                        .is_none_or(|b| b.chord_mask.is_none()) {
                         let default = if u.get_input_name() == "左肩键" { 1 } else { 0 };
                         let key = chord_key(p, i, row).unwrap_or(CHORD[default].0);
                         q.write_setting(i, row, "", "chord_button", key)
@@ -1230,7 +1337,7 @@ impl Desk {
             "delaybase" => self.prompt(u, k, "默认延迟（毫秒）", &u.get_delay()),
             "ma" => {
                 u.invoke_macro_action(n, 0);
-                if n == 2 {
+                if n == 1 || n == 2 {
                     self.scroll = 0
                 }
             }
@@ -1250,6 +1357,10 @@ impl Desk {
                 }
             }
             "simul" => {
+                let block = u.get_blocks().row_data(u.get_block() as usize);
+                if !block.is_some_and(|s| !s.ends_with(" ms")) {
+                    return Err("请选择一个按键块".into());
+                }
                 self.key_mode = 2;
                 menu = "picker".into()
             }
@@ -1534,6 +1645,22 @@ impl Desk {
                 u.set_panel_enabled(enabled);
                 remember(u,"GamePanel",enabled);
             }
+            "extended_sequences" if u.get_page() == 3 && !u.get_timeline() => {
+                let enabled = !u.get_extended_sequences();
+                let mut ed = state.try_borrow_mut().map_err(|_| "布局正在更新，请稍后重试")?;
+                let dir = self.fixture_settings.clone().unwrap_or_else(|| root().join("Data"));
+                update_setting(&dir, "ExtendedSequences", enabled.into())?;
+                // Neither turning the feature off nor turning it back on grants
+                // permission to replay a truncation observed under the old policy.
+                ed.delays.cancel();
+                drop(ed);
+                u.set_extended_sequences(enabled);
+                u.set_status(if enabled {
+                    "已允许所有布局编辑长延迟。Steam 可能限制实际时长。"
+                } else {
+                    "已暂停长延迟保护，原有延迟保持不变。"
+                }.into());
+            }
             "steam_polling" if u.get_page() == 3 => {
                 self.polling.toggle()?;
             }
@@ -1641,7 +1768,7 @@ impl Desk {
                 let next = !crate::motion_ms::enabled();
                 if next {
                     if self.live.borrow().editing_in_steam() {
-                        return Err("请先完成 Steam 进阶布局编辑，再切换 MS 曲线".into());
+                        return Err("检测到外部布局正在编辑，请稍后再切换 MS 曲线".into());
                     }
                     let mut ed = state.borrow_mut();
                     let previous_version = ed.version;
@@ -1767,9 +1894,17 @@ impl Desk {
                         .ok_or("请输入非负整数")
                 };
                 match cmd {
+                    picker::PLAYER_NUMBER => {
+                        let player = num()?;
+                        if !(1..=4).contains(&player) {
+                            return Err("选择 1 至 4 号玩家".into());
+                        }
+                        self.assign(u, state, "更改玩家位置", &format!("{cmd} {player}"))?
+                    }
                     picker::MOUSE_POSITION | picker::MOUSE_DELTA => {
                         let (x, y) = picker::mouse_pair(value)?;
-                        self.assign(u, state, "鼠标移动", &format!("{cmd} {x} {y}"))?
+                        let binding = picker::mouse_command(cmd, x, y, self.mouse_restore);
+                        self.assign(u, state, "鼠标移动", &binding)?
                     }
                     "rename" => apply_change(u, state, i, |p| p.manage_set(i, 0, value))?,
                     "newset" | "cloneset" => {
@@ -1784,13 +1919,14 @@ impl Desk {
                         })?
                     }
                     "addlayer" => apply_change(u, state, i, |p| p.add_layer(i, value))?,
+                    "inumber" => self.inline_action(u, state, &format!("commit:{param}:{value}"))?,
                     "mnumber" => {
                         self.motion_action(u, state, i, cmd, &format!("{param}:{value}"))?
                     }
                     "timing" | "numeric" => {
                         let g = if cmd == "timing" { "" } else { &self.group };
                         let (min, max, _) = if g.is_empty() {
-                            advanced::bounds(param)
+                            advanced::timing_bounds(param, u.get_trigger_index() == 1)
                         } else {
                             (
                                 0,
@@ -1815,7 +1951,8 @@ impl Desk {
                     }
                     "search" | "picksearch" => {
                         self.filter = value.into();
-                        self.scroll = 0
+                        self.command_page = 0;
+                        if cmd == "search" { self.scroll = 0; }
                     }
                     "ms" | "delaybase" => {
                         let t = self.timeline.borrow().delay_ms(value)? as i32;
@@ -1854,7 +1991,7 @@ impl Desk {
                     _ => {}
                 }
                 self.edit.clear();
-                u.set_entry("".into())
+                u.set_entry(if self.commands_open() { self.command_name.as_str() } else { "" }.into())
             }
             _ => {}
         }
@@ -1877,7 +2014,9 @@ impl Desk {
         }
         if !menu.is_empty() {
             if menu == "picker" {
-                self.sub = 0;
+                self.sub = if u.get_timeline() { 6 } else { 0 };
+                self.listen = false;
+                self.command_page = 0;
                 self.filter.clear();
                 u.set_entry("".into())
             }

@@ -34,7 +34,10 @@ pub(in crate::desktop) fn header(f: &mut Frame, u: &Studio, d: &Desk) {
     f.text(51, 2, 130, 42, "SISR Studio", 14, WHITE).bold = true;
     f.tile(188, 12, 1, 22, EDGE);
     f.dot(207, 20, CYAN);
-    let title = f.text(222, 2, w - 732, 42, u.get_panel_name(), 15, WHITE);
+    if !game {
+        super::super::shell_view::mapping_switch(f, u, w - 734);
+    }
+    let title = f.text(222, 2, w - if game { 732 } else { 960 }, 42, u.get_panel_name(), 15, WHITE);
     title.verbatim = true;
     title.bold = true;
     let label = if game {

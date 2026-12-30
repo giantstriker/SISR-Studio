@@ -118,6 +118,8 @@ fn trigger_defaults(act: &Entry) -> String {
         for key in [
             "chord_button",
             "gyro_ratchet_button_mask",
+            "gyro_ratchet_button_requireany_or_all",
+            "edge_binding_invert",
             "hold_time",
             "long_press_time",
             "double_tap_time",
@@ -748,7 +750,7 @@ impl Timeline {
             match mode {
                 1 => s.insert_str(
                     list.span.end - 1,
-                    &format!(" \"binding\" {} ", quote(&format!("{cmd}, , "))),
+                    &format!(" \"binding\" {} ", crate::profile::binding_token(cmd)),
                 ),
                 2 => {
                     let last = crate::profile::real_bindings(list)
@@ -970,6 +972,7 @@ impl Timeline {
     ) -> Result<Option<(Profile, protection::Rules)>, String> {
         if op == 0 || op == 17 {
             if op == 17 {
+                if !w.get_extended_sequences() { return Err("请先在应用设置中开启「延长序列」".into()); }
                 self.recover_original(p)?;
                 w.set_status("已将原延迟恢复到草稿，检查后保存宏。取消不会改动文件。".into());
             } else {
@@ -991,7 +994,7 @@ impl Timeline {
                 } else {
                     Self::open_input(p, set, &name, act)?
                 };
-                rules.open(self, &p.sets.get(set).ok_or("操作集不存在")?.id);
+                rules.open_for_settings(self, &p.sets.get(set).ok_or("操作集不存在")?.id, w.get_extended_sequences());
                 if self.extended {
                     self.default_before_extension = Some(w.get_delay());
                 }
@@ -1006,7 +1009,7 @@ impl Timeline {
                             .any(|&(_, a, b)| a > NORMAL_DELAY || b > NORMAL_DELAY)
                     })
                 {
-                    w.set_status("此布局已有长延迟，启用「延长序列」后可编辑并登记保护。".into());
+                    w.set_status("已保留原有长延迟。要编辑长延迟，请在应用设置中开启「延长序列」。".into());
                 }
             }
             // Reopened blocks use the same captions as newly inserted ones.
@@ -1027,20 +1030,6 @@ impl Timeline {
         }
         if self.lanes.is_empty() {
             return Err("请重新打开宏".into());
-        }
-        if op == 16 {
-            self.extended = !self.extended;
-            if self.extended {
-                self.default_before_extension = Some(w.get_delay());
-                w.set_status(
-                    "实验功能：保存布局并开启实时同步后才会尝试保护。Steam 可能仍限制实际时长。"
-                        .into(),
-                );
-            } else {
-                self.restore_default(w);
-                w.set_status("已关闭延长。保存后停用此宏保护，已有延迟不会自动截短。".into());
-            }
-            return Ok(None);
         }
         if op == 15 {
             self.combo = if self.combo.is_some() {
@@ -1227,7 +1216,7 @@ fn sticks_accept_new_macros_without_replacing_other_directions() {
         ];
         p = d.compile().unwrap();
     }
-    assert_eq!(p.text.matches("chord_button").count(), 16);
+    assert_eq!(p.text.matches("gyro_ratchet_button_mask").count(), 16);
     assert!(!p.text.contains("key_press A,"));
     for name in crate::stick::DIRECTIONS {
         let d = Timeline::open_input(&p, 0, name, 5).unwrap();

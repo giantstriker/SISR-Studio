@@ -18,11 +18,17 @@ layout-delete-menu layout-files macro-combo macro-delay macro-selection macro ne
 picker-actionset picker-camera picker-keyboard picker-mouse picker-numpad picker-pad picker-system
 quick-mouse-panel quick-stick-behaviors quick-stick-click quick-touch-behaviors quick-touch-panel
 quick-touch-radial running-games set-list set-menu set-name set-row-menu set-switch settings setup
-stick-mouse-advanced switch-error touch-advanced touch-click touch-contact touch-dual
+stick-mouse-inline switch-error touch-inline touch-click touch-contact touch-dual
 trigger-chord trigger-Double_Press trigger-Full_Press trigger-Long_Press trigger-release trigger-Start_Press
 """.split())
 REQUIRED.update(pad + suffix for pad in ('ps', 'switch', 'xbox')
                 for suffix in ('', '-quick', '-palette-0', '-palette-1', '-palette-2'))
+
+
+# Older full-screen references predate the scrollable mapping sidebar.
+# Keep them usable as a comparison input but require the current filenames
+# from a freshly built application.
+OLD_VIEWS = {'stick-mouse-advanced': 'stick-mouse-inline', 'touch-advanced': 'touch-inline'}
 
 
 def check_captures(folder):
@@ -85,6 +91,9 @@ def compare(reference, rendered, report):
     if reference.resolve() == rendered.resolve():
         raise ValueError('Reference and rendered directories must differ')
     refs = {p.stem: p for p in reference.glob('*.png') if not p.stem.startswith('editor-')}
+    for previous, current in OLD_VIEWS.items():
+        if previous in refs:
+            refs.setdefault(current, refs.pop(previous))
     legacy = len(refs) == 46 and not all(_full_view(p) for p in refs.values())
     if not legacy and REQUIRED - refs.keys():
         raise ValueError(f'Incomplete reference set: {sorted(REQUIRED - refs.keys())}')
@@ -92,7 +101,7 @@ def compare(reference, rendered, report):
         raise ValueError(f'Unknown legacy states: {sorted(refs.keys() - REQUIRED)}')
     rows, changed = [], []
     for name, ref in sorted(refs.items()):
-        path = rendered / ref.name
+        path = rendered / f'{name}.png'
         with Image.open(ref) as a, Image.open(path) as b:
             raw = [a.size, b.size]
             mode = 'RGB' if legacy else 'RGBA'

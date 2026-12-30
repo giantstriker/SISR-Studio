@@ -42,13 +42,47 @@ pub(super) fn check(
     w.set_sync_result(3);
     w.set_status("游戏模式跟随前台游戏".into());
     shot("game-panel.png")?;
+    assert!(
+        !has("more")
+            && has("files")
+            && has("overview")
+            && has("layoutedit:global")
+            && has("layoutedit:menus")
+            && !has("native")
+    );
     assert!(has("panelback") && has("apply") && has("sets") && !has("nav:3") && !has("quit"));
+    tap("overview");
+    assert!(has("overview:close") && !has("le:done"));
+    tap("overview:close");
+    tap("pad:15");
+    tap("layoutedit:trigger");
+    assert!(has("le:nav:gyro") && !has("native"));
+    assert!(has("le:tab:1"));
+    tap("le:tab:1");
+    assert!(has("le:slide:2"));
+    tap("le:done");
+    act("closequick");
+    assert!(!w.get_modal());
+    assert_eq!(data.borrow().profile.text, original);
     act("selectgame:42");
     act("nav:3");
     assert_eq!((w.get_layout_game_id(), w.get_page()), (480, 0));
     w.invoke_hot("下方键".into());
     shot("game-panel-quick.png")?;
     assert!(has("macro") && has("qsystem"));
+    assert!(!has("shift:key:button_diamond") && !has("shift:mode:button_diamond"));
+    tap("shift:toggle:button_diamond");
+    assert!(has("shift:button:右肩键") && !has("shift:choose:0") && !w.get_modal());
+    tap("shift:button:右肩键");
+    assert!(has("shift:button:右肩键") && !has("shift:choose:0"));
+    tap("shift:mode:button_diamond");
+    assert!(
+        has("shift:key:button_diamond") && has("shift:choose:0") && !has("shift:button:右肩键")
+    );
+    act("escape");
+    assert!(!w.get_modal() && !w.get_panel_return() && has("macro"));
+    assert!(!has("shift:key:button_diamond") && !has("shift:mode:button_diamond"));
+    assert_eq!(data.borrow().profile.text, original);
     tap("macro");
     assert!(w.get_timeline());
     shot("game-panel-macro.png")?;

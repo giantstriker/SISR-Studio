@@ -11,7 +11,10 @@ impl Frame {
 impl Desk {
     pub(super) fn overlays(&self, f: &mut Frame, u: &Studio, p: &Profile) {
         if u.get_timeline() {
-            self.macro_view(f, u, &self.timeline.borrow());
+            self.macro_view(f, u, &self.timeline.borrow(), p);
+        } else if self.right_commands(u) {
+            self.mapping_panel(f, u, p, Self::side_panel);
+            return;
         }
         match self.popup.as_str() {
             // Keep the transparent outside-click surface in the same
@@ -115,64 +118,13 @@ impl Desk {
                 }
             }
             "props" | "group" => self.drawer(f, u, p),
-            "picker" => self.picker(f, u),
-            "qsystem" => system_view::dialog(f, u, p),
-            "cursor" => {
-                let (x, y) = ((f.w - 558) / 2, (f.h - 263) / 2);
-                f.tile(0, 0, f.w, f.h, 0x88000000).action = "dismiss".into();
-                f.tile(x, y, 558, 263, ROW).action = "block".into();
-                f.text(x + 22, y + 17, 424, 33, "全局操作集选项", 19, WHITE)
-                    .bold = true;
-                f.text(
-                    x + 22,
-                    y + 52,
-                    516,
-                    21,
-                    "游戏显示或隐藏鼠标光标时，Steam 可自动切换操作集。",
-                    12,
-                    INK,
-                );
-                f.text(
-                    x + 22,
-                    y + 69,
-                    513,
-                    21,
-                    "此设置适用于当前布局的所有操作集。",
-                    12,
-                    INK,
-                );
-                for (i, n) in self.showing.iter().enumerate() {
-                    let top = y + 104 + i as i32 * 44;
-                    f.text(
-                        x + 22,
-                        top,
-                        218,
-                        34,
-                        if i == 0 {
-                            "光标显示时切换到"
-                        } else {
-                            "光标隐藏时切换到"
-                        },
-                        12,
-                        INK,
-                    );
-                    f.btn(
-                        x + 240,
-                        top,
-                        295,
-                        34,
-                        format!(
-                            "  {}",
-                            u.get_targets().row_data(*n as usize).unwrap_or_default()
-                        ),
-                        format!("target:{i}"),
-                        KEY,
-                    )
-                    .align = 0;
-                    f.icon(x + 511, top, 21, 34, "\u{e70d}", "", DIM).font = 10;
-                }
-                f.btn(x + 25, y + 204, 252, 34, "确认", "cursorok", BLUE);
-                f.btn(x + 281, y + 204, 252, 34, "取消", "dismiss", KEY);
+            "picker" => {}
+            "shift" => self.shifts.draw(f,u,p),
+            "overview" => {
+                if let Some(view) = &self.summary { view.draw(f,u); }
+            }
+            "layoutedit" => {
+                if let Some(editor)=&self.layout { editor.draw(f,u); }
             }
             requested => {
                 let cascade=u.get_panel_app()!=-1 && matches!(requested,"linked"|"linkadd"|"linkremove");
@@ -211,24 +163,6 @@ impl Desk {
                         entries=self.layout_page(u,kind,scroll,((f.h-140)/30) as usize,parent);
                         scroll=0;
                     }
-                    "more" => {
-                        for (s, id) in [
-                            ("打开本地布局文件…", "open"),
-                            ("另存副本", "save"),
-                            (if document::copy_only(u) { "另存副本   Ctrl+S" } else { "应用到 Steam   Ctrl+S" }, "apply"),
-                            ("布局详情", "details"),
-                            ("在 Steam 中编辑", "native"),
-                            ("重新载入布局", "revert"),
-                            ("控制器设置", "manage:4"),
-                            ("通过 Steam 启动本应用…", "register"),
-                        ] {
-                            if document::copy_only(u) && id == "save" { continue; }
-                            if u.get_panel_app() != 0 && matches!(id, "register" | "manage:4" | "open") {
-                                continue;
-                            }
-                            add(s, id);
-                        }
-                    }
                     "mode" => {
                         add("全局模式", "global");
                         add("Steam 游戏模式", "game");
@@ -238,24 +172,14 @@ impl Desk {
                             game_menu_rows(&self.running_games, current, &mut add);
                         }
                     }
-                    "sets" | "pair" | "target" | "fromset" => {
-                        if kind == "target" {
-                            add("无", "choosecursor:0");
-                            add("上一操作集", "choosecursor:1");
-                        }
-                        let limit = if kind == "target" {
-                            p.base_set_count()
-                        } else {
-                            p.sets.len()
-                        };
+                    "sets" | "fromset" => {
+                        let limit = p.sets.len();
                         for (i, n) in u.get_sets().iter().take(limit).enumerate() {
-                            if matches!(kind, "pair" | "fromset") && i == u.get_set_index() as usize
+                            if kind == "fromset" && i == u.get_set_index() as usize
                             {
                                 continue;
                             }
                             let id = match kind {
-                                "pair" => format!("pairto:{i}"),
-                                "target" => format!("choosecursor:{}", i + 2),
                                 "fromset" => format!("copyfrom:{i}"),
                                 _ => format!("set:{i}"),
                             };
@@ -294,14 +218,6 @@ impl Desk {
                                 },
                             ] {
                                 add(s, id);
-                            }
-                        }
-                        if kind == "pair" {
-                            width = 405;
-                            if u.get_sets().row_count() < 2 {
-                                add("请先新建操作集", "newset")
-                            } else {
-                                add("取消按住切换", "unpair");
                             }
                         }
                     }
@@ -346,9 +262,9 @@ impl Desk {
                             add(l, &format!("gmode:{n}"));
                         }
                     }
-                    "qbehavior" | "qdevice" | "qshift" | "qlink" | "qalt" => {
+                    "qbehavior" | "qdevice" | "qlink" => {
                         width = if kind == "qdevice" { 159 } else { 265 };
-                        entries = behavior::options(p, u, &self.group, kind, self.quick_modifier);
+                        entries = behavior::options(p, u, &self.group, kind);
                     }
                     "groupmode" => {
                         width = 189;
@@ -416,14 +332,6 @@ impl Desk {
                     }
                     "pastesnap" => {
                         add("粘贴", "pastesnap");
-                    }
-                    "layers" => {
-                        for (id, name) in p.layers(&p.sets[u.get_set_index() as usize].id) {
-                            add(&name, &format!("use_layer:{id}"));
-                        }
-                        if p.layers(&p.sets[u.get_set_index() as usize].id).is_empty() {
-                            add("请先创建操作集层", "native");
-                        }
                     }
                     "vmbind" => {
                         for (s, g) in [
@@ -493,7 +401,7 @@ impl Desk {
                         } else {
                             4 + i as i32 * rh
                         };
-                        if matches!(kind, "qbehavior" | "qalt") {
+                        if kind == "qbehavior" {
                             behavior::draw_option(f, x, top, width, rh, s, id);
                             continue;
                         }
@@ -505,7 +413,6 @@ impl Desk {
                             || id == "dismiss"
                             || (id == "delset" && p.sets[u.get_set_index() as usize].id == "0")
                             || (id.starts_with("fromset") && u.get_sets().row_count() < 2)
-                            || (kind == "pair" && id == "newset")
                             || (id == "pastelive" && !self.can_paste_live(u))
                             || (id == "pastesnap" && !self.can_paste_snapshot());
                         let a = f.btn(
@@ -523,7 +430,7 @@ impl Desk {
                         );
                         a.align = 0;
                         a.verbatim=id.starts_with("usegroup:") || matches!(kind,"languages"|"snapgames") || (kind=="filemenu" && id=="dismiss")
-                            || matches!(id.split(':').next(),Some("set"|"pair"|"copyfrom"|"target"|"pickdelete")) && id.contains(':');
+                            || matches!(id.split(':').next(),Some("set"|"pair"|"copyfrom"|"pickdelete")) && id.contains(':');
                         if parent && id.strip_prefix("gamegroup:").and_then(|v|v.parse::<usize>().ok())
                             .and_then(|i|self.custom_games.get(i)).is_some_and(|p|game_panel::normalized(p)==self.group_exe) {
                             anchor=Some((x,top,x+width+3));
@@ -551,21 +458,9 @@ impl Desk {
             }
             }
         }
+        if self.inline_entry(u) || self.inline_number().is_some() { return; }
         if !self.edit.is_empty() {
-            if matches!(self.edit_cmd.as_str(), "ms" | "delaybase") {
-                let (x, y) = ((f.w - 300) / 2, (f.h - 86) / 2);
-                f.tile(0, 0, f.w, f.h, 0x66000000).action = "dismiss".into();
-                f.tile(x, y, 300, 86, BG).action = "block".into();
-                f.field(x + 14, y + 14, 88, 36);
-                if let Some(t) = f.v.last_mut() {
-                    t.font = 15;
-                    t.align = 1;
-                    t.edge = col(0x2b3139);
-                }
-                f.btn(x + 114, y + 16, 70, 32, "确定", "ok", BLUE);
-                f.btn(x + 189, y + 16, 70, 32, "取消", "cancelentry", KEY);
-                f.text(x + 14, y + 52, 265, 21, format!("延迟范围 0–{} ms", self.timeline.borrow().limit()), 12, INK);
-            } else if matches!(
+            if matches!(
                 self.edit_cmd.as_str(),
                 "rename" | "newset" | "cloneset" | "addlayer"
             ) {
@@ -589,19 +484,11 @@ impl Desk {
                 f.btn(x + 221, y + 91, 57, 28, "确定", "ok", BLUE);
                 f.btn(x + 288, y + 91, 53, 28, "取消", "cancelentry", KEY);
             } else {
-                let (x, y) = f.dialog(406, 166, &self.edit);
+                let buttons = 108;
+                let (x, y) = f.dialog(406, buttons + 58, &self.edit);
                 f.field(x + 16, y + 48, 374, 36);
-                if matches!(self.edit_cmd.as_str(), picker::MOUSE_POSITION | picker::MOUSE_DELTA) {
-                    let (tip, ink) = match picker::mouse_pair(&u.get_entry()) {
-                        Err(reason) => (reason, 0xffbf64),
-                        Ok(_) if self.edit_cmd == picker::MOUSE_DELTA =>
-                            ("输入水平、垂直偏移量，用逗号分隔，可填负数", DIM),
-                        Ok(_) => ("输入 X、Y 两个整数坐标，用逗号分隔", DIM),
-                    };
-                    f.text(x + 16, y + 85, 374, 21, tip, 12, ink);
-                }
-                f.btn(x + 16, y + 108, 181, 34, "确定", "ok", BLUE);
-                f.btn(x + 207, y + 108, 183, 34, "取消", "cancelentry", KEY);
+                f.btn(x + 16, y + buttons, 181, 34, "确定", "ok", BLUE);
+                f.btn(x + 207, y + buttons, 183, 34, "取消", "cancelentry", KEY);
             }
         }
     }

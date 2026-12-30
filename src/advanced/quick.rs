@@ -168,7 +168,8 @@ impl Profile {
         let Some(link) = selected(links, source, false).ok()? else {
             return Some("disabled".into());
         };
-        Some(behavior(source, group_for(&root, link).ok()?).to_owned())
+        let group = group_for(&root, link).ok()?;
+        Some(behavior(source, super::menus::resolve(&root, group).unwrap_or(group)).to_owned())
     }
     pub fn set_quick_mode(&self, i: usize, source: &str, mode: &str) -> Result<Self, String> {
         self.activate_behavior(i, source, mode, true)
@@ -205,7 +206,7 @@ impl Profile {
         }
         // Steam ships several groups for the same control (for example a
         // dormant flickstick group). Prefer its own bindings and sensitivity.
-        let current_click = previous.filter(|g| !menu(g)).and_then(click);
+        let current_click = previous.filter(|g| !menu(g) && g.text("mode")!="reference").and_then(click);
         let alternative = links
             .children
             .iter()
@@ -222,7 +223,7 @@ impl Profile {
                 _ => 0,
             });
         let mut edits = vec![];
-        if alternative.is_some() || previous.is_none_or(menu) {
+        if alternative.is_some() || previous.is_none_or(|g| menu(g) || g.text("mode") == "reference") {
             if let Some(link) = active {
                 edits.push((link.span.clone(), quote(&format!("{source} inactive"))));
             }
@@ -267,7 +268,7 @@ impl Profile {
         let existing = group.get("inputs");
         // If a dormant behavior has no center mapping, carry over the entire
         // activator tree, including its press/release timing and extensions.
-        if let Some(old) = previous.filter(|g| !menu(g)).and_then(|g| g.get("inputs")) {
+        if let Some(old) = previous.filter(|g| !menu(g) && g.text("mode")!="reference").and_then(|g| g.get("inputs")) {
             for key in ["click", "touch"] {
                 if existing.and_then(|e| e.get(key)).is_none() {
                     for item in old.all(key) {
@@ -280,7 +281,7 @@ impl Profile {
         switched.finish_behavior(i, source, mode, inputs, seed_wheel, false)
     }
 
-    fn finish_behavior(
+    pub(super) fn finish_behavior(
         self,
         i: usize,
         source: &str,
@@ -351,14 +352,12 @@ impl Profile {
         let root = read(&self.text).ok()?;
         let links = self.links(&root, i).ok()?;
         let active = selected(links, src(source), false).ok()??;
+        let target = super::menus::resolve(&root,group_for(&root,active).ok()?)?;
         root.all("group")
             .filter(|g| menu(g))
-            .position(|g| g.text("id") == active.name)
+            .position(|g| g.text("id") == target.text("id"))
     }
     pub fn link_menu(&self, i: usize, source: &str, index: usize) -> Result<Self, String> {
-        if quick_modes(source).is_empty() {
-            return Err("请先选择摇杆或触控板".into());
-        }
         if let Some(p) = self.missing_links(i)? {
             return p.link_menu(i, source, index);
         }
@@ -370,23 +369,32 @@ impl Profile {
             .filter(|g| menu(g))
             .nth(index)
             .ok_or("请选择虚拟菜单")?;
+        if !super::layout::menu_source(source,group.text("mode")) {
+            return Err("此输入不支持该菜单类型".into());
+        }
         let id = group.text("id");
         if id.is_empty() {
             return Err("虚拟菜单缺少编号".into());
         }
+        super::layout::by_id(&root,id)?;
         let mut edits = vec![];
+        let refers = |link: &Entry| {
+            group_for(&root,link).ok().and_then(|g|super::menus::resolve(&root,g))
+                .is_some_and(|g|g.text("id")==id)
+        };
         if let Some(link) = selected(links, source, false)? {
-            if link.name == id {
-                return change(self, vec![]);
-            }
+            if refers(link) { return Ok(self.clone()); }
             edits.push((link.span.clone(), quote(&format!("{source} inactive"))));
         }
-        if let Some(link) = links.get(id)
-            && !bound(link, source, "inactive", false)
-        {
-            return Err("该菜单已关联同一操作集中的其他输入，请另建菜单".into());
+        if let Some(link) = links.children.iter().find(|l|bound(l,source,"inactive",false) && refers(l)) {
+            edits.push((link.span.clone(),quote(&format!("{source} active"))));
+        } else {
+            // Current Steam layouts link a named shared menu through a private
+            // reference. Keep existing direct assignments when reconnecting.
+            let rid=next(&root,"group")?;
+            edits.push(append(&root,format!("\"group\" {{ \"id\" \"{rid}\" \"mode\" \"reference\" \"settings\" {{ \"referenced_mode\" {} }} }}",quote(id))));
+            edits.push(append(links,format!("\"{rid}\" \"{source} active\"")));
         }
-        edits.push(set(links, id, &format!("{source} active")));
         change(self, edits)
     }
     pub fn create_linked_menu(
@@ -431,8 +439,97 @@ impl Profile {
         let row = *self.shift_rows(i, source, &link.name).first()?;
         Some((
             self.sets[i].rows[row].source.clone(),
-            behavior(source, group).into(),
+            super::menus::resolve(&root,group).map(super::menus::title).unwrap_or_else(||behavior(source, group)).into(),
         ))
+    }
+
+    // An alternate group is owned by one source. Never point its modifier at
+    // the menu group itself: unlinking a shift must leave the shared menu intact.
+    pub(crate) fn shift_to_menu(&self,i:usize,source:&str,button:&str,menu_id:&str)->Result<Self,String>{
+        let root=read(&self.text)?;
+        let pre=super::layout::preset(&root,self,i)?;
+        let target=super::layout::by_id(&root,menu_id)?;
+        if !menu(target) || !super::layout::menu_source(source,target.text("mode")){return Err("请选择可用的菜单".into());}
+        let shifted=super::layout::Zone::Source(src(source).into(),true);
+        if let Some(previous)=shifted.find(&root,pre)?{
+            if super::menus::resolve(&root,previous).is_some_and(|m|m.text("id")==menu_id)
+                && self.mode_shift(i,source).is_some_and(|(b,_)|b==button){
+                return Ok(self.clone());
+            }
+            return Err("请先移除原有切换行为".into());
+        }
+        // Use the existing binding logic to isolate the modifier and assign
+        // an unused group ID. The intermediate profile never reaches disk.
+        let q=self.set_mode_shift(i,source,button,"dpad")?;
+        let tree=read(&q.text)?;
+        let pre=super::layout::preset(&tree,&q,i)?;
+        let link=shifted.find(&tree,pre)?.ok_or("没有输入组")?;
+        let body=format!(r#"{{ "id" {} "mode" "reference" "settings" {{ "referenced_mode" {} }} }}"#,
+            quote(link.text("id")),quote(menu_id));
+        change(&q,vec![(link.span.clone(),body)])
+    }
+
+    fn shift_owner<'a>(&'a self, root: &Entry, i: usize, row: usize) -> Result<&'a str, String> {
+        let b = &self.sets[i].rows[row];
+        if let Some(link) = selected(self.links(root, i)?, "switch", false)?
+            && group_for(root, link)?.span.contains(&b.span.start)
+        {
+            return Ok("switch");
+        }
+        Ok(&b.source)
+    }
+
+    fn without_shift_key(&self, root:&Entry,i:usize,row:usize) -> Result<Self,String> {
+        // Only this one binding is removed. Other bindings and activator
+        // settings on the switching button keep their original bytes.
+        let act = self.target(root, i, row, "")?;
+        let only_shift = act.name.eq_ignore_ascii_case("Full_Press")
+            && act.children.len() == 2
+            && act
+                .get("bindings")
+                .is_some_and(|list| list.children.len() == 1)
+            && act
+                .get("settings")
+                .is_some_and(|s| s.children.len() == 1 && s.text("interruptable") == "0");
+        if only_shift {
+            change(self, vec![(act.key_start..act.span.end, String::new())])
+        } else {
+            self.clear_row(i,row)
+        }
+    }
+
+    // Repoint the trigger only. Recreating the alternate would discard
+    // custom settings or unlink a shared virtual menu.
+    pub(crate) fn rebind_shift(&self, i:usize, source:&str, button:&str) -> Result<Self,String> {
+        use super::layout::{self,Zone};
+        if !layout::shiftable(source) || !layout::MODIFIERS.contains(&button) {
+            return Err("请选择有效的模式切换按键".into());
+        }
+        let root=read(&self.text)?;
+        let pre=layout::preset(&root,self,i)?;
+        let zone=Zone::Source(source.into(),true);
+        let id=zone.find(&root,pre)?.ok_or("请先选择切换按键")?.text("id");
+        let old=self.shift_rows(i,source,id);
+        let p=match old.as_slice(){
+            []=>self.clone(),
+            &[row]=>{
+                let name = self.shift_owner(&root, i, row)?;
+                if self.sets[i].rows[row].source == button
+                    && (name == "switch" || crate::profile::shift_key(button).is_none())
+                { return Ok(self.clone()); }
+                if let Some(private)=self.editable_group(i,name)? {
+                    return private.rebind_shift(i,source,button);
+                }
+                self.without_shift_key(&root,i,row)?
+            }
+            _=>return Err("多个按键关联此模式切换，请在输入设置中检查对应指令".into()),
+        };
+        let next=p.add(i,button,0,&format!("mode_shift {source} {id}"))?;
+        if !next.sets[i].shifts.iter().any(|s|s.source==source && s.id==id &&
+            s.modifiers.len()==1 && s.modifiers[0]==button){
+            return Err("激活键未生效，已保留原有映射".into());
+        }
+        Ok(next)
     }
 
     // Steam's controller_base/basicui.vdf uses an extra group link ending in
@@ -444,30 +541,14 @@ impl Profile {
         button: &str,
         mode: &str,
     ) -> Result<Self, String> {
-        if quick_modes(source).is_empty() {
-            return Err("请选择摇杆或触控板".into());
+        if !super::layout::shiftable(source) {
+            return Err("此输入不支持模式切换".into());
         }
         if !button.is_empty() {
-            validate(source, mode)?;
-            if !matches!(
-                button,
-                "下方键"
-                    | "右方键"
-                    | "左方键"
-                    | "上方键"
-                    | "左肩键"
-                    | "右肩键"
-                    | "左摇杆按下"
-                    | "右摇杆按下"
-                    | "左扳机"
-                    | "右扳机"
-                    | "菜单"
-                    | "返回"
-                    | "方向上"
-                    | "方向下"
-                    | "方向左"
-                    | "方向右"
-            ) {
+            if mode=="disabled" || !super::layout::modes(src(source)).iter().any(|m|m.0==mode) {
+                return Err("此输入不支持所选行为".into());
+            }
+            if !super::layout::MODIFIERS.contains(&button) {
                 return Err("请选择有效的模式切换按键".into());
             }
         }
@@ -481,14 +562,22 @@ impl Profile {
         let links = self.links(&root, i)?;
         let source = src(source);
         if !button.is_empty() && selected(links, source, false)?.is_none() {
-            let default = if source.ends_with("trackpad") {
-                "single_button"
-            } else {
-                "joystick_move"
+            // Steam keeps the shifted group alongside a normal group. If
+            // there was no normal group, use a fresh empty digital mapping.
+            // Selecting a saved behavior could wake a dormant binding, or
+            // enable a mouse/axis even when the modifier isn't held.
+            let neutral = match source {
+                "button_diamond" => "four_buttons",
+                "left_trigger" | "right_trigger" => "trigger",
+                s if s.ends_with("trackpad") => "single_button",
+                _ => "dpad",
             };
-            return self
-                .set_quick_mode(i, source, default)?
-                .set_mode_shift(i, source, button, mode);
+            let base = next(&root, "group")?;
+            let group = format!("\"group\" {{ \"id\" \"{base}\" \"mode\" \"{neutral}\" \"inputs\" {{}} }}");
+            return change(self, vec![
+                append(links, format!("\"{base}\" \"{source} active\"")),
+                append(&root, group),
+            ])?.set_mode_shift(i, source, button, mode);
         }
         let mut edits = vec![];
         let mut id = next(&root, "group")?.to_string();
@@ -496,7 +585,7 @@ impl Profile {
             let old_group = group_for(&root, link)?;
             let rows = self.shift_rows(i, source, &link.name);
             if rows.len() > 1 {
-                return Err("多个按键关联此模式切换，请先在进阶布局中选择".into());
+                return Err("多个按键关联此模式切换，请在输入设置中检查对应指令".into());
             }
             let shared = root
                 .all("preset")
@@ -507,7 +596,9 @@ impl Profile {
                 > 1;
             let keep_button = rows
                 .first()
-                .is_some_and(|&row| self.sets[i].rows[row].source == button);
+                .is_some_and(|&row| self.sets[i].rows[row].source == button
+                    && (crate::profile::shift_key(button).is_none()
+                        || self.shift_owner(&root, i, row).ok() == Some("switch")));
             if !button.is_empty()
                 && keep_button
                 && behavior(source, old_group) == mode
@@ -518,34 +609,22 @@ impl Profile {
             if let Some(&row) = rows.first()
                 && (!keep_button || shared || button.is_empty())
             {
-                let name = &self.sets[i].rows[row].source;
+                let name = self.shift_owner(&root, i, row)?;
                 if let Some(private) = self.editable_group(i, name)? {
                     return private.set_mode_shift(i, source, button, mode);
                 }
-                // Only this one binding is removed. Other bindings and activator
-                // settings on the switching button keep their original bytes.
-                let act = self.target(&root, i, row, "")?;
-                let only_shift = act.name.eq_ignore_ascii_case("Full_Press")
-                    && act.children.len() == 2
-                    && act
-                        .get("bindings")
-                        .is_some_and(|list| list.children.len() == 1)
-                    && act
-                        .get("settings")
-                        .is_some_and(|s| s.children.len() == 1 && s.text("interruptable") == "0");
-                let removed = if only_shift {
-                    change(self, vec![(act.key_start..act.span.end, String::new())])?
-                } else {
-                    self.clear_row(i, row)?
-                };
+                let removed = self.without_shift_key(&root,i,row)?;
                 return removed.set_mode_shift(i, source, button, mode);
             }
             if button.is_empty() {
                 edits.push((link.key_start..link.span.end, String::new()));
-                if !shared {
+                if !shared && !menu(old_group) {
                     edits.push((old_group.key_start..old_group.span.end, String::new()));
                 }
                 return change(self, edits);
+            }
+            if menu(old_group) || old_group.text("mode")=="reference"{
+                return Err("请先解除此模式切换".into());
             }
             if shared {
                 let mut data = self.text[old_group.span.clone()].to_owned();
@@ -838,6 +917,23 @@ mod tests {
     }
 
     #[test]
+    fn native_modifier_is_separate_from_regular_dpad() {
+        let p = empty().add(0, "方向左", 0, "key_press M").unwrap();
+        for (button, key) in [("方向左", "dpad_west"), ("右触控板触摸", "right_trackpad_touch")] {
+            let q = p.set_mode_shift(0, "右摇杆", button, "dpad").unwrap();
+            let root = read(&q.text).unwrap();
+            let link = selected(q.links(&root, 0).unwrap(), "switch", false).unwrap().unwrap();
+            let input = group_for(&root, link).unwrap().get("inputs").unwrap().get(key).unwrap();
+            assert!(q.text[input.span.clone()].contains("mode_shift right_joystick "));
+            assert!(!q.text[input.span.clone()].contains("key_press M"));
+            assert_eq!(q.rebind_shift(0, "right_joystick", button).unwrap().text, q.text);
+            let cleared = q.set_mode_shift(0, "右摇杆", "", "").unwrap();
+            assert!(cleared.text.contains("key_press M"));
+            assert!(!cleared.text.contains("mode_shift right_joystick "));
+        }
+    }
+
+    #[test]
     fn center_press_does_not_inherit_mode_shift_timing() {
         let p = empty()
             .set_mode_shift(0, "左摇杆", "右摇杆按下", "dpad")
@@ -1056,7 +1152,10 @@ mod tests {
             assert_eq!(p.quick_mode(0, "中触控板").as_deref(), Some(*mode));
             assert_eq!(p.linked_menu(0, "中触控板"), Some(index));
             assert_eq!(p.menus()[index].0, format!("菜单{index}"));
-            assert!(p.link_menu(0, "左摇杆按下", index).is_err());
+            let multi = p.link_menu(0, "左摇杆按下", index).unwrap();
+            assert_eq!(multi.linked_menu(0, "左摇杆按下"), Some(index));
+            assert_eq!(multi.linked_menu(0, "中触控板"), Some(index));
+            assert!(multi.virtual_edit(0,index,0,"vmdel","").is_err());
         }
         p = p.link_menu(0, "中触控板", 0).unwrap();
         assert_eq!(p.linked_menu(0, "中触控板"), Some(0));
@@ -1089,6 +1188,8 @@ mod tests {
         );
         assert_eq!(p.mode_shift(1, "中触控板"), None);
         assert!(p.text.contains("center_trackpad active modeshift"));
+        assert!(p.text.split("mode_shift center_trackpad ").nth(1).unwrap()
+            .split('"').next().unwrap().parse::<u32>().is_ok());
         assert_eq!(p.text.matches("\"interruptable\" \"0\"").count(), 1);
         let trigger = p.sets[0]
             .rows

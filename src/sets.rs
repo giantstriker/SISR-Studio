@@ -157,7 +157,7 @@ impl Profile {
             return Err("不能删除默认操作集".into());
         }
         if self.layer.as_deref() == Some(key) {
-            return Err("请在进阶布局中管理操作集层".into());
+            return Err("此操作集有关联层，已保留原配置".into());
         }
         if self.sets.len() <= 1 + usize::from(self.layer.is_some()) {
             return Err("至少保留一个操作集".into());

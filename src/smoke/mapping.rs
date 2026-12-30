@@ -60,6 +60,7 @@ pub(super) fn quick(
     redraw: &impl Fn(),
     click: &impl Fn(f32, f32),
     shot: &impl Fn(&str) -> Result<(), Box<dyn std::error::Error>>,
+    pref_dir: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let act = |id: &str| w.invoke_operate(id.into(), 0);
     let tap = |id: &str| {
@@ -90,7 +91,13 @@ pub(super) fn quick(
     shot("quick-numpad-test.png")?;
     tap("keys:0");
     tap("qsystem");
-    assert!(w.get_modal() && w.get_block_sync());
+    assert!(!w.get_modal() && w.get_block_sync());
+    assert!(
+        w.get_tiles()
+            .iter()
+            .filter(|t| t.action.starts_with("syscmd:"))
+            .all(|t| t.x >= w.get_frame_w() - 435 && t.x + t.w <= w.get_frame_w())
+    );
     assert_eq!(
         w.get_tiles()
             .iter()
@@ -108,7 +115,21 @@ pub(super) fn quick(
         let id = format!("syscmd:{i}");
         assert_eq!(tile(w, &id).label, label);
         tap(&id);
-        verify(cmd);
+        if cmd == picker::PLAYER_NUMBER {
+            w.set_entry("5".into());
+            act("ok");
+            assert_eq!(state.borrow().profile.text, original);
+            w.set_entry("3".into());
+            tap("ok");
+            verify("controller_action change_player_number 3");
+            tap("qsystem");
+            tap(&id);
+            assert_eq!(w.get_entry(), "3");
+            act("cancelentry");
+            act("dismiss");
+        } else {
+            verify(cmd);
+        }
         assert!(
             state.borrow().profile.sets[0].rows[0]
                 .output
@@ -172,10 +193,22 @@ pub(super) fn quick(
     // Exercise the two parameterized actions through the compact mouse page,
     // including rejected edits, a fresh VDF parse and editing the same row.
     for (id, input, command, value, caption, image) in [
-        ("mousecoord:0", "1234, 567", "controller_action MOUSE_POSITION 1234 567",
-         "1234, 567", "鼠标定位 (1234, 567)", "quick-mouse-position-test.png"),
-        ("mousecoord:1", "-120， 35", "controller_action mouse_delta -120 35",
-         "-120, 35", "鼠标偏移 (-120, 35)", "quick-mouse-delta-test.png"),
+        (
+            "mousecoord:0",
+            "1234, 567",
+            "controller_action MOUSE_POSITION 1234 567",
+            "1234, 567",
+            "鼠标定位 (1234, 567)",
+            "quick-mouse-position-test.png",
+        ),
+        (
+            "mousecoord:1",
+            "-120， 35",
+            "controller_action mouse_delta -120 35",
+            "-120, 35",
+            "鼠标偏移 (-120, 35)",
+            "quick-mouse-delta-test.png",
+        ),
     ] {
         open();
         tap("keys:1");
@@ -207,8 +240,16 @@ pub(super) fn quick(
             assert_eq!(value_label, expected);
         }
         let summary = format!("→   {value_label}");
-        assert!(w.get_tiles().iter().any(|t| t.verbatim && t.label == summary.as_str()));
-        let callout = if id == "mousecoord:0" { "定位 1234,567" } else { "偏移 -120,35" };
+        assert!(
+            w.get_tiles()
+                .iter()
+                .any(|t| t.verbatim && t.label == summary.as_str())
+        );
+        let callout = if id == "mousecoord:0" {
+            "定位 1234,567"
+        } else {
+            "偏移 -120,35"
+        };
         assert!(w.get_tiles().iter().any(|t| t.label == callout));
         shot(image)?;
         tap(id);
@@ -234,9 +275,23 @@ pub(super) fn quick(
         let cmd = picker::MOUSE_MOTIONS[index as usize].1;
         verify(&format!("{cmd} -10 40"));
         assert_eq!(w.get_trigger_index(), press);
-        assert_eq!(state.borrow().profile.command_label(0, 0).0, "xinput_button A");
+        assert_eq!(
+            state.borrow().profile.command_label(0, 0).0,
+            "xinput_button A"
+        );
         undo();
     }
+    open();
+    tap("qsystem");
+    w.set_entry("Named output".into());
+    tap("picksearch");
+    w.set_entry("camera_reset".into());
+    tap("ok");
+    assert_eq!(w.get_entry(), "Named output");
+    tap("syscmd:16");
+    verify("controller_action camera_reset");
+    assert_eq!(state.borrow().profile.command_label(0, 0).1, "Named output");
+    undo();
     // The same page also remains reachable from an existing macro group.
     // A camera sub-command must not replace the first gamepad binding.
     open();
@@ -244,8 +299,27 @@ pub(super) fn quick(
     tap("macro");
     assert!(w.get_timeline());
     w.invoke_drag(0, 0, 0);
+    w.invoke_operate("block:0:0".into(), 2);
+    assert!(w.get_choosing_command());
+    w.invoke_drag(0, 1, 1);
+    assert!(!w.get_choosing_command());
+    w.invoke_drag(0, 0, 0);
     tap("simul");
+    tap("picktab:3");
+    tap("special:7");
+    let field = tile(w, "mousereturn:on");
+    assert!(field.y > w.get_macro_top() + 300);
+    tap("cancelentry");
     tap("picktab:5");
+    assert!(w.get_timeline() && !w.get_modal());
+    let bottom = tile(w, "picktab:5");
+    assert!(
+        w.get_tiles()
+            .iter()
+            .filter(|t| t.action.starts_with("syscmd:"))
+            .all(|t| t.y >= bottom.y + bottom.h)
+    );
+    shot("macro-system-test.png")?;
     assert_eq!(
         w.get_tiles()
             .iter()
@@ -283,8 +357,32 @@ pub(super) fn quick(
     if w.get_modal() {
         act("cancelentry");
     }
-    tap("ma:16");
-    assert!(w.get_status().contains("实验功能"), "{}", w.get_status());
+    assert!(!w.get_tiles().iter().any(|t| t.action == "ma:16"));
+    act("escape");
+    act("nav:3");
+    tap("extended_sequences");
+    let stored = || -> bool {
+        desktop::extends_sequences(
+            &serde_json::from_slice(&std::fs::read(pref_dir.join("settings.json")).unwrap())
+                .unwrap(),
+        )
+    };
+    assert!(w.get_extended_sequences() && stored(), "{}", w.get_status());
+    shot("settings-extended-test.png")?;
+    act("nav:0");
+    // A second input gets the same limit without any per-macro opt-in.
+    w.invoke_select_row(1);
+    redraw();
+    tap("macro");
+    tap("delaybase");
+    w.set_entry("60000".into());
+    tap("ok");
+    assert_eq!(w.get_delay(), "60000");
+    tap("ma:1");
+    assert!(!w.get_timeline());
+    assert_eq!(state.borrow().profile.text, original);
+    open();
+    tap("macro");
     tap("delaybase");
     w.set_entry("60001".into());
     act("ok");
@@ -340,12 +438,21 @@ pub(super) fn quick(
     assert_eq!(w.get_blocks().row_data(1).unwrap(), "60000 ms");
     act("escape");
     assert_eq!(state.borrow().profile.text, clipped);
-    state.borrow_mut().profile = Profile::parse(saved)?;
+    state.borrow_mut().profile = Profile::parse(saved.clone())?;
+    act("nav:3");
+    tap("extended_sequences");
+    assert!(!w.get_extended_sequences() && !stored());
+    act("nav:0");
+    open();
+    tap("macro");
+    assert_eq!(w.get_blocks().row_data(1).unwrap(), "60000 ms");
+    act("escape");
+    assert_eq!(state.borrow().profile.text, saved);
     undo();
     open();
     // Invalidate an open picker as soon as an external revision replaces the rows.
     act("picker");
-    assert!(w.get_modal());
+    assert!(!w.get_modal() && !w.get_block_sync() && tile(w, "picktab:0").w > 0);
     state.borrow().draw_external(w, 0);
     assert!(w.get_stale_mapping());
     act("key:0");

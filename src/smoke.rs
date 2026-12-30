@@ -41,6 +41,9 @@ impl TestCatalog {
 
 impl Drop for TestCatalog {
     fn drop(&mut self) {
+        let data = self.0.join("Data");
+        let _ = fs::remove_file(data.join("settings.json"));
+        let _ = fs::remove_dir(data);
         let folder = self.0.join(PRODUCT_NAME);
         for (name, _) in SAMPLE_LAYOUTS {
             let _ = fs::remove_file(folder.join(name));
@@ -65,6 +68,25 @@ fn smoke_uses_an_isolated_catalogue_on_every_refresh() {
     let path = fixture.0.clone();
     drop(fixture);
     assert!(!path.exists());
+}
+
+// Find an unclipped control in the same scrollable sidebar the user sees.
+fn inline_field(w: &Studio, op: &str, key: &str) -> String {
+    use slint::Model;
+    let id = format!("inline:{op}:");
+    let help = format!("field:{key}");
+    for pos in (0..w.get_vscroll_max() + 161).step_by(160) {
+        w.invoke_vscroll_changed(pos);
+        if let Some(t) = w.get_tiles().iter().find(|t| {
+            t.action.starts_with(&id)
+                && t.help_key == help.as_str()
+                && t.crop_top == 0
+                && t.crop_bottom == 0
+        }) {
+            return t.action.to_string();
+        }
+    }
+    panic!("missing {key}/{op}, {}", w.get_status());
 }
 
 pub(super) fn run(
@@ -113,6 +135,13 @@ pub(super) fn run(
     let shot = |file: &str| -> Result<(), Box<dyn std::error::Error>> {
         desk.borrow_mut().paint_now(&w, &state.borrow().profile);
         let image = w.window().take_snapshot()?;
+        if std::env::var_os("SISR_QA_HINTS").is_some() {
+            let hints=desk.borrow().check_hints(&w,file);
+            let mut out=fs::OpenOptions::new().create(true).append(true)
+                .open(root().join("qa-hints.log"))?;
+            use std::io::Write;
+            writeln!(out, "{}", serde_json::json!([file,hints]))?;
+        }
         if crate::i18n::auditing_english() {
             use slint::Model;
             for t in w.get_tiles().iter().filter(|t| !t.icon && !t.verbatim && !t.label.is_empty()) {
@@ -168,7 +197,11 @@ pub(super) fn run(
             return Ok(());
         }
         for (x, tab) in [(1132., 3), (1235., 1), (1337., 2), (1030., 0)] {
-            click(x, 278.);
+            use slint::Model;
+            let id = format!("keys:{tab}");
+            let tile = w.get_tiles().iter().find(|t| t.action == id).unwrap();
+            assert!((tile.x as f32..(tile.x + tile.w) as f32).contains(&x));
+            click(x, (tile.y + tile.h/2) as f32);
             assert_eq!(w.get_category(), tab, "quick palette tab {tab}");
         }
         let act = |id: &str| w.invoke_operate(id.into(), 0);
@@ -202,20 +235,22 @@ pub(super) fn run(
                 assert_eq!(w.get_gyro(), mode);
                 let original = state.borrow().profile.text.clone();
                 motion_ms::set_enabled_runtime(true);
-                act("advanced:gyro");
                 if mode == 5 {
                     w.window().set_size(slint::LogicalSize::new(1120., 720.));
-                    redraw();
-                    let end = w.get_tiles().iter().filter(|t| t.action.starts_with("mnav:")).last().unwrap();
-                    act(end.action.as_str());
-                    assert!(w.get_vscroll_pos() > 0);
                 }
+                redraw();
+                assert!(!w.get_modal() && w.get_vscroll_max() > 0);
+                let sensitivity = inline_field(&w, "slide", "ms_sens");
+                w.invoke_vscroll_changed(318);
+                let pos = w.get_vscroll_pos();
+                assert!(pos > 0 && w.get_tiles().iter().any(|t|
+                    t.action == "msbtn:reset_defaults" && t.crop_top == 0 && t.crop_bottom == 0));
                 shot(&format!("curve-{mode}.png"))?;
                 tap("msbtn:reset_defaults");
-                assert!(w.get_block_sync());
+                assert!(w.get_block_sync() && w.get_vscroll_max() == 0);
                 shot(&format!("confirm-{mode}.png"))?;
-                // The overlay must block both background edits and shortcuts.
-                act("mslide:ms_sens:8000");
+                // The confirmation must block real sidebar edits and shortcuts.
+                act(&format!("{sensitivity}:80000"));
                 if mode == 2 {
                     let cancel = w.get_tiles().iter().find(|t| t.action == "dismiss" && t.label == "取消").unwrap();
                     click((cancel.x + cancel.w / 2) as f32, (cancel.y + cancel.h / 2) as f32);
@@ -225,21 +260,26 @@ pub(super) fn run(
                 }
                 assert!(!w.get_block_sync());
                 assert_eq!(motion_ms::config(), initial);
+                assert_eq!(w.get_vscroll_pos(), pos);
                 assert_eq!(file.is_file(), reloaded);
-                if mode == 5 && !reloaded {
+                // First restore the non-default profile in the smallest window.
+                // After reopening, confirm again for all four gyro behaviors.
+                if mode == 5 || reloaded {
                     tap("msbtn:reset_defaults");
                     tap("msbtn:confirm_defaults");
                     assert!(motion_ms::enabled() && !w.get_block_sync());
                     assert_eq!(motion_ms::config(), motion_ms::MsGyroConfig::default());
-                    assert!(file.is_file() && w.get_vscroll_pos() > 0);
-                    assert!(!w.get_tiles().iter().any(|t| t.kind == 14 && t.y < 44));
-                    shot("restored.png")?;
-                    let curve = w.get_tiles().iter().find(|t| t.action.starts_with("mnav:") && t.label.trim() == "体感响应曲线").unwrap();
-                    act(curve.action.as_str());
-                    shot("unity-curve.png")?;
+                    assert!(file.is_file() && w.get_vscroll_pos() == pos);
+                    assert!(w.get_tiles().iter().filter(|t| t.kind == 14)
+                        .all(|t| t.y + t.crop_top >= w.get_vscroll_top()));
+                    if !reloaded {
+                        shot("restored.png")?;
+                        inline_field(&w, "list", "ms_curve");
+                        shot("unity-curve.png")?;
+                    }
                 }
                 assert_eq!(state.borrow().profile.text, original);
-                act("dismiss");
+                act("closequick");
                 motion_ms::set_enabled_runtime(false);
                 act("undo");
             }
@@ -255,7 +295,10 @@ pub(super) fn run(
                 let has = |id: &str| w.get_tiles().iter().any(|t| t.action == id);
                 assert!(!has("gyro"));
                 assert_eq!(has("sets"), loaded);
-                assert_eq!(has("cursor"), loaded);
+                for id in ["layoutedit:global","layoutedit:menus","overview"] {
+                    assert_eq!(has(id), loaded);
+                }
+                assert!(!has("cursor") && !has("layoutedit"));
                 assert!(has("apply"));
                 assert_eq!(has("savechanges"), loaded, "a detached preview only offers export");
                 let expected = if loaded { "应用到 Steam" } else { "另存副本" };
@@ -315,7 +358,8 @@ pub(super) fn run(
             act("keys:0");
         }
         preview(1);
-        mapping::quick(&w, &state, &redraw, &click, &shot)?;
+        let pref_dir = desk.borrow().fixture_settings.clone().unwrap();
+        mapping::quick(&w, &state, &redraw, &click, &shot, &pref_dir)?;
         stick_log.push_str("SDL queue + KBM-only + Steam slot + quick PASS\n");
         stick_log.push_str("Output replay 6 models x 3 physical skins + short tap + keyboard + mouse PASS\n");
         stick_log.push_str("Extended delays + limits + manual recovery + undo + stale selection PASS\n");
@@ -330,7 +374,7 @@ pub(super) fn run(
             ("setmenu", "set-menu"),
             ("rename", "set-name"),
             ("pair", "set-switch"),
-            ("cursor", "cursor-rules"),
+            ("layoutedit:global", "cursor-rules"),
         ] {
             act(cmd);
             show(s)?;
@@ -458,14 +502,14 @@ pub(super) fn run(
             assert!(
                 tiles
                     .iter()
-                    .any(|t| matches!(t.label.as_str(), "进阶布局" | "在 Steam 中编辑") && t.action == "native" && t.w > 0 && t.h > 0)
+                    .any(|t| t.action == "overview" && t.w > 0 && t.h > 0)
             );
             assert!(
                 !tiles
                     .iter()
-                    .any(|t| t.action.starts_with("section:") || t.action == "view:1")
+                    .any(|t| t.action.starts_with("section:") || t.action == "view:1" || t.action == "native")
             );
-            stick_log.push_str("Steam native layout entry PASS\n");
+            stick_log.push_str("Studio layout settings PASS\n");
         }
         act("props:0");
         show("binding-settings")?;
@@ -834,17 +878,18 @@ pub(super) fn run(
             redraw();
             assert!(has("qbehavior") && !has("qinput:左摇杆按下"));
             left("qbehavior");
-            assert!(has("qvalue:6") && has("qnew:2") && has("qshift"));
+            assert!(has("qvalue:6") && has("qnew:2") && !has("qshift"));
             show("quick-stick-behaviors")?;
             left("qvalue:1");
-            assert!(has("qsens:1") && !has("qbind:左摇杆上") && !has("keys:0"));
+            assert!(!has("qbind:左摇杆上") && !has("keys:0"));
+            assert!(!has("qsettings") && !has("qadvanced") && !has("layoutedit:source"));
+            assert!(w.get_vscroll_max() > 0 && w.get_vscroll_top() > 135 && !w.get_modal());
             show("quick-mouse-panel")?;
-            assert!(has("qsettings") && has("qadvanced"));
-            left("qadvanced");
-            show("stick-mouse-advanced")?;
-            left("dismiss");
-            left("qsens:2");
-            left("qsens:1");
+            let input = inline_field(&w, "value", "sensitivity");
+            show("stick-mouse-inline")?;
+            left(&input);
+            w.set_entry("105".into());
+            left("ok");
             assert_eq!(
                 state
                     .borrow()
@@ -862,11 +907,15 @@ pub(super) fn run(
                     .as_deref(),
                 Some("joystick_mouse")
             );
-            left("qbehavior");
-            left("qshift");
-            assert!(has("qmod:15"));
-            left("qmod:0");
-            left("qaltvalue:5");
+            assert!(!has("shift:key:joystick") && !has("shift:mode:joystick"));
+            left("shift:toggle:joystick");
+            assert!(has("shift:button:左肩键") && !has("shift:choose:4"));
+            left("shift:mode:joystick");
+            assert!(!has("shift:button:左肩键") && has("shift:choose:4") && !w.get_modal());
+            left("shift:choose:4");
+            left("shift:key:joystick");
+            assert!(!has("shift:choose:4"));
+            left("shift:button:左肩键");
             assert_eq!(w.get_input_name(), "左摇杆上");
             assert_eq!(
                 state
@@ -895,10 +944,12 @@ pub(super) fn run(
             left("qbehavior");
             left("qvalue:7");
             assert!(has("qbind:中触控板触摸") && has("qbind:中触控板上"));
-            assert!(has("qsettings") && has("qadvanced"));
-            left("qadvanced");
-            show("touch-advanced")?;
-            left("dismiss");
+            assert!(!has("qsettings") && !has("qadvanced") && !has("layoutedit:source"));
+            assert!(w.get_vscroll_max() > 0);
+            w.invoke_vscroll_changed(w.get_vscroll_max());
+            assert!(w.get_tiles().iter().any(|t| t.action.starts_with("inline:")));
+            show("touch-inline")?;
+            assert!(has("qinput:左触控板"));
             left("qinput:左触控板");
             assert_eq!(w.get_input_name(), "左触控板");
             left("qinput:中触控板");
@@ -991,11 +1042,10 @@ pub(super) fn run(
             (4, "gyro-region", "position_x"),
         ] {
             act(&format!("gmode:{m}"));
-            act("group:gyro");
-            act("dismiss");
-            act("advanced:gyro");
+            let slider = inline_field(&w, "slide", key);
+            assert!(!w.get_modal());
             show(name)?;
-            act(&format!("mslide:{key}:50000"));
+            act(&format!("{slider}:50000"));
             assert_eq!(
                 state
                     .borrow()
@@ -1004,7 +1054,7 @@ pub(super) fn run(
                     .as_deref(),
                 Some("50")
             );
-            act("dismiss");
+            act("closequick");
             act("undo");
             act("undo");
             assert_eq!(state.borrow().profile.text, snapshot);
@@ -1012,9 +1062,10 @@ pub(super) fn run(
         }
         for (m, name) in [(2, "gyro-view"), (5, "gyro-deflection")] {
             act(&format!("gmode:{m}"));
-            act("advanced:gyro");
+            w.invoke_vscroll_changed(430);
+            assert!(!w.get_modal() && w.get_vscroll_pos() > 0);
             show(name)?;
-            act("dismiss");
+            act("closequick");
             act("undo");
             assert_eq!(state.borrow().profile.text, snapshot);
             act("quickgyro");
@@ -1035,9 +1086,10 @@ pub(super) fn run(
         act("gyrokey:3");
         assert_eq!(w.get_input_name().as_str(), "陀螺仪");
         show("gyro-picker")?;
-        act("group:gyro");
+        w.invoke_vscroll_changed(430);
+        assert!(!w.get_modal() && w.get_vscroll_pos() > 0);
         show("gyro-picker-settings")?;
-        act("dismiss");
+        act("closequick");
         act("undo");
         act("undo");
         act("undo");
@@ -1055,7 +1107,7 @@ pub(super) fn run(
     w.set_game_mode(false);
     shot("xbox-test.png")?;
     preview(1);
-    w.invoke_operate("cursor".into(), 0);
+    w.invoke_operate("layoutedit:global".into(), 0);
     shot("sets-test.png")?;
     w.invoke_operate("dismiss".into(), 0);
     for (id, name) in [
@@ -1257,7 +1309,7 @@ pub(super) fn run(
     }
     w.invoke_operate(format!("keys:{previous_tab}").into(), 0);
     w.invoke_operate("qsystem".into(), 0);
-    assert!(w.get_modal());
+    assert!(!w.get_modal() && w.get_block_sync());
     shot("minimum-system-test.png")?;
     w.invoke_operate("escape".into(), 0);
     w.invoke_operate("macro".into(), 0);
@@ -1286,7 +1338,7 @@ pub(super) fn run(
         use slint::Model;
         let tiles = w.get_tiles();
         let mut last = 0;
-        for action in ["steamdir", "backupdir", "confirm", "gamepanel", "steam_polling", "ms_gyro_toggle"] {
+        for action in ["steamdir", "backupdir", "confirm", "gamepanel", "steam_polling", "ms_gyro_toggle", "extended_sequences"] {
             let tile = tiles.iter().find(|t| t.action == action).expect("missing setting");
             assert!(tile.y > last && tile.x >= 189 && tile.x + tile.w <= w.get_frame_w());
             last = tile.y + tile.h;
@@ -1361,7 +1413,7 @@ pub(super) fn run(
     w.set_rows(old_rows);
     w.set_game_mode(old_mode);
     w.set_pressed(old);
-    w.invoke_operate("cursor".into(), 0);
+    w.invoke_operate("layoutedit:global".into(), 0);
     shot("minimum-dialog-test.png")?;
     w.hide()?;
     if !captions.borrow().is_empty() {

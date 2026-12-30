@@ -1,4 +1,6 @@
 async (app, choice, target = null, xboxRelay = null) => {
+    // Old queued requests must never open a window or turn into a configuration write.
+    if (choice?.openEditor) return {requested:false, applied:false};
     const input = window.SteamClient?.Input;
     const store = window.ControllerStore;
     let subscription, details;
@@ -208,25 +210,6 @@ async (app, choice, target = null, xboxRelay = null) => {
     if (choice?.checkEditor) {
         if (!canDetectEditor()) return incompatible("controller editor state");
         return {editorBusy:blocked()};
-    }
-    if (choice?.openEditor) {
-        const apps = window.SteamClient.Apps;
-        if (typeof apps?.ShowControllerConfigurator !== "function") return {requested:false};
-        const valid = Number.isInteger(pad?.nControllerIndex) && pad.nControllerIndex >= 0;
-        const same = String(editor?.EditingConfigurationAppId) === String(app) &&
-            valid && editor?.EditingConfigurationControllerIndex === pad.nControllerIndex;
-        if (!same && blocked())
-            return {editorBusy:true};
-        const targeted = valid && (same || typeof editor?.EnsureEditingConfiguration === "function");
-        if (targeted && !same) await editor.EnsureEditingConfiguration(app, pad.nControllerIndex);
-        if (same && choice.refreshSaved && !blocked() && typeof editor.ReloadEditingConfiguration === "function") {
-            // Only for a user-requested reopen, never during a live editing session.
-            await editor.ReloadEditingConfiguration();
-        }
-        if (editor !== window.controllerConfiguratorStore) return busy();
-        if (targeted && !present()) return {requested:false,targeted:false,controllerChanged:true};
-        const result = await apps.ShowControllerConfigurator(app);
-        return {requested:result !== false, targeted:targeted && present()};
     }
     const missing = () => target === null ? {connected:false} : {connected:false,virtualMissing:true};
     if (!pad || !Number.isInteger(pad.nControllerIndex) || pad.nControllerIndex < 0)

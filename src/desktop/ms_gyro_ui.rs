@@ -1375,10 +1375,14 @@ pub(super) fn draw_curve_canvas(
         y + 6,
         w / 2,
         22,
-        format!(
-            "{chart_title}  ·  {}  （倍率 0–{max_y:.1}× / 输入转速 0–{max_x:.0} °/s）",
-            CurveKind::NAMES[cfg.accel.curve as usize]
-        ),
+        if w < 680 {
+            chart_title.to_string()
+        } else {
+            format!(
+                "{chart_title}  ·  {}  （倍率 0–{max_y:.1}× / 输入转速 0–{max_x:.0} °/s）",
+                CurveKind::NAMES[cfg.accel.curve as usize]
+            )
+        },
         13,
         WHITE,
     )
@@ -1455,7 +1459,8 @@ pub(super) fn draw_curve_canvas(
             &cfg.accel.custom_points
         };
         let n = pts.len();
-        let idx = selected_pt.min(n.saturating_sub(1));
+        if n == 0 { return; }
+        let idx = selected_pt.min(n - 1);
         let role = if cfg.accel.curve == CurveKind::Bezier {
             match idx % 3 {
                 0 => format!("锚点 {}", idx / 3 + 1),
@@ -1489,7 +1494,8 @@ pub(super) fn draw_curve_canvas(
         .align = 1;
         f.btn(x + 290, bar_y, 76, 28, "下一点 ›", "msbtn:pt_next", KEY)
             .font = 12;
-        let right = x + w - 14;
+        let bar_y = if w < 680 { bar_y + 34 } else { bar_y };
+        let right = if w < 680 { x + (w + 282) / 2 } else { x + w - 14 };
         f.btn(right - 88, bar_y, 88, 28, "重置直线", "msbtn:pt_reset", KEY)
             .font = 12;
         f.btn(right - 182, bar_y, 88, 28, "删除选中点", "msbtn:pt_del", KEY)
@@ -1502,7 +1508,11 @@ pub(super) fn draw_curve_canvas(
             bar_y,
             w - 28,
             26,
-            "提示：切换到「自定义控制点」或「贝塞尔曲线」可直接在画布上鼠标拖拽自由塑形。",
+            if w < 680 {
+                "选自定义或贝塞尔曲线后，可拖动控制点。"
+            } else {
+                "提示：切换到「自定义控制点」或「贝塞尔曲线」可直接在画布上鼠标拖拽自由塑形。"
+            },
             12,
             MUTED,
         );

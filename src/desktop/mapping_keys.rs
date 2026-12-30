@@ -131,6 +131,11 @@ pub(super) fn canonical_pad(key: &str) -> &str {
 
 fn pad_label(mode: i32, key: &str) -> Option<&'static str> {
     let key = canonical_pad(key);
+    if let Some((label, _)) = picker::STICKS.iter().find(|(_, cmd)| {
+        cmd.strip_prefix("xinput_button ").is_some_and(|axis| key.eq_ignore_ascii_case(axis))
+    }) {
+        return Some(label);
+    }
     BANK[2]
         .split([' ', '|'])
         .enumerate()
@@ -197,7 +202,8 @@ pub(crate) fn macro_caption(u: &Studio, cmd: &str) -> Option<String> {
                 .to_owned(),
         ),
         "mouse_button" | "mouse_wheel" => Some(key_label(name).to_owned()),
-        "controller_action" => picker::mouse_caption(cmd),
+        "controller_action" => picker::mouse_caption(cmd)
+            .or_else(|| picker::system_view_label(cmd).map(str::to_owned)),
         _ => None,
     }
 }

@@ -375,7 +375,6 @@ impl Desk {
                     }
                     footer = true;
                 }
-                add("在 Steam 中选择布局…", "native");
                 add("导入本地布局并应用…", "import");
                 add("创建默认手柄映射…", "create");
                 "pick"

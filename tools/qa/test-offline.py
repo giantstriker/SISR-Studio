@@ -160,6 +160,12 @@ def exercise(index, out, expected, reference):
     data['switcher_checks'] = count(r'Switcher recovery passed (\d+) checks', text)
     text = run(directory/'steam.log', 'node', '--test', '--test-reporter=tap', QA/'test-steam-input.mjs')
     data['steam'] = count(r'^# pass (\d+)', text)
+    text = run(directory/'schema-collector.log', 'node', '--test', '--test-reporter=tap',
+               QA/'read-steam-schema.test.mjs')
+    data['schema_collector'] = count(r'^# pass (\d+)', text)
+    text = run(directory/'schema.log', sys.executable, '-B', '-m', 'unittest', 'discover',
+               '-s', QA/'steam_schema')
+    data['schema'] = count(r'Ran (\d+) tests?', text)
     text = run(directory/'qa.log', sys.executable, QA/'test_portable_qa.py')
     data['qa'] = count(r'Ran (\d+) tests?', text)
     if reference:

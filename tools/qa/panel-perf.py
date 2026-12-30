@@ -40,7 +40,7 @@ def describe(rows):
         if op == "open":
             info[op].update(first_over_200ms=info[op]["first_ms"]>200,
                             reopens=len(wall), reopens_over_80ms=sum(ms>80 for ms in wall))
-        elif op in ("files","more"):
+        elif op in ("files","sets"):
             info[op].update(clicks=len(by_op),
                             clicks_over_30ms=sum(int(r["submit_us"])>30000 for r in by_op))
     frames = [int(r["interval_us"])/1000 for r in rows if r["op"] == "frame" and int(r["interval_us"])]
@@ -100,7 +100,7 @@ def main():
     if sum(r["op"]=="frame" for r in rows) != args.frames:
         raise RuntimeError("Incomplete animation sample")
     standard = [r for r in rows if r["op"]!="frame"]
-    expected=("open","more","unmenu","files","dismiss","close")
+    expected=("open","sets","unmenu","files","dismiss","close")
     if len(standard)!=6*args.rounds or any(
             int(r["round"])!=i//6 or r["op"]!=expected[i%6] for i,r in enumerate(standard)):
         raise RuntimeError("Missing or out-of-order panel operation")

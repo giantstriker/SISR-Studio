@@ -165,58 +165,6 @@ fn fresh_activation_must_match_device_app_and_path() {
         "usercloud://test/name"
     ));
 }
-static LAST_EDITOR_OPEN_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn now_unix_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn editor_watch_active() -> bool {
-    let last = LAST_EDITOR_OPEN_SECS.load(std::sync::atomic::Ordering::Relaxed);
-    last != 0 && now_unix_secs().saturating_sub(last) <= 600
-}
-
-pub fn open_editor(app: u32, target: Option<i32>, saved: Option<(PathBuf, String)>) -> Res<bool> {
-    if target.is_some() && crate::shortcut::id() != Some(app) {
-        return Err("Steam 快捷方式已更改，请重新选择布局".into());
-    }
-    let mut refresh = false;
-    if let Some((path, expected)) = saved {
-        let t = Instant::now();
-        let result = guarded_submit(app, &path, target, &expected, true, &WritePermit::default());
-        log_sync(&result, t.elapsed().as_millis() as u64);
-        let r = result?;
-        if r["editorBusy"] == true {
-            return Err(
-                "Steam 仍在编辑，已保留修改。关闭 Steam 布局窗口后将重新核对最新版本".into(),
-            );
-        }
-        if r["preferSteam"] != true && r["virtualMissing"] != true && r["connected"] == true {
-            if r["verified"] != true || r["applied"] != true {
-                return Err("Steam 未确认当前布局，已保留本地文件，请稍后再打开".into());
-            }
-            refresh = true;
-        }
-    }
-    let v = request_input(
-        app,
-        None,
-        None,
-        Some(json!({"openEditor":true,"refreshSaved":refresh})),
-        target,
-    )?;
-    if v["editorBusy"] == true {
-        return Err("Steam 中有未保存的布局或正在切换手柄，请先完成编辑".into());
-    }
-    if v["requested"] != true {
-        return Err("Steam 未接受打开控制器布局的请求，请检查客户端状态".into());
-    }
-    LAST_EDITOR_OPEN_SECS.store(now_unix_secs(), std::sync::atomic::Ordering::Relaxed);
-    Ok(v["targeted"] == true)
-}
 
 // A per-game override belongs to the app, not a controller or the currently
 // selected editor. Restore must still work after the game and pad disappear.
@@ -857,6 +805,10 @@ impl Sync {
     fn recover_delays(&mut self, u:&Studio, ed:&mut crate::Editor, v:&Value,
         active:Option<&Candidate>,backups:&Path) -> bool {
         if !ed.delays.pending(){return false;}
+        if !u.get_extended_sequences() {
+            ed.delays.cancel();
+            return false;
+        }
         if !u.get_syncing() || u.get_dirty() || u.get_modal() || u.get_timeline()
             || u.get_paused() || u.get_stopping() || self.peer_sync.is_some()
             || self.deferred_save.is_some() || self.pending_write()
@@ -895,7 +847,7 @@ impl Sync {
             catalog::adopt_autosave(ed, path, u.get_mode(), game, backups)
         }) {
             Ok(result) => {
-                if !u.get_syncing(){ed.delays.cancel();}
+                if !u.get_syncing() || !u.get_extended_sequences(){ed.delays.cancel();}
                 result
             }
             Err(reason) => {
@@ -1377,7 +1329,6 @@ impl Sync {
                 let watching = resumed
                     || u.get_syncing()
                     || self.reading
-                    || editor_watch_active()
                     || crate::motion_ms::enabled();
                 if (!u.get_dirty() || resumed)
                     && !u.get_timeline()
@@ -1505,7 +1456,7 @@ impl Sync {
                                 u.set_sync_result(0);
                                 ed.draw_external(u, u.get_set_index() as usize);
                                 u.set_status("已同步 Steam 控制器布局的更改。".into());
-                                if ed.delays.pending() && u.get_syncing() { return; }
+                                if ed.delays.pending() && u.get_syncing() && u.get_extended_sequences() { return; }
                                 if let Some(cur) = ed.path.clone() {
                                     if let Some(csig) = expected_cloud_sig(&cur, false, id) {
                                         self.previous = csig;
@@ -1537,7 +1488,7 @@ impl Sync {
                                     u.set_sync_result(0);
                                     ed.draw_external(u, u.get_set_index() as usize);
                                     u.set_status("已同步 Steam 控制器布局的更改。".into());
-                                    if ed.delays.pending() && u.get_syncing() { return; }
+                                    if ed.delays.pending() && u.get_syncing() && u.get_extended_sequences() { return; }
                                     if let Some(cur) = ed.path.clone() {
                                         if let Some(csig) = expected_cloud_sig(&cur, false, id) {
                                             self.previous = csig;
@@ -1579,7 +1530,7 @@ impl Sync {
                                     u.set_sync_result(0);
                                     ed.draw_external(u, u.get_set_index() as usize);
                                     u.set_status("已同步 Steam 控制器布局的更改。".into());
-                                    if ed.delays.pending() && u.get_syncing() { return; }
+                                    if ed.delays.pending() && u.get_syncing() && u.get_extended_sequences() { return; }
                                     if !game && let Some(cur) = ed.path.clone() {
                                         self.queue_mirror(id, cur, Some(ed.base.clone()), false, v.get("mirrorGuard"));
                                     }
@@ -1620,7 +1571,7 @@ impl Sync {
                                     u.set_sync_result(0);
                                     ed.draw_external(u, u.get_set_index() as usize);
                                     u.set_status("已同步 Steam 控制器布局的更改。".into());
-                                    if ed.delays.pending() && u.get_syncing() { return; }
+                                    if ed.delays.pending() && u.get_syncing() && u.get_extended_sequences() { return; }
                                     if !game && let Some(cur) = ed.path.clone() {
                                         self.queue_mirror(id, cur, Some(ed.base.clone()), false, v.get("mirrorGuard"));
                                     }
@@ -1672,7 +1623,6 @@ impl Sync {
         }
         let watching = self.editing_in_steam()
             || u.get_syncing()
-            || editor_watch_active()
             || crate::motion_ms::enabled();
         if self.editing_in_steam()
             && let Some((_, p, version)) = self.pending.take()
@@ -2300,6 +2250,8 @@ fn maps_preset_names_and_cleans_only_stale_timestamped_internal_vdfs() {
 
 // Persist the old per-shortcut preference before disabling it, including across a crash.
 pub fn output_gate(pause: bool) -> Res<()> {
+    static CHANGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CHANGE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = crate::root().join("Data");
     let path = dir.join("studio-input-pause.json");
     if !pause && !path.try_exists().map_err(|e| e.to_string())? {

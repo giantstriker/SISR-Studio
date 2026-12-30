@@ -3,10 +3,12 @@ slint::slint! {
 export struct SignalMore { hidden-count:int, held:string, recent:string }
 export struct SignalChip { offset:int, size:int, label:string, held:bool, mouse:bool, preview:bool, keyboard:bool }
 export struct Mapping { source:string, trigger:string, output:string }
+export struct HelpCard { title: string, what: string, scope: string, duration: string }
 export struct Tile {
     x:int, y:int, w:int, h:int, radius:int, align:int, font:int, bold:bool,
     bg:color, ink:color, edge:color, label:string, action:string, icon:bool, clock:bool, verbatim:bool,
-    pad:int, kind:int, lane:int, seq:int, photo:image, selected-part:int,
+    pad:int, kind:int, lane:int, seq:int, photo:image, selected-part:int, help-key:string,
+    crop-top:int, crop-bottom:int, shift-mask:int, shift-copy:bool,
 }
 // Drag positions are snapped to the same column boundaries used for the drop.
 // The natural width is never animated, even when a chip is partly clipped.
@@ -257,6 +259,15 @@ export component Studio inherits Window {
     in property<int> theme-index;
     in-out property<int> focus-slot: -1;
     in-out property<int> hover-slot: -1;
+    in property<HelpCard> help-card;
+    in property<int> help-slot: -1;
+    callback hover-help(int);
+    changed hover-slot => { root.hover-help(root.hover-slot); }
+    changed language-revision => { root.hover-slot=-1; }
+    private property<bool> showing-help: root.help-slot>=0 && root.help-slot==root.hover-slot &&
+        root.help-slot < root.tiles.length && root.help-card.what!="" && root.pointer-owner==0 &&
+        root.notice=="" && root.startup-check=="" && !root.busy;
+
     private property<int> hint-slot: pointer-owner != 0 ? -1 : focus-slot >= 0 ? focus-slot : hover-slot;
     callback step-focus(int);
     function navigate(event: KeyEvent) -> bool {
@@ -286,7 +297,10 @@ export component Studio inherits Window {
     icon: root.brand;
     // A positive AppID pins the editor while the game temporarily loses focus to Studio.
     in-out property<int> panel-scope: 0;
+    in-out property<bool> stop-recording: false;
     in-out property<bool> panel-recording: false;
+    in-out property<bool> choosing-command: false;
+    in-out property<bool> extended-sequences: false;
     in-out property<bool> panel-enabled: true;
     in property<bool> panel-conflict;
     in property<int> panel-app;
@@ -359,6 +373,8 @@ export component Studio inherits Window {
     in-out property <int> set-index:0;
     in-out property <int> category:0;
     in property <bool> dirty;
+    in property <int> shift-held;
+    pure callback matches-shift(int,int)->bool;
     in property <[bool]> pressed;
     in property <float> touch-x;
     in property <float> touch-y;
@@ -395,6 +411,8 @@ export component Studio inherits Window {
     in property <bool> virtual-readback;
     in property <int> mode:1;
     in property <int> target-mode: -1;
+    in property <int> paused-device: -1;
+    in property <int> paused-input: -1;
     in property <bool> running;
     in property <bool> output-active;
     in property <bool> paused;
@@ -420,6 +438,7 @@ export component Studio inherits Window {
     in property <bool> block-sync: false;
     in property <bool> stale-mapping: false;
     in property <int> vscroll-max: 0;
+    in property <int> vscroll-top: 0;
     in-out property <int> vscroll-pos: 0;
     in property <int> vscroll-view: 600;
     callback vscroll-changed(int);
@@ -430,10 +449,7 @@ export component Studio inherits Window {
     in-out property <string> delay:"100";
     callback macro-action(int,int);
     in property <[string]> targets;
-    in-out property <int> shown;
-    in-out property <int> hidden;
     callback set-options(int,string);
-    callback cursor(int,int);
     in-out property <bool> syncing;
     in-out property <int> sync-result;
     callback sync-toggle;
@@ -458,7 +474,15 @@ export component Studio inherits Window {
 
     controller:=FocusScope {
         key-pressed(event)=>{
+            root.hover-slot=-1;
             if root.startup-check != "" { return accept; }
+            if root.stop-recording {
+                if event.text == Key.Escape { root.operate("stoprecord", 0); }
+                else if event.text != Key.Control && event.text != Key.Alt && event.text != Key.Shift && event.text != "" {
+                    root.operate("stopkey:" + event.text, (event.modifiers.alt ? 1 : 0) + (event.modifiers.control ? 2 : 0) + (event.modifiers.shift ? 4 : 0));
+                }
+                return accept;
+            }
             if root.panel-recording && root.page == 3 {
                 if event.text == Key.Escape { root.operate("panelrecord", 0); }
                 else if event.text != Key.Control && event.text != Key.Alt && event.text != Key.Shift && event.text != "" {
@@ -502,10 +526,18 @@ export component Studio inherits Window {
             }
         }
         for t[n] in root.tiles: Rectangle {
-            private property<bool> first-contact: !root.hide-preview && (t.kind==13 && root.touch-down && (root.touch-x<0.5 ? 0 : 2)==t.seq);
-            private property<bool> second-contact: !root.hide-preview && (t.kind==13 && root.touch-down2 && (root.touch-x2<0.5 ? 0 : 2)==t.seq);
-            private property<bool> touched: first-contact || second-contact || (t.kind==13 && t.seq==1 && !root.hide-preview && root.touch-down);
-            private property<bool> held: !root.hide-preview && (t.kind==13 ? root.touch-click && (touched || t.seq==1) : t.kind!=9 && t.kind!=11 && t.kind!=12 && t.pad>=0 && t.pad<root.pressed.length && root.pressed[t.pad]);
+            // Crop the hit box and the drawing together. The actual control
+            // keeps its full size, including at the two viewport edges.
+            x:t.x*1px; y:(t.y + t.crop-top)*1px;
+            width:t.w*1px; height:(t.h - t.crop-top - t.crop-bottom)*1px;
+            clip:t.crop-top>0 || t.crop-bottom>0;
+            Rectangle {
+            private property<bool> preview-live: !root.hide-preview &&
+                (t.shift-copy == (t.shift-mask!=0 && root.matches-shift(t.shift-mask, root.shift-held)));
+            private property<bool> first-contact: self.preview-live && (t.kind==13 && root.touch-down && (root.touch-x<0.5 ? 0 : 2)==t.seq);
+            private property<bool> second-contact: self.preview-live && (t.kind==13 && root.touch-down2 && (root.touch-x2<0.5 ? 0 : 2)==t.seq);
+            private property<bool> touched: first-contact || second-contact || (t.kind==13 && t.seq==1 && self.preview-live && root.touch-down);
+            private property<bool> held: self.preview-live && (t.kind==13 ? root.touch-click && (touched || t.seq==1) : t.kind!=9 && t.kind!=11 && t.kind!=12 && t.pad>=0 && t.pad<root.pressed.length && root.pressed[t.pad]);
             private property<bool> gyro-lit: t.kind==7 && root.gyro-available;
             // Only the press and release of the same sector constitute a click.
             private property<float> ux: t.kind==9 ? 100 * (hit.mouse-x/self.width - 0.5) : 0;
@@ -516,9 +548,9 @@ export component Studio inherits Window {
                 abs(uy)>abs(ux) ? (uy<0 ? 1 : 2) : (ux<0 ? 3 : 4);
             private property<int> started: -1;
             private property<bool> valid-hit: t.kind!=9 || (part>=0 && started==part);
-            private property<string> target-action: t.kind!=9 || part==0 ? t.action : "pad:" + ((t.pad==7 ? 17 : 21) + part);
+            private property<string> target-action: t.kind!=9 || part==0 ? t.action : t.seq==1 ? t.action + ":" + part : "pad:" + ((t.pad==7 ? 17 : 21) + part);
             private property<bool> hoverable:t.action!="" && t.action!="block" && t.action!="title" && t.action!="closequick" && t.action!="mlist:" && t.action!="livepane" && t.action!="snappane" && (t.action!="dismiss" || (t.w<190 && t.h<=60)) && t.kind!=2 && t.kind!=14 && t.kind!=15;
-            x:t.x*1px; y:t.y*1px;
+            x:0px; y:0px - t.crop-top*1px;
             width:t.w*1px; height:t.h*1px;
             border-radius:t.radius*1px;
             background:t.kind==9 || t.kind==20 ? t.bg : self.gyro-lit ? (root.eclipse ? #99531b : hit.pressed ? #1277aa : hit.has-hover ? #229ddb : #007fbf) :
@@ -540,8 +572,8 @@ export component Studio inherits Window {
                 private property<float> ratio: hit.pressed ? clamp((hit.mouse-x - 9px)/(self.width - 18px),0,1) : t.seq / 100000.0;
                 width:100%; height:100%;
                 Rectangle {x:9px; y:12px; height:5px; width:parent.width - 18px; background:#484952;border-radius:3px;}
-                Rectangle {x:9px; y:12px; height:5px; width:(parent.width - 18px)*parent.ratio; background:root.theme-index==0 ? #549fff : root.accent;border-radius:3px;}
-                Rectangle {x:(parent.width - 18px)*parent.ratio;y:5px;width:18px;height:18px;border-radius:9px;background:white;}
+                if hit.pressed || t.seq>=0: Rectangle {x:9px; y:12px; height:5px; width:(parent.width - 18px)*parent.ratio; background:root.theme-index==0 ? #549fff : root.accent;border-radius:3px;}
+                if hit.pressed || t.seq>=0: Rectangle {x:(parent.width - 18px)*parent.ratio;y:5px;width:18px;height:18px;border-radius:9px;background:white;}
             }
             if t.kind==1: Image {width:100%;height:100%;source:t.photo;image-fit:contain;}
             if t.kind==15: Image {width:100%;height:100%;source:t.photo;image-fit:fill;}
@@ -598,9 +630,9 @@ export component Studio inherits Window {
                 warm:root.eclipse;
                 width:100%; height:100%;
                 button:t.pad;
-                keys:root.hide-preview ? [] : root.pressed;
-                dx:root.hide-preview ? 0 : t.pad==7 ? root.left-x : root.right-x;
-                dy:root.hide-preview ? 0 : t.pad==7 ? root.left-y : root.right-y;
+                keys:!parent.preview-live ? [] : root.pressed;
+                dx:!parent.preview-live ? 0 : t.pad==7 ? root.left-x : root.right-x;
+                dy:!parent.preview-live ? 0 : t.pad==7 ? root.left-y : root.right-y;
                 selected-part:t.selected-part;
                 hover-part:hit.has-hover ? parent.part : -1;
                 mouse-down:hit.pressed;
@@ -686,13 +718,14 @@ export component Studio inherits Window {
             }
             hit:=TouchArea {width:100%;height:100%;
                 changed has-hover => {
-                    if self.has-hover && parent.hoverable && !t.icon && (t.label!="" || t.action=="files") {
+                    if self.has-hover && (parent.hoverable || t.help-key!="" || t.kind==14 || t.kind==15) && !self.pressed && root.pointer-owner==0 {
                         root.hover-slot=n;
                     } else if root.hover-slot==n { root.hover-slot=-1; }
                 }
-                enabled:t.action!="" && (t.kind!=19 || root.modal);
-                mouse-cursor:t.action=="block" || t.action=="title" || t.action=="mlist:" || t.action=="livepane" || t.action=="snappane" || (t.action=="dismiss" && (t.w>=190 || t.h>60)) || (t.kind==9 && parent.part<0) ? default : pointer;
+                enabled:(t.action!="" || t.help-key!="") && (t.kind!=19 || root.modal);
+                mouse-cursor:t.action=="" || t.action=="block" || t.action=="title" || t.action=="mlist:" || t.action=="livepane" || t.action=="snappane" || (t.action=="dismiss" && (t.w>=190 || t.h>60)) || (t.kind==9 && parent.part<0) ? default : pointer;
                 scroll-event(ev)=>{
+                    root.hover-slot=-1;
                     if ev.delta-y != 0px {
                         root.scrolled(
                             t.x + round(self.mouse-x/1px),
@@ -713,7 +746,7 @@ export component Studio inherits Window {
                     }
                     if e.kind==PointerEventKind.up {root.pointer-owner=0;}
                     if e.kind==PointerEventKind.down && t.kind==9 {parent.started=parent.part;}
-                    if e.kind==PointerEventKind.up && e.button==PointerEventButton.right && parent.valid-hit
+                    if t.action!="" && e.kind==PointerEventKind.up && e.button==PointerEventButton.right && parent.valid-hit
                        && self.mouse-x>=0px && self.mouse-x<self.width
                        && self.mouse-y>=0px && self.mouse-y<self.height {
                         if t.kind==15 {
@@ -740,8 +773,9 @@ export component Studio inherits Window {
                         root.operate(t.action + ":drag:" + round(10000 * clamp(self.mouse-x/self.width,0,1)) + ":" + round(10000 * clamp(self.mouse-y/self.height,0,1)), 0);
                     }
                 }
-                clicked=>{if parent.valid-hit && t.kind!=14 && t.kind!=15 && t.kind!=6 && t.action!="block" && t.action!="title" {root.operate(parent.target-action,0);}}
+                clicked=>{if t.action!="" && parent.valid-hit && t.kind!=14 && t.kind!=15 && t.kind!=6 && t.action!="block" && t.action!="title" {root.operate(parent.target-action,0);}}
                 double-clicked=>{
+                    if t.action=="" { return; }
                     if t.kind==15 {
                         root.operate(t.action + ":add_at:" + round(10000 * clamp(self.mouse-x/self.width,0,1)) + ":" + round(10000 * clamp(self.mouse-y/self.height,0,1)), 2);
                     } else {
@@ -755,6 +789,7 @@ export component Studio inherits Window {
                 horizontal-alignment:t.align==1?center:left;single-line:true;text <=> root.entry;
                 accepted=>{root.operate("ok",0);}
                 edited=>{root.typed(self.text);}
+            }
             }
         }
         if root.focus-slot >= 0 && root.focus-slot < root.tiles.length: Rectangle {
@@ -875,7 +910,9 @@ export component Studio inherits Window {
             }
         }
         if root.vscroll-max > 0 && root.startup-check == "": Rectangle {
-            x: root.width - 15px; y: 48px; width: 12px; height: max(40px, root.height - 84px);
+            x: root.width - 15px; width: 12px;
+            y: root.vscroll-top > 0 ? root.vscroll-top * 1px : 48px;
+            height: root.vscroll-top > 0 ? root.vscroll-view * 1px : max(40px, root.height - 84px);
             border-radius: 6px;
             background: sb-hit.has-hover || sb-hit.pressed ? (root.eclipse ? #252529 : #1a222d) : (root.eclipse ? #17161a : #11161d);
             private property<length> thumb-h: clamp(self.height * root.vscroll-view / max(1, root.vscroll-view + root.vscroll-max), 34px, self.height);
@@ -889,6 +926,7 @@ export component Studio inherits Window {
                 background: sb-hit.pressed ? (root.eclipse ? #ffb463 : #42a5f5) : sb-hit.has-hover ? (root.eclipse ? #aa8969 : #7292b8) : (root.eclipse ? #765e48 : #4b5d73);
             }
             sb-hit:=TouchArea {
+                private property<length> grab: 0px;
                 width: 100%; height: 100%;
                 mouse-cursor: pointer;
                 scroll-event(ev)=>{
@@ -905,14 +943,16 @@ export component Studio inherits Window {
                     if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
                         controller.focus();
                         root.pointer-owner = 1;
-                        root.vscroll-changed(round(root.vscroll-max * clamp((self.mouse-y - parent.thumb-h / 2) / parent.travel, 0, 1)));
+                        let dy = self.mouse-y - parent.travel * clamp(root.vscroll-pos / max(1, root.vscroll-max), 0, 1);
+                        self.grab = dy >= 0px && dy <= parent.thumb-h ? dy : parent.thumb-h / 2;
+                        root.vscroll-changed(round(root.vscroll-max * clamp((self.mouse-y - self.grab) / parent.travel, 0, 1)));
                     }
                     if e.kind == PointerEventKind.up { root.pointer-owner = 0; }
                     if e.kind == PointerEventKind.cancel { root.cancel-interaction(); }
                 }
                 moved=>{
                     if self.pressed && root.pointer-owner == 1 {
-                        root.vscroll-changed(round(root.vscroll-max * clamp((self.mouse-y - parent.thumb-h / 2) / parent.travel, 0, 1)));
+                        root.vscroll-changed(round(root.vscroll-max * clamp((self.mouse-y - self.grab) / parent.travel, 0, 1)));
                     }
                 }
             }
@@ -947,7 +987,7 @@ export component Studio inherits Window {
     }
     // Measure just the hovered/focused label in the active font. No
     // per-row text measurements, overlay windows, timers or polling.
-    if root.hint-slot >= 0 && root.hint-slot < root.tiles.length && root.startup-check=="" && root.notice=="": Rectangle {
+    if !root.showing-help && root.hint-slot >= 0 && root.hint-slot < root.tiles.length && root.startup-check=="" && root.notice=="": Rectangle {
         private property<Tile> item: root.tiles[root.hint-slot];
         private property<bool> is-file: item.action=="files";
         private property<string> caption: is-file ? root.file : item.icon ? "" :
@@ -975,6 +1015,31 @@ export component Studio inherits Window {
                 font-family:"Microsoft YaHei UI"; font-size:14px; color:#ffffff;
                 vertical-alignment:center;
             }
+        }
+    }
+    // A single input-transparent card for the window, including the overlay.
+    if root.showing-help: Rectangle {
+        private property<Tile> anchor: root.tiles[root.help-slot];
+        width:min(410px,root.width - 24px);
+        height: body.preferred-height + 28px;
+        x: clamp(self.anchor.x*1px,12px,root.width - self.width - 12px);
+        y: (self.anchor.y + self.anchor.h)*1px + self.height + 18px < root.height ?
+            (self.anchor.y + self.anchor.h)*1px + 7px : max(8px,self.anchor.y*1px - self.height - 7px);
+        border-radius:7px; border-width:1px; border-color:root.accent;
+        background:root.eclipse ? #252428 : root.mist ? #16344f : #16283a;
+        drop-shadow-blur:14px; drop-shadow-color:#0007; drop-shadow-offset-y:4px;
+        body:=VerticalLayout {
+            x:16px; y:13px; width:parent.width - 32px; height:parent.height - 28px;
+            spacing:6px;
+            Text { text:root.help-card.title; color:root.accent; font-weight:700;
+                font-family:"Microsoft YaHei UI"; font-size:15px; overflow:elide; }
+            Text { text:root.help-card.what; color:#ffffff; wrap:word-wrap;
+                font-family:"Microsoft YaHei UI"; font-size:14px; }
+            Rectangle { height:1px; background:root.eclipse ? #4c4542 : #395068; }
+            Text { text:root.help-card.scope; color:#d7e4f1; wrap:word-wrap;
+                font-family:"Microsoft YaHei UI"; font-size:13px; }
+            Text { text:root.help-card.duration; color:#d7e4f1; wrap:word-wrap;
+                font-family:"Microsoft YaHei UI"; font-size:13px; }
         }
     }
     if root.startup-check != "": Rectangle {

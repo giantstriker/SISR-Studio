@@ -36,7 +36,7 @@ def validate(folder, lang, output, idle_toggle=False):
     env["PATH"] = os.pathsep.join(str(Path(env["SYSTEMROOT"]) / x) for x in ["System32", ""])
     scratch = folder / "scratch"
     scratch.mkdir()
-    env.update(SISR_QA_LANGUAGE=lang, SISR_QA_READ_USBIP="0", SISR_QA_MS_RESET=str(folder),
+    env.update(SISR_QA_LANGUAGE=lang, SISR_QA_HINTS="1", SISR_QA_READ_USBIP="0", SISR_QA_MS_RESET=str(folder),
                TEMP=str(scratch), TMP=str(scratch))
     if idle_toggle:
         env["SISR_QA_IDLE_TOGGLE"] = "1"
@@ -56,6 +56,10 @@ def validate(folder, lang, output, idle_toggle=False):
         if panic.exists():
             raise RuntimeError(panic.read_text(encoding="utf-8")[-1200:])
         run.check_returncode()
+        hints = folder / "qa-hints.log"
+        result[phase + "_hint_controls"] = CHECKS["check_ui_hints"](hints, (
+            "msbtn:close_calib", "msbtn:reset_defaults", "msbtn:confirm_defaults"))
+        shutil.move(str(hints), str(dst / "qa-hints.log"))
         if idle_toggle:
             expected = json.loads(protected[prefs])
             expected["IdleGyroCalibration"] = phase == "click"

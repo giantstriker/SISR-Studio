@@ -1,8 +1,6 @@
 #![windows_subsystem = "windows"]
-//! Native Win32 Rust installer for SISR Studio (~1 MB shell + appended payload.zip).
-//! Zero .NET runtime, ComCtl32 v6 visual styles, full parity with the previous installer:
-//! directory selection, running-process prompt, ZIP extraction, settings.json preservation,
-//! HidHide & USB/IP overwrite/skip prompts, shortcuts & Add/Remove Programs registration.
+//! Native Rust setup. The worker updates files and drivers. The only window
+//! belongs to the installer; adding the installed executable to Steam is manual.
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{self, File};
@@ -12,7 +10,6 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::{Mutex, OnceLock};
 
 type HWND = *mut c_void;
 type HINSTANCE = *mut c_void;
@@ -30,51 +27,7 @@ type LRESULT = isize;
 
 const PAYLOAD_MAGIC: &[u8; 8] = b"SISRPAYL";
 
-const WS_OVERLAPPED: u32 = 0x0000_0000;
-const WS_CAPTION: u32 = 0x00C0_0000;
-const WS_SYSMENU: u32 = 0x0008_0000;
-const WS_MINIMIZEBOX: u32 = 0x0002_0000;
-const WS_VISIBLE: u32 = 0x1000_0000;
-const WS_CHILD: u32 = 0x4000_0000;
-const WS_TABSTOP: u32 = 0x0001_0000;
-const WS_BORDER: u32 = 0x0080_0000;
-const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
-const ES_AUTOHSCROLL: u32 = 0x0080;
-const BS_PUSHBUTTON: u32 = 0x0000;
-const BS_DEFPUSHBUTTON: u32 = 0x0001;
-const BS_AUTOCHECKBOX: u32 = 0x0003;
-const WM_CREATE: u32 = 0x0001;
-const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
-const WM_SETFONT: u32 = 0x0030;
-const WM_SETICON: u32 = 0x0080;
-const WM_COMMAND: u32 = 0x0111;
-const WM_CTLCOLORSTATIC: u32 = 0x0138;
-const WM_APP: u32 = 0x8000;
-const WM_APP_PROGRESS: u32 = WM_APP + 1;
-const WM_APP_DONE: u32 = WM_APP + 2;
-const WM_APP_ERROR: u32 = WM_APP + 3;
-const BM_GETCHECK: u32 = 0x00F0;
-const BM_SETCHECK: u32 = 0x00F1;
-const BST_CHECKED: WPARAM = 1;
-const PBM_SETRANGE: u32 = 0x0401;
-const PBM_SETPOS: u32 = 0x0402;
-const MB_OK: u32 = 0x0000_0000;
-const MB_YESNO: u32 = 0x0000_0004;
-const MB_ICONERROR: u32 = 0x0000_0010;
-const MB_ICONQUESTION: u32 = 0x0000_0020;
-const MB_ICONWARNING: u32 = 0x0000_0030;
-const MB_ICONINFORMATION: u32 = 0x0000_0040;
-const IDYES: i32 = 6;
-const COLOR_WINDOW: usize = 5;
-const IDC_ARROW: *const u16 = 32512 as *const u16;
-const SM_CXSCREEN: i32 = 0;
-const SM_CYSCREEN: i32 = 1;
-const FW_NORMAL: i32 = 400;
-const FW_BOLD: i32 = 700;
-const DEFAULT_CHARSET: u32 = 1;
-const CLEARTYPE_QUALITY: u32 = 5;
-const TRANSPARENT: i32 = 1;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -87,20 +40,6 @@ const REG_DWORD: u32 = 4;
 const CSIDL_DESKTOPDIRECTORY: i32 = 0x0010;
 const CSIDL_COMMON_PROGRAMS: i32 = 0x0017;
 const CSIDL_PROGRAM_FILES: i32 = 0x0026;
-const ICC_PROGRESS_CLASS: u32 = 0x0000_0020;
-const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
-const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
-
-const ID_EDIT_DIR: usize = 101;
-const ID_BTN_BROWSE: usize = 102;
-const ID_CHK_DESKTOP: usize = 103;
-const ID_PROGRESS: usize = 104;
-const ID_LBL_STATUS: usize = 105;
-const ID_BTN_INSTALL: usize = 106;
-const ID_LBL_SUBTITLE: usize = 107;
-const ID_CHK_STEAM: usize = 108;
-const ID_LBL_TITLE: usize = 109;
-const ID_LBL_DIR: usize = 110;
 
 #[repr(C)]
 struct WNDCLASSEXW {
@@ -130,29 +69,12 @@ struct MSG {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct RECT {
     left: i32,
     top: i32,
     right: i32,
     bottom: i32,
-}
-
-#[repr(C)]
-struct INITCOMMONCONTROLSEX {
-    dw_size: u32,
-    dw_icc: u32,
-}
-
-#[repr(C)]
-struct BROWSEINFOW {
-    hwnd_owner: HWND,
-    pidl_root: *const c_void,
-    psz_display_name: *mut u16,
-    lpsz_title: *const u16,
-    ul_flags: u32,
-    lpfn: *const c_void,
-    lparam: LPARAM,
-    i_image: i32,
 }
 
 #[repr(C)]
@@ -175,50 +97,16 @@ unsafe extern "system" {
     fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
     fn IsWindowVisible(hwnd: HWND) -> i32;
     fn GetWindow(hwnd: HWND, cmd: u32) -> HWND;
+    fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max: i32) -> i32;
+    fn PostMessageW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> i32;
     fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
     fn CreateWindowExW(
         ex: u32, cls: *const u16, title: *const u16, style: u32,
         x: i32, y: i32, w: i32, h: i32,
         parent: HWND, menu: HMENU, inst: HINSTANCE, param: *mut c_void,
     ) -> HWND;
-    fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
-    fn MoveWindow(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, repaint: i32) -> i32;
-    fn SetFocus(hwnd: HWND) -> HWND;
-    fn UpdateWindow(hwnd: HWND) -> i32;
-    fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32) -> i32;
-    fn TranslateMessage(msg: *const MSG) -> i32;
-    fn DispatchMessageW(msg: *const MSG) -> LRESULT;
     fn DefWindowProcW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT;
-    fn PostQuitMessage(code: i32);
-    fn PostMessageW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> i32;
-    fn SendMessageW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT;
-    fn SetWindowTextW(hwnd: HWND, text: *const u16) -> i32;
-    fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max: i32) -> i32;
-    fn EnableWindow(hwnd: HWND, enable: i32) -> i32;
-    fn GetDlgItem(hwnd: HWND, id: i32) -> HWND;
     fn DestroyWindow(hwnd: HWND) -> i32;
-    fn LoadCursorW(inst: HINSTANCE, name: *const u16) -> HCURSOR;
-    fn LoadIconW(inst: HINSTANCE, name: *const u16) -> HICON;
-    fn GetSystemMetrics(index: i32) -> i32;
-    fn AdjustWindowRectEx(rect: *mut RECT, style: u32, menu: i32, ex: u32) -> i32;
-    fn MessageBoxW(hwnd: HWND, text: *const u16, caption: *const u16, utype: u32) -> i32;
-    fn GetSysColorBrush(index: i32) -> HBRUSH;
-}
-
-#[link(name = "gdi32")]
-unsafe extern "system" {
-    fn CreateFontW(
-        h: i32, w: i32, esc: i32, ori: i32, weight: i32,
-        italic: u32, under: u32, strike: u32, charset: u32,
-        out_prec: u32, clip_prec: u32, quality: u32, pitch: u32, face: *const u16,
-    ) -> HFONT;
-    fn SetBkMode(hdc: HDC, mode: i32) -> i32;
-    fn SetTextColor(hdc: HDC, color: u32) -> u32;
-}
-
-#[link(name = "comctl32")]
-unsafe extern "system" {
-    fn InitCommonControlsEx(picce: *const INITCOMMONCONTROLSEX) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -259,14 +147,6 @@ unsafe extern "system" {
 #[link(name = "shell32")]
 unsafe extern "system" {
     fn SHGetFolderPathW(hwnd: HWND, csidl: i32, token: HANDLE, flags: u32, path: *mut u16) -> i32;
-    fn SHBrowseForFolderW(bi: *mut BROWSEINFOW) -> *mut c_void;
-    fn SHGetPathFromIDListW(pidl: *const c_void, path: *mut u16) -> i32;
-}
-
-#[link(name = "ole32")]
-unsafe extern "system" {
-    fn CoInitializeEx(reserved: *mut c_void, init: u32) -> i32;
-    fn CoTaskMemFree(pv: *mut c_void);
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -291,58 +171,6 @@ fn system_dir() -> PathBuf {
     } else {
         PathBuf::from(r"C:\Windows\System32")
     }
-}
-
-struct AppState {
-    status_text: String,
-    progress: i32,
-    busy: bool,
-    wait: studio_exit::Wait,
-    target_dir: String,
-    steam_status: Option<status::Status>,
-    error_text: String,
-    completion: Option<(String, u32)>,
-    lbl_subtitle: HWND,
-}
-
-unsafe impl Send for AppState {}
-
-fn state() -> &'static Mutex<AppState> {
-    static STATE: OnceLock<Mutex<AppState>> = OnceLock::new();
-    STATE.get_or_init(|| {
-        Mutex::new(AppState {
-            status_text: "准备就绪".into(),
-            progress: 0,
-            busy: false,
-            wait: studio_exit::Wait::Idle,
-            target_dir: String::new(),
-            steam_status: None,
-            error_text: String::new(),
-            completion: None,
-            lbl_subtitle: null_mut(),
-        })
-    })
-}
-
-fn post_progress(hwnd: usize, pct: i32, text: &str) {
-    if let Ok(mut st) = state().lock() {
-        st.status_text = text.to_string();
-        st.progress = pct.clamp(0, 100);
-    }
-    unsafe { PostMessageW(hwnd as HWND, WM_APP_PROGRESS, 0, 0) };
-}
-
-mod studio_exit;
-
-fn request_cancel(hwnd: HWND) -> bool {
-    let (busy, cancelled) = {
-        let mut st = state().lock().unwrap();
-        (st.busy, st.wait.cancel())
-    };
-    if cancelled {
-        unsafe { PostMessageW(hwnd, WM_APP_PROGRESS, 0, 0) };
-    }
-    busy
 }
 
 fn run_hidden(exe: &Path, args: &[&str]) -> i32 {
@@ -427,7 +255,7 @@ fn existing(path: &Path, directory: bool) -> Result<bool, String> {
     }
 }
 
-fn check_path(path: &Path) -> Result<(), String> {
+fn check_path_syntax(path: &Path) -> Result<(), String> {
     use std::path::{Component, Prefix};
     let mut parts = path.components();
     if !matches!(parts.next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
@@ -437,6 +265,11 @@ fn check_path(path: &Path) -> Result<(), String> {
     {
         return Err("请选择本机磁盘上的独立安装目录，不能使用盘符根目录或相对路径。".into());
     }
+    Ok(())
+}
+
+fn check_path(path: &Path) -> Result<(), String> {
+    check_path_syntax(path)?;
     for part in path.ancestors() {
         existing(part, true)?;
     }
@@ -653,7 +486,7 @@ fn publish(target: &Path, stage: &Path, drivers: impl FnOnce() -> Result<bool, S
             installed.push(name);
         }
         let reboot = drivers()?;
-        // A driver prompt can leave the folder exposed for minutes. Recheck
+        // Driver installation can take some time. Recheck
         // every file before committing and keep the verified files open.
         let mut verified = Vec::with_capacity(installed.len());
         for &name in &installed {
@@ -666,7 +499,7 @@ fn publish(target: &Path, stage: &Path, drivers: impl FnOnce() -> Result<bool, S
     if let Err(reason) = &outcome {
         let mut complete = true;
         for name in installed.into_iter().rev() {
-            // A file claimed by another writer during a driver prompt must
+            // A file claimed by another writer during installation must
             // survive rollback. Keep its original in the rollback directory.
             let path = target.join(name);
             complete &= match existing(&path, false) {
@@ -816,9 +649,7 @@ fn register_uninstall(install_dir: &Path, exe_path: &Path, uninst_exe: &Path) ->
     if rc != 0 {
         return false;
     }
-    let version = include_str!("../Cargo.toml").lines()
-        .find_map(|s| s.strip_prefix("version = \"").and_then(|v| v.strip_suffix('"')))
-        .unwrap_or("0.2.4-alpha");
+    let version = version();
     let written = [
         set_reg_sz(hkey, "InstallLocation", &install_dir.to_string_lossy()),
         set_reg_sz(hkey, "UninstallString", &format!("\"{}\"", uninst_exe.display())),
@@ -843,22 +674,18 @@ fn create_shortcut(lnk_path: &Path, target_exe: &Path, work_dir: &Path) -> bool 
         && lnk_path.is_file()
 }
 
+mod flow;
 mod payload;
-#[path = "../src/shortcut/status.rs"]
-mod status;
-mod steam;
+mod studio_exit;
+mod ui;
 mod usbip;
 
-fn install_error(hwnd: usize, message: String) {
-    if let Ok(mut st) = state().lock() {
-        st.status_text = if message == studio_exit::CANCELLED {
-            "已取消安装，原安装未更改"
-        } else { "安装未完成，请查看提示后重试" }.into();
-        st.error_text = message;
-        st.progress = 0;
-        st.wait = studio_exit::Wait::Idle;
-    }
-    unsafe { PostMessageW(hwnd as HWND, WM_APP_ERROR, 0, 0) };
+use flow::{Drivers, Installed, Plan, Reporter, Step};
+
+fn version() -> &'static str {
+    include_str!("../Cargo.toml").lines()
+        .find_map(|s| s.strip_prefix("version = \"").and_then(|v| v.strip_suffix('"')))
+        .unwrap_or("0.3.0-beta")
 }
 
 fn driver_exit(label: &str, code: i32, msi: bool) -> Result<bool, String> {
@@ -869,31 +696,28 @@ fn driver_exit(label: &str, code: i32, msi: bool) -> Result<bool, String> {
     }
 }
 
-fn install_drivers(hwnd: usize, stage: &Path, target: &Path) -> Result<bool, String> {
+
+// Keep previously installed drivers by default. Each repair switch on the
+// first page authorizes replacement of that driver alone. Detection is fresh
+// when the transaction runs, including on a retry after a failed install.
+fn install_drivers(report: &Reporter, stage: &Path, target: &Path, repair: Drivers) -> Result<bool, String> {
     let mut reboot = false;
-    post_progress(hwnd, 55, "正在检查 HidHide 驱动状态...");
+    report.step(Step::Drivers);
     let codes = find_hidhide_product_codes();
     let sys_drivers = system_dir().join("drivers");
     let installed = !codes.is_empty() || sys_drivers.join("HidHide.sys").is_file()
         || hklm_key_exists(r"SYSTEM\CurrentControlSet\Services\HidHide");
-    let proceed = !installed || unsafe {
-        MessageBoxW(hwnd as HWND,
-            wide("检测到系统已安装 HidHide。\n\n点击「是」将卸载旧版并重新安装内置版本（1.5.230）。\n点击「否」将沿用当前驱动。").as_ptr(),
-            wide("检测到已有 HidHide").as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES
-    };
-    if proceed {
-        // The confirmation can stay open while another Studio starts.
+    if !installed || repair.hidhide {
+        report.step(Step::HidHide);
         studio_exit::ensure_idle(target)?;
         studio_exit::ensure_helpers_idle(target)?;
         if installed && codes.is_empty() {
-            return Err("未能确认 HidHide 安装记录，已停止重装。请保留现有驱动或通过 Windows 设置卸载。".into());
+            return Err("未能确认 HidHide 安装记录。请保留现有驱动，或通过 Windows 设置卸载。".into());
         }
         for code in codes {
-            post_progress(hwnd, 65, "正在卸载旧版 HidHide...");
             reboot |= driver_exit("旧版 HidHide 卸载", run_hidden(&system_dir().join("msiexec.exe"),
                 &["/x", &code, "/qn", "/norestart"]), true)?;
         }
-        post_progress(hwnd, 76, "正在安装内置 HidHide 驱动...");
         reboot |= driver_exit("HidHide 安装", run_hidden(&stage.join("Drivers/HidHide-1.5.230-x64.exe"),
             &["/exenoui", "/qn", "/norestart"]), true)?;
     }
@@ -903,483 +727,77 @@ fn install_drivers(hwnd: usize, stage: &Path, target: &Path) -> Result<bool, Str
         || !matches!(&usbip_uninst, Ok(None))
         || hklm_key_exists(r"SYSTEM\CurrentControlSet\Services\usbip2_ude")
         || hklm_key_exists(r"SYSTEM\CurrentControlSet\Services\mausbip");
-    let proceed = !installed || unsafe {
-        MessageBoxW(hwnd as HWND,
-            wide("检测到系统已安装 USB/IP 虚拟总线驱动。\n\n点击「是」将卸载旧版并重新安装内置版本（0.9.8.1）。\n点击「否」将沿用当前驱动。").as_ptr(),
-            wide("检测到已有 USB/IP").as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES
-    };
-    if proceed {
+    if !installed || repair.usbip {
+        report.step(Step::UsbIp);
         studio_exit::ensure_idle(target)?;
         studio_exit::ensure_helpers_idle(target)?;
         if installed {
-            let old = usbip_uninst?.ok_or("未找到匹配的 USBip 卸载程序，请保留现有驱动或通过 Windows 设置卸载。")?;
-            post_progress(hwnd, 84, "正在卸载旧版 USB/IP 驱动...");
-            driver_exit("旧版 USBip 卸载", run_hidden(&old, &["/VERYSILENT", "/NORESTART"]), false)?;
+            let old = usbip_uninst?.ok_or("未找到匹配的 USB/IP 卸载程序，请保留现有驱动或通过 Windows 设置卸载。")?;
+            driver_exit("旧版 USB/IP 卸载", run_hidden(&old,
+                &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]), false)?;
         }
-        post_progress(hwnd, 88, "正在安装内置 USB/IP 虚拟总线驱动...");
-        driver_exit("USBip 安装", run_hidden(&stage.join("Drivers/USBip-0.9.8.1-x64.exe"),
-            &["/VERYSILENT", "/NORESTART"]), false)?;
+        let code = run_hidden(&stage.join("Drivers/USBip-0.9.8.1-x64.exe"),
+            &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/RESTARTEXITCODE=3010"]);
+        // The bundled USB/IP installer uses the explicitly requested restart code.
+        if code == 3010 { reboot = true; } else { driver_exit("USB/IP 安装", code, false)?; }
     }
     Ok(reboot)
 }
 
-fn stage_and_update(hwnd: usize, target: &Path) -> Result<(bool, Stage), String> {
+fn stage_and_update(report: &Reporter, plan: &Plan) -> Result<bool, String> {
+    let target = &plan.dir;
     let updating = check_destination(target)?;
-    post_progress(hwnd, 5, "正在校验和解压安装包...");
     let stage = Stage::create()?;
     extract_payload(&stage.0)?;
-    post_progress(hwnd, 25, "正在检查运行中的 SISR Studio...");
-    let close_running = studio_exit::close(hwnd, target)?;
+    report.step(Step::Inspect);
+    let close_running = studio_exit::close(report, target)?;
     studio_exit::ensure_idle(target)?;
     if check_destination(target)? != updating {
         return Err("安装目录已变化，请重新检查后重试。".into());
     }
     if updating || close_running {
-        post_progress(hwnd, 31, "正在确认旧版驱动和手柄屏蔽已恢复...");
-        studio_exit::wait_helpers(hwnd, target)?;
+        studio_exit::wait_helpers(report, target)?;
+        report.step(Step::Restore);
         studio_exit::ensure_idle(target)?;
         recover_existing(target, &stage.0, |helper| run_hidden(helper, &["--restore-if-idle"]))?;
     }
     studio_exit::ensure_idle(target)?;
     studio_exit::ensure_helpers_idle(target)?;
-    post_progress(hwnd, 39, "正在更新程序文件...");
-    let reboot = publish(target, &stage.0, || install_drivers(hwnd, &stage.0, target))?;
-    Ok((reboot, stage))
+    report.step(Step::Files);
+    publish(target, &stage.0, || install_drivers(report, &stage.0, target, plan.drivers))
 }
 
-fn do_install(hwnd: usize, target_dir: PathBuf, create_desktop: bool, add_steam: bool) {
-    let _guard = match payload::installation_guard() {
-        Ok(guard) => guard,
-        Err(e) => return install_error(hwnd, e),
-    };
-    let (reboot, stage) = match stage_and_update(hwnd, &target_dir) {
-        Ok(done) => done,
-        Err(e) => return install_error(hwnd, e),
-    };
-
-
-    post_progress(hwnd, 95, "正在登记卸载信息并创建快捷方式...");
-    let exe_path = target_dir.join("SISR Studio.exe");
+fn do_install(report: &Reporter, plan: &Plan) -> Result<Installed, String> {
+    let _guard = payload::installation_guard()?;
+    let reboot = stage_and_update(report, plan)?;
+    report.step(Step::Finish);
+    let target_dir = &plan.dir;
+    let exe_path = target_dir.join(APP);
     let uninst_exe = target_dir.join("Uninstall.exe");
-    let registered = uninst_exe.is_file() && register_uninstall(&target_dir, &exe_path, &uninst_exe);
-    let desktop = !create_desktop || special_dir(CSIDL_DESKTOPDIRECTORY).is_some_and(|desk| {
-        create_shortcut(&desk.join("SISR Studio.lnk"), &exe_path, &target_dir)
+    let registered = uninst_exe.is_file() && register_uninstall(target_dir, &exe_path, &uninst_exe);
+    let desktop = !plan.desktop || special_dir(CSIDL_DESKTOPDIRECTORY).is_some_and(|desk| {
+        create_shortcut(&desk.join("SISR Studio.lnk"), &exe_path, target_dir)
     });
     let menu = special_dir(CSIDL_COMMON_PROGRAMS).is_some_and(|programs| {
         let start_dir = programs.join("SISR Studio");
         if fs::create_dir_all(&start_dir).is_err() {
             return false;
         }
-        let app = create_shortcut(&start_dir.join("SISR Studio.lnk"), &exe_path, &target_dir);
-        let remove = create_shortcut(&start_dir.join("卸载 SISR Studio.lnk"), &uninst_exe, &target_dir);
+        let app = create_shortcut(&start_dir.join("SISR Studio.lnk"), &exe_path, target_dir);
+        let remove = create_shortcut(&start_dir.join("卸载 SISR Studio.lnk"), &uninst_exe, target_dir);
         app && remove
     });
-    let steam_status = steam::register(hwnd, &stage.0, &exe_path, add_steam);
-    let flags = (!registered as isize) | ((!desktop || !menu) as isize) << 1
-        | ((steam::result(steam_status, reboot).1 as isize) << 2);
-    post_progress(hwnd, 100, if flags == 0 { "安装完成！" } else { "程序已安装，部分登记未完成" });
-    if let Ok(mut st) = state().lock() {
-        st.target_dir = target_dir.to_string_lossy().into_owned();
-        st.steam_status = steam_status;
-    }
-    unsafe { PostMessageW(hwnd as HWND, WM_APP_DONE, reboot as usize, flags) };
-}
-
-unsafe fn create_ctrl(
-    parent: HWND, ex: u32, cls: &str, text: &str, style: u32,
-    x: i32, y: i32, w: i32, h: i32, id: usize, font: HFONT,
-) -> HWND {
-    let hwnd = unsafe {
-        CreateWindowExW(
-            ex, wide(cls).as_ptr(), wide(text).as_ptr(),
-            WS_CHILD | WS_VISIBLE | style,
-            x, y, w, h, parent, id as HMENU, GetModuleHandleW(null()), null_mut(),
-        )
-    };
-    if !font.is_null() {
-        unsafe { SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1) };
-    }
-    hwnd
-}
-
-fn browse_folder(owner: HWND) -> Option<String> {
-    let title = wide("选择 SISR Studio 安装目录");
-    let mut disp = [0u16; 260];
-    let mut bi = BROWSEINFOW {
-        hwnd_owner: owner,
-        pidl_root: null(),
-        psz_display_name: disp.as_mut_ptr(),
-        lpsz_title: title.as_ptr(),
-        ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
-        lpfn: null(),
-        lparam: 0,
-        i_image: 0,
-    };
-    unsafe {
-        let pidl = SHBrowseForFolderW(&mut bi);
-        if pidl.is_null() {
-            return None;
-        }
-        let mut path = [0u16; 260];
-        let ok = SHGetPathFromIDListW(pidl, path.as_mut_ptr());
-        CoTaskMemFree(pidl);
-        if ok == 0 {
-            return None;
-        }
-        let len = path.iter().position(|&c| c == 0).unwrap_or(0);
-        Some(OsString::from_wide(&path[..len]).to_string_lossy().into_owned())
-    }
-}
-
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_CREATE => {
-            let font_face = wide("Microsoft YaHei UI");
-            let font_regular = unsafe {
-                CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, font_face.as_ptr())
-            };
-            let font_bold = unsafe {
-                CreateFontW(-19, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, font_face.as_ptr())
-            };
-            let default_dir = special_dir(CSIDL_PROGRAM_FILES)
-                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-                .join("SISR Studio")
-                .to_string_lossy()
-                .into_owned();
-            unsafe {
-                create_ctrl(hwnd, 0, "STATIC", "SISR Studio 安装", 0, 20, 16, 480, 26, ID_LBL_TITLE, font_bold);
-                let sub = create_ctrl(
-                    hwnd, 0, "STATIC", "选择安装位置。使用全局手柄输出时，请从 Steam 库启动。",
-                    0, 20, 48, 480, 20, ID_LBL_SUBTITLE, font_regular,
-                );
-                create_ctrl(hwnd, 0, "STATIC", "安装目录", 0, 20, 82, 74, 22, ID_LBL_DIR, font_regular);
-                create_ctrl(
-                    hwnd, WS_EX_CLIENTEDGE, "EDIT", &default_dir,
-                    WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-                    96, 78, 314, 26, ID_EDIT_DIR, font_regular,
-                );
-                create_ctrl(
-                    hwnd, 0, "BUTTON", "浏览...", BS_PUSHBUTTON | WS_TABSTOP,
-                    418, 77, 82, 28, ID_BTN_BROWSE, font_regular,
-                );
-                let chk = create_ctrl(
-                    hwnd, 0, "BUTTON", "创建桌面快捷方式",
-                    BS_AUTOCHECKBOX | WS_TABSTOP, 20, 118, 200, 22, ID_CHK_DESKTOP, font_regular,
-                );
-                SendMessageW(chk, BM_SETCHECK, BST_CHECKED, 0);
-                let steam_check = create_ctrl(
-                    hwnd, 0, "BUTTON", "添加到 Steam 库（非 Steam 游戏）",
-                    BS_AUTOCHECKBOX | WS_TABSTOP, 222, 118, 280, 22, ID_CHK_STEAM, font_regular,
-                );
-                SendMessageW(steam_check, BM_SETCHECK, steam::default_check(), 0);
-                let prog = create_ctrl(
-                    hwnd, 0, "msctls_progress32", "", 0, 20, 152, 480, 20, ID_PROGRESS, null_mut(),
-                );
-                SendMessageW(prog, PBM_SETRANGE, 0, (100isize) << 16);
-                create_ctrl(hwnd, 0, "STATIC", "准备就绪", 0, 20, 184, 360, 22, ID_LBL_STATUS, font_regular);
-                create_ctrl(
-                    hwnd, 0, "BUTTON", "开始安装", BS_DEFPUSHBUTTON | WS_TABSTOP,
-                    398, 182, 102, 34, ID_BTN_INSTALL, font_regular,
-                );
-                let icon = LoadIconW(GetModuleHandleW(null()), 1 as *const u16);
-                if !icon.is_null() {
-                    SendMessageW(hwnd, WM_SETICON, 0, icon as LPARAM);
-                    SendMessageW(hwnd, WM_SETICON, 1, icon as LPARAM);
-                }
-                if let Ok(mut st) = state().lock() {
-                    st.lbl_subtitle = sub;
-                }
-            }
-            0
-        }
-        WM_CTLCOLORSTATIC => {
-            let hdc = wparam as HDC;
-            let ctrl = lparam as HWND;
-            unsafe {
-                SetBkMode(hdc, TRANSPARENT);
-                let is_sub = state().lock().map(|s| s.lbl_subtitle == ctrl).unwrap_or(false);
-                if is_sub {
-                    SetTextColor(hdc, 0x00696969);
-                }
-                GetSysColorBrush(COLOR_WINDOW as i32) as LRESULT
-            }
-        }
-        WM_COMMAND => {
-            let id = wparam & 0xFFFF;
-            let complete = state().lock().ok().and_then(|st| st.completion.clone());
-            if let Some((details, icon)) = complete {
-                unsafe {
-                    if id == ID_BTN_INSTALL {
-                        DestroyWindow(hwnd);
-                    } else if id == ID_BTN_BROWSE {
-                        MessageBoxW(hwnd, wide(&details).as_ptr(), wide("安装详情").as_ptr(), MB_OK | icon);
-                    }
-                }
-                return 0;
-            }
-            if id == ID_BTN_BROWSE {
-                if let Some(dir) = browse_folder(hwnd) {
-                    unsafe { SetWindowTextW(GetDlgItem(hwnd, ID_EDIT_DIR as i32), wide(&dir).as_ptr()) };
-                }
-            } else if id == ID_BTN_INSTALL {
-                if request_cancel(hwnd) {
-                    return 0;
-                }
-                let mut buf = [0u16; 520];
-                let n = unsafe { GetWindowTextW(GetDlgItem(hwnd, ID_EDIT_DIR as i32), buf.as_mut_ptr(), buf.len() as i32) };
-                let dir_str = OsString::from_wide(&buf[..n.max(0) as usize])
-                    .to_string_lossy()
-                    .trim()
-                    .to_string();
-                if dir_str.is_empty() || n >= buf.len() as i32 - 1 {
-                    unsafe {
-                        MessageBoxW(hwnd, wide("请选择有效的安装目录。").as_ptr(), wide("提示").as_ptr(), MB_OK | MB_ICONWARNING);
-                    }
-                    return 0;
-                }
-                let create_desktop = unsafe { SendMessageW(GetDlgItem(hwnd, ID_CHK_DESKTOP as i32), BM_GETCHECK, 0, 0) } != 0;
-                let add_steam = unsafe { SendMessageW(GetDlgItem(hwnd, ID_CHK_STEAM as i32), BM_GETCHECK, 0, 0) } != 0;
-                unsafe {
-                    EnableWindow(GetDlgItem(hwnd, ID_BTN_INSTALL as i32), 0);
-                    EnableWindow(GetDlgItem(hwnd, ID_BTN_BROWSE as i32), 0);
-                    EnableWindow(GetDlgItem(hwnd, ID_EDIT_DIR as i32), 0);
-                    EnableWindow(GetDlgItem(hwnd, ID_CHK_DESKTOP as i32), 0);
-                    EnableWindow(GetDlgItem(hwnd, ID_CHK_STEAM as i32), 0);
-                }
-                if let Ok(mut st) = state().lock() {
-                    st.busy = true;
-                }
-                let hwnd_raw = hwnd as usize;
-                let target_dir = PathBuf::from(dir_str);
-                std::thread::spawn(move || do_install(hwnd_raw, target_dir, create_desktop, add_steam));
-            }
-            0
-        }
-        WM_APP_PROGRESS => {
-            let (text, pct, busy, wait) = {
-                let st = state().lock().unwrap();
-                (st.status_text.clone(), st.progress, st.busy, st.wait)
-            };
-            unsafe {
-                let button = GetDlgItem(hwnd, ID_BTN_INSTALL as i32);
-                if busy {
-                    let label = match wait {
-                        studio_exit::Wait::Active => "取消等待",
-                        studio_exit::Wait::Cancelling => "正在取消",
-                        studio_exit::Wait::Idle => "安装中",
-                    };
-                    SetWindowTextW(button, wide(label).as_ptr());
-                    EnableWindow(button, (wait == studio_exit::Wait::Active) as i32);
-                }
-                let label = if wait == studio_exit::Wait::Cancelling {
-                    "正在取消安装并清理临时文件..."
-                } else { &text };
-                SetWindowTextW(GetDlgItem(hwnd, ID_LBL_STATUS as i32), wide(label).as_ptr());
-                SendMessageW(GetDlgItem(hwnd, ID_PROGRESS as i32), PBM_SETPOS, pct as WPARAM, 0);
-            }
-            0
-        }
-        WM_APP_DONE => {
-            let (target, outcome) = {
-                let st = state().lock().unwrap();
-                (st.target_dir.clone(), st.steam_status)
-            };
-            let (next, _) = steam::result(outcome, wparam != 0);
-            let mut msg_txt = format!("安装目录\n{target}\n\n{next}");
-            if lparam & 1 != 0 {
-                msg_txt.push_str("\nWindows 卸载登记未完成。可在安装目录中运行 Uninstall.exe。");
-            }
-            if lparam & 2 != 0 {
-                msg_txt.push_str("\n部分快捷方式未创建，程序文件仍在安装目录中。");
-            }
-            let icon = if lparam == 0 { MB_ICONINFORMATION } else { MB_ICONWARNING };
-            let (title, step, details) = steam::next_step(outcome, wparam != 0);
-            let status = if outcome == Some(status::Status::RecoveryRequired) {
-                "上次 Steam 登记中断，请先查看安装详情并保留原始文件。"
-            } else { next.lines().next().unwrap_or_default() };
-            let summary = if lparam & 3 != 0 {
-                format!("{status}\r\n部分系统登记未完成，请查看详情。")
-            } else { status.to_owned() };
-            {
-                let mut st = state().lock().unwrap();
-                st.busy = false;
-                st.wait = studio_exit::Wait::Idle;
-                st.completion = Some((msg_txt, icon));
-            }
-            // Reuse the controls so the outcome remains readable. Do not
-            // start a second installation, run Studio as admin or force a reboot.
-            unsafe {
-                let item = |id| GetDlgItem(hwnd, id as i32);
-                for id in [ID_CHK_DESKTOP, ID_CHK_STEAM, ID_PROGRESS] {
-                    ShowWindow(item(id), 0);
-                }
-                SetWindowTextW(item(ID_LBL_TITLE), wide(title).as_ptr());
-                MoveWindow(item(ID_LBL_SUBTITLE), 20, 46, 480, 46, 1);
-                SetWindowTextW(item(ID_LBL_SUBTITLE), wide(&summary).as_ptr());
-                MoveWindow(item(ID_LBL_DIR), 20, 99, 74, 24, 1);
-                MoveWindow(item(ID_EDIT_DIR), 96, 96, 404, 26, 1);
-                MoveWindow(item(ID_LBL_STATUS), 20, 131, 480, 46, 1);
-                SetWindowTextW(item(ID_LBL_STATUS), wide(step).as_ptr());
-                MoveWindow(item(ID_BTN_BROWSE), 20, 182, 135, 34, 1);
-                SetWindowTextW(item(ID_BTN_BROWSE), wide(details).as_ptr());
-                EnableWindow(item(ID_BTN_BROWSE), 1);
-                SetWindowTextW(item(ID_BTN_INSTALL), wide("稍后处理").as_ptr());
-                EnableWindow(item(ID_BTN_INSTALL), 1);
-                SetFocus(item(ID_BTN_INSTALL));
-            }
-            0
-        }
-        WM_APP_ERROR => {
-            let (err, text) = {
-                let mut st = state().lock().unwrap();
-                st.busy = false;
-                (std::mem::take(&mut st.error_text), st.status_text.clone())
-            };
-            unsafe {
-                SetWindowTextW(GetDlgItem(hwnd, ID_LBL_STATUS as i32), wide(&text).as_ptr());
-                SendMessageW(GetDlgItem(hwnd, ID_PROGRESS as i32), PBM_SETPOS, 0, 0);
-                let cancelled = err == studio_exit::CANCELLED;
-                let label = if cancelled { "开始安装" } else { "重试安装" };
-                SetWindowTextW(GetDlgItem(hwnd, ID_BTN_INSTALL as i32), wide(label).as_ptr());
-                if !cancelled {
-                    MessageBoxW(hwnd, wide(&err).as_ptr(), wide("安装未完成").as_ptr(),
-                        MB_OK | MB_ICONERROR | studio_exit::FOREGROUND);
-                }
-                EnableWindow(GetDlgItem(hwnd, ID_BTN_INSTALL as i32), 1);
-                EnableWindow(GetDlgItem(hwnd, ID_BTN_BROWSE as i32), 1);
-                EnableWindow(GetDlgItem(hwnd, ID_EDIT_DIR as i32), 1);
-                EnableWindow(GetDlgItem(hwnd, ID_CHK_DESKTOP as i32), 1);
-                EnableWindow(GetDlgItem(hwnd, ID_CHK_STEAM as i32), 1);
-            }
-            0
-        }
-        WM_CLOSE => {
-            if !request_cancel(hwnd) {
-                unsafe { DestroyWindow(hwnd) };
-            }
-            0
-        }
-        WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
-            0
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-fn setup_window() -> HWND {
-    unsafe {
-        CoInitializeEx(null_mut(), 0x2); // COINIT_APARTMENTTHREADED for SHBrowseForFolderW
-        let icc = INITCOMMONCONTROLSEX {
-            dw_size: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dw_icc: ICC_PROGRESS_CLASS,
-        };
-        InitCommonControlsEx(&icc);
-
-        let hinst = GetModuleHandleW(null());
-        let cls = wide("SISRStudioSetupWnd");
-        let wc = WNDCLASSEXW {
-            cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: 0,
-            lpfn_wnd_proc: Some(wnd_proc),
-            cb_cls_extra: 0,
-            cb_wnd_extra: 0,
-            h_instance: hinst,
-            h_icon: LoadIconW(hinst, 1 as *const u16),
-            h_cursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbr_background: GetSysColorBrush(COLOR_WINDOW as i32),
-            lpsz_menu_name: null(),
-            lpsz_class_name: cls.as_ptr(),
-            h_icon_sm: LoadIconW(hinst, 1 as *const u16),
-        };
-        RegisterClassExW(&wc);
-
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut rc = RECT { left: 0, top: 0, right: 520, bottom: 236 };
-        AdjustWindowRectEx(&mut rc, style, 0, 0);
-        let ww = rc.right - rc.left;
-        let wh = rc.bottom - rc.top;
-        let x = (GetSystemMetrics(SM_CXSCREEN) - ww) / 2;
-        let y = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
-
-        CreateWindowExW(
-            0, cls.as_ptr(), wide("SISR Studio 安装程序").as_ptr(), style,
-            x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut(),
-        )
-    }
+    // Do not launch Studio from elevated setup or access any Steam account.
+    Ok(Installed { reboot, registration_missing: !registered, shortcuts_missing: !desktop || !menu })
 }
 
 fn main() {
-    let hwnd = setup_window();
-    if hwnd.is_null() { return; }
-    unsafe {
-        ShowWindow(hwnd, 1);
-        UpdateWindow(hwnd);
-
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+    ui::run();
 }
 
 #[cfg(test)]
 mod installer_tests {
     use super::*;
-
-    #[test]
-    fn real_install_window_has_two_independent_checked_options() {
-        // Construct the native Win32 controls without showing a window or
-        // pressing Install. No payload extraction, Steam access or elevation.
-        let window=setup_window();
-        assert!(!window.is_null());
-        unsafe {
-            let desktop=GetDlgItem(window,ID_CHK_DESKTOP as i32);
-            let steam=GetDlgItem(window,ID_CHK_STEAM as i32);
-            assert!(!desktop.is_null() && !steam.is_null() && desktop!=steam);
-            let checked=|id|SendMessageW(id,BM_GETCHECK,0,0)==BST_CHECKED as isize;
-            assert!(checked(steam) && checked(desktop));
-            let mut buf=[0u16;100];
-            let n=GetWindowTextW(steam,buf.as_mut_ptr(),buf.len() as i32);
-            assert_eq!(String::from_utf16_lossy(&buf[..n as usize]),"添加到 Steam 库（非 Steam 游戏）");
-            SendMessageW(steam,BM_SETCHECK,0,0);
-            assert!(!checked(steam) && checked(desktop));
-            SendMessageW(steam,BM_SETCHECK,BST_CHECKED,0);
-            SendMessageW(desktop,BM_SETCHECK,0,0);
-            assert!(checked(steam) && !checked(desktop));
-            {
-                let mut st = state().lock().unwrap();
-                st.busy = true;
-                st.wait = studio_exit::Wait::Active;
-            }
-            post_progress(window as usize, 25, "等待退出");
-            SendMessageW(window, WM_APP_PROGRESS, 0, 0);
-            let button = GetDlgItem(window, ID_BTN_INSTALL as i32);
-            let n = GetWindowTextW(button, buf.as_mut_ptr(), buf.len() as i32);
-            assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), "取消等待");
-            SendMessageW(window, WM_COMMAND, ID_BTN_INSTALL, 0);
-            assert_eq!(state().lock().unwrap().wait, studio_exit::Wait::Cancelling);
-            SendMessageW(window, WM_CLOSE, 0, 0);
-            assert!(state().lock().unwrap().busy);
-            install_error(window as usize, studio_exit::CANCELLED.into());
-            SendMessageW(window, WM_APP_ERROR, 0, 0);
-            let n = GetWindowTextW(button, buf.as_mut_ptr(), buf.len() as i32);
-            assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), "开始安装");
-            assert_eq!(SendMessageW(GetDlgItem(window, ID_PROGRESS as i32), 0x0408, 0, 0), 0);
-            assert!(!state().lock().unwrap().busy);
-            assert!(checked(steam) && !checked(desktop));
-            state().lock().unwrap().steam_status = Some(status::Status::Failed);
-            SendMessageW(window, WM_APP_DONE, 0, 4);
-            let n = GetWindowTextW(button, buf.as_mut_ptr(), buf.len() as i32);
-            assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), "稍后处理");
-            let n = GetWindowTextW(GetDlgItem(window, ID_BTN_BROWSE as i32), buf.as_mut_ptr(), buf.len() as i32);
-            assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), "查看添加步骤");
-            assert!(state().lock().unwrap().completion.is_some());
-            SendMessageW(window, WM_COMMAND, ID_BTN_INSTALL, 0);
-            state().lock().unwrap().completion = None;
-        }
-    }
     use std::os::windows::fs::OpenOptionsExt;
 
     struct Fixture {

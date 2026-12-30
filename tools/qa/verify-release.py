@@ -14,6 +14,21 @@ dist = root / "releases" / "rust"
 report = root / "verification" / "rust"
 zip_path = dist.parent / "packages" / "SISRStudio-Win64.zip"
 
+def check_ui_hints(log, required=()):
+    """Check every visible non-binding control, including different views of the same action."""
+    seen = set()
+    missing = []
+    for line in log.read_text(encoding="utf-8").splitlines():
+        screen, controls = json.loads(line)
+        for action, label, found in controls:
+            seen.add(action)
+            if not found:
+                missing.append((screen, action, label))
+    assert seen and not missing, missing[:32]
+    assert not set(required) - seen, sorted(set(required) - seen)
+    return len(seen)
+
+
 def pe_check(data):
     def u32(at):
         return struct.unpack_from("<I",data,at)[0]

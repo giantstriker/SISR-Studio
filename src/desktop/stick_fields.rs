@@ -56,7 +56,7 @@ fn joystick(mouse: bool, pad: bool) -> Vec<Field> {
             "输入达到此半径时，输出达到最大值。").when("deadzone_enable_type", &[2]),
         choice("死区形状", "deadzone_shape", 1, &["十字形", "圆形", "方形"])
             .when("deadzone_enable_type", &[2]),
-        toggle("显示死区高级选项", "deadzone_adv_settings", false)
+        toggle("防死区细调", "deadzone_adv_settings", false)
             .when("deadzone_enable_type", &[2]),
         slider("防死区", "anti_deadzone", 0, 32767, 0, 1., "",
             "提高起始输出，补偿游戏本身的死区。").when("deadzone_adv_settings", &[1]),

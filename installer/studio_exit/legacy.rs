@@ -195,7 +195,7 @@ fn confirm_while_stable(
 }
 
 pub(super) fn offer(
-    hwnd: usize,
+    report: &Reporter,
     target: &Path,
     app: &Instance,
     window: HWND,
@@ -204,23 +204,13 @@ pub(super) fn offer(
         return Ok(());
     }
     if !exact(app, target, window)? {
-        return Err(timeout_message(app.pid, BUDGET));
+        return Err(timeout_message(app.pid));
     }
-    post_progress(hwnd, 30, "旧版无法正常退出，等待确认...");
-    const DEFAULT_NO: u32 = 0x100;
     let text = format!(
-        "旧版 Studio 的内部消息窗口已丢失，正常退出已超时。\n\n{}\nPID {}\n\n是否结束这个旧版进程，再检查手柄恢复情况？\n未保存的布局可能丢失，Steam 设置可能要在下次启动时恢复。\n\n选「否」会保留进程并取消安装。",
-        target.join(APP).display(),
-        app.pid
+        "正常退出已超时。结束此进程可能丢失未保存的布局。取消安装会保留旧版进程。\r\n\r\n{}  ·  PID {}",
+        target.join(APP).display(), app.pid
     );
-    if !confirm_while_stable(app.pid, window, || unsafe {
-        MessageBoxW(
-            hwnd as HWND,
-            wide(&text).as_ptr(),
-            wide("是否结束无响应的旧版 Studio？").as_ptr(),
-            MB_YESNO | MB_ICONWARNING | DEFAULT_NO | FOREGROUND,
-        ) == IDYES
-    })? {
+    if !confirm_while_stable(app.pid, window, || report.confirm(flow::Question::Legacy(text)))? {
         return Err(CANCELLED.into());
     }
     if app.exited()? {
@@ -258,7 +248,7 @@ pub(super) fn offer(
     {
         return Err("Studio 进程、窗口或安装记录已变化，已停止更新。".into());
     }
-    post_progress(hwnd, 30, "正在结束已确认的旧版进程...");
+    report.step(Step::LegacyExit);
     if unsafe { TerminateProcess(raw, 1223) } == 0 && !app.exited()? {
         return Err(format!(
             "旧版进程仍在运行（PID {}），请正常退出后重试。",

@@ -744,7 +744,12 @@ impl Engine {
             return Err("手柄输出端口已被占用，请关闭其他正在提供手柄输出的程序后重试。".into());
         }
         let api = load()?;
-        let device=crate::ps::wanted(w.get_mode());
+        let saved = w.get_paused_device();
+        let device = if crate::ps::family_of(saved) == Some(w.get_mode()) {
+            saved
+        } else {
+            crate::ps::wanted(w.get_mode())
+        };
         let mode = MODES.get(device as usize).ok_or("未知手柄")?;
         let args = serde_json::json!([
             format!("--default-controller-type={mode}"),
@@ -771,6 +776,7 @@ impl Engine {
         self.release_candidates = 1 << device;
         self.switch_failed = false;
         crate::ps::commit(device);
+        w.set_paused_device(-1);
         w.set_running(true);
         w.set_status("正在等待 Steam 手柄映射".into());
         Ok(())

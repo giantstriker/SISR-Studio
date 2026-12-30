@@ -137,7 +137,7 @@ fn dispatch(
         && (file.is_some()
             || gate
                 .as_ref()
-                .is_none_or(|v| v["openEditor"] == true || v["gameInput"] == true));
+                .is_none_or(|v| v["gameInput"] == true));
     let guard_game = || -> Res<()> {
         if gate.as_ref().is_some_and(|v| !super::mirror::valid_gate(v)) {
             return Err("中转手柄正在切换".into());

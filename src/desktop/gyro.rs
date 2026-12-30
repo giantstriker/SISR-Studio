@@ -14,10 +14,10 @@ pub(super) struct Source {
 }
 
 pub(super) fn source(u: &Studio) -> Source {
-    Source { live: crate::pads::detected_controller(u), preview: output_mode(u) }
+    Source { live: input_controller(u), preview: output_mode(u) }
 }
 
-fn choices(profile: &Profile, source: Source) -> Vec<Choice> {
+pub(super) fn choices(profile: &Profile, source: Source) -> Vec<Choice> {
     use crate::controller::Controller;
     // The VDF's root can describe an Xbox output even when the gyro trigger
     // is the real PS touchpad. Read and edit the exact same visible mask.
@@ -105,7 +105,7 @@ fn choices(profile: &Profile, source: Source) -> Vec<Choice> {
 
 // Legacy gyro_button is an enum, including a few multi-button presets.
 // Decode on read, and migrate only after a deliberate change.
-fn legacy(value: &str) -> Result<i64, String> {
+pub(super) fn legacy(value: &str) -> Result<i64, String> {
     const BIT: [u8; 34] = [
         0, 20, 19, 18, 17, 2, 3, 16, 15, 0, 1, 24, 25, 7, 5, 6, 4, 22, 26, 29, 27, 46, 47, 0, 42,
         41, 12, 14, 8, 11, 10, 9, 30, 31,
@@ -118,7 +118,7 @@ fn legacy(value: &str) -> Result<i64, String> {
         Ok(35) => (1_i64 << 31) | (1_i64 << 47),
         Ok(36) => (1_i64 << 30) | (1_i64 << 46) | (1 << 19),
         Ok(37) => (1_i64 << 31) | (1_i64 << 47) | (1 << 20),
-        _ => return Err("无法识别旧版陀螺仪启动键，请在 Steam 中检查".into()),
+        _ => return Err("无法识别旧版陀螺仪启动键，请在陀螺仪设置中检查".into()),
     };
     Ok(mask)
 }
@@ -261,6 +261,26 @@ pub(super) fn draw(f: &mut Frame, p: &Profile, set: usize, source: Source, x: i3
 mod tests {
     use super::*;
     const PS: Source = Source { live: None, preview: 1 };
+    #[test]
+    fn paused_ds4_on_xbox_preserves_center_click_and_layout() {
+        use crate::controller::Controller::*;
+        let mut p = fixture("gyro_button 0");
+        p.controller = "controller_xbox360".into();
+        let active = Source { live: Some(Ds4), preview: 0 };
+        let p = edit(&p, 0, active, "28").unwrap();
+        let saved = Ds4 as i32;
+        let paused = Source { live: editor_pad(None, saved, false), preview: 0 };
+        assert_eq!(paused.live.unwrap().family(), 1);
+        assert_eq!(choices(&p, active), choices(&p, paused));
+        assert_eq!(visible(&choices(&p,paused)) & current(&p,0).unwrap(), 1 << 28);
+        assert_eq!(editor_pad(Some(Switch), saved, false), Some(Switch));
+        assert_eq!(editor_pad(None, saved, true), None);
+        assert_eq!(editor_pad(None, -1, false), None);
+        for pad in crate::controller::Controller::ALL {
+            assert_eq!(editor_pad(None, pad as i32, false), Some(pad));
+        }
+    }
+
     #[test]
     fn a_live_pad_owns_activation_buttons_even_on_a_different_output_vdf() {
         use crate::controller::Controller::*;

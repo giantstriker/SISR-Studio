@@ -263,16 +263,15 @@ impl Desk {
                 f.tile(189, 119, w - 189, 1, EDGE);
                 // Reserve room for every setting even at the minimum window height.
                 let gap = ((f.h - 720) / 9).clamp(0, 14);
-                let row = |i: i32| 142 + i * (49 + gap) + match i {
-                    0 => 0, 1..=2 => 20, 3..=5 => 40, 6 => 60, 7 => 80, _ => 100,
+                let row = |i: i32| 142 + i * (47 + gap) + match i {
+                    0 => 0, 1..=2 => 20, 3..=5 => 40, 6 => 60, _ => 80,
                 };
                 for (index, title) in [
                     (0, "常规 · 路径修改后请保存设置"),
                     (1, "备份与快照 · 修改后请保存设置"),
                     (3, "保存确认与键鼠输入 · 修改确认选项后请保存设置"),
                     (6, "游戏内浮窗 · 立即生效"),
-                    (7, "Steam 输入轮询 · 实验功能"),
-                    (8, "MS 陀螺仪进阶曲线 · 立即生效"),
+                    (7, "额外功能 · 立即生效"),
                 ] {
                     f.text(x, row(index) - 21, width, 20, title, 12, if index >= 6 { CYAN } else { DIM })
                         .bold = true;
@@ -405,51 +404,40 @@ impl Desk {
 
                 game_panel::settings(f, u, x, row(6), width);
 
-                let retry = self.polling.retry_label();
-                let confirmed = self.polling.confirmed();
-                let card = f.boxy(x, row(7), width, 46, SURF);
-                if confirmed {
-                    card.edge = col(BLUE);
-                }
-                f.text(x + 17, row(7) + 4, width - 196, 20, "解锁 Steam 轮询率（实验性）", 13, WHITE);
-                let hint_width = width - if retry.is_some() { 200 } else { 88 };
-                let tint = if confirmed { CYAN } else if retry.is_some() { 0xf1b654 } else { DIM };
-                f.text(x + 17, row(7) + 24, hint_width, 18, self.polling.hint(), 11, tint);
-                if let Some(label) = retry {
-                    f.btn(right - 172, row(7) + 11, 98, 28, label, "steam_polling_retry", KEY);
-                }
-                f.toggle(right - 57, row(7) + 13, self.polling.enabled, "steam_polling");
-
-                // Dedicated MS Gyro Engine section (independent of 保存选项)
+                // The three global options share all typography. Only the
+                // switch and border indicate state, independent of theme.
                 let ms_on = crate::motion_ms::enabled();
-                let ms_card = f.boxy(x, row(8), width, 50, SURF);
-                ms_card.edge = col(if ms_on { BLUE } else { EDGE });
-                f.text(
-                    x + 17,
-                    row(8) + 4,
-                    460,
-                    22,
-                    "中转手柄 · MS 瞄准曲线",
-                    13,
-                    if ms_on { CYAN } else { WHITE },
-                )
-                .bold = ms_on;
-                f.text(
-                    x + 17,
-                    row(8) + 25,
-                    width - 88,
-                    20,
-                    if ms_on && crate::motion_ms::relay_passes_through() {
-                        "当前曲线保持六轴 1∶1 直通。自定义瞄准参数后，MS 会处理体感数据。"
-                    } else if ms_on {
-                        "MS 已接管中转，Z 轴角速度归零，加速度由姿态合成。关闭可恢复六轴直通，保留曲线参数。"
-                    } else {
-                        "默认 1∶1 直通六轴。开启后会应用 MS 空间和曲线，并把所有布局的陀螺仪映射改为线性。"
-                    },
-                    11,
-                    DIM,
-                );
-                f.toggle(x + width - 57, row(8) + 15, ms_on, "ms_gyro_toggle");
+                let extended = u.get_extended_sequences();
+                let ms_hint = if ms_on && crate::motion_ms::relay_passes_through() {
+                    "当前曲线保持六轴 1∶1 直通。自定义瞄准参数后，MS 会处理体感数据。"
+                } else if ms_on {
+                    "MS 已接管中转，Z 轴角速度归零，加速度由姿态合成。关闭可恢复六轴直通，保留曲线参数。"
+                } else {
+                    "默认 1∶1 直通六轴。开启后会应用 MS 空间和曲线，并把所有布局的陀螺仪映射改为线性。"
+                };
+                let delay_hint = if extended {
+                    "所有布局可设置最长 60 秒的延迟。实时同步时尝试恢复被缩短的延迟，Steam 可能限制实际时长。"
+                } else {
+                    "将所有宏的延迟上限从 1 秒提高到 60 秒。关闭后保留原有延迟，暂停自动恢复。"
+                };
+                for (n, title, hint, action, enabled, confirmed, retry) in [
+                    (7, "解锁 Steam 轮询率（实验性）", self.polling.hint(), "steam_polling",
+                        self.polling.enabled, self.polling.confirmed(), self.polling.retry_label()),
+                    (8, "中转手柄 · MS 瞄准曲线", ms_hint, "ms_gyro_toggle", ms_on, ms_on, None),
+                    (9, "延长序列（不稳定）", delay_hint, "extended_sequences", extended, extended, None),
+                ] {
+                    let y = row(n);
+                    let card = f.boxy(x, y, width, 46, SURF);
+                    card.help_key = action.into();
+                    card.edge = col(if confirmed { BLUE } else { EDGE });
+                    let available = width - if retry.is_some() { 200 } else { 88 };
+                    f.text(x + 17, y + 4, available, 20, title, 13, WHITE);
+                    f.text(x + 17, y + 24, available, 18, hint, 11, DIM);
+                    if let Some(label) = retry {
+                        f.btn(right - 172, y + 11, 98, 28, label, "steam_polling_retry", KEY);
+                    }
+                    f.toggle(right - 57, y + 13, enabled, action);
+                }
             }
             _ => {
                 f.text(209, 58, 430, 32, "组件管理", 20, WHITE).bold = true;

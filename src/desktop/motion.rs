@@ -1,6 +1,7 @@
 use super::*;
 type S = &'static str;
 
+#[derive(Clone, Copy)]
 pub(super) enum Kind {
     Section,
     Slider(f64, S, S),
@@ -12,14 +13,15 @@ pub(super) enum Kind {
     MsCurveCanvas,
     MsStabButtons,
 }
+#[derive(Clone, Copy)]
 pub(super) struct Field {
     pub(super) label: S,
     pub(super) key: S,
-    lo: i32,
-    hi: i32,
-    default: i32,
-    kind: Kind,
-    condition: Option<(S, &'static [i32])>,
+    pub(super) lo: i32,
+    pub(super) hi: i32,
+    pub(super) default: i32,
+    pub(super) kind: Kind,
+    pub(super) condition: Option<(S, &'static [i32])>,
 }
 pub(super) fn section(label: S) -> Field {
     Field {
@@ -122,7 +124,7 @@ impl Field {
             _ => 54,
         }
     }
-    fn number(&self, n: i32) -> String {
+    pub(super) fn number(&self, n: i32) -> String {
         let Kind::Slider(scale, _, _) = self.kind else {
             return n.to_string();
         };
@@ -138,7 +140,7 @@ impl Field {
             0.
         }
     }
-    fn parse(&self, v: &str) -> Result<i32, String> {
+    pub(super) fn parse(&self, v: &str) -> Result<i32, String> {
         let Kind::Slider(scale, unit, _) = self.kind else {
             return Err("此项不支持数字输入".into());
         };
@@ -158,9 +160,6 @@ struct Page {
     ms_passthrough: Option<bool>,
     rows: Vec<(i32, Field, i32)>,
     height: i32,
-}
-pub(super) fn supported(mode: &str) -> bool {
-    matches!(mode, "mouse_region" | "flickstick" | "joystick_mouse" | "joystick_move" | "absolute_mouse" | "mouse_joystick" | "dpad" | "scrollwheel" | "2dscroll" | "four_buttons")
 }
 fn page(p: &Profile, set: usize, g: &str) -> Option<Page> {
     page_with_ms(p, set, g, 0)
@@ -372,8 +371,11 @@ impl Desk {
                 f.text(x, y, w, h, a.label, 20, WHITE).bold = true;
                 continue;
             }
-            f.tile(x, y, w, h, 0x23262e);
+            let bg=f.tile(x, y, w, h, 0x23262e);
             let k = a.key;
+            if !k.is_empty() && matches!(a.kind,Kind::Choice(_) | Kind::Slider(..) | Kind::Toggle){
+                bg.help_key=format!("field:{k}").into();
+            }
             match a.kind {
                 Kind::Picker => {
                     gyro::draw(f, p, set, gyro::source(u), x + 12, y + 6, w - 24);
@@ -593,7 +595,7 @@ impl Desk {
     }
 
     pub(super) fn ms_reset_action(&mut self, u: &Studio, profile: &Profile, op: &str) -> Result<(), String> {
-        if self.ms_calib_open || !self.edit.is_empty() || self.group != "gyro"
+        if self.ms_calib_open || !self.edit.is_empty() || (self.group != "gyro" && !self.inline.ms())
             || !matches!(u.get_gyro(), 1 | 2 | 3 | 5)
             || page_with_ms(profile, u.get_set_index() as usize, "gyro", self.ms_selected_pt)
                 .is_none_or(|page| page.ms_passthrough.is_none())
@@ -745,7 +747,7 @@ mod tests {
     }
     #[test]
     fn live_sync_stays_unblocked_in_group_and_props_settings() {
-        for open in ["", "group", "props", "option", "groupmode", "vibration", "cursor", "picker"] {
+        for open in ["", "group", "props", "option", "groupmode", "vibration", "layoutedit", "overview", "picker"] {
             assert!(
                 !super::popup_blocks_live_sync(open, ""),
                 "{open} should not block live VDF sync"

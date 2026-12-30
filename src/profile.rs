@@ -7,15 +7,28 @@ pub struct Binding {
     pub trigger: String,
     // Read from this activator when parsing, not from the last open menu.
     pub chord_button: Option<Box<str>>,
+    pub chord_mask: Option<i64>,
     pub output: String,
     pub preset: Option<u32>,
     pub span: Range<usize>,
 }
+// Index the extra active modeshift links once per document. Never parse a
+// whole profile for each of the alternate controls on every frame.
+#[derive(Clone)]
+pub(crate) struct Shift {
+    pub source: String,
+    pub id: String,
+    pub modifiers: Vec<String>,
+    pub mode: String,
+    pub menu: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Set {
     pub id: String,
     pub title: String,
     pub rows: Vec<Binding>,
+    pub(crate) shifts: Vec<Shift>,
 }
 #[derive(Clone)]
 pub struct Profile {
@@ -24,6 +37,24 @@ pub struct Profile {
     pub controller: String,
     pub text: String,
 }
+// Steam stores physical mode-shift modifiers independently of the
+// behavior currently assigned to the same control.
+const SHIFT_KEYS: &[(&str, &str)] = &[
+    ("方向左", "dpad_west"), ("方向右", "dpad_east"),
+    ("方向上", "dpad_north"), ("方向下", "dpad_south"),
+    ("下方键", "button_a"), ("右方键", "button_b"),
+    ("左方键", "button_x"), ("上方键", "button_y"),
+    ("左摇杆按下", "left_stick_click"), ("右摇杆按下", "right_stick_click"),
+    ("左扳机", "left_trigger"), ("右扳机", "right_trigger"),
+    ("左扳机软拉", "left_trigger_threshold"), ("右扳机软拉", "right_trigger_threshold"),
+    ("左触控板", "left_click"), ("触控板", "right_click"),
+    ("左触控板触摸", "left_trackpad_touch"), ("右触控板触摸", "right_trackpad_touch"),
+];
+
+pub(crate) fn shift_key(name: &str) -> Option<&'static str> {
+    SHIFT_KEYS.iter().find(|&&(label, _)| label == name).map(|&(_, key)| key)
+}
+
 pub(crate) fn source(group: &str, key: &str) -> String {
     let k = key.to_ascii_lowercase();
     if group == "gyro" {
@@ -31,7 +62,11 @@ pub(crate) fn source(group: &str, key: &str) -> String {
             return format!("陀螺仪{d}");
         }
     }
-    if let Some(n) = crate::stick::name(group, &k) {
+    let stick_key=match k.as_str(){
+        "button_y"=>"dpad_north","button_a"=>"dpad_south",
+        "button_x"=>"dpad_west","button_b"=>"dpad_east",_=>&k
+    };
+    if let Some(n) = crate::stick::name(group, stick_key) {
         return n.to_owned();
     }
     let prefix = match group {
@@ -68,8 +103,18 @@ pub(crate) fn source(group: &str, key: &str) -> String {
         "click" if group == "right_trackpad" => "触控板",
         "button_escape" => "菜单",
         "button_menu" => "返回",
-        "click" | "soft_pull" if group == "left_trigger" => "左扳机",
-        "click" | "soft_pull" if group == "right_trigger" => "右扳机",
+        "click" | "full_pull" if group == "left_trigger" => "左扳机",
+        "click" | "full_pull" if group == "right_trigger" => "右扳机",
+        "edge" | "soft_pull" if group == "left_trigger" => "左扳机软拉",
+        "edge" | "soft_pull" if group == "right_trigger" => "右扳机软拉",
+        "button_y" if group == "dpad" => "方向上",
+        "button_a" if group == "dpad" => "方向下",
+        "button_x" if group == "dpad" => "方向左",
+        "button_b" if group == "dpad" => "方向右",
+        "dpad_north" if group == "button_diamond" => "上方键",
+        "dpad_south" if group == "button_diamond" => "下方键",
+        "dpad_west" if group == "button_diamond" => "左方键",
+        "dpad_east" if group == "button_diamond" => "右方键",
         "button_a" => "下方键",
         "button_b" => "右方键",
         "button_x" => "左方键",
@@ -102,13 +147,20 @@ fn gyro_direction(key: &str) -> Option<&'static str> {
     }
 }
 pub(crate) fn active_key(group: &str, mode: &str, key: &str) -> bool {
+    if matches!(group, "button_diamond" | "dpad") && matches!(mode,"four_buttons" | "buttons" | "dpad") {
+        if gyro_direction(key).is_some() { return mode == "dpad"; }
+        if matches!(key,"button_a" | "button_b" | "button_x" | "button_y") { return mode != "dpad"; }
+    }
     if group == "gyro" && gyro_direction(key).is_some() {
-        return mode == "dpad";
+        return matches!(mode,"dpad" | "2dscroll");
+    }
+    if crate::stick::SOURCES.contains(&group) && matches!(key,"button_a"|"button_b"|"button_x"|"button_y"){
+        return mode=="four_buttons";
     }
     if crate::stick::name(group, key).is_some() {
         // A previous WASD layout can remain in inputs while an analog
         // behavior is selected. Only the center click is shared by both.
-        return mode == "dpad";
+        return matches!(mode,"dpad" | "2dscroll");
     }
     if group.ends_with("trackpad") {
         match key {
@@ -136,7 +188,7 @@ fn trigger(s: &str) -> String {
     }
     .to_owned()
 }
-fn preset_id(raw: &str) -> Option<u32> {
+pub(crate) fn preset_id(raw: &str) -> Option<u32> {
     let mut fields = raw.split(',').next()?.split_whitespace();
     if !fields.next()?.eq_ignore_ascii_case("controller_action")
         || !fields.next()?.eq_ignore_ascii_case("change_preset")
@@ -190,7 +242,13 @@ fn output(raw: &str, titles: &HashMap<u32, String>) -> String {
                 "left_trackpad" => "左触控板",
                 "right_trackpad" => "右触控板",
                 "center_trackpad" => "中触控板（整板）",
-                _ => "触控板",
+                "button_diamond" => "正面按键",
+                "dpad" => "方向键",
+                "left_trigger" => "左扳机",
+                "right_trigger" => "右扳机",
+                "gyro" => "陀螺仪",
+                "left_gyro" => "左侧陀螺仪",
+                _ => arg,
             }
         ),
         _ => "进阶指令".into(),
@@ -291,13 +349,21 @@ impl Profile {
                             for b in real_bindings(list) {
                                 if let Some(raw) = &b.value {
                                     rows.push(Binding {
-                                        source: source(group, &input.name),
+                                        source: if group == "switch" && raw.starts_with("mode_shift ") {
+                                            SHIFT_KEYS.iter().find(|&&(_, key)| key.eq_ignore_ascii_case(&input.name))
+                                                .map(|&(label, _)| label.to_owned())
+                                                .unwrap_or_else(|| source(group, &input.name))
+                                        } else {
+                                            source(group, &input.name)
+                                        },
                                         trigger: trigger(&act.name),
                                         chord_button: act.get("settings")
                                             .and_then(|s| s.get("chord_button"))
                                             .and_then(|s| s.value.as_deref())
                                             .filter(|v| !v.is_empty())
                                             .map(Box::from),
+                                        chord_mask: act.get("settings")
+                                            .and_then(|s| s.text("gyro_ratchet_button_mask").parse().ok()),
                                         output: output(raw, &titles),
                                         preset: preset_id(raw),
                                         span: b.span.clone(),
@@ -308,7 +374,27 @@ impl Profile {
                     }
                 }
             }
+            let mut shifts = Vec::new();
+            for link in p.get("group_source_bindings").into_iter().flat_map(|s| &s.children) {
+                let mut words = link.value.as_deref().unwrap_or("").split_whitespace();
+                let Some(src) = words.next() else { continue };
+                if words.next()!=Some("active") || !words.any(|w|w=="modeshift")
+                    || !crate::advanced::layout::shiftable(src) { continue; }
+                let Some(g) = groups.get(link.name.as_str()) else {continue};
+                let modifiers = rows.iter().filter_map(|b|{
+                    let mut tokens = text[b.span.clone()].trim_matches('"').split(',').next()?.split_whitespace();
+                    (tokens.next()==Some("mode_shift") && tokens.next()==Some(src)
+                        && tokens.next()==Some(link.name.as_str()) && tokens.next().is_none()).then(||b.source.clone())
+                }).collect();
+                let menu=crate::advanced::menus::resolve(&root,g);
+                shifts.push(Shift {
+                    source:src.into(),id:link.name.clone(),modifiers,
+                    mode:menu.unwrap_or(g).text("mode").to_owned(),
+                    menu:menu.map(|m|crate::advanced::menus::title(m).to_owned()),
+                });
+            }
             sets.push(Set {
+                shifts,
                 id: p.text("id").to_owned(),
                 title: title(&root, p),
                 rows,
@@ -404,7 +490,15 @@ fn edits_one_binding() {
     assert_eq!(q.sets[1].rows[1].output, "切换到「默认操作集」");
 }
 
+pub(crate) fn binding_token(cmd: &str) -> String {
+    if cmd.starts_with("mode_shift ") { vdf::quote(cmd) }
+    else { vdf::quote(&format!("{cmd}, , ")) }
+}
+
 pub(crate) fn retarget(token: &str, cmd: &str) -> String {
+    if cmd.starts_with("mode_shift ") && (!token.contains(',') || token.ends_with(", , \"")) {
+        return binding_token(cmd);
+    }
     let mut head = vdf::quote(cmd);
     if let Some((_, suffix)) = token
         .split_once(',')

@@ -167,6 +167,9 @@ impl Desk {
         logo.action = "title".into();
         f.text(51, 0, 215, 44, crate::WINDOW_TITLE, 13, WHITE).bold = true;
         f.btn(254, 7, 100, 30, "设置帮助", "help", ROW).ink = col(CYAN);
+        if !game {
+            mapping_switch(f, u, 362);
+        }
         let mut px = w - 225;
         for (i, g) in [
             "\u{e921}",
@@ -251,28 +254,13 @@ impl Desk {
         f.icon(mode_x - 40, 6, 34, 32, "\u{e72c}", "refresh", DIM);
         px = mode_x - 55;
         let ready = if game { self.flags[0] } else { self.flags[..3].iter().all(|b| *b) };
+        let (output_label, output_on) = output_badge(
+            running, u.get_stopping(), u.get_paused(), u.get_output_active(),
+            u.get_virtual_model() > 0, u.get_output_stage(),
+        );
         for (s, ok, act) in [
             (if ready { "组件就绪" } else { "待配置" }, ready, "nav:4"),
-            (
-                if u.get_stopping() {
-                    "正在停止"
-                } else if u.get_paused() {
-                    "输出已暂停"
-                } else if u.get_output_active() {
-                    if u.get_virtual_model() > 0 { "正在输出" } else { "确认虚拟手柄" }
-                } else if running {
-                    match u.get_output_stage() {
-                        0 => "正在启动",
-                        3 => "连接虚拟手柄",
-                        // An idle relay is normal for mouse-only layouts.
-                        _ => "",
-                    }
-                } else {
-                    "输出已停止"
-                },
-                document::output_state(u) == "已连接",
-                "output",
-            ),
+            (output_label, output_on, "output"),
             (
                 if self.flags.first() == Some(&true) {
                     "Steam 已安装"
@@ -291,6 +279,7 @@ impl Desk {
                 "refresh" => 94,
                 _ => 95,
             };
+            if !game && px - len < 588 { continue; }
             px -= len;
             f.boxy(px, 10, len, 25, ROW).action = if act == "output" { "details" } else { act }.into();
             f.dot(px + 10, 19, if ok { 0xa5d332 } else { MUTED });
@@ -329,9 +318,8 @@ impl Desk {
         f.tile(189, 45, w - 189, 51, BASE);
         f.tile(189, 96, w - 189, 1, EDGE);
         let primary_w = if u.get_timeline() { 164 } else { 126 };
-        let primary = w - primary_w - 50;
+        let primary = w - primary_w - 12;
         f.btn(primary, 54, primary_w, 34, document::shortcut(u), "apply", BLUE);
-        f.btn(w - 43, 54, 34, 34, "···", "more", ROW);
         let mut right = primary - 8;
         if !detached {
             right -= 110;
@@ -388,14 +376,20 @@ impl Desk {
 
         // Leave the right editor at its original height. Secondary information
         // folds into Details before the target picker or the set selector shrink.
-        let inner = w - if u.get_input_name().is_empty() { 0 } else { 435 };
+        let inner = w - if u.get_input_name().is_empty() && !self.right_commands(u) && self.popup != "shift" { 0 } else { 435 };
         f.tile(189, 97, inner - 189, 43, SIDE);
         f.tile(189, 140, inner - 189, 1, EDGE);
         let span = inner - 213;
-        let tabs_w = if span >= 740 { 208 } else { 146 };
-        let tabs_x = inner - 12 - tabs_w;
-        let set_w = if span >= 740 { 164 } else if span >= 535 { 114 } else { 78 };
-        let sets_x = tabs_x - set_w - 43;
+        // Keep the three layout tools reachable even beside the input inspector.
+        let (set_w, menu_w, layout_w, summary_w, gap) = match span {
+            750.. => (164, 98, 136, 101, 6),
+            600.. => (110, 84, 108, 82, 5),
+            _ => (70, 50, 93, 50, 4),
+        };
+        let summary_x = inner - 12 - summary_w;
+        let menu_x = summary_x - gap - menu_w;
+        let layout_x = menu_x - gap - layout_w;
+        let sets_x = layout_x - gap - set_w;
         let space = sets_x - 201;
         if game {
             let caption = if space >= 362 {
@@ -448,11 +442,82 @@ impl Desk {
         sets.verbatim = true;
         sets.font = 12;
         if !loaded { sets.ink = col(MUTED); }
-        f.icon(tabs_x - 39, 103, 31, 31, "\u{e713}", if loaded {"cursor"} else {""}, if loaded {INK} else {MUTED})
-            .bg = col(if loaded {KEY} else {ROW});
-        f.boxy(tabs_x, 101, tabs_w, 34, INPUT);
-        f.btn(tabs_x + 3, 104, 68, 28, "简易布局", "view:0", BLUE).font = 12;
-        f.btn(tabs_x + 73, 104, tabs_w - 76, 28,
-            if tabs_w > 150 { "在 Steam 中编辑" } else { "进阶布局" }, "native", ROW).font = 12;
+        let compact = span < 600;
+        for (x, width, label, command) in [
+            (layout_x, layout_w, "光标状态切换", "layoutedit:global"),
+            (menu_x, menu_w, if compact { "菜单" } else { "虚拟菜单" }, "layoutedit:menus"),
+            (summary_x, summary_w, if compact { "总览" } else { "映射总览" }, "overview"),
+        ] {
+            let b = f.btn(x, 103, width, 31, label, if loaded { command } else { "" }, ROW);
+            b.font = 12;
+            if !loaded { b.ink = col(MUTED); }
+        }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum MappingStatus { On, Off, Resuming, Stopping, Failed }
+
+pub(super) fn mapping_status(u: &Studio) -> MappingStatus {
+    use actions::PauseStatus;
+    let stopped = crate::hid::winusb::input_stopped();
+    let pause = actions::PAUSE.get();
+    if matches!(pause, PauseStatus::Resuming(_)) { MappingStatus::Resuming }
+    else if pause == PauseStatus::Waiting || u.get_stopping()
+        || (stopped && (u.get_running() || crate::hid::mapped::started())) { MappingStatus::Stopping }
+    else if stopped && pause == PauseStatus::Failed { MappingStatus::Failed }
+    else if !stopped && !u.get_paused() && u.get_running() { MappingStatus::On }
+    else { MappingStatus::Off }
+}
+
+pub(super) fn mapping_switch(f: &mut Frame, u: &Studio, x: i32) {
+    let current = mapping_status(u);
+    let on = current == MappingStatus::On;
+    let status = match current {
+        MappingStatus::On => "映射已开",
+        MappingStatus::Off => "映射已关",
+        MappingStatus::Stopping => "正在停止",
+        MappingStatus::Resuming => "正在恢复",
+        MappingStatus::Failed => "暂停未确认",
+    };
+    let action = "mappingtoggle";
+    let key = game_panel::emergency_key();
+    let chord = if u.get_stop_recording() { crate::i18n::tr("请按快捷键") }
+        else if key == 0 { crate::i18n::tr("快捷键不可用") }
+        else { game_panel::display_key(key).replace(' ', "") };
+    f.btn(x, 7, 76, 30, status, action, ROW).ink = col(if on { CYAN } else { WHITE });
+    f.btn(x + 76, 7, 98, 30, chord, "stoprecord", if u.get_stop_recording() { BLUE } else { KEY }).font = 11;
+    f.toggle(x + 179, 12, on, action);
+}
+
+fn output_badge(running: bool, stopping: bool, paused: bool, active: bool, identified: bool, stage: i32) -> (&'static str, bool) {
+    if !stopping && !paused && active && identified {
+        return ("正在输出", true);
+    }
+    let label = if stopping {
+        "正在停止"
+    } else if paused {
+        "输出已暂停"
+    } else if active {
+        "确认虚拟手柄"
+    } else if running {
+        match stage {
+            0 => "正在启动",
+            3 => "连接虚拟手柄",
+            // An idle relay is normal for mouse-only layouts.
+            _ => "",
+        }
+    } else {
+        "输出已停止"
+    };
+    (label, false)
+}
+
+#[test]
+fn output_light_tracks_active_output_without_waiting_for_button_readback() {
+    assert_eq!(output_badge(true,false,false,true,true,4), ("正在输出",true));
+    assert_eq!(output_badge(true,false,false,true,false,4), ("确认虚拟手柄",false));
+    assert_eq!(output_badge(true,false,true,true,true,4), ("输出已暂停",false));
+    assert_eq!(output_badge(true,true,false,true,true,4), ("正在停止",false));
+    assert_eq!(output_badge(false,false,false,false,false,0), ("输出已停止",false));
 }
