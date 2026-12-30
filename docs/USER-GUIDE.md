@@ -4,7 +4,7 @@
 
 ## First launch
 
-1. On 64-bit Windows, run `SISR-Studio-Setup-win-x64.exe` or extract the entire portable ZIP. Connect your controller via USB or Bluetooth.
+1. On 64-bit Windows, run the **Setup** EXE or extract the entire **Portable** ZIP. Connect your controller via USB or Bluetooth.
 2. Add `SISR Studio.exe` to Steam as a non-Steam game. Enable Steam Input for it, leave launch options blank and start Studio from your library.
 3. Enable **Steam layout sync** under **Components**. This enables local debugging in Steam. If prompted, restart Steam and relaunch Studio from your library.
 

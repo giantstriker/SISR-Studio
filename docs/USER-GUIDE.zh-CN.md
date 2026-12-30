@@ -4,7 +4,7 @@
 
 ## 首次使用
 
-1. 在 64 位 Windows 上运行 `SISR-Studio-Setup-win-x64.exe`，或完整解压便携版。用 USB 或蓝牙连接手柄。
+1. 在 64 位 Windows 上运行文件名含 **Setup** 的安装包，或完整解压 **Portable** 便携版。用 USB 或蓝牙连接手柄。
 2. 将 `SISR Studio.exe` 作为非 Steam 游戏添加到 Steam 库，为它启用 Steam Input。启动选项留空，从库中启动 Studio。
 3. 在「组件管理」启用「Steam 布局同步」。这会开启 Steam 本地调试。若提示重启 Steam，重启后从库中重新打开 Studio。
 
