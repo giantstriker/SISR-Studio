@@ -1842,10 +1842,19 @@ impl Desk {
                         return Err("请重新解压完整的便携包".into());
                     }
                     let is_hidhide = matches!(k, "installhidhide" | "repairhidhide");
+                    let ready = self.driver_ready[usize::from(is_hidhide)];
+                    if !components::needs_driver(ready, k.starts_with("repair")) {
+                        return Ok(());
+                    }
+                    if crate::hid::switcher::taking() || crate::hid::switcher::transitioning()
+                        || crate::hid::switcher::restoring() || crate::hid::kbm_guard::remaining_secs() > 0
+                    {
+                        return Err("请先恢复直接访问并结束键鼠屏蔽，再安装驱动。".into());
+                    }
                     let ok_confirm = if k == "repairusbip" {
                         ask("重新安装 USB/IP 会暂时中断虚拟手柄连接，是否继续？")
                     } else if k == "repairhidhide" {
-                        ask("重新安装 HidHide 将清理原有配置并重装驱动，是否继续？")
+                        ask("修复 HidHide 时手柄可能短暂断开。继续吗？")
                     } else {
                         true
                     };

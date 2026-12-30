@@ -1,12 +1,18 @@
 #![windows_subsystem = "windows"]
 //! Native Win32 Rust uninstaller for SISR Studio (~0.3 MB, zero .NET runtime).
-//! Restores physical gamepad drivers via GIH.Switch.exe --restore, optionally
+//! Restores physical gamepad drivers via GIH.Switch.exe --restore-if-idle, optionally
 //! uninstalls HidHide & USB/IP drivers, removes shortcuts & registry entries,
 //! and removes only the installed payload, preserving user data and backups.
 
 #[path = "../installer/payload.rs"]
 mod payload;
 mod cleanup;
+#[path = "../installer/driver_support.rs"]
+mod driver_support;
+#[path = "../installer/session.rs"]
+mod session;
+
+const APP: &str = "SISR Studio.exe";
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -70,7 +76,6 @@ const CLEARTYPE_QUALITY: u32 = 5;
 const TRANSPARENT: i32 = 1;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
-const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002usize as HKEY;
@@ -143,6 +148,11 @@ struct PROCESSENTRY32W {
 
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn EnumWindows(callback: unsafe extern "system" fn(HWND, LPARAM) -> i32, param: LPARAM) -> i32;
+    fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
+    fn IsWindowVisible(hwnd: HWND) -> i32;
+    fn GetWindow(hwnd: HWND, cmd: u32) -> HWND;
+    fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max: i32) -> i32;
     fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
     fn CreateWindowExW(
         ex: u32, cls: *const u16, title: *const u16, style: u32,
@@ -195,18 +205,12 @@ unsafe extern "system" {
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
     fn QueryFullProcessImageNameW(proc: HANDLE, flags: u32, path: *mut u16, size: *mut u32) -> i32;
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
-    fn TerminateProcess(proc: HANDLE, code: u32) -> i32;
     fn WaitForSingleObject(handle: HANDLE, ms: u32) -> u32;
-    fn CloseHandle(handle: HANDLE) -> i32;
 }
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn RegOpenKeyExW(hkey: HKEY, sub: *const u16, opt: u32, sam: u32, out: *mut HKEY) -> i32;
-    fn RegEnumKeyExW(
-        hkey: HKEY, idx: u32, name: *mut u16, len: *mut u32,
-        res: *mut u32, cls: *mut u16, cls_len: *mut u32, ft: *mut c_void,
-    ) -> i32;
     fn RegQueryValueExW(
         hkey: HKEY, name: *const u16, res: *mut u32, typ: *mut u32,
         data: *mut u8, len: *mut u32,
@@ -271,53 +275,26 @@ fn post_progress(hwnd: usize, pct: i32, text: &str) {
     unsafe { PostMessageW(hwnd as HWND, WM_APP_PROGRESS, 0, 0) };
 }
 
-fn own_process(app: &Path, name: &str, path: &Path) -> bool {
-    ["sisr studio.exe", "gih.mapped.exe"].contains(&name)
-        && app.join(name).as_os_str().eq_ignore_ascii_case(path.as_os_str())
-}
-
-fn close_app_processes(app: &Path) {
-    let my_pid = std::process::id();
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snap.is_null() || snap as isize == -1 {
-        return;
-    }
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
-        loop {
-            if entry.th32_process_id != my_pid {
-                let len = entry.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(0);
-                let exe = OsString::from_wide(&entry.sz_exe_file[..len])
-                    .to_string_lossy()
-                    .to_ascii_lowercase();
-                if matches!(exe.as_str(), "sisr studio.exe" | "gih.mapped.exe") {
-                    let h = unsafe {
-                        OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE
-                            | PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32_process_id)
-                    };
-                    if !h.is_null() {
-                        let mut buffer = vec![0u16; 32768];
-                        let mut len = buffer.len() as u32;
-                        if unsafe { QueryFullProcessImageNameW(h, 0, buffer.as_mut_ptr(), &mut len) } != 0 {
-                            let path = PathBuf::from(OsString::from_wide(&buffer[..len as usize]));
-                            if own_process(app, &exe, &path) {
-                                unsafe {
-                                    TerminateProcess(h, 0);
-                                    WaitForSingleObject(h, 2500);
-                                }
-                            }
-                        }
-                        unsafe { CloseHandle(h) };
-                    }
-                }
+// A user declining the save prompt must never lose their layout. Also leave a
+// different installation's active controller session and driver settings alone.
+fn close_app_processes(app: &Path) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    let apps = session::instances(app)?;
+    let _ = session::helpers(app)?;
+    // Unlike Setup, uninstall has no legacy force-close action.
+    session::wait_for_close(&apps, session::BUDGET, || Ok(()), |_| None)?;
+    session::ensure_idle(app)?;
+    let helpers = session::helpers(app)?;
+    let started = Instant::now();
+    for helper in &helpers {
+        while !helper.exited()? {
+            if started.elapsed() >= Duration::from_secs(15) {
+                return Err("手柄组件仍在运行。请等待手柄恢复，正常退出 Studio 后重试。".into());
             }
-            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
-                break;
-            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
-    unsafe { CloseHandle(snap) };
+    session::ensure_helpers_idle(app)
 }
 
 fn run_hidden(exe: &Path, args: &[&str]) -> Result<(), String> {
@@ -348,57 +325,6 @@ fn restore_must_succeed() {
     assert!(check_exit(None, false).is_err());
     assert!(check_exit(Some(3010), true).is_ok());
 }
-fn find_hidhide_product_codes() -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    for root in [
-        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
-        "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
-    ] {
-        let mut hroot: HKEY = null_mut();
-        match unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(root).as_ptr(), 0, KEY_READ, &mut hroot) } {
-            0 => (),
-            2 | 3 => continue,
-            rc => return Err(format!("无法读取驱动注册信息 ({rc})")),
-        }
-        let mut idx = 0u32;
-        loop {
-            let mut name_buf = [0u16; 256];
-            let mut name_len = name_buf.len() as u32;
-            let rc = unsafe {
-                RegEnumKeyExW(
-                    hroot, idx, name_buf.as_mut_ptr(), &mut name_len,
-                    null_mut(), null_mut(), null_mut(), null_mut(),
-                )
-            };
-            if rc == 259 { break; } // ERROR_NO_MORE_ITEMS
-            if rc != 0 {
-                unsafe { RegCloseKey(hroot) };
-                return Err(format!("无法枚举驱动注册信息 ({rc})"));
-            }
-            idx += 1;
-            let sub_name = OsString::from_wide(&name_buf[..name_len as usize])
-                .to_string_lossy()
-                .into_owned();
-            if !(sub_name.starts_with('{') && sub_name.ends_with('}')) {
-                continue;
-            }
-            let mut hsub: HKEY = null_mut();
-            if unsafe { RegOpenKeyExW(hroot, name_buf.as_ptr(), 0, KEY_READ, &mut hsub) } == 0 {
-                if let (Some(display), Some(publisher)) = (
-                    reg_string(hsub, "DisplayName"), reg_string(hsub, "Publisher")
-                ) && payload::is_hidhide_msi(&sub_name, &display, &publisher)
-                    && !out.iter().any(|s: &String| s.eq_ignore_ascii_case(&sub_name))
-                {
-                    out.push(sub_name);
-                }
-                unsafe { RegCloseKey(hsub) };
-            }
-        }
-        unsafe { RegCloseKey(hroot) };
-    }
-    Ok(out)
-}
-
 fn registration_matches(root: &Path, location: &str, command: &str) -> bool {
     let command = command.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(command);
     fn same_path(expected: &Path, recorded: &str) -> bool {
@@ -463,20 +389,28 @@ fn do_uninstall(hwnd: usize, app_dir: PathBuf, remove_drivers: bool) {
     };
     let switcher = app_dir.join("GIH.Switch.exe");
     post_progress(hwnd, 15, "正在关闭此目录中的 SISR Studio...");
-    // --restore signals the existing Switcher and waits for its lease.
-    close_app_processes(&app_dir);
+    if let Err(e) = close_app_processes(&app_dir) {
+        return fail(hwnd, &e);
+    }
 
     post_progress(hwnd, 35, "正在恢复实体手柄原生驱动...");
-    if let Err(e) = run_hidden(&switcher, &["--restore"]) {
+    if let Err(e) = run_hidden(&switcher, &["--restore-if-idle"]) {
         return fail(hwnd, &format!("手柄恢复失败（{e}）。已保留程序和恢复资料，请检查设备后重试。"));
     }
+    if let Err(e) = session::ensure_idle(&app_dir).and_then(|_| session::ensure_helpers_idle(&app_dir)) {
+        return fail(hwnd, &e);
+    }
     if remove_drivers {
+        let _guard = match driver_support::DriverGate::acquire() {
+            Ok(g) => g,
+            Err(e) => return fail(hwnd, &e),
+        };
         let usbip = match usbip_uninstaller() {
             Ok(path) => path,
             Err(e) => return fail(hwnd, &e),
         };
         post_progress(hwnd, 55, "正在卸载 HidHide 与 USB/IP 驱动...");
-        let codes = match find_hidhide_product_codes() {
+        let codes = match driver_support::hidhide_products() {
             Ok(codes) => codes,
             Err(e) => return fail(hwnd, &e),
         };

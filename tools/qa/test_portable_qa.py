@@ -111,6 +111,20 @@ class PortableChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'payload'):
             shipping['check_payload'](bytes(64) + b'changed ZIP' + footer, payload)
 
+    def test_staged_installer_must_embed_the_matching_digest_in_its_stub(self):
+        check = shipping['check_payload']
+        payload = b'example ZIP'
+        digest = shipping['digest'](payload)
+        footer = b'SISRPAYL' + (64).to_bytes(8, 'little')
+        with patch.dict(check.__globals__, {'pe_check': lambda data: {'architecture': 'x64'}}):
+            good = digest.upper().encode('ascii') + payload + footer
+            self.assertEqual(check(good, payload, require_digest=True), digest)
+            for stub in (bytes(64), b'0' * 64):
+                old = stub + payload + footer
+                self.assertEqual(check(old, payload), digest)
+                with self.assertRaisesRegex(ValueError, 'embedded ZIP digest'):
+                    check(old, payload, require_digest=True)
+
     def test_mapping_checks_must_be_present_and_complete(self):
         check = qa['stick_results']
         log = fixture_log()

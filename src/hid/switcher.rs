@@ -421,6 +421,8 @@ fn result_message(code: u32) -> String {
     match code {
         1 => "设备或驱动检查失败，请确认仅连接一只受支持的实体 USB 手柄",
         2 => "未取得管理员权限，未切换驱动",
+        3 if crate::driver_status::hidhide() != crate::driver_status::State::Ready =>
+            "HidHide 未就绪，请先到「组件管理」安装 HidHide",
         3 => "无法确认已恢复，请接回原端口并单独运行 GIH.Switch.exe",
         4 => "另一个驱动切换任务正在运行",
         5 => "20 秒内未收到有效报告，已回退到原生 HID",

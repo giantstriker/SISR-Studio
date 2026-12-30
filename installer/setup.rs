@@ -129,10 +129,6 @@ unsafe extern "system" {
         hkey: HKEY, sub: *const u16, res: u32, cls: *const u16, opt: u32,
         sam: u32, sec: *const c_void, out: *mut HKEY, disp: *mut u32,
     ) -> i32;
-    fn RegEnumKeyExW(
-        hkey: HKEY, idx: u32, name: *mut u16, len: *mut u32,
-        res: *mut u32, cls: *mut u16, cls_len: *mut u32, ft: *mut c_void,
-    ) -> i32;
     fn RegQueryValueExW(
         hkey: HKEY, name: *const u16, res: *mut u32, typ: *mut u32,
         data: *mut u8, len: *mut u32,
@@ -184,63 +180,6 @@ fn run_hidden(exe: &Path, args: &[&str]) -> i32 {
         .unwrap_or(-1)
 }
 
-fn hklm_key_exists(sub: &str) -> bool {
-    let mut h: HKEY = null_mut();
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(sub).as_ptr(), 0, KEY_READ, &mut h) } == 0 {
-        unsafe { RegCloseKey(h) };
-        true
-    } else {
-        false
-    }
-}
-
-fn find_hidhide_product_codes() -> Vec<String> {
-    let mut out = Vec::new();
-    for root in [
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-    ] {
-        let mut hroot: HKEY = null_mut();
-        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(root).as_ptr(), 0, KEY_READ, &mut hroot) } != 0 {
-            continue;
-        }
-        let mut idx = 0u32;
-        loop {
-            let mut name_buf = [0u16; 256];
-            let mut name_len = name_buf.len() as u32;
-            let rc = unsafe {
-                RegEnumKeyExW(
-                    hroot, idx, name_buf.as_mut_ptr(), &mut name_len,
-                    null_mut(), null_mut(), null_mut(), null_mut(),
-                )
-            };
-            if rc != 0 {
-                break;
-            }
-            idx += 1;
-            let sub_name = OsString::from_wide(&name_buf[..name_len as usize])
-                .to_string_lossy()
-                .into_owned();
-            if !(sub_name.starts_with('{') && sub_name.ends_with('}')) {
-                continue;
-            }
-            let mut hsub: HKEY = null_mut();
-            if unsafe { RegOpenKeyExW(hroot, name_buf.as_ptr(), 0, KEY_READ, &mut hsub) } == 0 {
-                let display = usbip::reg_string(hsub, "DisplayName").unwrap_or_default();
-                let publisher = usbip::reg_string(hsub, "Publisher").unwrap_or_default();
-                if payload::is_hidhide_msi(&sub_name, &display, &publisher)
-                    && !out.iter().any(|c: &String| c.eq_ignore_ascii_case(&sub_name))
-                {
-                    out.push(sub_name);
-                }
-                unsafe { RegCloseKey(hsub) };
-            }
-        }
-        unsafe { RegCloseKey(hroot) };
-    }
-    out
-}
-
 const APP: &str = "SISR Studio.exe";
 const REPARSE_POINT: u32 = 0x400;
 
@@ -279,7 +218,10 @@ fn check_path(path: &Path) -> Result<(), String> {
 // The uninstaller deliberately keeps these diagnostics. A pending removal
 // of its renamed image must not prevent reinstalling before the next reboot.
 fn retained_runtime_file(name: &OsStr) -> bool {
-    if ["engine.log", "winusb-errors.log", "winusb-errors.log.1", "cycle.log", "native-panic.log"]
+    if ["engine.log", "winusb-errors.log", "winusb-errors.log.1", "cycle.log", "native-panic.log",
+        "check.txt", "motion-check.txt", "rumble-check.txt", "stick-check.txt", "switch-check.txt",
+        "mapped-live.txt", "mapped-loopback.txt", "probe.txt", "qa-hints.log", "qa-ui-strings.json",
+        "qa-ui-metrics.json"]
         .iter().any(|s| name.eq_ignore_ascii_case(s))
     {
         return true;
@@ -380,7 +322,7 @@ fn copy_exclusive(src: &Path, dst: &Path) -> Result<(), String> {
         .map_err(|e| format!("复制 {} 失败：{e}", src.display()))
 }
 
-fn recover_existing(target: &Path, stage: &Path, restore: impl FnOnce(&Path) -> i32) -> Result<(), String> {
+fn recover_existing(target: &Path, stage: &Path, restore: impl FnOnce(&Path) -> Result<i32, String>) -> Result<(), String> {
     // GIH.Switch uses AppContext.BaseDirectory/Data and the machine HKLM
     // journal. Only copy the existing device information, never remove it.
     let data = target.join("Data");
@@ -396,7 +338,7 @@ fn recover_existing(target: &Path, stage: &Path, restore: impl FnOnce(&Path) -> 
             }
         }
     }
-    let code = restore(&stage.join("GIH.Switch.exe"));
+    let code = restore(&stage.join("GIH.Switch.exe"))?;
     if code == 4 {
         return Err("另一手柄会话正在运行或恢复中。未中断该会话，请稍后重试。".into());
     }
@@ -571,6 +513,12 @@ fn extract_payload(staging: &Path) -> Result<(), String> {
     };
     save().map_err(|e| format!("写入临时压缩包失败：{e}"))?;
 
+    // Pin the verified archive against replacement until both extractors finish.
+    use std::os::windows::fs::OpenOptionsExt;
+    let archive = File::options().read(true).share_mode(1).open(&zip)
+        .map_err(|e| format!("读取安装包失败：{e}"))?;
+    checksum::verify(&archive, option_env!("SISR_SETUP_ZIP_SHA256"))?;
+
     // Extract only literal manifest entries. A failed tar extraction can leave
     // partial files, so the PowerShell fallback re-extracts every known entry.
     let tar = system_dir().join("tar.exe");
@@ -631,6 +579,18 @@ fn set_reg_dword(hkey: HKEY, name: &str, value: u32) -> bool {
     }
 }
 
+fn existing_install_dir() -> Option<PathBuf> {
+    let mut key: HKEY = null_mut();
+    let sub = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SISRStudio");
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
+        return None;
+    }
+    let path = usbip::reg_string(key, "InstallLocation");
+    unsafe { RegCloseKey(key) };
+    let dir = PathBuf::from(path?);
+    (check_destination(&dir).ok()? && existing(&dir.join("Uninstall.exe"), false).ok()?).then_some(dir)
+}
+
 fn register_uninstall(install_dir: &Path, exe_path: &Path, uninst_exe: &Path) -> bool {
     let mut hkey: HKEY = null_mut();
     let rc = unsafe {
@@ -674,8 +634,13 @@ fn create_shortcut(lnk_path: &Path, target_exe: &Path, work_dir: &Path) -> bool 
         && lnk_path.is_file()
 }
 
+mod checksum;
+mod driver_status;
+mod driver_support;
+mod drivers;
 mod flow;
 mod payload;
+mod session;
 mod studio_exit;
 mod ui;
 mod usbip;
@@ -685,7 +650,7 @@ use flow::{Drivers, Installed, Plan, Reporter, Step};
 fn version() -> &'static str {
     include_str!("../Cargo.toml").lines()
         .find_map(|s| s.strip_prefix("version = \"").and_then(|v| v.strip_suffix('"')))
-        .unwrap_or("0.3.0-beta")
+        .unwrap_or("0.3.1-beta")
 }
 
 fn driver_exit(label: &str, code: i32, msi: bool) -> Result<bool, String> {
@@ -696,53 +661,6 @@ fn driver_exit(label: &str, code: i32, msi: bool) -> Result<bool, String> {
     }
 }
 
-
-// Keep previously installed drivers by default. Each repair switch on the
-// first page authorizes replacement of that driver alone. Detection is fresh
-// when the transaction runs, including on a retry after a failed install.
-fn install_drivers(report: &Reporter, stage: &Path, target: &Path, repair: Drivers) -> Result<bool, String> {
-    let mut reboot = false;
-    report.step(Step::Drivers);
-    let codes = find_hidhide_product_codes();
-    let sys_drivers = system_dir().join("drivers");
-    let installed = !codes.is_empty() || sys_drivers.join("HidHide.sys").is_file()
-        || hklm_key_exists(r"SYSTEM\CurrentControlSet\Services\HidHide");
-    if !installed || repair.hidhide {
-        report.step(Step::HidHide);
-        studio_exit::ensure_idle(target)?;
-        studio_exit::ensure_helpers_idle(target)?;
-        if installed && codes.is_empty() {
-            return Err("未能确认 HidHide 安装记录。请保留现有驱动，或通过 Windows 设置卸载。".into());
-        }
-        for code in codes {
-            reboot |= driver_exit("旧版 HidHide 卸载", run_hidden(&system_dir().join("msiexec.exe"),
-                &["/x", &code, "/qn", "/norestart"]), true)?;
-        }
-        reboot |= driver_exit("HidHide 安装", run_hidden(&stage.join("Drivers/HidHide-1.5.230-x64.exe"),
-            &["/exenoui", "/qn", "/norestart"]), true)?;
-    }
-    let usbip_uninst = usbip::usbip_uninstaller();
-    let installed = sys_drivers.join("mausbip.sys").is_file()
-        || sys_drivers.join("usbip2_ude.sys").is_file()
-        || !matches!(&usbip_uninst, Ok(None))
-        || hklm_key_exists(r"SYSTEM\CurrentControlSet\Services\usbip2_ude")
-        || hklm_key_exists(r"SYSTEM\CurrentControlSet\Services\mausbip");
-    if !installed || repair.usbip {
-        report.step(Step::UsbIp);
-        studio_exit::ensure_idle(target)?;
-        studio_exit::ensure_helpers_idle(target)?;
-        if installed {
-            let old = usbip_uninst?.ok_or("未找到匹配的 USB/IP 卸载程序，请保留现有驱动或通过 Windows 设置卸载。")?;
-            driver_exit("旧版 USB/IP 卸载", run_hidden(&old,
-                &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]), false)?;
-        }
-        let code = run_hidden(&stage.join("Drivers/USBip-0.9.8.1-x64.exe"),
-            &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/RESTARTEXITCODE=3010"]);
-        // The bundled USB/IP installer uses the explicitly requested restart code.
-        if code == 3010 { reboot = true; } else { driver_exit("USB/IP 安装", code, false)?; }
-    }
-    Ok(reboot)
-}
 
 fn stage_and_update(report: &Reporter, plan: &Plan) -> Result<bool, String> {
     let target = &plan.dir;
@@ -755,16 +673,16 @@ fn stage_and_update(report: &Reporter, plan: &Plan) -> Result<bool, String> {
     if check_destination(target)? != updating {
         return Err("安装目录已变化，请重新检查后重试。".into());
     }
-    if updating || close_running {
+    let mut driver_plan = drivers::Preparation::default();
+    if updating || close_running || drivers::has_journal()? || existing(&target.join("Data/gih_state.json"),false)? {
         studio_exit::wait_helpers(report, target)?;
-        report.step(Step::Restore);
         studio_exit::ensure_idle(target)?;
-        recover_existing(target, &stage.0, |helper| run_hidden(helper, &["--restore-if-idle"]))?;
+        driver_plan.recover(report, target, &stage.0)?;
     }
     studio_exit::ensure_idle(target)?;
     studio_exit::ensure_helpers_idle(target)?;
     report.step(Step::Files);
-    publish(target, &stage.0, || install_drivers(report, &stage.0, target, plan.drivers))
+    publish(target, &stage.0, || driver_plan.install(report, &stage.0, target, plan.drivers))
 }
 
 fn do_install(report: &Reporter, plan: &Plan) -> Result<Installed, String> {
@@ -804,6 +722,35 @@ mod installer_tests {
         root: PathBuf,
         target: PathBuf,
         stage: PathBuf,
+    }
+
+    // Opt-in, read-only. Use a clean extracted copy, after the installer
+    // exits and before starting a new shielded session. Never execute a file
+    // from either the registered location or the supplied reference folder.
+    #[test]
+    #[ignore = "Set SISR_QA_INSTALLED_STAGE to the verified portable directory and disable shielding first"]
+    fn verify_installed_after_restore() {
+        let stage = PathBuf::from(std::env::var_os("SISR_QA_INSTALLED_STAGE").expect("portable directory"));
+        check_path(&stage).unwrap();
+        check_payload(&stage).unwrap();
+        let installed = existing_install_dir().expect("registered Studio installation");
+        assert!(!stage.canonicalize().unwrap().as_os_str()
+            .eq_ignore_ascii_case(installed.canonicalize().unwrap().as_os_str()));
+        for name in payload::FILES {
+            verified_copy(&stage.join(name), &installed.join(name), false).unwrap();
+        }
+        let mut key = null_mut();
+        let entry = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SISRStudio");
+        assert_eq!(unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, entry.as_ptr(), 0, KEY_READ, &mut key) }, 0);
+        let command = usbip::reg_string(key, "UninstallString");
+        let registered_version = usbip::reg_string(key, "DisplayVersion");
+        unsafe { RegCloseKey(key) };
+        assert_eq!(command, Some(format!("\"{}\"", installed.join("Uninstall.exe").display())));
+        assert_eq!(registered_version.as_deref(), Some(version()));
+        assert!(!drivers::has_journal().unwrap(), "HidHide recovery or active session");
+        assert_eq!(driver_status::hidhide(), driver_status::State::Ready);
+        assert_eq!(driver_status::usbip(), driver_status::State::Ready);
+        println!("Matched {} installed files, uninstall entry, version, recovery state and both drivers", payload::FILES.len());
     }
 
     #[test]
@@ -907,11 +854,28 @@ mod installer_tests {
                 assert_eq!(fs::read_to_string(f.stage.join(name)).unwrap(), name);
             }
             assert!(!f.stage.join("Data/settings.json").exists());
-            3
+            Ok(3)
         });
         assert!(result.is_err());
         f.installed(b"old");
         f.unchanged();
+    }
+
+    #[test]
+    fn repeated_upgrade_and_retry_preserve_layouts_and_clean_temp_files() {
+        let f = Fixture::new(true);
+        for i in 0..10 {
+            let original = if i == 0 { &b"old"[..] } else { &b"new"[..] };
+            let failed = publish(&f.target, &f.stage, || Err("driver unavailable".into()));
+            assert!(failed.is_err());
+            f.installed(original);
+            f.unchanged();
+            assert_eq!(publish(&f.target, &f.stage, || Ok(false)),Ok(false));
+            f.installed(b"new");
+            f.unchanged();
+            assert!(!fs::read_dir(&f.target).unwrap().any(|item|
+                item.unwrap().file_name().to_string_lossy().starts_with(".SISR-Setup-")));
+        }
     }
 
     #[test]
@@ -956,7 +920,8 @@ mod installer_tests {
         let f = Fixture::new(false);
         fs::create_dir_all(f.target.join("Data")).unwrap();
         let keep = ["Data/settings.json", "engine.log", "winusb-errors.log", "winusb-errors.log.1",
-            "cycle.log", "native-panic.log", "SISR-Uninstall-42-1798303020590030500.tmp"];
+            "cycle.log", "native-panic.log", "SISR-Uninstall-42-1798303020590030500.tmp",
+            "mapped-loopback.txt", "switch-check.txt", "probe.txt", "qa-ui-metrics.json"];
         for name in keep {
             fs::write(f.target.join(name), name).unwrap();
         }

@@ -347,6 +347,18 @@ fn install(file: &Path, exe: &Path, expected: &(u32, String)) -> Res<()> {
     registration::update_existing(file, exe, expected)
 }
 
+// The Steam client takes the 64-bit game ID for non-Steam shortcuts.
+// Live Input and VDF selection still use the 32-bit app ID.
+pub(crate) fn launch_uri(id: u32) -> String {
+    let game_id = (u64::from(id) << 32) | (2 << 24);
+    format!("steam://rungameid/{game_id}")
+}
+
+#[test]
+fn shortcut_launch_uri_preserves_high_bit_and_shortcut_marker() {
+    assert_eq!(launch_uri(0x8000_0000), "steam://rungameid/9223372036888330240");
+}
+
 pub fn start(u: &Studio) -> Res<()> {
     if u.get_dirty() || u.get_timeline() || u.get_running() {
         return Err("请先保存更改并停止当前输出".into());
@@ -356,10 +368,7 @@ pub fn start(u: &Studio) -> Res<()> {
         .map_err(|_| "无法读取 Steam 快捷方式，请确认库中已有 SISR Studio 或旧版入口")?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let (id, after) = update(&source, &exe)?;
-    let uri = PathBuf::from(format!(
-        "steam://rungameid/{}",
-        ((id as u64) << 32) | (2 << 24)
-    ));
+    let uri = PathBuf::from(launch_uri(id));
     if source == after {
         let _ = art::install();
         desktop::launch(&uri)?;
@@ -543,14 +552,15 @@ mod branding_tests {
     }
 }
 
-pub(crate) fn launch_registered() -> Res<u32> {
+pub(crate) fn registered_id() -> Res<u32> {
     let source =
         registration::read_library(path().ok_or("请先登录 Steam")?).map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let id = launch_id(&source, &exe)?;
-    desktop::launch(&PathBuf::from(format!(
-        "steam://rungameid/{}",
-        ((id as u64) << 32) | (2 << 24)
-    )))?;
+    launch_id(&source, &exe)
+}
+
+pub(crate) fn launch_registered() -> Res<u32> {
+    let id = registered_id()?;
+    desktop::launch(&PathBuf::from(launch_uri(id)))?;
     Ok(id)
 }

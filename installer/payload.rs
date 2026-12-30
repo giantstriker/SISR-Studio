@@ -38,24 +38,6 @@ pub const FILES: &[&str] = &[
     "Uninstall.exe",
 ];
 
-pub fn is_hidhide_msi(guid: &str, display: &str, publisher: &str) -> bool {
-    let Some(id) = guid.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
-        return false;
-    };
-    if id.len() != 36 || !id.bytes().enumerate().all(|(i, b)| {
-        if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
-    }) {
-        return false;
-    }
-    let vendor = publisher.trim().to_ascii_lowercase();
-    if !matches!(vendor.as_str(), "nefarius software solutions e.u." | "nefarius software solutions" | "nefarius") {
-        return false;
-    }
-    let name = display.trim().to_ascii_lowercase();
-    let simple = name.strip_prefix(&format!("{vendor} ")).unwrap_or(&name);
-    matches!(simple, "hidhide" | "hidhide (x64)" | "hidhide (x86)" | "hidhide (arm64)")
-}
-
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 
 // Keep the object alive (without thread ownership) until the last update,
@@ -67,7 +49,7 @@ pub fn installation_guard() -> Result<OwnedHandle, String> {
 fn reserve(name: &str) -> Result<OwnedHandle, String> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn CreateMutexW(attr: *mut std::ffi::c_void, owner: i32, name: *const u16) -> *mut std::ffi::c_void;
+        fn CreateMutexW(attr: *const std::ffi::c_void, owner: i32, name: *const u16) -> *mut std::ffi::c_void;
     }
     let name: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
     let raw = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
@@ -109,14 +91,4 @@ mod tests {
         assert!(reserve(&name).is_ok());
     }
 
-    #[test]
-    fn hidhide_has_to_be_the_vendor_driver_and_a_real_product_code() {
-        let guid = "{00000000-0000-0000-0000-000000000000}";
-        let vendor = "Nefarius Software Solutions e.U.";
-        assert!(is_hidhide_msi(guid, "HidHide", vendor));
-        assert!(is_hidhide_msi(guid, &format!("{vendor} HidHide (x64)"), vendor));
-        assert!(!is_hidhide_msi("{other}", "HidHide", vendor));
-        assert!(!is_hidhide_msi(guid, "Other HidHide", vendor));
-        assert!(!is_hidhide_msi(guid, "HidHide", "Other"));
-    }
 }

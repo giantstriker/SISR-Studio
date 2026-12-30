@@ -1858,26 +1858,35 @@ pub fn wire(
                     .join()
                     .unwrap_or_else(|_| Err("安装任务异常退出".into()));
                 d.detect();
-                let ok_done = result.is_ok();
+                let ok_done = matches!(result, Ok(false)) && d.flags[1..3].iter().all(|&b| b);
                 let msg = match result {
                     Err(e) => e,
-                    Ok(true) => "组件安装完成，建议重启生效。".into(),
+                    Ok(true) => "请保存工作并重启 Windows，之后重新检测手柄驱动。".into(),
                     Ok(false) if d.flags[1..3].iter().all(|&b| b) => {
                         "组件安装完成，检测通过。".into()
                     }
-                    Ok(false) => format!("组件安装完成。{}", d.settings.log),
+                    Ok(false) => "驱动尚未全部就绪。请重新检测，若仍不可用，请重启 Windows 后重试。".into(),
                 };
+                let pending = ok_done && crate::hid::switcher::recovery_pending();
+                let msg = if pending { "驱动已就绪，请到「手柄访问」重试「恢复直接访问」。".to_string() } else { msg };
                 u.set_status(msg.clone().into());
-                if ok_done
-                    && ask(
-                        "组件已安装/重装完成。\n\n需要重启 Steam 并重新启动 SISR Studio 以使驱动立即生效。\n是否现在自动重启 Steam 并重启本软件？",
-                    )
-                {
-                    restart_steam_and_studio();
-                    std::process::exit(0);
-                }
                 d.settings.log = msg;
                 d.last.clear();
+                if ok_done && !pending && u.window().is_visible()
+                    && ask(
+                        "驱动已就绪。若 Steam 未识别手柄，可在保存进度后重启。现在重启 Steam 和 Studio 吗？",
+                    )
+                {
+                    // The ordinary close callback owns unsaved edits, keyboard
+                    // recovery and the controller lease. A veto cancels restart.
+                    drop(d);
+                    if u.window().dispatch_event_with_result(slint::platform::WindowEvent::CloseRequested).is_ok()
+                        && !u.window().is_visible()
+                    {
+                        restart_steam_and_studio();
+                    }
+                    return;
+                }
             }
             let (access_changed, poll_action) = d.access.poll(&u);
             if access_changed {

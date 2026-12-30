@@ -82,7 +82,7 @@ fn list(f: &fs::File, n: u32) -> Result<Vec<String>, String> {
 
 fn open_error(code: Option<i32>) -> String {
     match code {
-        Some(2 | 3 | 55 | 1167) => "未检测到可用的手柄访问驱动。",
+        Some(2 | 3 | 55 | 1167) => "HidHide 未就绪。请在「组件管理」安装 HidHide，再重试。",
         Some(32 | 33 | 170) => "控制接口正被占用。请稍后重试。",
         Some(5) => "控制接口被占用或访问权限不足。请稍后重试。",
         _ => {

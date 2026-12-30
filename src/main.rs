@@ -7,6 +7,10 @@ mod catalog;
 mod controller;
 mod cli;
 mod desktop;
+#[path = "../installer/driver_status.rs"]
+mod driver_status;
+#[path = "../installer/driver_support.rs"]
+mod driver_support;
 mod diagnostic;
 mod edit;
 mod editor_files;

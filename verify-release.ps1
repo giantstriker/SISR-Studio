@@ -2,7 +2,7 @@
 # Checks: 1) Portable/Installer completeness & SHA-256 integrity
 #         2) Standalone driver installer sanity (no stripped MSIs)
 #         3) Go/Rust controller mode parity (xbox360/ds4/dualsense/edge/ns1pro/ns2pro)
-#         4) Live runtime 7-stage chain diagnostics (if installed)
+#         4) Optional local service inventory (independent of package checks)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -66,11 +66,12 @@ foreach ($f in $parityFiles) {
     Check "ns1pro wired in $f" $ok
 }
 
-Write-Host "`n=== 3. Live Machine 7-Stage Chain Status ===" -ForegroundColor Cyan
-$usbipSvc = (Get-Service usbip2_ude -ErrorAction SilentlyContinue) -ne $null
-$hidhideSvc = (Get-Service HidHide -ErrorAction SilentlyContinue) -ne $null
-Write-Host "  USBip service:   $usbipSvc"
-Write-Host "  HidHide service: $hidhideSvc"
+Write-Host "`n=== 3. Local driver services (inventory only) ===" -ForegroundColor Cyan
+foreach ($serviceName in 'usbip2_ude','usbip2_filter','HidHide') {
+    $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+    $status = if ($service) { $service.Status } else { 'Unavailable' }
+    Write-Host "  $serviceName  $status"
+}
 
 & python "$root/tools/qa/verify-release.py" --portable "$root/dist"
 Check 'Setup payload, exact ZIP contents, staged files and binary hashes' ($LASTEXITCODE -eq 0)

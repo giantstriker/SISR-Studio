@@ -370,8 +370,8 @@ fn click(h: HWND, id: i32) {
 }
 
 pub(super) fn run() {
-    let dir = special_dir(CSIDL_PROGRAM_FILES)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-        .join("SISR Studio");
+    let dir = super::existing_install_dir().or_else(|| special_dir(CSIDL_PROGRAM_FILES)
+        .map(|dir| dir.join("SISR Studio")))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\SISR Studio"));
     host::run(Plan::new(dir));
 }

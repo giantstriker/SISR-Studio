@@ -194,16 +194,11 @@ fn refuses_unsafe_roots_and_different_processes_or_registrations() {
     let exe = fx.root.join(SELF);
     let peer = fx.base.join("SISR Studio.exe");
     assert!(Installation::check(&fx.root, &fx.base.join(SELF)).is_err());
-    assert!(super::super::own_process(
-        &fx.root,
-        "sisr studio.exe",
-        &fx.root.join("SISR Studio.exe")
-    ));
-    assert!(!super::super::own_process(
-        &fx.root,
-        "sisr studio.exe",
-        &peer
-    ));
+    let studio = fx.root.join("SISR Studio.exe");
+    assert!(crate::session::studio_name(studio.file_name().unwrap()));
+    assert!(!crate::session::studio_name(exe.file_name().unwrap()));
+    assert!(crate::session::same_folder(&studio, &fx.root));
+    assert!(!crate::session::same_folder(&peer, &fx.root));
     assert!(super::super::registration_matches(
         &fx.root,
         &fx.root.to_string_lossy(),

@@ -79,6 +79,7 @@ pub(super) struct Panel {
     scrub_sync_pending: bool,
     manual_native_override: bool,
     auto_shield_attempted: bool,
+    driver_retry: Option<Instant>,
     target_id: Option<String>,
     apps: Vec<String>,
     switch_status: Option<String>,
@@ -277,7 +278,12 @@ impl Panel {
             && !winusb::attached()
             && !self.is_transitioning()
             && crate::hid::first_scan_done()
-            && super::drivers_ready()
+            && self.driver_retry.is_none_or(|time| now >= time)
+            && {
+                // A missing driver must not cause service queries on every UI tick.
+                self.driver_retry = Some(now + std::time::Duration::from_secs(3));
+                super::drivers_ready()
+            }
         {
             self.auto_shield_attempted = true;
             if let Err(e) = self.begin_mode_transition(u, pref, false) {
@@ -579,6 +585,13 @@ impl Panel {
             return Ok(());
         }
         if key == "accesssource" || key == "accesshidhide" {
+            // Do not tear down working direct input or save a broken preference.
+            if !super::hidhide_installed() {
+                return Err("HidHide 未就绪。请在「组件管理」安装 HidHide，再重试。".into());
+            }
+            if !super::usbip_installed() {
+                return Err("USB/IP 未就绪。请在「组件管理」检查虚拟总线驱动。".into());
+            }
             crate::engine::confirm_release_for_retry(u)?;
             let target_mode = if key == "accesshidhide" {
                 switcher::ShieldMode::HidHide
@@ -830,7 +843,9 @@ impl Panel {
                 );
             }
         }
-        let (state, tint) = if self.direct || is_source {
+        let (state, tint) = if switcher::recovery_pending() && !transitioning {
+            ("手柄访问尚未恢复 · 输出已暂停", 0xffbd62)
+        } else if self.direct || is_source {
             Self::direct_headline_for(
                 active_mode,
                 is_source,
@@ -1022,6 +1037,43 @@ mod tests {
         panel.draw(&mut f, false);
         assert!(f.v.iter().any(|t| t.label.contains("等待连接实体手柄")));
         assert!(!f.v.iter().any(|t| t.label.contains("实体手柄已连接")));
+    }
+
+    /// Exercise the live Windows inventory without enabling either shielding mode.
+    /// Run the test binary from a disposable directory with an empty Engine folder
+    /// so device discovery cannot update a user's known-device list.
+    #[test]
+    #[ignore = "Requires a freshly restored Windows host and an isolated test directory"]
+    fn restored_native_access_panel_uses_live_inventory() {
+        let root = crate::root();
+        assert!(root.join("Engine").is_dir() && !root.join("Data").exists());
+        assert!(crate::desktop::drivers_ready(), "driver check failed");
+        let mut panel = Panel::default();
+        let started = Instant::now();
+        loop {
+            panel.refresh();
+            if panel.message != "正在检测手柄访问状态…" { break; }
+            assert!(started.elapsed().as_secs() < 4, "HID inventory timed out");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!panel.direct && !panel.pending_recovery && !panel.active);
+        assert!(!switcher::recovery_pending());
+        let mut f = Frame { w: 1400, h: 880, ..Frame::default() };
+        panel.draw_mode(&mut f, None, false);
+        for action in ["accesssource", "accesshidhide", "accessrestore", "accessrefresh"] {
+            assert!(f.v.iter().any(|tile| tile.action == action), "{action}");
+        }
+        let expected = if panel.connected {
+            "原生 HID · 实体手柄已连接"
+        } else {
+            "原生 HID · 等待连接实体手柄"
+        };
+        assert!(f.v.iter().any(|t| t.label == expected));
+        for msg in ["未检测到可用的手柄访问驱动", "无法确认已恢复", "HidHide 未就绪",
+                    "无法连接手柄访问驱动", "手柄访问尚未恢复", "恢复尚未确认"] {
+            assert!(!f.v.iter().any(|t| t.label.contains(msg)), "{msg}");
+        }
+        println!("Controller access panel: {expected}, four controls available");
     }
 
     #[test]

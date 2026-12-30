@@ -42,8 +42,14 @@ try {
     windres -i setup.rc -O coff -o setup_res.o
     if ($LASTEXITCODE) { throw 'windres setup failed' }
     $stubExe = "$drive\installer\setup_stub.exe"
-    rustc --edition=2024 -C opt-level=s -C codegen-units=1 -C lto=thin -C strip=symbols "--sysroot=$rust" -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes -C link-arg=setup_res.o -o $stubExe setup.rs
-    if ($LASTEXITCODE) { throw 'rustc setup failed' }
+    $previousHash = $env:SISR_SETUP_ZIP_SHA256
+    try {
+        $env:SISR_SETUP_ZIP_SHA256 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+        rustc --edition=2024 -C opt-level=s -C codegen-units=1 -C lto=thin -C strip=symbols "--sysroot=$rust" -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes -C link-arg=setup_res.o -o $stubExe setup.rs
+        if ($LASTEXITCODE) { throw 'rustc setup failed' }
+    } finally {
+        $env:SISR_SETUP_ZIP_SHA256 = $previousHash
+    }
     Remove-Item -Force setup_res.o -ErrorAction SilentlyContinue
 
     # 4. Append payload.zip + 16-byte footer [magic="SISRPAYL", offset: u64 LE]

@@ -170,13 +170,20 @@ def check_stage(stage, preparing=False):
     check_members(names)
 
 
-def check_payload(setup, payload):
+def check_payload(setup, payload, *, require_digest=False):
     offset = int.from_bytes(setup[-8:], 'little')
     if (setup[-16:-8] != b'SISRPAYL' or offset < 64 or offset+len(payload)+16 != len(setup)
             or setup[offset:-16] != payload):
         raise ValueError('Setup payload differs from portable ZIP')
-    if pe_check(setup[:offset])['architecture'] != 'x64':
+    stub = setup[:offset]
+    if pe_check(stub)['architecture'] != 'x64':
         raise ValueError('Invalid setup architecture')
+    # Older published packages can still be inspected. New staged builds must
+    # embed the digest that setup checks before it closes Studio.
+    checksum = digest(payload)
+    if require_digest and checksum.upper().encode('ascii') not in stub:
+        raise ValueError('Setup is missing the matching embedded ZIP digest')
+    return checksum
 
 
 def check_portable(directory, require_staging=False):
@@ -187,12 +194,13 @@ def check_portable(directory, require_staging=False):
     release = directory/ZIP
     setup = (directory/SETUP).read_bytes()
     payload = release.read_bytes()
-    check_payload(setup, payload)
-    result = {'zip': release.name, 'bytes': len(payload), 'sha256': digest(payload),
+    stage = directory/'SISR-Studio-Portable'
+    staged = require_staging or stage.exists()
+    checksum = check_payload(setup, payload, require_digest=staged)
+    result = {'zip': release.name, 'bytes': len(payload), 'sha256': checksum,
               'setup_sha256': digest(setup), 'files': {}}
     del payload, setup
-    stage = directory/'SISR-Studio-Portable'
-    if require_staging or stage.exists():
+    if staged:
         if not stage.is_dir():
             raise FileNotFoundError(stage)
         check_stage(stage)
