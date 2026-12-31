@@ -8,6 +8,9 @@ use std::{
 };
 
 mod controller;
+pub(crate) mod gordon_desktop;
+// 二代仅开放离线解析，尚未接入设备枚举或自动应用。见 docs/TRITON.md。
+pub(crate) mod triton;
 #[cfg(test)]
 mod focus_test;
 mod mirror;
@@ -243,6 +246,38 @@ fn ensure_game_input(id: u32, guard: Option<&Value>) -> Res<Value> {
 // Serialize explicit selections and background mirror repairs, but never
 // wait on this lock on the UI thread. A canceled job must not run after a newer one.
 static SUBMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn switch_physical(
+    game: bool, version: u64, previous: Option<Value>, next: Value, commit: impl FnOnce() -> Res<()>
+) -> Res<()> {
+    let _serial = SUBMIT.lock().map_err(|_| "Steam 同步已中断")?;
+    let Some(id) = app(game) else {
+        if game { return commit(); }
+        return Err("未在 Steam 库中找到「SISR Studio」快捷方式".into());
+    };
+    let stable = || version == crate::physical::revision() && app(game) == Some(id)
+        && !crate::hid::mapped::source_bridge() && !crate::hid::switcher::transitioning();
+    if !stable() { return Err("手柄列表已变化，请重新选择".into()); }
+    let probe = request_input(id,None,None,Some(json!({
+        "checkPhysical":true,"deviceCheck":next,"protectEditor":true
+    })),None)?;
+    if probe["editorBusy"] == true { return Err("请关闭 Steam 布局窗口".into()); }
+    if probe["ambiguousPhysical"] == true {
+        return Err("Steam 无法区分这些同型号手柄，已取消切换".into());
+    }
+    if probe["physicalReady"] != true || !stable() {
+        return Err("Steam 尚未识别选中的真实手柄，请稍后重试".into());
+    }
+    if let Some(old) = previous {
+        let released = request_input(id,None,None,Some(json!({
+            "releasePhysical":true,"global":!game,"protectEditor":true,"deviceCheck":old
+        })),None)?;
+        if released["released"] != true || !stable() {
+            return Err("上一只手柄的原生布局未确认恢复，已取消切换".into());
+        }
+    }
+    commit()
+}
 
 #[derive(Clone, Default)]
 struct WritePermit(std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -779,6 +814,8 @@ pub struct Sync {
     gyro_retry: retry::Backoff,
     permit: WritePermit,
     native_seen: Option<Instant>,
+    physical_attempt: Option<Instant>,
+    physical_revision: u64,
     deferred_save: Option<(PathBuf, u64)>,
     task: Option<thread::JoinHandle<(u32, Option<PathBuf>, Res<Value>, u64)>>,
     peer_sync: Option<thread::JoinHandle<()>>,
@@ -882,6 +919,7 @@ impl Sync {
 
     fn queue_mirror(&mut self, id: u32, path: PathBuf, expected: Option<String>, repair: bool, observed: Option<&Value>) {
         let observed = observed.cloned();
+        let revision = crate::physical::revision();
         let permit = self.permit.clone();
         self.peer_sync = Some(thread::spawn(move || {
             let Some(text) = expected.or_else(|| std::fs::read_to_string(&path).ok()) else {
@@ -894,7 +932,7 @@ impl Sync {
                 source: None,
                 permit: &permit,
             };
-            if !layout.current() || crate::shortcut::id() != Some(id) {
+            if revision != crate::physical::revision() || !layout.current() || crate::shortcut::id() != Some(id) {
                 return;
             }
             let _ = mirror::submit(id, layout, repair, observed.as_ref());
@@ -1134,7 +1172,41 @@ impl Sync {
             crate::notify(u, -1, "未确认切换 · 手柄、游戏或布局已改变，请重新选择配置");
         }
     }
+    fn update_editor_notice(&self, u: &Studio) {
+        const MESSAGE: &str = "Steam 控制器布局窗口已打开，修改已暂停同步。请关闭该窗口，修改才能生效。";
+        let busy = self.editing_in_steam();
+        if busy == u.get_steam_editor_busy() {
+            return;
+        }
+        u.set_steam_editor_busy(busy);
+        if busy {
+            crate::notify(u, 0, MESSAGE);
+        } else {
+            if u.get_notice() == MESSAGE {
+                u.set_notice("".into());
+            }
+            if u.get_status() == MESSAGE {
+                u.set_status("".into());
+            }
+        }
+    }
+
     pub fn tick(&mut self, u: &Studio, ed: &mut crate::Editor) {
+        let revision = crate::physical::revision();
+        if revision != self.physical_revision {
+            self.physical_revision = revision;
+            self.physical_attempt = None;
+            self.last = None;
+            self.previous_source.clear();
+            self.initial = true;
+        }
+        if !crate::physical::busy() {
+            self.tick_sync(u, ed);
+        }
+        self.update_editor_notice(u);
+    }
+
+    fn tick_sync(&mut self, u: &Studio, ed: &mut crate::Editor) {
         if self.peer_sync.as_ref().is_some_and(|t| t.is_finished()) {
             let _ = self.peer_sync.take().unwrap().join();
         }
@@ -1434,8 +1506,17 @@ impl Sync {
                     {
                         // A replacement controller may inherit the old mirror's
                         // URL and mtime even though its controller_type changed.
-                        let reconnect = mirror::awaiting_relay(&v);
-                        if reconnect || mirror::stale(vp, v["sourceUrl"].as_str().unwrap_or_default()) {
+                        // A fresh Gordon receiver slot starts on Steam's default,
+                        // even when an older controller already has a current mirror.
+                        let source_url = v["sourceUrl"].as_str().unwrap_or_default();
+                        let attach = (v["gordonDefault"] == true || v["selectedPhysical"] == true)
+                            && v["mirrorGuard"].is_object()
+                            && (source_url.is_empty() || source_url.starts_with("default://")
+                                || mirror::wrong_model(vp));
+                        let reconnect = mirror::awaiting_relay(&v) || attach;
+                        let backoff = attach && self.physical_attempt.is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+                        if !backoff && (reconnect || mirror::stale(vp, source_url)) {
+                            self.physical_attempt = attach.then(Instant::now);
                             self.queue_mirror(id, vp.clone(), Some(ed.base.clone()), !reconnect, v.get("mirrorGuard"));
                         }
                     }
@@ -1666,6 +1747,7 @@ impl Sync {
         };
         let expected = path.as_ref().map(|_| ed.base.clone());
         let automatic = self.automatic;
+        let revision = crate::physical::revision();
         let permit = self.permit.clone();
         self.writing = path.clone();
         self.generation = ed.version;
@@ -1675,6 +1757,7 @@ impl Sync {
         self.task = Some(thread::spawn(move || {
             let started = Instant::now();
             let r = match (path.as_deref(), expected.as_deref()) {
+                _ if revision != crate::physical::revision() => Ok(obsolete()),
                 (Some(p), Some(text)) => guarded_submit(id, p, target, text, automatic, &permit),
                 _ => request_input(id, None, None, None, target),
             };

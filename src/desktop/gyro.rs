@@ -312,6 +312,36 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn lt_hold_only_changes_the_active_group_and_survives_physical_export() {
+        let p = Profile::parse(r#"controller_mappings {
+            controller_type controller_xbox360
+            group { id 8 mode gyro_to_mouse inputs {} settings { gyro_ratchet_button_mask 8 } }
+            group { id 10 mode gyro_to_mouse inputs {} }
+            group { id 14 mode mouse_region inputs {} settings { gyro_ratchet_button_mask 1130352895 } }
+            group { id 15 mode gyro_to_mouse inputs {} settings { gyro_ratchet_button_mask 16 } }
+            preset { id 0 name Default group_source_bindings {
+                8 "gyro inactive" 10 "gyro active" 14 "gyro inactive" 15 "gyro active modeshift"
+            } }
+        }"#.into()).unwrap();
+        let p = edit(&p, 0, PS, "25").unwrap()
+            .write_setting(0, 0, "gyro", "gyro_button_invert", "1").unwrap()
+            .select_gyro(0, 1).unwrap();
+        let mirror = crate::catalog::physical_layout(&p.text, crate::hid::gordon::TYPE).unwrap();
+        for text in [&p.text, &mirror] {
+            let root = crate::vdf::read(text).unwrap();
+            let links = root.get("preset").unwrap().get("group_source_bindings").unwrap();
+            assert_eq!(links.text("10"), "gyro active");
+            assert_eq!(links.text("8"), "gyro inactive");
+            assert_eq!(links.text("15"), "gyro active modeshift");
+            for (id, expected) in [("8","8"), ("10","33554432"), ("14","1130352895"), ("15","16")] {
+                let group = root.all("group").find(|g| g.text("id") == id).unwrap();
+                let settings = group.get("settings").unwrap();
+                assert_eq!(settings.text(GYRO_MASK), expected);
+                assert_eq!(settings.text("gyro_button_invert"), if id == "10" { "1" } else { "" });
+            }
+        }
+    }
+    #[test]
     fn legacy_enum_and_high_bits_round_trip_without_changing_other_sets() {
         let p = fixture("gyro_button 12");
         assert_eq!(current(&p, 0).unwrap(), 1_i64 << 25);

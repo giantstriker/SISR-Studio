@@ -368,6 +368,49 @@ pub(super) fn check(
     w.set_virtual_readback(true);
     w.set_first_visit(false);
     w.set_physical_count(1);
+    w.set_physical_model(crate::hid::gordon::NAME.into());
+    w.set_target_mode(-1);
+    redraw();
+    for key in ["qpad", "pad:17", "source:左背键", "source:右背键", "quickgyro", "pad:7"] {
+        assert!(has(key), "Gordon missing {key}");
+    }
+    assert!(!has("pad:8"));
+    shot("gordon.png")?;
+    let old_inputs = desk.borrow_mut().replay_inputs.replace(vec![
+        ("qa-gordon".into(), crate::hid::gordon::NAME.into(), true),
+        ("qa-sony".into(), "DualSense".into(), false),
+    ]);
+    let restore_inputs = Restore(Some(|| desk.borrow_mut().replay_inputs = old_inputs));
+    let check_picker = |right: i32| {
+        let active = tile("physicalpick:0:0");
+        let other = tile("physicalpick:0:1");
+        assert!(active.label.contains("Steam Controller") && active.label.starts_with("●"));
+        assert!(other.label.contains("DualSense") && !other.label.starts_with("●"));
+        assert!(active.x >= 189 && active.x + active.w <= other.x && other.x + other.w <= right);
+        let devices = [active, other];
+        let signals = w.get_tiles().iter().find(|t| t.kind == 10 && t.seq == 0).unwrap();
+        let area = tile("shift:areas");
+        for pad in devices {
+            assert!(area.y + area.h <= pad.y && pad.y + pad.h <= signals.y);
+        }
+    };
+    redraw();
+    check_picker(1400);
+    shot("gordon-multi.png")?;
+    tap("qpad");
+    assert_eq!(w.get_input_name(), "左触控板");
+    resize(1120, 720);
+    redraw();
+    check_picker(1120 - 435);
+    shot("gordon-multi-min.png")?;
+    resize(1400, 880);
+    drop(restore_inputs);
+    redraw();
+    assert!(!has("qinput:中触控板"));
+    tap("pad:17");
+    assert_eq!(w.get_input_name(), "触控板");
+    act("closequick");
+    redraw();
     for (pad, shoulder, touch) in [
         ("DualShock 4", "L1", true),
         ("DualSense", "L1", true),
@@ -619,8 +662,13 @@ pub(super) fn check(
         };
         assert_eq!(look("steam_polling"), look("ms_gyro_toggle"));
         assert_eq!(look("steam_polling"), look("extended_sequences"));
-        assert!(tile("steam_polling").y < tile("ms_gyro_toggle").y);
-        assert!(tile("ms_gyro_toggle").y < tile("extended_sequences").y);
+        let ms_row = w.get_tiles().iter().find(|t| t.help_key == "ms_gyro_toggle" && t.h == 46).unwrap();
+        assert!(tile("steam_polling").y < ms_row.y);
+        assert!(ms_row.y < tile("extended_sequences").y);
+        assert!(!w.get_tiles().iter().any(|t| t.action == "ms_gyro_toggle"));
+        w.invoke_operate("ms_gyro_toggle".into(), 0);
+        assert!(!crate::motion_ms::enabled());
+        assert_eq!(state.borrow().profile.text, original);
         shot(&format!("{theme}-settings.png"))?;
         if idx == 1 {
             let original_games = std::mem::replace(
@@ -648,7 +696,9 @@ pub(super) fn check(
             shot("double-input.png")?;
             key(Key::Escape);
             act("nav:5");
-            assert!(has("rumb:test"));
+            for id in ["test","game","sets","buttons","left","right","reset","brand_xbox","brand_ps","brand_ns"] {
+                assert!(has(&format!("rumb:{id}")), "missing motor control {id}");
+            }
             shot("rumble.png")?;
             let saved_model = w.get_virtual_model();
             w.set_virtual_model(1);

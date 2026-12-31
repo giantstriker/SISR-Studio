@@ -1,4 +1,4 @@
-async (app, choice, target = null, xboxRelay = null) => {
+async (app, choice, target = null, xboxRelay = null, selected = null) => {
     // Old queued requests must never open a window or turn into a configuration write.
     if (choice?.openEditor) return {requested:false, applied:false};
     const input = window.SteamClient?.Input;
@@ -103,6 +103,10 @@ async (app, choice, target = null, xboxRelay = null) => {
     const identity = c => JSON.stringify([c.nControllerIndex,
         String(c.strSerialNumber ?? "").trim().toLowerCase(),c.unVendorID,c.unProductID,c.eControllerType]);
     const localPad = c => !c.bRemoteDevice && Number.isInteger(c.nControllerIndex) && c.nControllerIndex >= 0;
+    // Steam reports a first-generation receiver slot as Gordon (0x1102),
+    // even when the Windows USB receiver itself is 0x1142.
+    const gordon = c => localPad(c) && c.unVendorID === 0x28de &&
+        [0x1102, 0x1142].includes(c.unProductID) && c.eControllerType === 2;
     const localXbox = c => localPad(c) && c.unVendorID === 0x045e && c.unProductID === 0x028e;
     const xboxAlias = c => localXbox(c) && /^(?:45e-28e-[0-9a-f]{1,8}|296013f)$/.test(serialOf(c));
     if (choice?.snapshotXbox) {
@@ -154,6 +158,43 @@ async (app, choice, target = null, xboxRelay = null) => {
         const check = candidate();
         return {renamed:check?.nControllerIndex === index && check.strSerialNumber === serial && check.strName === label};
     }
+    // Selected direct controllers are physical sources, never output devices.
+    // The HID instance token is opaque: it is NOT a Steam serial or a slot.
+    const direct = selected !== null;
+    const canonical = s => {
+        const raw = String(s ?? "").trim().toLowerCase();
+        return /^(?:[a-f0-9]{2}[:-]){5}[a-f0-9]{2}$/.test(raw) ? raw.replace(/[:-]/g, "") : raw;
+    };
+    const selectedPad = list => {
+        if (!direct || !Number.isInteger(selected.vid) || !Number.isInteger(selected.pid) ||
+            selected.vid <= 0 || selected.pid <= 0) return {};
+        const serial = canonical(selected.serial);
+        const ds4 = pid => pid === 0x05c4 || pid === 0x09cc;
+        const matching = list.filter(c => localPad(c) && !isSourceBridge(c) && !isVirtualPad(c) &&
+            c.unVendorID === selected.vid &&
+            (c.unProductID === selected.pid || (gordon(c) && [0x1102,0x1142].includes(selected.pid)) ||
+                (selected.vid === 0x054c && ds4(selected.pid) && ds4(c.unProductID))) &&
+            (!serial || canonical(c.strSerialNumber) === serial));
+        if (matching.length !== 1) return {ambiguous:matching.length > 1};
+        const candidate = matching[0];
+        // A device-scoped Steam selection still cannot isolate shared device
+        // keys. Reject collisions with other models and virtual outputs too.
+        const key = canonical(candidate.strSerialNumber);
+        if (list.some(c => c !== candidate && (c.nControllerIndex === candidate.nControllerIndex ||
+            canonical(c.strSerialNumber) === key))) return {ambiguous:true};
+        return {pad:candidate};
+    };
+    const initial = direct ? selectedPad(controllers()) : {};
+    const physicalMissing = () => ({connected:false, applied:false, physicalReady:false, released:false,
+        ...(initial.ambiguous ? {ambiguousPhysical:true} : {selectedMissing:true})});
+    if (direct && !initial.pad && !choice?.checkEditor) return physicalMissing();
+    const chosen = direct && initial.pad ? identity(initial.pad) : null;
+    const currentPhysical = list => {
+        const c = selectedPad(list).pad;
+        return c && identity(c) === chosen ? c : undefined;
+    };
+    const selectedOnly = direct && target === null;
+    if ((choice?.releasePhysical || choice?.checkPhysical) && !selectedOnly) return physicalMissing();
     const locate = (pads = controllers()) => {
         if (waitingXbox(pads) && (target === 0 || target === null)) return;
         if (target !== null) {
@@ -164,12 +205,13 @@ async (app, choice, target = null, xboxRelay = null) => {
                 c.unProductID === profile[1] && profile[2].includes(serialOf(c)));
             return matches.length === 1 ? matches[0] : undefined;
         }
+        if (selectedOnly) return currentPhysical(pads);
         const sourcePads = pads.filter(c => localPad(c) && isSourceBridge(c));
         if (sourcePads.length > 0) {
             return sourcePads.find(c => c.nControllerIndex === window.SteamUIStore?.MostRecentlyActiveControllerIndex) ?? sourcePads[0];
         }
         const physical = pads.filter(c => localPad(c) && !isVirtualPad(c));
-        const knownTypes = [30, 31, 32, 33, 34, 38, 39, 40, 42, 45, 48];
+        const knownTypes = [2, 30, 31, 32, 33, 34, 38, 39, 40, 42, 45, 48];
         return physical.find(c => c.nControllerIndex === window.SteamUIStore?.MostRecentlyActiveControllerIndex)
             ?? physical.find(c => knownTypes.includes(c.eControllerType))
             ?? physical[0];
@@ -180,7 +222,7 @@ async (app, choice, target = null, xboxRelay = null) => {
     const present = () => {
         const pads = controllers();
         const slot = pads.filter(c => c.nControllerIndex === i);
-        return slot.length === 1 && !slot[0].bRemoteDevice && identity(slot[0]) === pinned &&
+        return (!direct || !!currentPhysical(pads)) && slot.length === 1 && !slot[0].bRemoteDevice && identity(slot[0]) === pinned &&
             locate(pads)?.nControllerIndex === i;
     };
     const editor = window.controllerConfiguratorStore;
@@ -215,9 +257,18 @@ async (app, choice, target = null, xboxRelay = null) => {
     if (!pad || !Number.isInteger(pad.nControllerIndex) || pad.nControllerIndex < 0)
         return target !== null && choice?.stem ? {...missing(),notEnumerated:true} : missing();
     const serial = serialOf(pad);
+    const controllerType = () => {
+        if (direct && gordon(pad)) return "controller_steamcontroller_gordon";
+        const raw = pad.eControllerType == null ? null : store.GetControllerTypeString?.(pad.eControllerType);
+        return String(raw || store.GetControllerTypeStringByIndex?.(i) || "").trim().toLowerCase();
+    };
+    if (choice?.checkPhysical) {
+        if (blocked() || !canDetectEditor()) return busy();
+        return present() ? {connected:true,physicalReady:true,controllerType:controllerType()} : physicalMissing();
+    }
     if (typeof input.GetConfigForAppAndController !== "function")
         return incompatible("GetConfigForAppAndController");
-    if (choice?.stem && typeof input.SetSelectedConfigForApp !== "function")
+    if ((choice?.stem || choice?.releasePhysical) && typeof input.SetSelectedConfigForApp !== "function")
         return incompatible("SetSelectedConfigForApp");
     const read = () => input.GetConfigForAppAndController(app,i);
     // A new controller can have no config yet. An unavailable or malformed
@@ -241,6 +292,58 @@ async (app, choice, target = null, xboxRelay = null) => {
     if (choice?.protectEditor && !canDetectEditor())
         return incompatible("controller editor state");
     if (choice && blocked()) return busy();
+    const normalize = value => String(value ?? "").replaceAll("\\","/").toLowerCase();
+    const canonicalURL = url => {
+        try { url = decodeURIComponent(url); } catch { /* keep raw Steam URL */ }
+        return normalize(url).replace(/\.vdf$/,"");
+    };
+    const internalMirror = url => canonicalURL(url) === "usercloud://sisr studio/_studio_physical";
+    const attachable = url => direct && (url === "" || canonicalURL(url) === "default://sisr studio" || internalMirror(url));
+    // Retain Steam's original device URL only in this Steam UI session. A
+    // subsequent native edit takes precedence over our last confirmed choice.
+    const journal = Symbol.for("SISR.selectedPhysical.v1");
+    const recordKey = JSON.stringify([app, selected?.token, canonical(pad.strSerialNumber),
+        pad.unVendorID,pad.unProductID,pad.eControllerType]);
+    if (choice?.releasePhysical) {
+        if (!canDetectEditor() || blocked()) return busy();
+        let before;
+        try { before = await read(); } catch { return {released:false,unreadable:true}; }
+        if (!present()) return physicalMissing();
+        if (blocked()) return busy();
+        const url = selectionURL(before);
+        if (url === undefined) return {released:false,unreadable:true};
+        const records = window[journal];
+        const saved = records?.get(recordKey);
+        const ours = saved && canonicalURL(saved.written) === canonicalURL(url);
+        const legacy = choice.global === true && internalMirror(url);
+        if ((!ours && !legacy) || before?.bConfigurationEnabled === false || before?.bSelected === false) {
+            records?.delete(recordKey);
+            return {released:true,unchanged:true};
+        }
+        const restore = (ours && saved.original) || (legacy ? "default://sisr studio" : "");
+        if (!restore || internalMirror(restore)) return {released:false,noPriorSelection:true};
+        invalidate();
+        if (!present()) return physicalMissing();
+        if (blocked() || !canDetectEditor()) return busy();
+        // Never clear a controller type's selection or restore over a peer.
+        if (await input.SetSelectedConfigForApp(app,i,restore,true,1) === false)
+            return {released:false,rejected:true};
+        for (let n=0; n<10; ++n) {
+            await pause();
+            if (!present()) return physicalMissing();
+            if (blocked()) return busy();
+            let now;
+            try { now = await read(); } catch { continue; }
+            if (!present()) return physicalMissing();
+            if (blocked()) return busy();
+            if (canonicalURL(now?.URL) !== canonicalURL(restore) || now?.eSelectionType !== 1 ||
+                now.bSelected !== true || now.bConfigurationEnabled !== true) continue;
+            invalidate();
+            records?.delete(recordKey);
+            return {released:true,verified:true};
+        }
+        return {released:false,verified:false};
+    }
     if (choice?.gameInput || choice?.requireGameInput) {
         const apps = window.SteamClient.Apps;
         if (typeof apps?.RegisterForAppDetails === "function") {
@@ -301,6 +404,7 @@ async (app, choice, target = null, xboxRelay = null) => {
     const mirrorChanged = () => ({connected:true, applied:false, mirrorChanged:true});
     const uniqueRelay = () => {
         const pads = controllers().filter(localPad);
+        if (selectedOnly) return choice?.relayModel == null && present();
         const peers = pads.filter(isSourceBridge);
         // A recent button press is insufficient to identify the destination
         // of an automatic mirror when several physical pads are connected.
@@ -332,18 +436,30 @@ async (app, choice, target = null, xboxRelay = null) => {
         try { current = await read(); } catch { return mirrorChanged(); }
         if (blocked() || !canDetectEditor()) return busy();
         if (!present() || !uniqueRelay()) return mirrorChanged();
+        if (choice.gordonDesktop && (app !== 413080 || !selectedOnly || !gordon(pad) ||
+            current?.bConfigurationEnabled === false)) return disabled;
         const url = selectionURL(current);
         if (url === undefined || peer !== xboxPeer(pad)) return mirrorChanged();
-        return {connected:true, mirrorGuard:mirrorSelection(pinned,url,peer), sharedXbox:!!peer};
+        return {connected:true, mirrorGuard:mirrorSelection(pinned,url,peer), sharedXbox:!!peer,
+            ...(selectedOnly ? {controllerType:controllerType(),selectedPhysical:attachable(url)} : {}),
+            ...(gordon(pad) ? {gordon:true} : {})};
     }
     if (!choice) {
         const url = selectionURL(await read());
         const primaryGuard = url === undefined ? null : {identity:pinned,url};
-        let sourceUrl = "", mirrorGuard;
+        let sourceUrl = "", mirrorGuard, gordonDefault = false;
         if (target !== null) {
             const pads = controllers();
-            const relay = list => list.filter(c => !c.bRemoteDevice && Number.isInteger(c.nControllerIndex)
-                && c.nControllerIndex >= 0 && c.nControllerIndex !== i && isSourceBridge(c));
+            const relay = list => {
+                if (direct) {
+                    const c = currentPhysical(list);
+                    return c && c.nControllerIndex !== i ? [c] : [];
+                }
+                const peers = list.filter(c => localPad(c) && c.nControllerIndex !== i && isSourceBridge(c));
+                if (peers.length) return peers;
+                const devices = list.filter(c => localPad(c) && c.nControllerIndex !== i && !isVirtualPad(c));
+                return devices.length === 1 && gordon(devices[0]) ? devices : [];
+            };
             const sources = relay(pads);
             // A failed or ambiguous relay read must not be confused with an empty URL.
             if (sources.length > 0) mirrorGuard = null;
@@ -357,6 +473,8 @@ async (app, choice, target = null, xboxRelay = null) => {
                         const selected = selectionURL(candidate);
                         if (selected !== undefined) {
                             sourceUrl = selected;
+                            gordonDefault = gordon(src) && (selected === "" ||
+                                selected.toLowerCase() === "default://sisr studio");
                             mirrorGuard = mirrorSelection(key,sourceUrl,peer);
                         }
                     }
@@ -364,7 +482,9 @@ async (app, choice, target = null, xboxRelay = null) => {
             }
         }
         const editorBusy = blocked();
-        return present() ? {connected:true, url:url ?? "", sourceUrl, editorBusy, editorKnown:canDetectEditor(), primaryGuard, mirrorGuard} : missing();
+        return present() ? {connected:true, url:url ?? "", sourceUrl,
+            ...(direct && mirrorGuard && attachable(sourceUrl) ? {selectedPhysical:true} : {}),
+            ...(gordonDefault ? {gordonDefault:true} : {}), editorBusy, editorKnown:canDetectEditor(), primaryGuard, mirrorGuard} : missing();
     }
 
     // A first selection can have no Steam configset entry yet. Let Steam create it.
@@ -375,13 +495,15 @@ async (app, choice, target = null, xboxRelay = null) => {
         // First-time, unguarded selections can have no current configset entry.
     }
     if (!present()) return missing();
+    if (choice.gordonDesktop && (app !== 413080 || !selectedOnly || !gordon(pad) ||
+        !choice.physicalMirror || !choice.mirrorGuard || cfg?.bConfigurationEnabled === false ||
+        choice.cloud !== "usercloud://413080/_studio_gordon_empty")) return disabled;
     if (choice.primaryGuard !== undefined && !primaryMatches(cfg)) return primaryChanged();
     if (choice.mirrorGuard && (!uniqueRelay() || choice.mirrorGuard.identity !== pinned ||
         choice.mirrorGuard.url !== selectionURL(cfg))) return mirrorChanged();
     // Steam localizes GetControllerTypeStringByIndex for display. Autosaves use
     // the underlying controller_* token, even when the UI is in another language.
-    const raw = pad.eControllerType == null ? null : store.GetControllerTypeString?.(pad.eControllerType);
-    const type = String(raw || store.GetControllerTypeStringByIndex?.(i) || "").trim().toLowerCase();
+    const type = controllerType();
     const vdfType = String(choice.controllerType ?? "").trim().toLowerCase();
     const normType = t => {
         if (t === "controller_xboxone" || t === "controller_xbox360" || t === "controller_xboxone_elite" || t === "controller_xboxelite" || t === "controller_generic") return "controller_xbox360";
@@ -405,12 +527,11 @@ async (app, choice, target = null, xboxRelay = null) => {
     };
     if (!sameRelay() || (shared && (choice.relayModel !== 0 || !choice.mirrorGuard ||
         /^_studio_(?:physical|virtual)(?:_\d{10}_\d+)?$/.test(stem)))) return mirrorChanged();
-    // A verified relay owns only its device override, even on first use.
-    // Keep the existing scope for ordinary controllers without a relay.
-    const byDevice = isMirror ? choice.relayModel != null : target !== null || stem === serial;
+    // A verified relay or explicitly selected physical pad owns only its
+    // device override. Never let a switch alter a controller-type default.
+    const byDevice = selectedOnly || (isMirror ? choice.relayModel != null : target !== null || stem === serial);
     const selection = byDevice ? 1 : !isMirror && byType ? 0 : cfg?.eSelectionType === 1 ? 1 : 0;
     const url = (!isMirror || shared) && (stem === serial || byType) ? choice.local : choice.cloud;
-    const normalize = value => String(value ?? "").replaceAll("\\","/").toLowerCase();
     const matches = value => {
         const expected = normalize(url);
         const same = s => s === expected || (expected.startsWith("usercloud://") && s === expected + ".vdf");
@@ -430,8 +551,19 @@ async (app, choice, target = null, xboxRelay = null) => {
     if (blocked()) return busy();
     if (choice.protectEditor && !canDetectEditor()) return incompatible("controller editor state");
     if (!sameRelay()) return mirrorChanged();
+    if (selectedOnly && (!canDetectEditor() || selectionURL(cfg) === undefined ||
+        (isMirror ? !choice.mirrorGuard : !choice.primaryGuard))) return mirrorChanged();
+    // Steam may mutate the object returned by the original read in place.
+    const previous = selectedOnly ? selectionURL(cfg) : null;
     const result = await input.SetSelectedConfigForApp(app,i,url,true,selection);
     if (result === false) return {connected:true, applied:false, rejected:true};
+    if (selectedOnly) {
+        const records = window[journal] ??= new Map();
+        const old = records.get(recordKey);
+        const original = old && canonicalURL(old.written) === canonicalURL(previous)
+            ? old.original : internalMirror(previous) ? "" : previous;
+        records.set(recordKey,{original,written:url});
+    }
     // The Rust bridge submits any explicit physical mirror separately.
     // SetSelectedConfigForApp may acknowledge before the active controller actually changes.
     let last;
@@ -450,7 +582,7 @@ async (app, choice, target = null, xboxRelay = null) => {
 
         // Mirror Steam's SetActiveConfigForApp refresh only for the selected
         // device and game. A matching URL alone cannot detect a stale same-file edit.
-        if ((target !== null || isMirror) &&
+        if ((direct || target !== null || isMirror) &&
             (current.eSelectionType !== selection || current.bConfigurationEnabled !== true))
             continue;
         // The Steam UI keeps a second selection per controller and app. A
@@ -464,7 +596,7 @@ async (app, choice, target = null, xboxRelay = null) => {
                 if (!present()) return missing();
                 if (!matches(shown?.URL) || shown.bSelected !== true ||
                     shown.bConfigurationEnabled !== true ||
-                    ((target !== null || isMirror) && shown.eSelectionType !== selection))
+                    ((direct || target !== null || isMirror) && shown.eSelectionType !== selection))
                     continue;
             }
         }

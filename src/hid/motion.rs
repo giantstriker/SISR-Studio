@@ -28,7 +28,7 @@ pub(crate) enum Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
     Bridge { epoch: u64, model: i32, after: bool },
-    Native,
+    Native(u64),
     Virtual(i32),
     Wait(Notice),
 }
@@ -81,7 +81,7 @@ fn route(source: Source, virtual_model: i32) -> Route {
     if after || mapped::source_bridge() || switcher::taking() {
         Route::Wait(Notice::NoPad)
     } else {
-        Route::Native
+        Route::Native(crate::physical::revision())
     }
 }
 
@@ -176,7 +176,7 @@ impl Link {
                 ARMED.store(true, Ordering::Release);
                 None
             }
-            Route::Native | Route::Virtual(_) => {
+            Route::Native(_) | Route::Virtual(_) => {
                 // Screenshot fixtures must never enumerate or open a real HID,
                 // even when they invoke Start before installing the fake trace.
                 if std::env::args_os().any(|arg| arg == "--smoke") {
@@ -246,14 +246,21 @@ fn read_device(
     stop: &AtomicBool,
 ) -> Result<(), Notice> {
     let mut choices = Vec::new();
-    let native = route == Route::Native;
+    let native = matches!(route, Route::Native(_));
     if native {
         let list = super::cached_pads_opt().ok_or(Notice::Searching)?;
-        let no_device = list.is_empty();
-        for (id, path) in list {
+        let mut no_device = true;
+        for (id, path) in list
+            .into_iter()
+            .filter(|(id, _)| crate::physical::allows(id))
+        {
+            no_device = false;
             if let Some(m) = model(&id) {
                 choices.push((id, path, m));
             }
+        }
+        for (id, path) in super::gordon::online().filter(|(id, _)| crate::physical::allows(id)) {
+            choices.push((id, path, 7));
         }
         if choices.is_empty() {
             return Err(if no_device {
@@ -295,7 +302,10 @@ fn read_device(
     let is_live = || {
         !stop.load(Ordering::Acquire)
             && (!native
-                || (!mapped::source_bridge() && !switcher::taking() && !switcher::restoring()))
+                || (route == Route::Native(crate::physical::revision())
+                    && !mapped::source_bridge()
+                    && !switcher::taking()
+                    && !switcher::restoring()))
     };
     if !is_live() {
         return Ok(());
@@ -333,6 +343,12 @@ fn read_device(
         }
         if !is_live() {
             break;
+        }
+        // A wireless channel remains open after its controller turns off.
+        if *m == 7
+            && (buf[..n].starts_with(&[0, 1, 0, 3, 1, 1]) || buf[..n].starts_with(&[1, 0, 3, 1, 1]))
+        {
+            return Err(Notice::NoPad);
         }
         if let Some(packet) = decoder.decode(*m, &buf[..n], at) {
             sender.send(Event::Data(packet));
@@ -467,6 +483,70 @@ impl Capture {
 mod tests {
     use super::super::usb_transport::PhysicalPacket;
     use super::*;
+    #[test]
+    #[ignore = "requires one powered first-generation Steam Controller with gyro enabled in Steam"]
+    fn live_gordon_motion() {
+        let paths = super::super::checked_interfaces(std::ptr::null()).unwrap();
+        super::super::gordon::scan(&paths);
+        std::thread::sleep(Duration::from_secs(3));
+        let mut candidates = super::super::gordon::online();
+        let (_, path) = candidates.next().expect("No powered Gordon channel");
+        assert!(
+            candidates.next().is_none(),
+            "Select a single Gordon controller"
+        );
+        let (tx, rx) = mpsc::sync_channel(512);
+        let _task = ReaderTask::start("test:gordon-live", move |stop| {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .open(path)
+                .unwrap();
+            let mut decoder = sensors::Decoder::default();
+            let mut buf = [0; 128];
+            while !stop.load(Ordering::Acquire) {
+                let Ok(n @ 1..) = file.read(&mut buf) else {
+                    break;
+                };
+                let p = decoder.decode(7, &buf[..n], Instant::now());
+                if tx.send(p).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("start live six-axis capture");
+        println!("Gordon six-axis capture started for 15 s");
+        let start = Instant::now();
+        let (mut reports, mut samples) = (0u32, 0u32);
+        let (mut gyro, mut accel) = (0.0_f32, 0.0_f32);
+        let mut moving = 0;
+        while start.elapsed() < Duration::from_secs(15) {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(packet) => {
+                    reports += 1;
+                    if let Some(p) = packet {
+                        let sample = p.points[0];
+                        samples += 1;
+                        let speed = sample.gyro.length();
+                        if speed >= 5.0 {
+                            moving += 1;
+                        }
+                        gyro = gyro.max(speed);
+                        accel = accel.max(sample.accel.length());
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        println!(
+            "Gordon reports={reports} imu_samples={samples} max_gyro_dps={gyro:.3} max_accel_g={accel:.3} moving_samples={moving}"
+        );
+        assert!(
+            samples > 1 && accel > 0.1 && gyro > 0.,
+            "missing live six-axis reports"
+        );
+    }
     #[test]
     fn only_the_requested_virtual_model_can_be_a_sensor_source() {
         let id = r"HID\VID_054C&PID_09CC\OUTPUT";

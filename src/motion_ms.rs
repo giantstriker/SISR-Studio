@@ -978,7 +978,7 @@ fn opted_in(prefs: &Value) -> bool {
     prefs[ROUTE_KEY].as_str() == Some(MS_AIM)
 }
 
-fn record_route(prefs: &mut Value, on: bool) {
+pub(crate) fn record_route(prefs: &mut Value, on: bool) {
     prefs[ROUTE_KEY] = json!(if on { MS_AIM } else { DIRECT });
     // Keep older Studio builds in sync when the user explicitly changes mode.
     prefs["MsGyroCurve"] = json!(on);
@@ -992,7 +992,7 @@ fn route_state() -> u64 {
     #[cfg(test)]
     let on = opted_in(&Value::Null);
     #[cfg(not(test))]
-    let on = opted_in(&crate::desktop::prefs());
+    let on = opted_in(&crate::desktop::prefs()) && crate::hid::switcher::shield_pref_enabled();
     let initial = 2 | u64::from(on);
     // A late first reader must never undo a concurrent settings change.
     match MS_ROUTE.compare_exchange(0, initial, Ordering::AcqRel, Ordering::Acquire) {

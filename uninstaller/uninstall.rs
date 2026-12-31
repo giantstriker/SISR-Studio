@@ -7,6 +7,8 @@
 #[path = "../installer/payload.rs"]
 mod payload;
 mod cleanup;
+#[path = "../installer/shield_reset.rs"]
+mod shield_reset;
 #[path = "../installer/driver_support.rs"]
 mod driver_support;
 #[path = "../installer/session.rs"]
@@ -400,6 +402,11 @@ fn do_uninstall(hwnd: usize, app_dir: PathBuf, remove_drivers: bool) {
     if let Err(e) = session::ensure_idle(&app_dir).and_then(|_| session::ensure_helpers_idle(&app_dir)) {
         return fail(hwnd, &e);
     }
+    // The switcher has restored the hardware and relinquished its lease.
+    // Removing shared system drivers is independent of this installation's preferences.
+    if let Err(e) = shield_reset::reset(&app_dir) {
+        return fail(hwnd, &format!("无法关闭自动屏蔽，已保留程序和恢复资料。{e}"));
+    }
     if remove_drivers {
         let _guard = match driver_support::DriverGate::acquire() {
             Ok(g) => g,
@@ -586,7 +593,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_APP_DONE => {
             let mut message = String::from("SISR Studio 程序文件已移除。配置、备份和其他文件已保留。");
-            if wparam != 0 { message.push_str("\n已处理驱动卸载，建议重启电脑。"); }
+            if wparam != 0 { message.push_str("\n已处理驱动卸载。请先重启 Windows，再重新安装，以免虚拟手柄无法连接。"); }
             if lparam & 1 != 0 { message.push_str("\n卸载程序的临时副本将在重启后清理。"); }
             if lparam & 2 != 0 { message.push_str("\nWindows 应用列表中的卸载项清理未确认。"); }
             unsafe {

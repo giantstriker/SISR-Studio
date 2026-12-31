@@ -93,6 +93,14 @@ impl Layout {
     pub(in crate::desktop) fn selected_shift(&self) -> Option<(&str, usize)> {
         self.alternate.as_ref().map(|a| (a.source.as_str(), a.part))
     }
+    pub(in crate::desktop) fn shift_press(&self) -> Option<(usize, usize)> {
+        self.alternate.as_ref().map(|a| (a.part, a.press))
+    }
+
+    pub(in crate::desktop) fn shift_source(&self) -> Option<&str> {
+        self.active.strip_prefix("shift:")
+    }
+
     pub(in crate::desktop) fn shift_title(&self) -> Option<&str> {
         self.alternate.as_ref().map(|a| a.title.as_str())
     }
@@ -246,6 +254,18 @@ impl Layout {
 }
 
 impl Desk {
+    pub(super) fn refresh_shift_binding(&mut self, u: &Studio, state: &State) -> Result<()> {
+        let editor = self.layout.as_ref().ok_or("目标已变化，请重新选择")?;
+        let a = editor.alternate.as_ref().ok_or("未找到指令")?;
+        let (filter, page) = (self.filter.clone(), self.command_page);
+        self.focus_shift_key(u, state, a.part, a.press)?;
+        if self.key_mode == 4 {
+            self.filter = filter;
+            self.command_page = page;
+        }
+        Ok(())
+    }
+
     pub(in crate::desktop) fn focus_shift_key(
         &mut self,
         u: &Studio,

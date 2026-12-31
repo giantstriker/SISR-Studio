@@ -124,7 +124,7 @@ impl Desk {
                 if let Some(view) = &self.summary { view.draw(f,u); }
             }
             "layoutedit" => {
-                if let Some(editor)=&self.layout { editor.draw(f,u); }
+                if let Some(editor)=&self.layout { editor.draw(f, u, p); }
             }
             requested => {
                 let cascade=u.get_panel_app()!=-1 && matches!(requested,"linked"|"linkadd"|"linkremove");

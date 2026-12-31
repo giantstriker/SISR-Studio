@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 const SDL: &str = "8B2FA39BB73EB72431AFE9DD3599D1E36CCB95973CDB9DBBA8450464CC6DA9D1";
-const CORE: &str = "DCC3852C366D2C04735D1F10759FB6EE7F4E53B0EEA134902DCD417461B53086";
+const CORE: &str = "6B8772F0E90DD5534C7BE820696710694AC03A51F3C804272D96C0206CB60586";
 pub(crate) mod output;
 // The embedded endpoint admits exactly one gamepad and rejects both HID
 // keyboard and mouse. Native Steam keyboard and mouse output is independent.
@@ -128,7 +128,9 @@ struct Api {
     effects: unsafe extern "C" fn(*mut u8,i32)->i32,
     rumble: unsafe extern "C" fn()->u64,
     snapshot: unsafe extern "C" fn(*mut u8, i32) -> i32,
+    completed: unsafe extern "C" fn() -> u64,
     read_output: unsafe extern "C" fn(*mut u8, i32, u64) -> i32,
+    gordon_motion: unsafe extern "C" fn(u32,u32,u32),
     bridge_paddles: unsafe extern "C" fn(u64,u8)->i32,
 }
 fn writable_engine_log() -> PathBuf {
@@ -153,6 +155,14 @@ pub fn effects()->[u8;32]{
     if let Ok(api)=load() && unsafe{(api.effects)(bytes.as_mut_ptr(),32)}==1 {bytes} else {[0;32]}
 }
 pub fn rumble() -> u64 { load().map(|a|unsafe{(a.rumble)()}).unwrap_or(0) }
+pub(crate) fn gordon_motion(words: [u32; 3]) {
+    if let Some(Ok(api)) = API.get() {
+        unsafe { (api.gordon_motion)(words[0],words[1],words[2]); }
+    }
+}
+pub(crate) fn completed_writes() -> u64 {
+    if let Some(Ok(api)) = API.get() { unsafe { (api.completed)() } } else { 0 }
+}
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
 // Do not load or initialize Go on an input worker. The paired DLL accepts
@@ -179,7 +189,9 @@ fn load() -> Result<&'static Api, String> {
                 effects: *lib.get(b"StudioEffects").map_err(|e|e.to_string())?,
                 rumble: *lib.get(b"StudioRumble").map_err(|e|e.to_string())?,
                 snapshot: *lib.get(b"SisrSnapshot").map_err(|e| e.to_string())?,
+                gordon_motion:*lib.get(b"StudioGordonMotion").map_err(|e|e.to_string())?,
                 bridge_paddles:*lib.get(b"StudioBridgePaddles").map_err(|e|e.to_string())?,
+                completed: *lib.get(b"StudioCompletedWrites").map_err(|e| e.to_string())?,
                 read_output: *lib.get(b"StudioReadOutput").map_err(|e| e.to_string())?,
             })
         }
@@ -734,6 +746,7 @@ impl Engine {
         {
             return Err("请先通过 Steam 启动本应用，再开启手柄输出。".into());
         }
+        crate::desktop::require_usbip()?;
         let token = Arc::new(Token::take()?);
         if std::net::TcpStream::connect_timeout(
             &"127.0.0.1:1900".parse().unwrap(),

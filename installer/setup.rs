@@ -435,6 +435,12 @@ fn publish(target: &Path, stage: &Path, drivers: impl FnOnce() -> Result<bool, S
             verified.push(verified_copy(&stage.join(name), &target.join(name), false)?);
         }
         let _app = verified_copy(&stage.join(APP), &staged.join(APP), true)?;
+        if !updating {
+            // Old uninstallers retained settings. A normal in-place upgrade
+            // must still honor the user's deliberate shielding preference.
+            check_path(&target.join("Data"))?;
+            shield_reset::reset(target).map_err(|e| format!("无法重置自动屏蔽：{e}"))?;
+        }
         move_new(&staged.join(APP), &target.join(APP))?;
         Ok::<bool, String>(reboot)
     })();
@@ -640,6 +646,7 @@ mod driver_support;
 mod drivers;
 mod flow;
 mod payload;
+mod shield_reset;
 mod session;
 mod studio_exit;
 mod ui;
@@ -676,6 +683,9 @@ fn driver_exit(label: &str, code: i32, msi: bool) -> Result<bool, String> {
 fn stage_and_update(report: &Reporter, plan: &Plan) -> Result<bool, String> {
     let target = &plan.dir;
     let updating = check_destination(target)?;
+    if driver_status::usbip() == driver_status::State::Restart {
+        return Err("USB/IP 正等待 Windows 完成驱动卸载。请重启电脑后重新运行安装包。".into());
+    }
     let stage = Stage::create()?;
     extract_payload(&stage.0)?;
     report.step(Step::Inspect);
@@ -839,6 +849,28 @@ mod installer_tests {
         assert!(!check_destination(&f.target).unwrap());
         fs::write(f.target.join("someone-else.txt"), b"user").unwrap();
         assert!(check_destination(&f.target).is_err());
+    }
+
+    #[test]
+    fn only_reinstall_disarms_old_shield_preferences() {
+        for update in [false, true] {
+            let f = Fixture::new(update);
+            let data = f.target.join("Data");
+            fs::create_dir_all(&data).unwrap();
+            let prefs = data.join("settings.json");
+            let stamp = data.join("shield-reset.id");
+            fs::write(&stamp, "old").unwrap();
+            let old = r#"{"ShieldMode":"hidhide","ShieldInstall":"old","Other":45}"#;
+            fs::write(&prefs, old).unwrap();
+            assert!(publish(&f.target, &f.stage, || Err("driver failure".into())).is_err());
+            assert_eq!(fs::read_to_string(&prefs).unwrap(), old);
+            assert_eq!(fs::read_to_string(&stamp).unwrap(), "old");
+            publish(&f.target, &f.stage, || Ok(false)).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&fs::read(prefs).unwrap()).unwrap();
+            assert_eq!(saved["ShieldMode"], if update { "hidhide" } else { "none" });
+            assert_eq!(saved["Other"], 45);
+            assert_eq!(fs::read_to_string(stamp).unwrap() == "old", update);
+        }
     }
 
     #[test]

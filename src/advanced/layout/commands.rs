@@ -58,6 +58,27 @@ pub(crate) enum Fire {
 }
 
 impl Fire {
+    // Resolve before binding. Insertions append unless an empty binding can be reused.
+    pub(crate) fn replacement_target(&self, root: &Entry, pre: &Entry) -> Self {
+        match self {
+            Self::New(input, kind) => {
+                let acts = input.child("activators");
+                let pos = acts.get(root, pre).map_or(0, |a| a.all(kind).count());
+                Self::Replace(acts.at(kind, pos).child("bindings").child("binding"))
+            }
+            Self::Extra(act) => {
+                let list = act.child("bindings");
+                let pos = list.get(root, pre).map_or(0, |b| {
+                    b.all("binding")
+                        .position(|e| e.value.as_deref().is_some_and(crate::profile::placeholder))
+                        .unwrap_or_else(|| b.all("binding").count())
+                });
+                Self::Replace(list.at("binding", pos))
+            }
+            _ => self.clone(),
+        }
+    }
+
     pub(crate) fn original<'a>(&self, root: &'a Entry, pre: &'a Entry) -> Option<&'a str> {
         match self {
             Self::Replace(n) | Self::Legacy(n) => n.value(root, pre),
@@ -98,12 +119,9 @@ impl Fire {
                 let list = act.child("bindings");
                 let root = read(&p.text)?;
                 let pre = preset(&root, p, i)?;
-                if let Some(b) = list.get(&root, pre)
-                    && let Some(pos) = b
-                        .all("binding")
-                        .position(|e| e.value.as_deref().is_some_and(crate::profile::placeholder))
-                {
-                    return Self::Replace(list.at("binding", pos)).bind(p, i, command, label);
+                let target = self.replacement_target(&root, pre);
+                if target.original(&root, pre).is_some() {
+                    return target.bind(p, i, command, label);
                 }
                 list.child("binding").patch(p, i, Some(&value), true)
             }

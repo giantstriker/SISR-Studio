@@ -32,4 +32,4 @@
 - **One press registers twice?** Try HidHide under **Controller access**, or GIH for supported wired controllers. Choose **Restore HID** to make the controller visible again.
 - **HidHide unavailable or recovery unconfirmed?** Back up your layouts, exit Studio, reinstall the latest version in the same folder and try **Restore HID** again.
 
-[Build and packaging](https://github.com/giantstriker/SISR-Studio/blob/v0.3.2-beta/docs/USER-GUIDE.md#development) · [Credits and licenses](../Licenses/Studio.txt)
+[Build and packaging](https://github.com/giantstriker/SISR-Studio/blob/v0.3.3-beta/docs/USER-GUIDE.md#development) · [Credits and licenses](../Licenses/Studio.txt)

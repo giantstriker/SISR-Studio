@@ -22,17 +22,22 @@ impl Layout {
         }
     }
 
-    pub(super) fn draw_dock(&self, f: &mut Frame) {
+    pub(super) fn draw_dock(&self, f: &mut Frame, key: Option<String>) {
         let x = f.w - 422;
         let bottom = f.h - FOOT;
         let source = &self.active["shift:".len()..];
         f.tile(x - 13, 97, 435, bottom + 46 - 97, SURF).action = "block".into();
         f.tile(x - 13, 97, 1, bottom + 46 - 97, EDGE);
-        let title = format!("{}  ·  {}", tr("模式切换"), name_of(source));
-        let t = f.text(x, 102, 246, 30, title, 14, CYAN);
+        let title = format!("{} {}", tr("模式切换到"), name_of(source));
+        let t = f.text(x, 102, 151, 30, title, 13, CYAN);
         t.verbatim = true;
         t.bold = true;
-        f.btn(x + 252, 102, 116, 28, "目标模式", "le:shiftmode", KEY)
+        let label = shift_view::short_label("激活键", key, 19);
+        let button = f.btn(x + 156, 102, 128, 28, label, "le:shiftkey", KEY);
+        button.font = 12;
+        button.verbatim = true;
+        button.ink = col(CYAN);
+        f.btn(x + 290, 102, 81, 28, "目标模式", "le:shiftmode", KEY)
             .font = 12;
         f.btn(x + 377, 102, 30, 28, "×", "le:done", ROW);
         let back = if self.history.is_empty() { 0 } else { 76 };
@@ -180,7 +185,9 @@ mod tests {
                         h,
                         ..Default::default()
                     };
-                    panel.draw_dock(&mut frame);
+                    panel.draw_dock(&mut frame, Some("L2 软拉".into()));
+                    assert!(frame.v.iter().any(|t| t.label.starts_with(&tr("模式切换到"))));
+                    assert!(frame.v.iter().any(|t| t.action == "le:shiftkey" && t.label.contains("L2 软拉")));
                     for tile in &frame.v {
                         assert!(tile.x >= w - 435 && tile.x + tile.w <= w, "{source}");
                         assert!(tile.y >= 97 && tile.y + tile.h <= h - 65, "{source}");

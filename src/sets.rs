@@ -610,12 +610,14 @@ impl Profile {
             .filter(|l| l.value.is_none())
             .ok_or("无输入组")?;
         let mut out = self.text.clone();
-        let selected = links.children.iter().find(|l| {
+        // Multiple saved groups can use the same gyro mode. Reselecting
+        // the current mode must keep its activation mask and behavior.
+        let selected = links.children.iter().filter(|l| {
             matches!(l.value.as_deref(), Some("gyro active" | "gyro inactive"))
                 && tree
                     .all("group")
                     .any(|g| g.text("id") == l.name && g.text("mode") == *target)
-        });
+        }).min_by_key(|l| l.value.as_deref() != Some("gyro active"));
         if mode != 0 && selected.is_none() {
             let id = tree
                 .all("group")

@@ -238,7 +238,7 @@ impl Layout {
             }
             Op::Shift(source) => {
                 self.check(u, state)?;
-                d.open_shift_panel(u, state, &source)?;
+                d.open_shift_panel(u, state, &source, false)?;
             }
             Op::To(page) => self.visit(u, &state.borrow().profile, page)?,
             Op::Camera(value) => {
@@ -396,8 +396,8 @@ impl Layout {
                     self.change(u, state, &Edit::Put(n.clone(), value.to_string()), None)?;
                 }
             }
-            "shiftmode" if self.is_shift() => {
-                d.open_shift_panel(u, state, &self.active["shift:".len()..])?;
+            "shiftkey" | "shiftmode" if self.is_shift() => {
+                d.open_shift_panel(u, state, &self.active["shift:".len()..], action == "shiftkey")?;
             }
             "back" => self.back(u, &state.borrow().profile)?,
             "prev" | "next" => {
@@ -639,7 +639,7 @@ impl Desk {
                                 .ok_or("目标已变化，请重新选择")?
                                 .apply(u, state, |p| n.remove(p, set))?;
                         }
-                        self.clear_layout(u);
+                        self.refresh_shift_binding(u, state)?;
                         return Ok(true);
                     }
                     "dismiss" | "escape" | "closequick" => {
@@ -732,10 +732,17 @@ impl Desk {
         } else {
             editor.pick_label.clone()
         };
-        editor.apply(u, state, |p| target.bind(p, i, cmd, &label))?;
+        let mut replacement = None;
+        let keep_picker = editor.is_shift() && editor.alternate.is_none();
+        editor.apply(u, state, |p| {
+            if keep_picker {
+                let root = crate::vdf::read(&p.text)?;
+                replacement = Some(target.replacement_target(&root, layout::preset(&root, p, i)?));
+            }
+            target.bind(p, i, cmd, &label)
+        })?;
         if editor.alternate.is_some() {
-            self.clear_layout(u);
-            return Ok(());
+            return self.refresh_shift_binding(u, state);
         }
         let p = &state.borrow().profile;
         while matches!(
@@ -743,6 +750,22 @@ impl Desk {
             Page::More(_) | Page::Add(_) | Page::SetTargets(_) | Page::GameActions(_)
         ) {
             editor.back(u, p)?;
+        }
+        if let Some(next) = replacement {
+            let root = crate::vdf::read(&p.text)?;
+            let pre = layout::preset(&root, p, i)?;
+            if let Some(raw) = next.original(&root, pre)
+                && raw.split(',').next().unwrap_or("").trim() == cmd.trim()
+                && !bindings::locked(raw)
+            {
+                editor.pick_text = raw.to_owned();
+                editor.pick = Some(next);
+                editor.pick_label.clear();
+                self.listen = false;
+                self.popup = "picker".into();
+                u.set_entry("".into());
+                return editor.rebuild(u, p);
+            }
         }
         editor.pick = None;
         self.popup = "layoutedit".into();

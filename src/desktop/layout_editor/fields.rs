@@ -144,7 +144,7 @@ impl Context<'_> {
                 let text = match key {
                     "hold_repeats" => "开启按住连发后生效",
                     "deadzone_enable_type" => "选择自定义死区后生效",
-                    "deadzone_adv_settings" => "开启防死区细调后生效",
+                    "deadzone_adv_settings" => "开启反死区细调后生效",
                     "curve_exponent" if f.key == "custom_curve_exponent" => "选用自定义曲线后生效",
                     "pressurejoystick_enable_pressure" => "启用压力输入后生效",
                     "trackball" => "开启轨迹球后生效",

@@ -10,11 +10,17 @@ use layout_editor::Selection;
 mod diagram;
 mod view;
 pub(super) use diagram::Diagram;
-pub(super) use view::badge;
+pub(super) use view::{badge, short_label};
 
 #[derive(Default)]
 pub(super) struct Panel {
     pending: Option<Draft>,
+    resume: Option<Resume>,
+}
+
+enum Resume {
+    Dock,
+    Binding { part: usize, press: usize, sub: usize, page: usize, filter: String },
 }
 
 struct Draft {
@@ -147,6 +153,7 @@ impl Panel {
     }
     pub(super) fn clear(&mut self) {
         self.pending = None;
+        self.resume = None;
     }
     pub(super) fn stale(&self, u: &Studio, v: u64) -> bool {
         !self
@@ -199,8 +206,8 @@ impl Desk {
             return self
                 .layout
                 .as_ref()?
-                .selected_shift()
-                .and_then(|(s, _)| area(s));
+                .shift_source()
+                .and_then(area);
         }
         area(layout::source_key(&u.get_input_name()))
     }
@@ -210,6 +217,7 @@ impl Desk {
         u: &Studio,
         state: &State,
         name: &str,
+        key: bool,
     ) -> Result<(), String> {
         let source = area(name).ok_or("此输入不支持模式切换")?;
         let set = u.get_set_index() as usize;
@@ -218,7 +226,7 @@ impl Desk {
             return Err("请选择唯一的基础操作集".into());
         }
         let pane = if enabled(u, &e.profile).iter().any(|s| s.source == source) {
-            Pane::Mode
+            if key { Pane::Key } else { Pane::Mode }
         } else {
             Pane::Ready
         };
@@ -227,7 +235,34 @@ impl Desk {
         self.clear_layout(u);
         representative(u, state, source);
         self.shifts.pending = Some(draft);
+        self.shifts.resume = key.then_some(Resume::Dock);
         self.popup = "shift".into();
+        Ok(())
+    }
+
+    fn resume_shift(&mut self, u: &Studio, state: &State) -> Result<(), String> {
+        let source = self.shifts.pending.as_ref().map(|d| d.source);
+        let resume = self.shifts.resume.take();
+        self.leave_shift();
+        let Some(source) = source else { return Ok(()) };
+        match resume {
+            Some(Resume::Dock) => {
+                let prefix = if has_settings(&state.borrow().profile, u.get_set_index() as usize, source) {
+                    "settings:"
+                } else { "" };
+                self.open_layout(u, state, &format!("{prefix}shift:{source}"))?;
+            }
+            Some(Resume::Binding { part, press, sub, page, filter }) => {
+                self.open_layout(u, state, &format!("shift:{source}"))?;
+                u.set_input_name("".into());
+                u.set_selected(-1);
+                self.focus_shift_key(u, state, part, press)?;
+                self.sub = sub;
+                self.command_page = page;
+                self.filter = filter;
+            }
+            None => {}
+        }
         Ok(())
     }
 
@@ -248,7 +283,7 @@ impl Desk {
             }
             if matches!(k, "dismiss" | "escape" | "cancelentry") || (k == "shift" && v == "cancel")
             {
-                self.leave_shift();
+                self.resume_shift(u, state)?;
                 return Ok(true);
             }
             if matches!(k, "pageup" | "pagedown") {
@@ -297,6 +332,9 @@ impl Desk {
         else {
             return Ok(true);
         };
+        if op == "input" && matches!(source, "joystick" | "right_joystick") && part == "0" {
+            return Ok(true);
+        }
         if matches!(op, "toggle" | "key" | "mode") && self.current_area(u) != Some(source) {
             return Ok(true);
         }
@@ -309,13 +347,16 @@ impl Desk {
         {
             return Ok(true);
         }
+        let resume = self.layout.as_ref().filter(|e| op == "key" && e.is_shift()).map(|e| {
+            match e.shift_press() {
+                Some((part, press)) => Resume::Binding {
+                    part, press, sub: self.sub, page: self.command_page, filter: self.filter.clone(),
+                },
+                None => Resume::Dock,
+            }
+        });
         if self.commands_open()
-            && (self.key_mode == 0
-                || self
-                    .layout
-                    .as_ref()
-                    .and_then(|e| e.selected_shift())
-                    .is_some())
+            && (self.key_mode == 0 || self.layout.as_ref().is_some_and(|e| e.is_shift()))
         {
             self.clear_layout(u);
         }
@@ -361,6 +402,7 @@ impl Desk {
         if op != "areas" && u.get_input_name().is_empty() {
             representative(u, state, source);
         }
+        self.shifts.resume = resume;
         self.popup = "shift".into();
         Ok(true)
     }
@@ -501,8 +543,12 @@ impl Desk {
             }
         }
         let chose_behavior = d.pane == Pane::Mode || (!active && d.pane == Pane::Key);
-        self.leave_shift();
         selection.restore(u);
+        if active && op == "button" {
+            self.resume_shift(u, state)?;
+        } else {
+            self.leave_shift();
+        }
         // Keep key-oriented controls ready for the next press after choosing a mode.
         // Gyros have no ordinary press target, so go straight to their settings.
         if chose_behavior && source.ends_with("gyro")

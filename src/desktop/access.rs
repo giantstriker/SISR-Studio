@@ -184,6 +184,18 @@ impl Panel {
         target: switcher::ShieldMode,
         clear_archive: bool,
     ) -> Result<(), String> {
+        if target != switcher::ShieldMode::None {
+            if crate::physical::choices().len() > 1 {
+                return Err("多手柄选择请使用原生直连，避免屏蔽其他手柄".into());
+            }
+            if super::is_gordon(u) {
+                return Err("Steam Controller (一代) · 原生直连，不支持屏蔽".into());
+            }
+            super::require_usbip()?;
+            if !super::actions::MAPPING_REQUESTED.get() || winusb::input_stopped() {
+                return Err("映射已暂停，请先开启映射再启用屏蔽。".into());
+            }
+        }
         if !transition_allowed(target, u.get_pending_release_mask()) {
             return Err("上次虚拟手柄尚未释放，请检查设备后重试".into());
         }
@@ -193,7 +205,8 @@ impl Panel {
         if !u.get_game_mode() {
             self.manual_native_override = target == switcher::ShieldMode::None;
             self.auto_shield_attempted = true;
-            if let Err(e) = switcher::set_shield_mode(target) {
+            if target == switcher::ShieldMode::None
+                && let Err(e) = switcher::set_shield_mode(target) {
                 u.set_status(format!("本次仍将切换，但未能保存屏蔽偏好 · {e}").into());
             }
         }
@@ -245,7 +258,7 @@ impl Panel {
         self.manual_native_override = false;
         self.auto_shield_attempted = false;
         let pref = switcher::shield_mode();
-        if pref != switcher::ShieldMode::None && super::drivers_ready() {
+        if crate::engine::steam_session() && pref != switcher::ShieldMode::None && super::drivers_ready() {
             self.auto_shield_attempted = true;
             if let Err(e) = self.begin_mode_transition(u, pref, false) {
                 notify(u, -1, format!("自动开启屏蔽失败 · {e}"));
@@ -271,6 +284,9 @@ impl Panel {
         if !game_mode
             && u.get_pending_release_mask() == 0
             && u.get_startup_check().is_empty()
+            && crate::engine::steam_session()
+            && super::actions::MAPPING_REQUESTED.get()
+            && !winusb::input_stopped()
             && pref != switcher::ShieldMode::None
             && !self.manual_native_override
             && !self.auto_shield_attempted
@@ -345,7 +361,15 @@ impl Panel {
 
         // 3. Handle completion of the background scrub + mode activation pipeline (zero app exit!).
         if let Some(outcome) = switcher::take_transition_result() {
-            self.target_in_flight = None;
+            let requested = self.target_in_flight.take();
+            // Persist a takeover only after the helper and relay confirmed it.
+            if let Ok(mode) = &outcome
+                && *mode != switcher::ShieldMode::None && !game_mode
+                && !switcher::recovery_pending()
+                && let Err(e) = switcher::set_shield_mode(*mode)
+            {
+                notify(u, -1, e);
+            }
             self.refresh();
             if switcher::recovery_pending() {
                 self.source_cloaked = false;
@@ -416,6 +440,12 @@ impl Panel {
                 Err(err) => {
                     self.source_cloaked = false;
                     self.manual_native_override = true;
+                    // A failed takeover must not hide the same pad on every launch.
+                    let err = if requested.is_some_and(|mode| mode != switcher::ShieldMode::None)
+                        && let Err(save) = switcher::set_shield_mode(switcher::ShieldMode::None)
+                    {
+                        format!("{err} · {save}")
+                    } else { err };
                     self.resync_at = vec![now + std::time::Duration::from_millis(1500)];
                     notify(
                         u,
@@ -586,11 +616,9 @@ impl Panel {
         }
         if key == "accesssource" || key == "accesshidhide" {
             // Do not tear down working direct input or save a broken preference.
+            super::require_usbip()?;
             if !super::hidhide_installed() {
                 return Err("HidHide 未就绪。请在「组件管理」安装 HidHide，再重试。".into());
-            }
-            if !super::usbip_installed() {
-                return Err("USB/IP 未就绪。请在「组件管理」检查虚拟总线驱动。".into());
             }
             crate::engine::confirm_release_for_retry(u)?;
             let target_mode = if key == "accesshidhide" {
@@ -689,6 +717,13 @@ impl Panel {
             switcher::ShieldMode::None
         };
         if current_active == target && !self.is_transitioning() && winusb::output_ready() {
+            if target == switcher::ShieldMode::None {
+                self.manual_native_override = true;
+                self.auto_shield_attempted = true;
+                if switcher::shield_pref_enabled() {
+                    switcher::set_shield_mode(target)?;
+                }
+            }
             return Ok(());
         }
         self.begin_mode_transition(u, target, false)
@@ -708,10 +743,10 @@ impl Panel {
 
     #[cfg(test)]
     pub(super) fn draw(&self, f: &mut Frame, _busy: bool) {
-        self.draw_mode(f, None, false);
+        self.draw_mode(f, None, false, false);
     }
 
-    pub(super) fn draw_mode(&self, f: &mut Frame, fixture: Option<bool>, game_mode: bool) {
+    pub(super) fn draw_mode(&self, f: &mut Frame, fixture: Option<bool>, game_mode: bool, gordon: bool) {
         let (x, w) = (209, f.w - 230);
         let is_source = mapped::source_bridge();
         let shielding = self.direct || is_source;
@@ -761,12 +796,18 @@ impl Panel {
         if game_mode {
             let (status, tint) = if shielding || transitioning || self.active {
                 ("Steam 游戏模式 · 等待恢复原生访问", CYAN)
-            } else if fixture.unwrap_or(self.connected) {
+            } else if gordon || fixture.unwrap_or(self.connected) {
                 ("Steam 游戏模式 · 实体手柄已连接", 0x9ed474)
             } else {
                 ("Steam 游戏模式 · 等待连接实体手柄", CYAN)
             };
             Self::draw_status(f, x, w, status, tint);
+            return;
+        }
+
+        if gordon && !shielding && !transitioning && !self.active && !switcher::recovery_pending()
+        {
+            Self::draw_status(f, x, w, "Steam Controller (一代) · 原生直连，不支持屏蔽", 0x9ed474);
             return;
         }
 
@@ -1059,7 +1100,7 @@ mod tests {
         assert!(!panel.direct && !panel.pending_recovery && !panel.active);
         assert!(!switcher::recovery_pending());
         let mut f = Frame { w: 1400, h: 880, ..Frame::default() };
-        panel.draw_mode(&mut f, None, false);
+        panel.draw_mode(&mut f, None, false, false);
         for action in ["accesssource", "accesshidhide", "accessrestore", "accessrefresh"] {
             assert!(f.v.iter().any(|tile| tile.action == action), "{action}");
         }
@@ -1227,7 +1268,7 @@ mod tests {
                 h: 720,
                 ..Frame::default()
             };
-            panel.draw_mode(&mut f, None, game);
+            panel.draw_mode(&mut f, None, game, false);
             let guide: Vec<_> =
                 f.v.iter()
                     .filter(|t| t.y >= 185 && t.y < 450 && !t.label.is_empty())

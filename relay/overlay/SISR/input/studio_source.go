@@ -125,9 +125,18 @@ type sourceBinding struct {
 	active     bool
 }
 
+// The Steam Input slot carries Gordon's original VID/PID, not the
+// receiver HID path. Authorize only that mapped slot, never generic XInput.
+func (id modelID) gordon() bool {
+	return id.vendor == 0x28de && (id.product == 0x1102 || id.product == 0x1142)
+}
+
 func (b *sourceBinding) physical(now time.Time) bool {
 	if b.check == nil {
 		return false
+	}
+	if b.model.gordon() {
+		return b.handle != 0 && b.check("Studio/Gordon")
 	}
 	if b.xboxRelay {
 		// Windows' XInput index is not Steam's player index. Rust independently
@@ -162,6 +171,9 @@ func (b *sourceBinding) physical(now time.Time) bool {
 }
 
 func (b *sourceBinding) allows(id modelID, handle uint64) bool {
+	if b.model.gordon() || id.gordon() {
+		return b.model.gordon() && id.gordon() && handle != 0 && b.handle == handle
+	}
 	return (b.model.matches(id) || steamVirtualModel(id)) && handle != 0 && (b.handle == 0 || b.handle == handle)
 }
 
@@ -201,6 +213,10 @@ func (d *Device) PhysicalOnline(now time.Time) bool {
 }
 
 // Async attach must still belong to the same uninterrupted authorization.
+func (d *Device) GordonMapped() bool {
+	return d.source.active && d.source.model.gordon() && d.source.handle != 0
+}
+
 func (d *Device) SourceGeneration() uint64 { return d.source.generation }
 func (d *Device) AcceptsAttach(real, mapped *sdl.Gamepad, generation uint64) bool {
 	return d.source.active && real != nil && mapped != nil && d.RealGamepad == real &&
@@ -221,7 +237,7 @@ func (ds *deviceStore) candidate(id modelID, handle uint64) *Device {
 		if d.source.model.matches(id) {
 			exact = d
 			exactCount++
-		} else if steamVirtualModel(id) {
+		} else if steamVirtualModel(id) && !d.source.model.gordon() {
 			fallback = d
 			fallbackCount++
 		}

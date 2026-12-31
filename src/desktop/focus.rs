@@ -13,7 +13,9 @@ fn eligible(t: &Tile, w: i32, h: i32) -> bool {
     if t.crop_top > 0 || t.crop_bottom > 0 || t.x < 0 || t.y < 0 || t.x + t.w > w + 1 || t.y + t.h > h + 1 || t.h < 12 || t.w < 12 {
         return false;
     }
-    !matches!(t.kind, 2 | 4 | 14 | 15 | 19)
+    // A shifted stick has no press action. Its settings badge remains tabbable.
+    !(t.kind == 9 && t.shift_copy)
+        && !matches!(t.kind, 2 | 4 | 14 | 15 | 19)
         && !matches!(
             t.action.as_str(),
             "" | "block" | "title" | "livepane" | "snappane" | "mlist:"

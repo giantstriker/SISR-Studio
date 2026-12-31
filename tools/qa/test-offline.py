@@ -71,9 +71,13 @@ def prepare(out, cargo_log, debug=False, debug_log=None):
     compiler_env = dict(os.environ)
     compiler_env['PATH'] = os.pathsep.join([str(rust/'bin'), str(BUILD/'tools/w64devkit/bin'),
                                             compiler_env['PATH']])
+    parser_args = run(out/'json-args.log', 'pwsh', '-NoProfile', '-Command',
+                      '. ./installer/json-args.ps1; Get-StudioJsonArgs $PWD.Path | ConvertTo-Json -Compress',
+                      env=compiler_env)
+    json_args = json.loads(parser_args.splitlines()[-1])
     for name, source in [('setup', 'installer/setup.rs'), ('uninstall', 'uninstaller/uninstall.rs')]:
         run(out/f'{name}-build.log', rust/'bin/rustc.exe', '--edition=2024', '-Dwarnings',
-            '--test', '--sysroot', rust, '-C', 'linker=rust-lld', '-C', 'linker-flavor=ld.lld',
+            '--test', *json_args, '-C', 'lto=thin', '--sysroot', rust, '-C', 'linker=rust-lld', '-C', 'linker-flavor=ld.lld',
             '-C', 'link-self-contained=yes', '-o', out/f'{name}-tests.exe', ROOT/source, env=compiler_env)
     # On Windows a child-only PATH does not select the initial executable.
     # Prefer the checkout's tools even when the invoking shell has no Go/GCC.

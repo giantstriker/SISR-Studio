@@ -499,7 +499,14 @@ pub(super) fn verify(
         snapshot().contains("key_press M,")
             && snapshot().contains("key_press Q, first, kept.png, extra")
     );
-    tap("shift:input:button_diamond:2");
+    assert!(has("shiftclear") && !w.get_block_sync() && has("shift:key:button_diamond"));
+    let first_binding = snapshot();
+    tap("listen");
+    assert!(w.invoke_capture("k".into()));
+    assert!(!snapshot().contains("key_press M,") && snapshot().contains("key_press K,"));
+    tap("listen");
+    assert!(w.invoke_capture("m".into()));
+    assert_eq!(snapshot(), first_binding);
     tap("shiftpress:1");
     assert!(!has("shiftclear"));
     tap("listen");
@@ -510,9 +517,10 @@ pub(super) fn verify(
             && mapped.contains("key_press H,")
             && mapped.contains("Double_Press")
     );
-    tap("shift:input:button_diamond:2");
+    assert!(has("shiftclear"));
     tap("shift:key:button_diamond");
     tap("shift:button:左肩键");
+    assert!(has("shiftclear") && has("shiftpress:1"));
     assert!(snapshot().contains("key_press M,") && snapshot().contains("key_press H,"));
     assert_eq!(
         state.borrow().profile.mode_shift(0, "button_diamond"),
@@ -525,7 +533,7 @@ pub(super) fn verify(
     assert!(!snapshot().contains("key_press M,") && snapshot().contains("key_press H,"));
     act("undo");
     assert_eq!(snapshot(), mapped);
-    for _ in 0..2 {
+    for _ in 0..4 {
         act("undo");
     }
     assert_eq!(snapshot(), before_keys);
@@ -611,8 +619,9 @@ pub(super) fn verify(
     // Hit a direction around each shifted stick using real pointer geometry.
     for src in ["joystick", "right_joystick"] {
         let id = format!("shift:input:{src}");
+        assert!(!has("shiftpress:0"));
         tap(&id);
-        assert!(has("shiftpress:0"));
+        assert!(!has("shiftpress:0"), "shifted stick center must be inert: {src}");
         let t = w.get_tiles().iter().find(|t| t.action == id).unwrap();
         click((t.x + t.w / 2) as f32, (t.y + t.h / 10) as f32);
         assert!(
@@ -624,8 +633,8 @@ pub(super) fn verify(
         if src == "joystick" {
             shot("layout-shift-key.png")?;
         }
+        tap("dismiss");
     }
-    tap("dismiss");
     for (src, mode) in [
         ("gyro", "dpad"),
         ("left_gyro", "dpad"),
@@ -638,6 +647,9 @@ pub(super) fn verify(
     assert_eq!(state.borrow().profile.sets[0].shifts.len(), 11);
     tap("shift:open:gyro");
     shot("layout-shift-gyro-dock.png")?;
+    tap("le:shiftkey");
+    assert!(has("shift:button:左肩键"));
+    tap("shift:cancel");
     tap("shift:open:joystick");
     assert!(has("le:shiftmode") && !w.get_modal());
     tap("le:done");

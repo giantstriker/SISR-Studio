@@ -63,6 +63,12 @@ fn exec(a: &[&str]) -> Result<Option<Value>, String> {
             println!("{HELP}");
             return Ok(None);
         }
+        // Developer-only, read-only. Do not expose an unverified controller in Studio.
+        ["triton-inspect", path] => {
+            let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let layout = crate::steam::triton::inspect(&text)?;
+            json!({"ok":true, "hardware_verified":false, "layout":layout})
+        }
         ["status"] => status(),
         ["hidhide-status"] => json!({"ok":true,"hidhide":hidhide_status()}),
         ["hidhide-recover", "--confirm"] => {

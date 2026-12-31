@@ -28,6 +28,7 @@ component ClockFace inherits Rectangle {
 // One control covers the entire disk. Geometry is expressed in a 100x100
 // viewbox: radius 26 for the click, 29..48 for the annulus.
 component StickDial inherits Rectangle {
+    in property<bool> show-press;
     in property<bool> warm;
     in property<float> dx;
     in property<float> dy;
@@ -84,9 +85,9 @@ component StickDial inherits Rectangle {
     Rectangle {
         x:parent.width*0.24; y:parent.height*0.24; width:52%; height:52%;
         border-radius:self.width/2;
-        background:root.surface(0);
-        border-color:root.displaced ? (root.warm ? #ffad6b : #6ac7eb) : root.rim(0); border-width:1px;
-        if !root.displaced: Text {
+        background:root.show-press ? root.surface(0) : transparent;
+        border-color:root.displaced ? (root.warm ? #ffad6b : #6ac7eb) : root.rim(0); border-width:root.show-press ? 1px : 0px;
+        if root.show-press && !root.displaced: Text {
             width:100%; height:100%; text:root.button==7 ? "L3" : "R3";
             horizontal-alignment:center; vertical-alignment:center;
             font-size:clamp(parent.width*0.38, 8px, 13px);
@@ -452,6 +453,7 @@ export component Studio inherits Window {
     callback set-options(int,string);
     in-out property <bool> syncing;
     in-out property <int> sync-result;
+    in-out property <bool> steam-editor-busy;
     callback sync-toggle;
     in-out property <int> gyro;
     in property <bool> gyro-available;
@@ -543,7 +545,7 @@ export component Studio inherits Window {
             private property<float> ux: t.kind==9 ? 100 * (hit.mouse-x/self.width - 0.5) : 0;
             private property<float> uy: t.kind==9 ? 100 * (hit.mouse-y/self.height - 0.5) : 0;
             private property<float> rr: ux*ux + uy*uy;
-            private property<int> part: rr>2401 ? -1 : rr<=729 ? 0 :
+            private property<int> part: rr>2401 ? -1 : rr<=729 ? (t.shift-copy ? -1 : 0) :
                 rr<784 || abs(abs(ux) - abs(uy))<1.8 ? -1 :
                 abs(uy)>abs(ux) ? (uy<0 ? 1 : 2) : (ux<0 ? 3 : 4);
             private property<int> started: -1;
@@ -627,6 +629,7 @@ export component Studio inherits Window {
                 }
             }
             if t.kind==9: StickDial {
+                show-press: !t.shift-copy;
                 warm:root.eclipse;
                 width:100%; height:100%;
                 button:t.pad;
@@ -775,7 +778,7 @@ export component Studio inherits Window {
                 }
                 clicked=>{if t.action!="" && parent.valid-hit && t.kind!=14 && t.kind!=15 && t.kind!=6 && t.action!="block" && t.action!="title" {root.operate(parent.target-action,0);}}
                 double-clicked=>{
-                    if t.action=="" { return; }
+                    if t.action=="" || (t.kind==9 && t.shift-copy) { return; }
                     if t.kind==15 {
                         root.operate(t.action + ":add_at:" + round(10000 * clamp(self.mouse-x/self.width,0,1)) + ":" + round(10000 * clamp(self.mouse-y/self.height,0,1)), 2);
                     } else {
@@ -987,7 +990,8 @@ export component Studio inherits Window {
     }
     // Measure just the hovered/focused label in the active font. No
     // per-row text measurements, overlay windows, timers or polling.
-    if !root.showing-help && root.hint-slot >= 0 && root.hint-slot < root.tiles.length && root.startup-check=="" && root.notice=="": Rectangle {
+    if !root.showing-help && root.hint-slot >= 0 && root.hint-slot < root.tiles.length && root.startup-check=="" &&
+        (root.notice=="" || root.tiles[root.hint-slot].action=="files"): Rectangle {
         private property<Tile> item: root.tiles[root.hint-slot];
         private property<bool> is-file: item.action=="files";
         private property<string> caption: is-file ? root.file : item.icon ? "" :

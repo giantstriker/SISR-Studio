@@ -122,6 +122,7 @@ fn dispatch(
     target: Option<i32>,
     rate: Option<polling::Call>,
 ) -> Res<Value> {
+    let device_revision = crate::physical::revision();
     let file = revision.map(|layout| layout.path);
     let stale = || revision.is_some_and(|layout| !layout.current());
     if stale() {
@@ -139,6 +140,9 @@ fn dispatch(
                 .as_ref()
                 .is_none_or(|v| v["gameInput"] == true));
     let guard_game = || -> Res<()> {
+        if rate.is_none() && label.is_none() && device_revision != crate::physical::revision() {
+            return Err("真实手柄已变化，请重新选择".into());
+        }
         if gate.as_ref().is_some_and(|v| !super::mirror::valid_gate(v)) {
             return Err("中转手柄正在切换".into());
         }
@@ -151,6 +155,11 @@ fn dispatch(
             && (app == 0 || catalog::input_account() != app || catalog::active() != 0)
         {
             return Err("Steam 账号已切换或有游戏正在运行".into());
+        }
+        if gate.as_ref().is_some_and(|g| g["gordonDesktop"] == true &&
+            (app != 413080 || catalog::input_account() == 0 ||
+             g["desktopAccount"].as_u64() != Some(u64::from(catalog::input_account())))) {
+            return Err("Steam 账号已切换".into());
         }
         if game_request
             && (!catalog::still_selected(app)
@@ -317,7 +326,14 @@ fn dispatch(
         } else {
             let code = include_str!("../steam_input.js");
             let xbox = super::relay_xbox::hint(id);
-            format!("({code})({app},{choice},{},{xbox})", json!(target))
+            let selected = if choice.get("deviceCheck").is_some() {
+                choice["deviceCheck"].clone()
+            } else if label.is_some() || choice.get("gate").is_some() || choice["snapshotXbox"] == true {
+                Value::Null
+            } else {
+                crate::physical::target()
+            };
+            format!("({code})({app},{choice},{},{xbox},{selected})", json!(target))
         };
         let payload=json!({"id":1,"method":"Runtime.evaluate","params":{"expression":expr,"returnByValue":true,"awaitPromise":true}}).to_string();
         // Connecting to Steam may have taken seconds. Revalidate before

@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/Alia5/SISR/cmd"
 	"github.com/Alia5/SISR/event/handler/gamepadupdated"
+	"github.com/Alia5/SISR/event/handler/sensorupdated"
 	"github.com/Alia5/SISR/input"
 	"github.com/Alia5/SISR/input/viiperdevice"
 	"log/slog"
@@ -38,6 +39,8 @@ func EffectsPacket() [32]byte {
 	return [32]byte{}
 }
 
+func CompletedWrites() uint64 { return viiperdevice.CompletedWrites() }
+
 const OutputBufferSize = viiperdevice.OutputBufferSize
 
 func ReadOutput(dst []byte, cursor uint64) int {
@@ -57,6 +60,58 @@ func ReadOutput(dst []byte, cursor uint64) int {
 func PostBridgePaddles(epoch uint64, keys uint8) bool {
 	d := feedbackOwner.Load()
 	return d != nil && outputActive.Load() && d.PostBridgePaddles(epoch, keys)
+}
+
+// The HID reader supplies values only. The SDL thread owns the report state.
+type gordonSample struct {
+	pad *viiperdevice.Device
+	at  time.Time
+	raw [6]int16
+}
+
+var gordonLatest atomic.Pointer[gordonSample]
+
+func PostGordonMotion(a, b, c uint32) {
+	pad := feedbackOwner.Load()
+	if pad == nil || !outputActive.Load() || pad.Type() == viiperdevice.DeviceTypeXbox360 {
+		return
+	}
+	gordonLatest.Store(&gordonSample{pad, time.Now(), [6]int16{int16(a), int16(a >> 16), int16(b), int16(b >> 16), int16(c), int16(c >> 16)}})
+}
+
+func (o *outputSession) flushGordon(enabled bool) {
+	p := gordonLatest.Swap(nil)
+	if !enabled || o.owner == nil || o.output == nil || o.output.Pad == nil {
+		o.motionLast = nil
+		return
+	}
+	pad := o.output.Pad
+	if p != nil && (p.pad != pad || time.Since(p.at) > 80*time.Millisecond) {
+		p = nil
+	}
+	if p == nil {
+		if o.motionLast == nil || time.Since(o.motionLast.at) < 120*time.Millisecond {
+			return
+		}
+		p, o.motionLast = o.motionLast, nil
+		if p.pad != pad {
+			return
+		}
+		// A sleeping receiver must not leave a rotation latched.
+		clear(p.raw[3:])
+	} else {
+		o.motionLast = p
+	}
+	d := o.owner
+	d.Lock()
+	defer d.Unlock()
+	if d.ViiperDevice != pad || !d.GordonMapped() || !d.CheckOutputSource() || pad.IsClosed() {
+		o.motionLast = nil
+		return
+	}
+	if sensorupdated.GordonMotion(pad, p.raw) {
+		pad.QueueStateSend()
+	}
 }
 
 func (o *outputSession) flushPaddles() {
@@ -114,6 +169,7 @@ func SwitchOutputContext(ctx context.Context, mode string) int {
 // One SDL-thread owner for the entire Studio session. Keep the physical
 // controller selected while Steam replaces its XInput slot.
 type outputSession struct {
+	motionLast  *gordonSample
 	pair        input.SteamPair
 	owner       *input.Device
 	pending     *modeRequest
@@ -132,6 +188,7 @@ type outputSession struct {
 
 func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 	o.flushPaddles()
+	o.flushGordon(c.Config != nil && c.Config.GyroPassthrough)
 	now := time.Now()
 	if now.Before(o.next) {
 		return
@@ -164,24 +221,24 @@ func (o *outputSession) poll(ctx context.Context, c *cmd.SISRContext) {
 		o.owner = nil
 	}
 	devices := c.DeviceStore.Devices()
-	if o.owner == nil {
-		for _, d := range devices {
-			d.Lock()
-			valid := d.CheckOutputSource()
-			d.Unlock()
-			if !valid {
-				continue
-			}
-			if o.owner == nil || d.SteamVirtualGamepad.ID() < o.owner.SteamVirtualGamepad.ID() {
-				o.owner = d
-			}
-		}
-	}
 	hasSource := false
 	if d := o.owner; d != nil {
 		d.Lock()
 		hasSource = d.CheckOutputSource()
 		d.Unlock()
+	}
+	// Retain a disconnected Steam slot during recovery unless a new
+	// authorized source is actually available.
+	if !hasSource {
+		for _, d := range devices {
+			d.Lock()
+			valid := d.CheckOutputSource()
+			d.Unlock()
+			if valid && (!hasSource || d.SteamVirtualGamepad.ID() < o.owner.SteamVirtualGamepad.ID()) {
+				o.owner = d
+				hasSource = true
+			}
+		}
 	}
 	// Arm the virtual USB controller as soon as any physical/bridge controller is present
 	// so pure keyboard/mouse layouts (where Steam creates no XInput slot) still expose Virtual B.

@@ -559,6 +559,21 @@ pub(crate) fn registered_id() -> Res<u32> {
     launch_id(&source, &exe)
 }
 
+// Only forward an ordinary desktop launch to this exact, configured entry.
+// Explicit relay arguments prevent another handoff even if Steam loses its environment.
+pub(crate) fn forward_to_steam() -> Res<()> {
+    if !running() || catalog::active() != 0 {
+        return Err("Steam 未空闲".into());
+    }
+    let source = registration::read_library(path().ok_or("请先登录 Steam")?).map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let id = launch_id(&source, &exe)?;
+    if field(&slot(&source)?, &source, "launchoptions")?.trim() != OPTIONS {
+        return Err("请先在界面更新 Steam 快捷方式".into());
+    }
+    desktop::launch(&PathBuf::from(launch_uri(id)))
+}
+
 pub(crate) fn launch_registered() -> Res<u32> {
     let id = registered_id()?;
     desktop::launch(&PathBuf::from(launch_uri(id)))?;

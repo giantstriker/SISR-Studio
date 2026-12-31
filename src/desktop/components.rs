@@ -43,7 +43,37 @@ pub(super) fn restart_steam_and_studio() {
 pub(super) const USBIP_INSTALLER: &str = "Drivers/USBip-0.9.8.1-x64.exe";
 pub(super) const HIDHIDE_INSTALLER: &str = "Drivers/HidHide-1.5.230-x64.exe";
 
-pub(super) fn usbip_installed() -> bool {
+pub(super) fn state_label(state: crate::driver_status::State) -> &'static str {
+    use crate::driver_status::State::*;
+    match state {
+        Ready => "已可用",
+        Missing => "未安装",
+        Incomplete => "未就绪",
+        Restart => "需重启",
+        Unknown => "检测失败",
+    }
+}
+
+#[test]
+fn status_labels_keep_partial_and_unknown_distinct_from_missing() {
+    use crate::driver_status::State::*;
+    assert_eq!([Ready, Missing, Incomplete, Restart, Unknown].map(state_label),
+        ["已可用", "未安装", "未就绪", "需重启", "检测失败"]);
+}
+
+pub(super) const REBOOT_USBIP: &str = "USB/IP 驱动正在等待卸载。请重启 Windows，再到组件管理安装 USB/IP。";
+
+pub(crate) fn require_usbip() -> Result<(), String> {
+    use crate::driver_status::State::*;
+    match crate::driver_status::usbip() {
+        Ready => Ok(()),
+        Restart => Err(REBOOT_USBIP.into()),
+        Unknown => Err("无法确认驱动状态，请重新检测。".into()),
+        _ => Err("USB/IP 未就绪。请在「组件管理」检查虚拟总线驱动。".into()),
+    }
+}
+
+pub(crate) fn usbip_installed() -> bool {
     crate::driver_status::usbip() == crate::driver_status::State::Ready
 }
 
@@ -145,6 +175,9 @@ pub(super) fn install_hidhide() -> Result<bool, String> {
 }
 
 pub(super) fn install_usbip() -> Result<bool, String> {
+    if crate::driver_status::usbip() == crate::driver_status::State::Restart {
+        return Err(REBOOT_USBIP.into());
+    }
     let installer = engine::verified(USBIP_INSTALLER)?;
     let _guard = crate::driver_support::DriverGate::acquire()?;
     run_driver(

@@ -27,6 +27,7 @@ pub(super) fn controller_type_mismatched(vdf_type: &str, target_type: &str) -> b
 
 pub(super) fn friendly_controller_type(t: &str) -> &str {
     match t {
+        crate::hid::gordon::TYPE => crate::hid::gordon::NAME,
         "controller_ps4" => "DualShock 4 (PS4)",
         "controller_ps5" | "controller_ps5_edge" => "DualSense (PS5)",
         "controller_xbox360"

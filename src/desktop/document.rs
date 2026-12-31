@@ -148,6 +148,9 @@ pub(super) fn steam_state(u: &Studio) -> &'static str {
     if u.get_target_mode() >= 0 {
         return "正在切换手柄";
     }
+    if u.get_steam_editor_busy() {
+        return "请关闭 Steam 布局窗口";
+    }
     if u.get_sync_result() == -2 {
         return "同步已暂停";
     }
@@ -310,7 +313,7 @@ impl Desk {
 
     pub(super) fn copy_details(&self, u: &Studio, item: &str) -> Result<(), String> {
         let data = match item {
-            "log" => self.settings.log.clone(),
+            "log" => self.component_log(),
             "issue" => u.get_last_issue().to_string(),
             "launch" => crate::shortcut::OPTIONS.to_string(),
             "path" => u.get_document_path().to_string(),

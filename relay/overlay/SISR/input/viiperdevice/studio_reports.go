@@ -43,6 +43,9 @@ type reportHistory struct {
 }
 
 var generationID atomic.Uint32
+var completedWrites atomic.Uint64
+
+func CompletedWrites() uint64 { return completedWrites.Load() }
 
 // A fresh binding on the same USB device is a new input generation, too.
 // Preserve the generation across the 200ms neutral keepalives.
@@ -69,6 +72,7 @@ func (h *reportHistory) publish(generation uint32, p padReport) {
 	if generation == 0 || generation != h.generation.Load() {
 		return
 	}
+	completedWrites.Add(1)
 	// Ignore repeated states and sensor-only updates. The final held / released
 	// state is complete even if an abnormally slow observer overruns the ring.
 	if h.count > 0 && h.frames[(h.serial-1)%reportCount] == p {

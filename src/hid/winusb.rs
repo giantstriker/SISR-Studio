@@ -723,6 +723,7 @@ fn consume(
         // A blocking read can finish after the owner starts restoring HID.
         if !live() || (output.is_some() && !super::switcher::taking()) { break; }
         let mut frame = decode(&pkt.frame, &prior, &mut gyro).ok_or("DS4 报告无效")?;
+        crate::detection::input(pkt.frame[8],pkt.frame[9]);
         frame.preview_buttons=pkt.native_buttons;
         let scope = super::motion::observation();
         let Some(s) = sink.upgrade() else { break };
@@ -864,6 +865,7 @@ fn consume_hidhide(sink: &Weak<Mutex<super::PreviewWindow>>) -> Result<(), Strin
 
         if !live() { break; }
         let mut frame = decode(&pkt.frame, &prior, &mut gyro).ok_or("DS4 报告无效")?;
+        crate::detection::input(pkt.frame[8],pkt.frame[9]);
         frame.preview_buttons=pkt.native_buttons;
         let scope = super::motion::observation();
         let Some(s) = sink.upgrade() else { break };

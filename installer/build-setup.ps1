@@ -43,10 +43,13 @@ try {
     $rust = "$drive\.build\tools\rust"
     $env:PATH = "$rust\bin;$drive\.build\tools\w64devkit\bin;$env:PATH"
 
+    . "$root/installer/json-args.ps1"
+    $jsonArgs = Get-StudioJsonArgs $drive
+
     # 1. Build native Rust Uninstall.exe (~1 MB)
     Set-Location "$drive\uninstaller"
     New-StudioResources 'uninstall' 'Uninstall.exe'
-    rustc --edition=2024 -C opt-level=s -C codegen-units=1 -C lto=thin -C strip=symbols "--sysroot=$rust" -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes -C link-arg=uninstall_res.o -o "$drive\dist\SISR-Studio-Portable\Uninstall.exe" uninstall.rs
+    rustc --edition=2024 -C opt-level=s -C codegen-units=1 -C lto=thin -C strip=symbols "--sysroot=$rust" -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes @jsonArgs -C link-arg=uninstall_res.o -o "$drive\dist\SISR-Studio-Portable\Uninstall.exe" uninstall.rs
     if ($LASTEXITCODE) { throw 'rustc uninstall failed' }
     Remove-Item -Force uninstall_res.o -ErrorAction SilentlyContinue
     Assert-StudioBinaryVersion (Join-Path $port 'Uninstall.exe') $info 'Uninstall.exe'
@@ -67,7 +70,7 @@ try {
     $previousHash = $env:SISR_SETUP_ZIP_SHA256
     try {
         $env:SISR_SETUP_ZIP_SHA256 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
-        rustc --edition=2024 -C opt-level=s -C codegen-units=1 -C lto=thin -C strip=symbols "--sysroot=$rust" -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes -C link-arg=setup_res.o -o $stubExe setup.rs
+        rustc --edition=2024 -C opt-level=s -C codegen-units=1 -C lto=thin -C strip=symbols "--sysroot=$rust" -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes @jsonArgs -C link-arg=setup_res.o -o $stubExe setup.rs
         if ($LASTEXITCODE) { throw 'rustc setup failed' }
     } finally {
         $env:SISR_SETUP_ZIP_SHA256 = $previousHash

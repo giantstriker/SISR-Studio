@@ -82,9 +82,12 @@ impl Layout {
         self.capacity(u.get_frame_h()) as i32
     }
 
-    pub(in crate::desktop) fn draw(&self, f: &mut Frame, u: &Studio) {
-        if self.is_shift() {
-            self.draw_dock(f);
+    pub(in crate::desktop) fn draw(&self, f: &mut Frame, u: &Studio, p: &Profile) {
+        if let Some(source) = self.shift_source() {
+            let key = p.sets.get(self.set)
+                .and_then(|set| set.shifts.iter().find(|s| s.source == source))
+                .map(|s| shift_view::badge(input_mode(u), s));
+            self.draw_dock(f, key);
             return;
         }
         let (w, h) = ((f.w - 48).clamp(1060, 1190), height(f.h));

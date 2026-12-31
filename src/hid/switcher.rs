@@ -75,18 +75,45 @@ impl ShieldMode {
     }
 }
 
+fn shield_install(dir: &std::path::Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(dir.join("shield-reset.id")) {
+        Ok(value) if !value.is_empty() => Ok(Some(value)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+        _ => Err(std::io::Error::other("屏蔽设置标识无效")),
+    }
+}
+
+fn saved_mode(prefs: &serde_json::Value, install: Option<&str>) -> ShieldMode {
+    if prefs["ShieldInstall"].as_str() != install {
+        return ShieldMode::None;
+    }
+    ShieldMode::from_json(prefs).unwrap_or(ShieldMode::None)
+}
+
 pub fn shield_mode() -> ShieldMode {
     let mut guard = SHIELD_PREF.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(m) = *guard {
         return m;
     }
-    let mode = ShieldMode::from_json(&crate::desktop::prefs()).unwrap_or(ShieldMode::Gih);
+    let mode = shield_install(&crate::root().join("Data"))
+        .map(|id| saved_mode(&crate::desktop::prefs(), id.as_deref()))
+        .unwrap_or(ShieldMode::None);
     *guard = Some(mode);
     mode
 }
 
 fn save_shield_mode(dir: &std::path::Path, mode: ShieldMode) -> Res<()> {
+    let install = shield_install(dir).map_err(|e| e.to_string())?;
     crate::desktop::update_settings(dir, |j| {
+        if let Some(id) = install {
+            j["ShieldInstall"] = id.into();
+        } else if let Some(obj) = j.as_object_mut() {
+            obj.remove("ShieldInstall");
+        }
+        if mode == ShieldMode::None {
+            crate::motion_ms::record_route(j, false);
+        }
         j["ShieldMode"] = mode.as_str().into();
         j["GihShieldEnabled"] = (mode != ShieldMode::None).into();
     })
@@ -95,6 +122,9 @@ fn save_shield_mode(dir: &std::path::Path, mode: ShieldMode) -> Res<()> {
 pub fn set_shield_mode(mode: ShieldMode) -> Res<()> {
     let mut guard = SHIELD_PREF.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(mode);
+    if mode == ShieldMode::None {
+        crate::motion_ms::set_enabled_runtime(false);
+    }
     save_shield_mode(&crate::root().join("Data"), mode)
 }
 
@@ -583,6 +613,12 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
         return Ok(ShieldMode::None);
     }
 
+    // Device removal may have completed while the old output was draining.
+    // Never cloak the native controller without a live virtual bus.
+    crate::desktop::require_usbip()?;
+    if super::winusb::input_stopped() {
+        return Err("映射已暂停，请先开启映射再启用屏蔽。".into());
+    }
     crate::engine::verified("GIH.Mapped.exe")?;
     crate::engine::verified("GIH.Switch.exe")?;
     let hidhide_only = target == ShieldMode::HidHide;
@@ -664,7 +700,17 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
         code
     });
     *ACTIVE_LEASE.lock().unwrap_or_else(|e| e.into_inner()) = Some(lease_thread);
-    result?;
+    if let Err(failure) = result {
+        // The helper may already have cloaked the physical pad. Wait for
+        // its rollback and verify native access before allowing any output.
+        note("中转手柄未就绪，正在恢复直接访问…");
+        scrub_clean_slate(true, true)
+            .map_err(|e| format!("{failure} · {e}"))?;
+        RECOVERY_PENDING.store(false, SeqCst);
+        STEAM_READY.store(false, SeqCst);
+        super::nudge_scan();
+        return Err(failure);
+    }
     let live = ACTIVE_LEASE.lock().unwrap_or_else(|e| e.into_inner())
         .as_ref().is_some_and(|task| !task.is_finished());
     if !live || recovery_pending() || !taking() || active_shield_mode() != target {
@@ -899,6 +945,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_current_install_can_resume_a_shield() {
+        use serde_json::json;
+        assert_eq!(saved_mode(&json!({}), None), ShieldMode::None);
+        let legacy = json!({"GihShieldEnabled": true});
+        assert_eq!(saved_mode(&legacy, None), ShieldMode::Gih);
+        assert_eq!(saved_mode(&legacy, Some("new")), ShieldMode::None);
+        let user = json!({"ShieldMode":"hidhide","ShieldInstall":"old"});
+        assert_eq!(saved_mode(&user, Some("new")), ShieldMode::None);
+        assert_eq!(saved_mode(&user, None), ShieldMode::None);
+        assert_eq!(saved_mode(&user, Some("old")), ShieldMode::HidHide);
+    }
+
+    #[test]
     fn legacy_owner_must_receive_stop_before_transition_can_lock() {
         use std::sync::mpsc::channel;
         let lock = Mutex::new(());
@@ -943,6 +1002,8 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(ShieldMode::from_json(&json), Some(ShieldMode::HidHide));
         assert_eq!(json["GihShieldEnabled"], true);
+        assert_eq!(json["MsGyroCurve"], false);
+        assert_ne!(json["RelayMotionMode"], "ms_aim");
         assert_eq!(json["LiveSync"], true);
         for i in 0..16 { assert_eq!(json[format!("key{i}")], i); }
         for original in ["broken", "[]"] {

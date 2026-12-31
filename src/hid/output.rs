@@ -86,8 +86,10 @@ static CACHED_UNIQUE_PATH: Mutex<Option<String>> = Mutex::new(None);
 
 pub(super) fn scan_inventory()->Option<Vec<(String,String)>>{
     let start=Instant::now();
-    let list=checked_interfaces(std::ptr::null()).map(|paths|
-        classify(paths,super::mapped::source_hid_id().as_deref(),ancestry));
+    let list=checked_interfaces(std::ptr::null()).map(|paths| {
+        super::gordon::scan(&paths);
+        classify(paths,super::mapped::source_hid_id().as_deref(),ancestry)
+    });
     *XINPUT.lock().unwrap_or_else(|e| e.into_inner()) =
         list.as_ref().and_then(|i|i.topology).map(|t|(start,t));
     let (sony,pads)=match list{

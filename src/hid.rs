@@ -4,6 +4,7 @@ pub(crate) mod gih;
 pub(crate) mod hidhide;
 pub(crate) mod session;
 mod devices;
+pub(crate) mod gordon;
 mod usb_transport;
 mod relay_wire;
 pub(crate) mod motors;
@@ -450,6 +451,7 @@ pub(super) fn ensure_monitor() {
                     reader_task::reap();
                     let pads = output::scan_inventory();
                     if let Some(ref list) = pads {
+                        crate::physical::refresh(list);
                         let changed = CACHED_PADS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()!=Some(list);
                         if changed || tick%4==0 {
                             upsert_known_devices_from_pads(list);
@@ -564,6 +566,12 @@ pub(crate) fn wired_ds4(path:&str)->bool{
  Sony::model(&id)==Some(Sony::Ps4) && inspect(&id).is_some_and(|ancestors| ancestors.iter().any(|a|a.starts_with(r"USB\VID_054C&PID_09CC")||a.starts_with(r"USB\VID_054C&PID_05C4")))
 }
 pub fn verified_source(path: &str) -> bool {
+    if path == "Studio/Gordon" {
+        return !mapped::source_bridge() && crate::physical::gordon_source();
+    }
+    if !mapped::source_bridge() && crate::physical::selected_kind() == Some(gordon::TYPE) {
+        return false;
+    }
     if path == "Studio/XboxRelay" {
         return mapped::source_controller() == Some(crate::controller::Controller::Xbox)
             && mapped::source_active();
@@ -585,7 +593,7 @@ pub fn verified_source(path: &str) -> bool {
         return false;
     }
     if let Some(id) = interface_id(path) {
-        return inspect(&id).is_some();
+        return crate::physical::allows(&id) && inspect(&id).is_some();
     }
     // Non-HID physical controller paths (e.g. XInput / XUSB / XBOXGIP / GameInput):
     // 1. Windows device-interface paths (\\?\USB#VID_, \\?\XBOXGIP#, \\?\XUSB with #{)
@@ -1070,6 +1078,7 @@ impl Preview {
             };
             let sample = Sample::default();
             let sink = Arc::downgrade(&sample);
+            let selected_id=id.clone();
             let t = reader_task::ReaderTask::start(&id,move |stop| {
                 use std::io::Read;
                 let Ok(mut file) = fs::OpenOptions::new().read(true).share_mode(3).open(path)
@@ -1088,6 +1097,13 @@ impl Preview {
                         prior = buttons;
                         let now = Instant::now();
                         let gyro = model == Sony::Ps4 && reports.observe(&b[..n], now);
+                        if !mapped::source_bridge() && crate::physical::allows(&selected_id) {
+                            let i=match (model,b[0],n) {
+                                (_,1,10|78)=>8, (Sony::Ps5,0x31,_)=>6, (Sony::Ps5,_,_)=>5,
+                                (_,0x11,_)=>10, _=>8,
+                            };
+                            crate::detection::input(b[i],b[i+1]);
+                        }
                         if let Ok(mut s) = state.lock() {
                             s.publish(
                                 now,
@@ -1115,7 +1131,11 @@ impl Preview {
         if let Some(s) = self.direct.read(events.as_deref_mut()) { return Some(s); }
         if mapped::source_bridge() || switcher::taking() || switcher::restoring() { return None; }
         let mut result: Option<RawSample> = None;
-        for (_, s, reader) in &self.readers {
+        for (id, s, reader) in &self.readers {
+            if !crate::physical::allows(id) {
+                if let Ok(mut window) = s.lock() { window.read(Some(&mut Vec::new())); }
+                continue;
+            }
             // A disconnected reader must not leave the previous position on screen
             // until the next scan or the stale-sample timeout.
             if reader.is_finished() {
@@ -1133,7 +1153,7 @@ impl Preview {
         }
         // Parallel readers each expose a complete state. Never replay one
         // controller's release as an event for a different controller.
-        if self.readers.len()>1 && let Some(out)=events { out.clear(); }
+        if self.readers.iter().filter(|(id,_,_)|crate::physical::allows(id)).count()>1 && let Some(out)=events { out.clear(); }
         result
     }
 }

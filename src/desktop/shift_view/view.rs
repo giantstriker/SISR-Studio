@@ -114,7 +114,7 @@ impl Choice {
     }
 }
 
-fn short_label(name: &str, value: Option<String>, limit: usize) -> String {
+pub(in crate::desktop) fn short_label(name: &str, value: Option<String>, limit: usize) -> String {
     let prefix = tr(name);
     let Some(value) = value else { return prefix };
     let full = format!("{prefix} · {value}");

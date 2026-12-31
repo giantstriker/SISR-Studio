@@ -7,6 +7,7 @@ impl Layout {
     pub(in crate::desktop) fn explain(&self, name: &str) -> Option<HelpCard> {
         let (key, part) = name.split_once(':').unwrap_or((name, ""));
         match key {
+            "shiftkey" => return hints::action_help("shift:key"),
             "shiftmode" => return hints::action_help("shift:mode"),
             "nav" => return hints::action_help("le:group"),
             "prev" | "next" => return hints::action_help("le:page"),

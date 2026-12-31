@@ -9,6 +9,30 @@ import (
 	"time"
 )
 
+func TestGordonRequiresSelectedSteamSlot(t *testing.T) {
+	now := time.Now()
+	live := true
+	for _, pid := range []uint16{0x1102, 0x1142} {
+		sc := modelID{0x28de, pid}
+		b := sourceBinding{model: sc, check: func(path string) bool { return live && path == "Studio/Gordon" }}
+		if b.physical(now) {
+			t.Fatal("raw device accepted")
+		}
+		b.handle = 99
+		if !b.ready(now, true, sc, 99) {
+			t.Fatal("mapped slot rejected")
+		}
+		if b.ready(now, true, sc, 100) || b.ready(now, true, modelID{0x45e, 0x28e}, 99) || b.ready(now, true, modelID{0x28de, 0x11ff}, 99) {
+			t.Fatal("wrong slot accepted")
+		}
+		live = false
+		if b.ready(now, true, sc, 99) {
+			t.Fatal("selection change ignored")
+		}
+		live = true
+	}
+}
+
 func TestSourceRequiresPhysicalInterfaceAndSteam(t *testing.T) {
 	now := time.Now()
 	model := modelID{0x54c, 0x5c4}

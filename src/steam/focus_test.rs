@@ -143,8 +143,16 @@ fn fixture(root: &Path) {
     held();
     state.borrow_mut().profile.text.pop();
     live.borrow_mut().protect_native_editor();
+    live.borrow().update_editor_notice(&u);
+    assert!(u.get_steam_editor_busy() && u.get_notice().contains("关闭"));
+    let notice = u.get_notice_id();
+    live.borrow().update_editor_notice(&u);
+    assert_eq!(u.get_notice_id(), notice);
     held();
     live.borrow_mut().native_seen = None;
+    live.borrow().update_editor_notice(&u);
+    assert!(!u.get_steam_editor_busy());
+    assert!(!u.get_notice().contains("Steam 控制器布局窗口"));
     let ver = state.borrow().version;
     live.borrow_mut().pending = Some((A.app, a.clone(), ver));
     held();

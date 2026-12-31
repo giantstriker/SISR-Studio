@@ -93,11 +93,14 @@ pub(super) fn header(desk: &Desk, f: &mut Frame, u: &Studio, p: &Profile, x: i32
     f.icon(x + 381, 103, 30, 28, "\u{e711}", "closequick", DIM)
         .font = 10;
     if is_pad {
-        for (index, (key, text)) in PADS.iter().copied().enumerate() {
+        let dual = is_gordon(u) && g != "中触控板";
+        let step = if dual { 204 } else { 136 };
+        for (index, (key, text)) in PADS.iter().copied()
+            .filter(|(key, _)| !dual || *key != "中触控板").enumerate() {
             let tab = f.btn(
-                x + 136 * index as i32,
+                x + step * index as i32,
                 138,
-                131,
+                step - 5,
                 27,
                 text,
                 format!("qinput:{key}"),

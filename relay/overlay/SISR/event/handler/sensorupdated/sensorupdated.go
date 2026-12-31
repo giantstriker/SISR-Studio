@@ -81,6 +81,17 @@ func sensorUpdate(c *cmd.SISRContext) func(ctx context.Context, input sdl.Event)
 	}
 }
 
+// Forward the same axes as the physical Gordon monitor, in SDL units.
+func GordonMotion(dev *viiperdevice.Device, raw [6]int16) bool {
+	const g = 9.80665 / 16384
+	const rad = (2000.0 / 32768) * (math.Pi / 180)
+	a := sdl.GamepadSensorEvent{Sensor: int32(sdl.SensorTypeAccelerometer),
+		Data0: float32(raw[0]) * g, Data1: float32(raw[2]) * g, Data2: -float32(raw[1]) * g}
+	r := sdl.GamepadSensorEvent{Sensor: int32(sdl.SensorTypeGyroscope),
+		Data0: float32(raw[3]) * rad, Data1: float32(raw[5]) * rad, Data2: float32(raw[4]) * rad}
+	return applySensor(dev, &a) && applySensor(dev, &r)
+}
+
 func applySensor(dev *viiperdevice.Device, ev *sdl.GamepadSensorEvent) bool {
 	sensor := sdl.SensorType(ev.Sensor)
 	if sensor != sdl.SensorTypeGyroscope && sensor != sdl.SensorTypeAccelerometer {

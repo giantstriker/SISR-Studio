@@ -134,6 +134,7 @@ pub(crate) fn model_name(id: i32) -> &'static str {
         4 => "DualSense",
         5 => "DualSense Edge",
         6 => "Switch Pro",
+        7 => crate::hid::gordon::NAME,
         _ => "",
     }
 }
@@ -382,6 +383,8 @@ pub struct Pads {
     display_model: Option<i32>,
     relay_model: RelayModel,
     raw: crate::hid::Preview,
+    gordon_count: usize,
+    physical_revision: u64,
     output: crate::hid::OutputPreview,
     preview_source: Option<PreviewSource>,
     pub source_epoch: u64,
@@ -457,6 +460,8 @@ impl Pads {
                 display_model: None,
                 relay_model: RelayModel::default(),
                 raw: Default::default(),
+                gordon_count: 0,
+                physical_revision: 0,
                 output: Default::default(),
                 preview_source: None,
                 source_epoch:0,
@@ -696,6 +701,13 @@ impl Pads {
             crate::ui_watch::mark(crate::ui_watch::Phase::SdlUpdate);
             (self.update)();
             self.events.collect(self.peep,self.flush,crate::signal_row::visible(w));
+            let revision = crate::physical::revision();
+            if revision != self.physical_revision {
+                self.physical_revision = revision;
+                self.resume_scan = true;
+                self.raw.scan();
+                self.rumble_target = None;
+            }
             let raw_period = if crate::hid::switcher::taking() && !crate::hid::winusb::output_ready() {
                 12
             } else {
@@ -794,6 +806,7 @@ impl Pads {
             self.ticks = self.ticks.wrapping_add(1);
             let mut down = [false; stick::COUNT];
             let mut travel = [0; 4];
+            let mut triggers = [0u8;2];
             let mut gyro_available = false;
             let mut touch = Touch::default();
             let source_bridge=crate::hid::mapped::source_bridge();
@@ -869,6 +882,14 @@ impl Pads {
                         }
                     }
                 }
+                if rescan && dev.physical && !source_bridge {
+                    let path = (self.path)(p);
+                    let name = if path.is_null() { "" } else { CStr::from_ptr(path).to_str().unwrap_or_default() };
+                    if !crate::physical::sdl_allowed(name,(self.vendor)(p),(self.product)(p)) {
+                        dev.physical=false;
+                        dev.verified_slot=false;
+                    }
+                }
                 // The Steam handle may change between two hardware scans.
                 if !source_bridge && (live_steam!=0 || virtual_slot) {
                     dev.physical=false;
@@ -905,8 +926,11 @@ impl Pads {
                 let axes = std::array::from_fn(|axis| (self.axis)(p, axis as i32));
                 stick::strongest(&mut travel, axes);
                 stick::preview(axes, &self.old, &mut keys);
-                keys[15]=(self.axis)(p,4)>8000;
-                keys[16]=(self.axis)(p,5)>8000;
+                for i in 0..2 {
+                    let v=(self.axis)(p,4+i as i32);
+                    keys[15+i]=v>8000;
+                    triggers[i]=triggers[i].max((v.max(0) >> 7) as u8);
+                }
                 let vendor=(self.vendor)(p);
                 // Display Capture and C independently, never as a touch action.
                 if vendor==0x057e {
@@ -963,7 +987,7 @@ impl Pads {
                 w.set_virtual_model(virtual_model);
             }
             crate::ui_watch::mark(crate::ui_watch::Phase::Inventory);
-            let inventory = rescan.then(crate::hid::pads);
+            let inventory = rescan.then(crate::physical::filtered);
             if let Some(inventory) = inventory.as_ref() {
                 crate::ps::observe(inventory);
                 self.direct.scan(inventory);
@@ -1018,8 +1042,27 @@ impl Pads {
                     };
                 }
             }
+            let (gordon_count, gordon) = if source_bridge {
+                (0, None)
+            } else {
+                crate::hid::gordon::snapshot(true)
+            };
+            let gordon_changed = self.gordon_count != gordon_count;
+            self.gordon_count = gordon_count;
+            if let Some(sc) = gordon {
+                gyro_available |= sc.gyro;
+                for (dst, key) in down.iter_mut().zip(sc.keys) { *dst |= key; }
+                stick::strongest(&mut travel, sc.axes);
+                self.extra_buttons |= sc.extra;
+                touch.consider(sc.touch);
+            }
             down[17] = touch.click;
-            let held = shift_buttons(&down, touch.halves(), self.extra_buttons);
+            let mut held = shift_buttons(&down, touch.halves(), self.extra_buttons);
+            if let Some(sc) = gordon {
+                // Two independent mechanical clicks, even with both pads touched.
+                held = (held & !(3 << 20)) | (i32::from(sc.clicks[0]) << 20)
+                    | (i32::from(sc.clicks[1]) << 21);
+            }
             if w.get_shift_held() != held {
                 w.set_shift_held(held);
             }
@@ -1031,12 +1074,12 @@ impl Pads {
             if source == PreviewSource::RawPs4 && sample.is_some_and(|s| s.model == Sony::Ps5) {
                 source = PreviewSource::RawPs5;
             }
-            if rescan || self.preview_source != Some(source) {
+            if rescan || gordon_changed || self.preview_source != Some(source) {
                 let name = self.devices.iter().find(|d| d.physical).and_then(|dev| {
                     let s = (self.name)(dev.handle);
                     (!s.is_null()).then(|| CStr::from_ptr(s).to_string_lossy())
                 });
-                let inventory = inventory.unwrap_or_else(crate::hid::pads);
+                let inventory = inventory.unwrap_or_else(crate::physical::filtered);
                 let prearmed_standby = crate::hid::mapped::source_bridge()
                     && !crate::hid::winusb::physical_connected();
                 let (count, model, label) = if prearmed_standby {
@@ -1052,7 +1095,12 @@ impl Pads {
                     };
                     (1usize, hw.to_string(), format!("1  ·  {hw} ({tag})"))
                 } else {
-                    let (count, model) = physical_details(&inventory, source, name.as_deref());
+                    let (mut count, mut model) = physical_details(&inventory, source, name.as_deref());
+                    if gordon_count > 0 {
+                        count = (inventory.len() + gordon_count).max(count);
+                        model = if count == 1 { crate::hid::gordon::NAME.to_owned() }
+                            else { format!("{count} 个实体手柄") };
+                    }
                     let label = if source == PreviewSource::RawPs4 && crate::hid::winusb::live() {
                         "1  ·  DualShock 4 (WinUSB)".to_string()
                     } else if count == 0 {
@@ -1081,6 +1129,7 @@ impl Pads {
                 w.set_gyro_available(gyro_available);
             }
             display_axes(w, travel);
+            crate::detection::preview(travel,triggers);
             if self.old != down || self.ticks == 1 {
                 if self.ticks > 1 && w.get_page() == 0 && !w.get_timeline() && !w.get_modal() {
                     for i in 0..stick::COUNT {

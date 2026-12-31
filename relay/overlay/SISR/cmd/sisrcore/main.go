@@ -215,6 +215,9 @@ func StudioEffects(dst *C.uint8_t, capacity C.int) C.int {
 	return 1
 }
 
+//export StudioCompletedWrites
+func StudioCompletedWrites() C.uint64_t { return C.uint64_t(sisrcmd.CompletedWrites()) }
+
 // StudioReadOutput snapshots the live, successfully written controller reports.
 // Only the returned byte count is valid. The caller owns all memory.
 //
@@ -230,6 +233,11 @@ func StudioReadOutput(dst *C.uint8_t, capacity C.int, cursor C.uint64_t) C.int {
 	}
 	out := unsafe.Slice((*byte)(unsafe.Pointer(dst)), sisrcmd.OutputBufferSize)
 	return C.int(sisrcmd.ReadOutput(out, uint64(cursor)))
+}
+
+//export StudioGordonMotion
+func StudioGordonMotion(a, b, c C.uint32_t) {
+	sisrcmd.PostGordonMotion(uint32(a), uint32(b), uint32(c))
 }
 
 //export StudioBridgePaddles

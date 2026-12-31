@@ -278,7 +278,7 @@ impl NativeReader {
     pub(super) fn open_any() -> Option<Self> {
         let mut pads = super::checked_pads()?;
         pads.retain(|(id, path)| {
-            !is_virtual_relay_id(id) && !super::is_usbip_hid_path(path)
+            crate::physical::allows(id) && !is_virtual_relay_id(id) && !super::is_usbip_hid_path(path)
         });
         pads.sort_by_key(|(id, _)| matches!(classify_pad(id).0, NativeKind::GenericHid));
         pads.into_iter()

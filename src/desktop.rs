@@ -5,8 +5,10 @@ mod associations;
 mod backup_lists;
 mod behavior;
 mod components;
+pub(crate) use components::{require_usbip, usbip_installed};
 mod command_panel;
 mod controller_view;
+mod physical_picker;
 mod document;
 mod guidance;
 mod hints;
@@ -54,7 +56,7 @@ pub(crate) use mapping_keys::{choices, key_index, macro_caption};
 use mapping_keys::{all_choices, captured_key, mapping_caption};
 use components::{
     HIDHIDE_INSTALLER, USBIP_INSTALLER, hidhide_installed, install_hidhide, install_usbip,
-    restart_steam_and_studio, usbip_installed,
+    restart_steam_and_studio,
 };
 use crate::{
     pads::NAMES,
@@ -271,6 +273,8 @@ pub(super) enum CopiedLayout {
 
 #[derive(Default)]
 pub struct Desk {
+    physical_page: Option<(u64, usize)>,
+    physical_prompt: Option<physical_picker::Prompt>,
     layout: Option<Box<layout_editor::Layout>>,
     summary: Option<Box<layout_editor::Overview>>,
     shifts: shift_view::Panel,
@@ -330,14 +334,17 @@ pub struct Desk {
     file_scroll: i32,
     current_scroll: i32,
     folder_scroll: i32,
-    art: [Image; 3],
+    art: [Image; 4],
     scaled: RefCell<Vec<(usize, u32, Image)>>,
     backdrop: backdrop::Backdrop,
     last: String,
     // Steam, bundled components, installed drivers and Steam debug mode.
     // A fresh editor must also have a complete set of status flags.
     flags: [bool; 4],
-    driver_ready: [bool; 2],
+    driver_states: [crate::driver_status::State; 2],
+    driver_checked: Option<Instant>,
+    installing_index: usize,
+    install_log: String,
     settings: Preferences,
     snapshots: Vec<catalog::snapshot::Snapshot>,
     files: LayoutFiles,
@@ -346,6 +353,8 @@ pub struct Desk {
     running_games: Vec<(u32, String)>,
     // A display-only fixture used by --smoke. Never feeds input or Steam routing.
     pub(crate) replay_relay: Option<crate::controller::Controller>,
+    // Read-only UI fixture. Never dispatch a fixture click to real hardware.
+    pub(crate) replay_inputs: Option<Vec<(String, String, bool)>>,
     guide_tab: u8,
     guide_first: usize,
     return_after_apply: Option<game_panel::PendingReturn>,
@@ -571,12 +580,15 @@ impl Desk {
             let (w, h) = (f.w, f.h);
             ms_gyro_ui::draw_calib_modal(&mut f, w, h);
         }
+        if let Some(prompt) = &self.physical_prompt {
+            prompt.draw(&mut f);
+        }
         if u.get_panel_prompt() != 0 { game_panel::prompt(&mut f, u); }
         u.set_choosing_command(self.commands_open());
-        u.set_modal(self.ms_calib_open || self.ms_reset.is_some() || (!self.popup.is_empty() && !self.commands_open() && self.popup!="shift" && !self.shift_docked()) || !self.edit.is_empty());
-        u.set_block_sync(self.ms_calib_open || self.ms_reset.is_some()
-            || self.key_mode == 4
-            || (self.commands_open() && (self.sub == 5 || self.key_mode == 3))
+        u.set_modal(self.physical_prompt.is_some() || self.ms_calib_open || self.ms_reset.is_some() || (!self.popup.is_empty() && !self.commands_open() && self.popup!="shift" && !self.shift_docked()) || !self.edit.is_empty());
+        u.set_block_sync(self.physical_prompt.is_some() || self.ms_calib_open || self.ms_reset.is_some()
+            || (self.key_mode == 4 && !self.layout.as_ref().is_some_and(|e| e.is_shift()))
+            || (self.commands_open() && ((self.sub == 5 && self.key_mode != 4) || self.key_mode == 3))
             || popup_blocks_live_sync(&self.popup, &self.edit));
         u.set_vscroll_top(0);
         if self.popup == "group" && !self.ms_calib_open && self.ms_reset.is_none() && self.edit.is_empty()
@@ -1229,14 +1241,27 @@ fn apply_change(
     Ok(())
 }
 impl Desk {
+    fn refresh_drivers(&mut self) {
+        use crate::driver_status::{self, State};
+        self.driver_checked = Some(Instant::now());
+        let states = [driver_status::usbip(), driver_status::hidhide()];
+        self.flags[2] = states == [State::Ready; 2];
+        if states != self.driver_states {
+            self.driver_states = states;
+            self.last.clear();
+        }
+    }
+
     fn detect(&mut self) {
+        self.refresh_drivers();
         let steam = Path::new(self.settings.active_steam());
-        self.driver_ready = [usbip_installed(), hidhide_installed()];
         self.flags = [
             steam.join("steam.exe").exists(),
             [
                 "Engine/sisrcore.dll",
                 "Engine/StudioPads.dll",
+                "GIH.Mapped.exe",
+                "GIH.Switch.exe",
                 "Engine/SDL3.dll",
                 "Engine/vcruntime140.dll",
                 "Engine/vcruntime140_1.dll",
@@ -1245,31 +1270,12 @@ impl Desk {
             ]
             .iter()
             .all(|s| engine::verified(s).is_ok()),
-            self.driver_ready.iter().all(|&v| v),
+            self.flags[2],
             steam.join(".cef-enable-remote-debugging").exists(),
         ];
-        self.settings.log = if self.installer.is_some() {
-            "正在离线安装驱动…".into()
-        } else {
-            format!(
-                "内置文件 {}    USB/IP {}    HidHide {}",
-                if self.flags[1] {
-                    "校验通过"
-                } else {
-                    "异常"
-                },
-                if self.driver_ready[0] {
-                    "已安装"
-                } else {
-                    "未安装"
-                },
-                if self.driver_ready[1] {
-                    "已安装"
-                } else {
-                    "未安装"
-                }
-            )
-        };
+        if self.installer.is_none() {
+            self.settings.log = self.install_log.clone();
+        }
     }
     pub fn prepare_access(&mut self, _u: &Studio) {
         // Mapping never implicitly requests administrator privileges.
@@ -1332,7 +1338,12 @@ fn input_controller(u: &Studio) -> Option<crate::controller::Controller> {
     editor_pad(crate::pads::detected_controller(u), u.get_paused_input(), u.get_game_mode())
 }
 
+fn is_gordon(u: &Studio) -> bool {
+    u.get_physical_count() == 1 && u.get_physical_model() == crate::hid::gordon::NAME
+}
+
 fn input_mode(u: &Studio) -> i32 {
+    if is_gordon(u) { return 0; }
     input_controller(u).map(|pad| pad.family()).unwrap_or_else(|| output_mode(u))
 }
 
@@ -1511,8 +1522,8 @@ fn signature(u: &Studio) -> String {
                 u.get_output_stage(),
                 u.get_virtual_model(),
                 u.get_virtual_readback(),
-                (u.get_physical_count(), u.get_physical_model()),
-                (u.get_paused(), u.get_paused_input(), u.get_paused_device(), u.get_stop_recording(), actions::PAUSE.get(), game_panel::emergency_key(), crate::hid::winusb::input_stopped(), crate::hid::mapped::started()),
+                (u.get_physical_count(), u.get_physical_model(), crate::physical::revision()),
+                (u.get_paused(), u.get_paused_input(), u.get_paused_device(), u.get_stop_recording(), (actions::PAUSE.get(), actions::MAPPING_REQUESTED.get()), game_panel::emergency_key(), crate::hid::winusb::input_stopped(), crate::hid::mapped::started()),
                 u.get_stopping(),
                 (
                     crate::hid::mapped::source_bridge(),
@@ -1528,7 +1539,7 @@ fn signature(u: &Studio) -> String {
                     crate::hid::switcher::shield_mode() as u8,
                 )
             ),
-            (u.get_syncing(), u.get_sync_result(), u.get_document_changed(), u.get_document_kind(), u.get_theme_index()),
+            (u.get_syncing(), u.get_sync_result(), u.get_steam_editor_busy(), u.get_document_changed(), u.get_document_kind(), u.get_theme_index()),
             u.get_game_mode(),
             u.get_rows().row_count()
         ),
@@ -1557,8 +1568,12 @@ pub fn wire(
     let base = catalog::steam()
         .unwrap_or_default()
         .join("steamui/images/controller");
-    let art = [("x360", "xbox"), ("ps4", "ps"), ("switch_pro", "switch")]
+    let art = [("x360", "xbox"), ("ps4", "ps"), ("switch_pro", "switch"), ("gordon", "")]
         .map(|(model, alt)| {
+            if model == "gordon" {
+                return Image::load_from_path(&base.join("cropped_controller_config_controller.png"))
+                    .unwrap_or_default();
+            }
             Image::load_from_path(&base.join(format!("controller_config_controller_{model}.png")))
                 .or_else(|_| Image::load_from_path(&root().join(format!("assets/{alt}.png"))))
                 .unwrap_or_default()
@@ -1579,7 +1594,11 @@ pub fn wire(
         notify(
             w,
             0,
-            "当前可以编辑布局。需要全局输出时，请在「组件管理」检查所需驱动。",
+            if d.driver_states[0] == crate::driver_status::State::Restart {
+                components::REBOOT_USBIP
+            } else {
+                "当前可以编辑布局。需要全局输出时，请在「组件管理」检查所需驱动。"
+            },
         );
     }
     d.access.refresh();
@@ -1622,7 +1641,7 @@ pub fn wire(
         if let Err(e) = desk.action(&u, &st, id.as_str(), mouse) {
             let action = id.split(':').next().unwrap_or_default();
             match action {
-                "mappingtoggle" | "stopkey" | "panelkey" | "paneldefault" | "savechanges" | "apply" | "applyreturn" | "guide" | "guidegame" | "theme" | "copyinfo" | "retrylayout" | "revert" | "rumb" | "psmodel" | "gyrokey" | "gyrobehavior" | "msbtn" => notify(&u, -1, e),
+                "physicalpick" | "physicalpage" | "physicalconfirm" | "mappingtoggle" | "stopkey" | "panelkey" | "paneldefault" | "savechanges" | "apply" | "applyreturn" | "guide" | "guidegame" | "theme" | "copyinfo" | "retrylayout" | "revert" | "rumb" | "psmodel" | "gyrokey" | "gyrobehavior" | "msbtn" => notify(&u, -1, e),
                 a if a.starts_with('q') || a.starts_with("access") => {
                     notify(&u, -1, e)
                 }
@@ -1685,7 +1704,7 @@ pub fn wire(
             u.set_hover_slot(-1);
             if u.get_panel_prompt() != 0 { return; }
             let mut d = d.borrow_mut();
-            if !d.edit.is_empty() || d.ms_calib_open || d.ms_reset.is_some() {
+            if d.physical_prompt.is_some() || !d.edit.is_empty() || d.ms_calib_open || d.ms_reset.is_some() {
                 return;
             }
             if d.inline_scrollable(&u) && x >= u.get_frame_w() - 435 && y >= 97 && y < u.get_frame_h() - 65 {
@@ -1853,6 +1872,11 @@ pub fn wire(
                 d.last.clear();
             }
             if d.guide.enabled { d.guide.refresh(&u); }
+            if u.get_page() == 4 && d.installer.is_none()
+                && d.driver_checked.is_none_or(|t| t.elapsed().as_secs() >= 3)
+            {
+                d.refresh_drivers();
+            }
             if d.installer.as_ref().is_some_and(|t| t.is_finished()) {
                 let result = d
                     .installer
@@ -1862,18 +1886,21 @@ pub fn wire(
                     .unwrap_or_else(|_| Err("安装任务异常退出".into()));
                 d.detect();
                 let ok_done = matches!(result, Ok(false)) && d.flags[1..3].iter().all(|&b| b);
+                let name = ["USB/IP", "HidHide"][d.installing_index];
+                let state = d.driver_states[d.installing_index];
                 let msg = match result {
                     Err(e) => e,
                     Ok(true) => "请保存工作并重启 Windows，之后重新检测手柄驱动。".into(),
-                    Ok(false) if d.flags[1..3].iter().all(|&b| b) => {
+                    Ok(false) if state == crate::driver_status::State::Ready => {
                         "组件安装完成，检测通过。".into()
                     }
-                    Ok(false) => "驱动尚未全部就绪。请重新检测，若仍不可用，请重启 Windows 后重试。".into(),
+                    Ok(false) => format!("安装结束 · {}", components::state_label(state)),
                 };
                 let pending = ok_done && crate::hid::switcher::recovery_pending();
                 let msg = if pending { "驱动已就绪，请到「手柄访问」重试「恢复直接访问」。".to_string() } else { msg };
                 u.set_status(msg.clone().into());
-                d.settings.log = msg;
+                d.install_log = format!("{name} · {msg}");
+                d.settings.log = d.install_log.clone();
                 d.last.clear();
                 if ok_done && !pending && u.window().is_visible()
                     && ask(
@@ -1902,7 +1929,7 @@ pub fn wire(
                 }
                 access::PollAction::RestartOutputAndSync => {
                     d.live.borrow_mut().scrub_for_mode_switch();
-                    if !u.get_game_mode() && !crate::hid::winusb::input_stopped() && !matches!(actions::PAUSE.get(), actions::PauseStatus::Resuming(_)) {
+                    if !u.get_game_mode() && actions::MAPPING_REQUESTED.get() && !crate::hid::winusb::input_stopped() && !matches!(actions::PAUSE.get(), actions::PauseStatus::Resuming(_)) {
                         if u.get_paused() {
                             u.set_paused(false);
                         }
@@ -1926,6 +1953,8 @@ pub fn wire(
                 }
                 access::PollAction::FollowupSync => {
                     if !u.get_game_mode()
+                        && actions::MAPPING_REQUESTED.get()
+                        && !crate::hid::winusb::input_stopped()
                         && !u.get_paused()
                         && !u.get_running()
                         && !u.get_stopping()
@@ -1942,7 +1971,7 @@ pub fn wire(
             }
             d.poll_resume(&u, &state);
             let mut sig = signature(&u);
-            if u.get_page() == rumble::PAGE { sig.push_str(&crate::rumble::status()); }
+            if u.get_page() == rumble::PAGE { sig.push_str(&crate::rumble::status()); sig.push_str(&format!("{:?}", crate::detection::read(u.get_virtual_model()))); }
             if crate::motion_ms::enabled() &&
                 (u.get_page() == motion_view::PAGE || u.get_page() == 3 || u.get_input_name() == "陀螺仪")
             {

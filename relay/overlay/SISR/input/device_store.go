@@ -68,13 +68,20 @@ func (ds *deviceStore) OpenGamePad(id sdl.GamepadID) (*Device, error) {
 		gihSource: isGihSourceSerial(gp.Serial()),
 		xboxRelay: privateXbox(model(gp), gp.ProductVersion()),
 	}
-	if steamHandle != 0 && source.path == "" {
+	if source.model.gordon() {
+		source.handle = steamHandle
+		if !source.physical(now) {
+			gp.Close()
+			return nil, nil
+		}
+		slog.Info("Verified Steam Controller mapped slot", "id", id)
+	} else if steamHandle != 0 && source.path == "" {
 		dev = ds.candidate(source.model, steamHandle)
 	}
 	if dev == nil {
 		if source.model.valid() && source.physical(now) {
 			dev = &Device{RealGamepad: gp, source: source}
-			if ds.gyroPassthrough {
+			if ds.gyroPassthrough && !source.model.gordon() {
 				enableSensors(gp, id)
 			}
 		} else if steamHandle != 0 {

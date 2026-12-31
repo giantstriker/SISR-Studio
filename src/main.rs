@@ -12,6 +12,7 @@ mod driver_status;
 #[path = "../installer/driver_support.rs"]
 mod driver_support;
 mod diagnostic;
+mod detection;
 mod edit;
 mod editor_files;
 mod engine;
@@ -24,6 +25,7 @@ mod mode_switch;
 mod ui_watch;
 mod motion_ms;
 mod pads;
+mod physical;
 mod picker;
 mod profile;
 mod ps;
@@ -658,6 +660,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let regular = args.is_empty() || args.iter().any(|a| a == "--studio-relay" || a == "--engine");
     if regular { ps::observe(&hid::pads()); ps::commit(ps::wanted(1)); }
     let preferences = desktop::prefs();
+    if args.is_empty() && !engine::steam_session()
+        && !preferences["GameMode"].as_bool().unwrap_or(false)
+        && shortcut::forward_to_steam().is_ok()
+    {
+        return Ok(());
+    }
     let smoke = args.first().is_some_and(|s| s == "--smoke");
     i18n::install(&w, &preferences, smoke);
     desktop::theme::init(&w, &preferences, smoke);
@@ -863,6 +871,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         live.borrow_mut().follow()
     }
     let virtual_name = RefCell::new(steam::VirtualName::default());
+    let gordon_desktop = RefCell::new(steam::gordon_desktop::Watch::default());
     let watch = RefCell::new(regular.then(|| sync::Watch::start(&w)).flatten());
     let file_timer = slint::Timer::default();
     let weak = w.as_weak();
@@ -880,7 +889,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(w) = weak.upgrade() else { return };
             let reply = watch.borrow_mut().as_mut().and_then(sync::Watch::take);
             if (ready && reply.is_none()) || !w.get_startup_check().is_empty() { return; }
-            if regular && !ready { virtual_name.borrow_mut().poll(&w); }
+            if regular && !ready {
+                physical::game_mode(w.get_game_mode());
+                gordon_desktop.borrow_mut().poll(&w);
+                hid::gordon::set_motion_active(
+                    w.get_running() && !w.get_paused() && !w.get_stopping()
+                        && w.get_gyro() == 1 && !w.get_game_mode()
+                        && !hid::mapped::source_bridge()
+                        && physical::selected_kind() == Some(hid::gordon::TYPE)
+                        && session.try_borrow().is_ok_and(|ed| {
+                            let i=w.get_set_index() as usize;
+                            i < ed.profile.sets.len() && ed.profile.text == ed.base
+                                && ed.profile.read_setting(i,0,"gyro",advanced::GYRO_MASK)
+                                    .and_then(|s|s.parse::<i64>().ok())
+                                    .is_some_and(|mask| matches!(mask, 2 | 33554432 | 33554434))
+                                && ed.profile.read_setting(i,0,"gyro","gyro_button_invert").as_deref()==Some("1")
+                        }),
+                );
+                if let Some(e)=physical::take_error(){ notify(&w,-1,e); }
+                virtual_name.borrow_mut().poll(&w);
+            }
+            if physical::busy() {return;}
             if pending_mode.get().is_some()
                 || w.get_timeline()
                 || w.get_block_sync()
@@ -897,6 +926,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ms = motion_ms::enabled();
             let reply = reply.filter(|r| r.current(&ed, ms));
             if ready && reply.is_none() { return; }
+            if regular && physical::take_apply() {
+                sync_handle.borrow_mut().cancel();
+                if let Some(path)=ed.path.as_deref()
+                    && !ed.sync_blocked && ed.profile.text==ed.base
+                    && catalog::is_current_layout(path,w.get_game_mode())
+                {
+                    if w.get_game_mode() {
+                        match catalog::for_selection(&ed,w.get_mode(),true) {
+                            Ok((updated,true))=>{*ed=updated;ed.draw_external(&w,w.get_set_index() as usize);}
+                            Ok(_)=>{}
+                            Err(e)=>{notify(&w,-1,e);return;}
+                        }
+                    }
+                    if let Some(p)=ed.path.as_deref(){sync_handle.borrow_mut().send(&w,p,ed.version);}
+                }
+            }
             let Some(path) = ed.path.as_deref() else { return };
             if ed.sync_blocked { return; }
             if w.get_game_mode() && w.get_layout_game_id() != catalog::selected_game().unwrap_or(0) as i32 {

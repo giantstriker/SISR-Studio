@@ -78,11 +78,13 @@ impl Desk {
     }
     pub(super) fn overview(&self, f: &mut Frame, u: &Studio, profile: &Profile) {
         let mode = input_mode(u);
+        let gordon = is_gordon(u);
         let target = output_mode(u);
         // These switches are not part of the front-face illustration.
         // Keep them accessible in either the main window or the overlay.
         use crate::controller::Controller;
         let extra: &[&str] = match input_controller(u) {
+            _ if gordon => &["左背键", "右背键"],
             Some(Controller::Edge) => &["左背键", "右背键"],
             Some(Controller::Switch2) => &["左背键", "截屏键", "右背键"],
             Some(Controller::Switch) => &["截屏键"],
@@ -99,7 +101,8 @@ impl Desk {
         let items = if can_shift {
             profile.sets[u.get_set_index() as usize].shifts.as_slice()
         } else { &[] };
-        let floor = f.h - 131 - if extra.is_empty() { 0 } else { 48 };
+        let canvas_h = f.h - physical_picker::HEIGHT;
+        let floor = canvas_h - 131 - if extra.is_empty() { 0 } else { 48 };
         let diagram = shift_view::Diagram::new(items, floor - top);
         let art_h = f.h - 95 - top;
         let h = floor - top + 36;
@@ -120,8 +123,11 @@ impl Desk {
         let py = |a: f64| cy + ((a - 190.) * scale).round() as i32;
         let sx = |n: i32| px(56. + 0.448 * n as f64);
         let sy = |n: i32| py(64. + 0.448 * n as f64);
-        let p = pad_points(mode);
-        f.tile(189, top, w, f.h - 131 - top, 0).action = "closequick".into();
+        let p = if gordon {
+            [(610,412),(668,354),(554,354),(610,298),(413,202),(497,185),
+                (582,202),(389,373),(774,201),(231,201)]
+        } else { pad_points(mode) };
+        f.tile(189, top, w, canvas_h - 131 - top, 0).action = "closequick".into();
         let theme = Theme::current(u);
         // The glass background already spans the whole window. Reusing it
         // across drawer transitions avoids generating a second large raster.
@@ -134,12 +140,12 @@ impl Desk {
             sx(0),
             sy(0),
             sx(1000) - sx(0),
-            sy(pad_art_height(mode)) - sy(0),
+            sy(if gordon { 728 } else { pad_art_height(mode) }) - sy(0),
             0,
         );
         t.kind = 1;
         t.photo = self.artwork(
-            mode as usize,
+            if gordon { 3 } else { mode as usize },
             (t.w as f32 * u.window().scale_factor()).round() as u32,
         );
         let mut points = vec![];
@@ -148,7 +154,27 @@ impl Desk {
         let radius = (([34., 38., 41.][mode as usize] * scale).round() as i32).max(18);
         let distance = (radius as f32 * 0.77).round() as i32;
         let pad_start = f.v.len();
+        if gordon {
+            for (center, name, action, caption, bit) in [
+                (231, "左触控板", "qpad", "左触控板", 17),
+                (774, "触控板", "pad:17", "右触控板", 18),
+            ] {
+                let size = sx(238) - sx(0);
+                let active = input == name || u.get_shift_held() & (1 << bit) != 0;
+                let pad = f.btn(sx(center)-size/2, sy(201)-size/2, size, size,
+                    "", action, if active { 0x662688bd } else { 0x3314202c });
+                pad.radius = size/2;
+                pad.edge = col(if active { BLUE } else { 0x607081 });
+                let label = f.btn(sx(center)-32, sy(201)-10, 64, 20, caption, action,
+                    if active { BLUE } else { 0x192430 });
+                label.font = 11;
+                label.ink = col(if active { WHITE } else { INK });
+            }
+        }
         for (i, name) in NAMES.iter().enumerate() {
+            if gordon && (matches!(i, 8 | 11..=14) || i >= stick::FIRST + 4) {
+                continue;
+            }
             if i == 17 && mode != 1 {
                 continue;
             }
@@ -227,7 +253,8 @@ impl Desk {
                     y - hh / 2,
                     bw,
                     hh,
-                    if shoulder { glyph(mode, i) } else { "" },
+                    if gordon && i < 4 { glyph(mode, i) }
+                    else if shoulder { glyph(mode, i) } else { "" },
                     format!("pad:{i}"),
                     if selected {
                         0x9931a8ff
@@ -296,7 +323,7 @@ impl Desk {
             let ex = if right { 189 + w - gutter } else { 189 + gutter };
             let label_width=gutter.min(116)-8;
             let sign = if right { 1 } else { -1 };
-            let limit = if items.is_empty() { f.h } else { floor + 131 - diagram.below };
+            let limit = if items.is_empty() { canvas_h } else { floor + 131 - diagram.below };
             let lanes = leader_rows(side.iter().map(|p| p.1 + offset(p.3)).collect(), 6, limit, top + 16 + diagram.above);
             let labels = leader_rows(lanes.clone(), 33, limit, top + 16 + diagram.above);
             let rail = side.iter().zip(&lanes)
@@ -365,7 +392,7 @@ impl Desk {
             (px(452.), py(if mode == 1 { 264. } else { 297. })),
             self.layout.as_ref().and_then(|e| e.selected_shift()),
         );
-        if mode != 0 || u.get_gyro_available() || crate::motion_ms::enabled() {
+        if gordon || mode != 0 || u.get_gyro_available() || crate::motion_ms::enabled() {
             let (gx, gy) = (px(452.), py(if mode == 1 { 264. } else { 297. }));
             let s = ((40. * scale).round() as i32).max(21);
             let a = f.btn(gx - s / 2, gy - s / 2, s, s, "", "quickgyro", 0x212b36);
@@ -394,10 +421,10 @@ impl Desk {
             let left = cx - span * extra.len() as i32 / 2;
             for (i, &name) in extra.iter().enumerate() {
                 let x = left + span * i as i32 + 4;
-                let y = f.h - 169;
+                let y = canvas_h - 169;
                 let action = format!("source:{name}");
                 let key = f.btn(x, y, span - 8, 28, name, &action,
-                    if input == name {BLUE} else {KEY});
+                    if input == name || (gordon && u.get_shift_held() & (1 << (23+i)) != 0) {BLUE} else {KEY});
                 key.edge = col(if input == name {CYAN} else {EDGE});
                 if u.get_rows().iter().any(|row| row.source == name) {
                     let dot = f.tile(x + 9, y + 11, 6, 6, if input == name {WHITE} else {CYAN});
@@ -406,8 +433,8 @@ impl Desk {
                 }
             }
         }
-        f.tile(189, f.h - 131, w, 30, BASE);
-        f.tile(189, f.h - 131, w, 1, EDGE);
+        f.tile(189, canvas_h - 131, w, 30, BASE);
+        f.tile(189, canvas_h - 131, w, 1, EDGE);
         let set = u
             .get_sets()
             .row_data(u.get_set_index() as usize)
@@ -428,7 +455,7 @@ impl Desk {
         .min(408);
         f.text(
             205,
-            f.h - 131,
+            canvas_h - 131,
             base - 205,
             30,
             if u.get_layout_loaded() {format!("操作集 · {set}")}
@@ -441,7 +468,7 @@ impl Desk {
         .bold = true;
         f.text(
             base,
-            f.h - 131,
+            canvas_h - 131,
             (189 + w - base - if quick { 10 } else { 330 } - if area_button { 128 } else { 0 }).clamp(1,450),
             30,
             format!("·  此布局已绑定 {num} 个输入"),
@@ -449,12 +476,12 @@ impl Desk {
             DIM,
         );
         if area_button {
-            f.btn(189 + w - 126, f.h - 128, 116, 24, "选择切换区域", "shift:areas", ROW).font=11;
+            f.btn(189 + w - 126, canvas_h - 128, 116, 24, "选择切换区域", "shift:areas", ROW).font=11;
         }
         if !quick {
             f.text(
                 f.w - 320 - if area_button { 128 } else {0},
-                f.h - 131,
+                canvas_h - 131,
                 304,
                 30,
                 if u.get_dirty() { "修改后可在「布局详情」查看验证步骤" } else { "点击手柄上的按键开始编辑" },
@@ -463,6 +490,7 @@ impl Desk {
             )
             .align = 2;
         }
+        self.physical_row(f, w);
         for (row, offset) in [101, 65].into_iter().enumerate() {
             let line = f.tile(189, f.h - offset, w, 36, 0x131c27);
             line.kind = 10;

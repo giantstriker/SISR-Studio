@@ -12,6 +12,25 @@ const device = {strSerialNumber:'Real', nControllerIndex:3, eControllerType:34};
 
 // The target belongs to the game, while Steam must see a distinct source.
 // Exercise both discovery and selection, including two of the same model.
+test("Gordon wireless slot gets the physical layout, never the virtual Xbox or a second pad", async()=>{
+    const sc={nControllerIndex:2,unVendorID:0x28de,unProductID:0x1102,eControllerType:2,strSerialNumber:"SC1"};
+    const out={nControllerIndex:1,unVendorID:0x045e,unProductID:0x028e,eControllerType:31,strSerialNumber:"296013F"};
+    const type="controller_steamcontroller_gordon";
+    const {bridge,writes}=setup({editor:{EditingConfigurationAppId:0},controllerList:[out,sc],
+        typeName:t=>t===2?type:"controller_xbox360",previous:{URL:"default://sisr studio",eSelectionType:1},enabled:true});
+    const active=await bridge(42,null,0);
+    const inspect=await bridge(42,{inspectMirror:true,protectEditor:true});
+    assert.equal(inspect.gordon,true);
+    assert.equal(active.gordonDefault,true);
+    assert.deepEqual(active.mirrorGuard,inspect.mirrorGuard);
+    const copy={...choice,physicalMirror:true,protectEditor:true,controllerType:type,mirrorGuard:inspect.mirrorGuard};
+    assert.equal((await bridge(42,copy)).verified,true);
+    assert.equal(writes[0][1],2);
+    const mixed=setup({editor:{EditingConfigurationAppId:0},controllerList:[out,sc,device],recent:2});
+    assert.equal((await mixed.bridge(42,{inspectMirror:true,protectEditor:true})).mirrorChanged,true);
+    assert.equal(mixed.writes.length,0);
+});
+
 const relayModels = [
   [0x045e,0x028e,'controller_xbox360','296013F'],
   [0x054c,0x09cc,'controller_ps4','1111020BF619A500'],
@@ -1105,4 +1124,144 @@ test('fallback Xbox serial can be the source of a PS output', async()=>{
     const peer=await bridge(42,{inspectMirror:true,relayModel:0},null,hint);
     assert.equal(peer.sharedXbox,false);
     assert.deepEqual(reads,[[42,4],[42,7],[42,7]]);
+});
+
+const selectedGordon = {vid:0x28de,pid:0x1142,serial:"",token:"Receiver/01"};
+const selectedSony = {vid:0x054c,pid:0x09cc,serial:"AA-BB-CC-DD-EE-FF",token:"HID/Sony"};
+const checkPhysical = {checkPhysical:true,protectEditor:true};
+const releasePhysical = {releasePhysical:true,protectEditor:true,global:true};
+const inspectPhysical = {inspectMirror:true,protectEditor:true};
+const scURL = "usercloud://sisr studio/_studio_physical";
+function multiPad() {
+    const out = {nControllerIndex:1,unVendorID:0x045e,unProductID:0x028e,eControllerType:31,strSerialNumber:"296013F"};
+    const sc = {nControllerIndex:2,unVendorID:0x28de,unProductID:0x1102,eControllerType:2,strSerialNumber:"SC1"};
+    const ps = {nControllerIndex:3,unVendorID:0x054c,unProductID:0x09cc,eControllerType:34,strSerialNumber:"aabbccddeeff"};
+    const controllers = [out,sc,ps];
+    const editor = {EditingConfigurationAppId:0};
+    const types = {31:"controller_xbox360",34:"controller_ps4",2:"controller_steamcontroller_gordon"};
+    const {window,bridge,writes} = setup({editor,controllerList:controllers,recent:3,typeName:t=>types[t]});
+    const configs = new Map([[1,"usercloud://sisr studio/1"], [2,"default://sisr studio"], [3,"usercloud://sisr studio/Sony"]]
+        .map(([slot,URL])=>[slot,{URL,eSelectionType:0,bConfigurationEnabled:true,bSelected:true}]));
+    const input=window.SteamClient.Input;
+    input.GetConfigForAppAndController = (app,index)=>configs.get(index);
+    input.SetSelectedConfigForApp = (app,index,URL,enabled,scope)=>{
+        assert.equal(scope,1,"only the device scope may change");
+        writes.push([app,index,URL,enabled,scope]);
+        configs.set(index,{URL,bConfigurationEnabled:enabled,bSelected:true,eSelectionType:scope});
+    };
+    const request = (pad,action,target=null)=>bridge(42,action,target,null,pad);
+    const select = async pad => {
+        const {controllerType,mirrorGuard}=await request(pad,inspectPhysical);
+        return request(pad,{...choice,controllerType,mirrorGuard,physicalMirror:true,protectEditor:true,
+            cloud:scURL,stem:"_studio_physical"});
+    };
+    return {window,editor,controllers,configs,input,writes,request,select,bridge};
+}
+
+test("Gordon desktop override keeps the active game's layout and other physical devices untouched", async()=>{
+    const {bridge,configs,writes,editor}=multiPad();
+    const call=(action,pad=selectedGordon,app=413080)=>bridge(app,
+        {...action,gordonDesktop:true,protectEditor:true},null,null,pad);
+    const inspect={inspectMirror:true};
+    configs.get(2).URL="local://controller_base/desktop_steamcontroller_gordon.vdf";
+    const {mirrorGuard,controllerType}=await call(inspect);
+    assert.ok(mirrorGuard);
+    const stem="_studio_gordon_empty", cloud="usercloud://413080/"+stem;
+    const action={mirrorGuard,controllerType,stem,cloud,physicalMirror:true};
+    assert.equal((await call(inspect,selectedSony)).disabled,true);
+    assert.equal((await call(action,selectedGordon,42)).disabled,true);
+    editor.EditingConfigurationAppId=413080;
+    assert.equal((await call(action)).editorBusy,true);
+    editor.EditingConfigurationAppId=0;
+    configs.get(2).bConfigurationEnabled=false;
+    assert.equal((await call(action)).disabled,true);
+    configs.get(2).bConfigurationEnabled=true;
+    assert.equal(writes.length,0);
+    assert.equal((await call(action)).verified,true);
+    assert.deepEqual(writes,[[413080,2,cloud,true,1]]);
+    assert.equal((await call(action)).mirrorChanged,true);
+    assert.equal(writes.length,1);
+});
+
+test("physical selection ignores most recent pad, pins Gordon and restores only the changed device",async()=>{
+    const {request,select,writes,configs}=multiPad();
+    assert.equal((await request(selectedGordon,checkPhysical)).physicalReady,true);
+    const active=await request(selectedGordon,null,0);
+    assert.equal(active.selectedPhysical,true);
+    assert.equal(active.sourceUrl,configs.get(2).URL);
+    const inspected=await request(selectedGordon,inspectPhysical);
+    assert.equal(inspected.controllerType,"controller_steamcontroller_gordon");
+    assert.deepEqual(inspected.mirrorGuard,active.mirrorGuard);
+    assert.equal(writes.length,0);
+    assert.equal((await select(selectedGordon)).verified,true);
+    assert.equal((await request(selectedGordon,releasePhysical)).released,true);
+    assert.equal((await request(selectedSony,inspectPhysical)).controllerType,"controller_ps4");
+    assert.equal((await request(selectedSony,inspectPhysical)).selectedPhysical,false);
+    assert.equal((await select(selectedSony)).verified,true);
+    assert.equal((await select(selectedSony)).verified,true);
+    assert.equal((await request(selectedSony,releasePhysical)).released,true);
+    assert.deepEqual(writes.map(w=>w.slice(1,3)),[[2,scURL],[2,"default://sisr studio"],[3,scURL],[3,scURL],[3,"usercloud://sisr studio/Sony"]]);
+});
+test("identical physical models require a unique verified serial and a unique Steam device key",async()=>{
+    const {request,controllers,writes}=multiPad();
+    const other = {...controllers[2],strSerialNumber:"112233445566",nControllerIndex:4};
+    controllers.push(other);
+    assert.equal((await request({...selectedSony,serial:""},checkPhysical)).ambiguousPhysical,true);
+    assert.equal((await request(selectedSony,checkPhysical)).physicalReady,true);
+    other.strSerialNumber = "AA:BB:CC:DD:EE:FF";
+    assert.equal((await request(selectedSony,inspectPhysical)).ambiguousPhysical,true);
+    assert.equal((await request(selectedSony,releasePhysical)).released,false);
+    assert.equal((await request({...selectedSony,serial:"unrelated"},checkPhysical)).selectedMissing,true);
+    assert.equal(writes.length,0);
+});
+test("a selected pad cannot be replaced in flight or matched to a virtual/remote/relay device",async()=>{
+    for (const changed of [{strSerialNumber:"other"},{strSerialNumber:"1111C1EA054CD4A1"},{bRemoteDevice:true},{strName:"Studio Virtual PS4"}]) {
+        const {request,input,controllers,configs,writes}=multiPad();
+        const {mirrorGuard}=await request(selectedSony,inspectPhysical);
+        input.GetConfigForAppAndController=()=>{Object.assign(controllers[2],changed);return configs.get(3);};
+        assert.notEqual((await request(selectedSony,{...choice,mirrorGuard,physicalMirror:true})).applied,true);
+        assert.equal((await request(selectedSony,checkPhysical)).physicalReady,false);
+        assert.equal(writes.length,0);
+    }
+});
+test("release respects an active editor, a subsequent native choice, and rejection",async()=>{
+    const {request,select,editor,configs,writes,input}=multiPad();
+    assert.equal((await select(selectedSony)).verified,true);
+    editor.EditingConfigurationAppId=42;
+    assert.equal((await request(selectedSony,checkPhysical)).editorBusy,true);
+    assert.equal((await request(selectedSony,releasePhysical)).editorBusy,true);
+    editor.EditingConfigurationAppId=0;
+    input.SetSelectedConfigForApp=()=>false;
+    assert.equal((await request(selectedSony,releasePhysical)).rejected,true);
+    configs.get(3).URL="usercloud://sisr studio/native";
+    assert.equal((await request(selectedSony,releasePhysical)).unchanged,true);
+    assert.equal(writes.length,1);
+});
+test("old Studio mirror is reset only on an explicit global release for that pad",async()=>{
+    const {request,configs,writes}=multiPad();
+    configs.get(2).URL=scURL+".vdf";
+    assert.equal((await request(selectedGordon,{...releasePhysical,global:false})).unchanged,true);
+    assert.equal((await request(selectedSony,releasePhysical)).unchanged,true);
+    assert.equal(writes.length,0);
+    assert.equal((await request(selectedGordon,releasePhysical)).released,true);
+    assert.deepEqual(writes,[[42,2,"default://sisr studio",true,1]]);
+});
+
+test("DS4 USB and Steam IDs can differ but an unverified second DS4 always blocks writes",async()=>{
+    const {request,controllers,writes}=multiPad();
+    const ds4={...selectedSony,pid:0x05c4,serial:""};
+    assert.equal((await request(ds4,checkPhysical)).physicalReady,true);
+    controllers.push({...controllers[2],unProductID:0x05c4,nControllerIndex:4,strSerialNumber:"001122334455"});
+    assert.equal((await request(ds4,checkPhysical)).ambiguousPhysical,true);
+    assert.equal((await request({...ds4,serial:"001122334455"},checkPhysical)).physicalReady,true);
+    assert.equal((await request({...ds4,serial:"other"},checkPhysical)).selectedMissing,true);
+    assert.equal(writes.length,0);
+});
+test("game-mode direct write and release never change the type-wide selection",async()=>{
+    const {request,configs,writes}=multiPad();
+    const {primaryGuard}=await request(selectedSony,null);
+    assert.equal((await request(selectedSony,{...choice,primaryGuard})).verified,true);
+    assert.equal(configs.get(3).URL,choice.cloud);
+    assert.equal((await request(selectedSony,{...releasePhysical,global:false})).released,true);
+    assert.deepEqual(writes,[[42,3,choice.cloud,true,1],[42,3,"usercloud://sisr studio/Sony",true,1]]);
 });

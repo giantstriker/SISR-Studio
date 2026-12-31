@@ -1339,7 +1339,8 @@ pub(super) fn run(
         let tiles = w.get_tiles();
         let mut last = 0;
         for action in ["steamdir", "backupdir", "confirm", "gamepanel", "steam_polling", "ms_gyro_toggle", "extended_sequences"] {
-            let tile = tiles.iter().find(|t| t.action == action).expect("missing setting");
+            let tile = tiles.iter().find(|t| t.action == action ||
+                (action == "ms_gyro_toggle" && t.help_key == action && t.h == 46)).expect("missing setting");
             assert!(tile.y > last && tile.x >= 189 && tile.x + tile.w <= w.get_frame_w());
             last = tile.y + tile.h;
             assert!(last <= w.get_frame_h() - 29);

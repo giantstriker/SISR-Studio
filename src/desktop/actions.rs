@@ -5,6 +5,8 @@ use super::*;
 pub(super) enum PauseStatus { Idle, Waiting, Failed, Resuming(std::time::Instant) }
 
 thread_local! {
+    // UI-thread intent survives stopping the engine to change controller access.
+    pub(super) static MAPPING_REQUESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     pub(super) static PAUSE: std::cell::Cell<PauseStatus> = const { std::cell::Cell::new(PauseStatus::Idle) };
 }
 
@@ -12,6 +14,7 @@ impl Desk {
     fn request_resume(&mut self, u: &Studio) -> Result<(),String> {
         if PAUSE.get() == PauseStatus::Waiting || u.get_stopping() { return Ok(()); }
         crate::engine::confirm_release_for_retry(u)?;
+        MAPPING_REQUESTED.set(true);
         PAUSE.set(PauseStatus::Resuming(std::time::Instant::now()));
         crate::hid::winusb::stop_input(false);
         self.prepare_access(u);
@@ -22,6 +25,10 @@ impl Desk {
         let PauseStatus::Resuming(since) = PAUSE.get() else { return };
         if u.get_game_mode() || crate::hid::winusb::input_stopped() {
             PAUSE.set(PauseStatus::Idle);
+            return;
+        }
+        if crate::hid::switcher::transitioning() {
+            PAUSE.set(PauseStatus::Resuming(std::time::Instant::now()));
             return;
         }
         if crate::hid::switcher::blocks_output() || u.get_stopping() {
@@ -64,6 +71,8 @@ impl Desk {
     }
 
     fn stop_mapping(&mut self, u: &Studio) {
+        MAPPING_REQUESTED.set(false);
+        crate::hid::winusb::stop_input(true);
         let weak = u.as_weak();
         if !u.get_game_mode() && u.get_paused_device() < 0 {
             u.set_paused_device(crate::ps::wanted(output_mode(u)));
@@ -103,6 +112,23 @@ impl Desk {
         id: &str,
         mouse: i32,
     ) -> Result<(), String> {
+        if self.physical_prompt.is_some() && u.get_panel_prompt() == 0 {
+            match id {
+                "escape" | "dismiss" | "cancelentry" => {
+                    self.physical_prompt = None;
+                    return Ok(());
+                }
+                "physicalconfirm" if mouse != 2 => {
+                    let prompt = self.physical_prompt.take().unwrap();
+                    if !prompt.valid(state, u) {
+                        return Err("手柄列表已变化，请重新选择".into());
+                    }
+                    return self.physical_action(u, state, id, &prompt.key);
+                }
+                "min" | "max" | "quit" => {}
+                _ => return Ok(()),
+            }
+        }
         if id == "stoprecord" {
             u.set_panel_recording(false);
             u.set_stop_recording(!u.get_stop_recording());
@@ -117,12 +143,11 @@ impl Desk {
         if id == "mappingtoggle" {
             if u.get_game_mode() { return Ok(()); }
             match shell_view::mapping_status(u) {
-                shell_view::MappingStatus::On | shell_view::MappingStatus::Resuming => {
+                shell_view::MappingStatus::On | shell_view::MappingStatus::Resuming | shell_view::MappingStatus::Blocked => {
                     // Capture before stopping the reader: it can clear physical_kind immediately.
                     if let Some(pad) = crate::pads::detected_controller(u) {
                         u.set_paused_input(pad as i32);
                     }
-                    crate::hid::winusb::stop_input(true);
                     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(std::ptr::null()); }
                     self.stop_mapping(u);
                 }
@@ -221,6 +246,9 @@ impl Desk {
                 "msbtn:confirm_defaults" | "min" | "max" | "quit" => {}
                 _ => return Ok(()),
             }
+        }
+        if matches!(k, "physicalpick" | "physicalpage") {
+            return self.physical_action(u, state, k, v);
         }
         if id == "msbtn:open_calib" && self.edit.is_empty() && self.popup.is_empty()
             && (u.get_page() == motion_view::PAGE
@@ -647,6 +675,7 @@ impl Desk {
                 let load = || {
                     if game { u.set_paused_device(-1); u.set_paused_input(-1); }
                     if game && u.get_paused() {
+                        MAPPING_REQUESTED.set(true);
                         crate::hid::winusb::stop_input(false);
                         u.set_paused(false);
                         std::thread::spawn(|| {
@@ -1772,6 +1801,9 @@ impl Desk {
                 set_kbm_block_real_enabled(next);
             }
             "ms_gyro_toggle" => {
+                if !super::maintenance_view::ms_switch_available() {
+                    return Ok(());
+                }
                 let next = !crate::motion_ms::enabled();
                 if next {
                     if self.live.borrow().editing_in_steam() {
@@ -1829,7 +1861,7 @@ impl Desk {
                 menu = "group".into();
             }
             "steamfolder" => open(Path::new(self.settings.active_steam()))?,
-            "clearlog" => self.settings.log.clear(),
+            "clearlog" => { self.settings.log.clear(); self.install_log.clear(); }
             "cef" => {
                 if !self.flags[3]
                     && ask(
@@ -1849,7 +1881,14 @@ impl Desk {
                         return Err("请重新解压完整的便携包".into());
                     }
                     let is_hidhide = matches!(k, "installhidhide" | "repairhidhide");
-                    let ready = self.driver_ready[usize::from(is_hidhide)];
+                    let state = self.driver_states[usize::from(is_hidhide)];
+                    if state == crate::driver_status::State::Restart {
+                        return Err(components::REBOOT_USBIP.into());
+                    }
+                    if state == crate::driver_status::State::Unknown {
+                        return Err("无法确认驱动状态，请重新检测。".into());
+                    }
+                    let ready = state == crate::driver_status::State::Ready;
                     if !components::needs_driver(ready, k.starts_with("repair")) {
                         return Ok(());
                     }
@@ -1858,14 +1897,16 @@ impl Desk {
                     {
                         return Err("请先恢复直接访问并结束键鼠屏蔽，再安装驱动。".into());
                     }
-                    let ok_confirm = if k == "repairusbip" {
+                    let repair = k.starts_with("repair") || state == crate::driver_status::State::Incomplete;
+                    let ok_confirm = if repair && !is_hidhide {
                         ask("重新安装 USB/IP 会暂时中断虚拟手柄连接，是否继续？")
-                    } else if k == "repairhidhide" {
+                    } else if repair {
                         ask("修复 HidHide 时手柄可能短暂断开。继续吗？")
                     } else {
                         true
                     };
                     if ok_confirm {
+                        self.installing_index = usize::from(is_hidhide);
                         self.installer = Some(std::thread::spawn(move || {
                             if is_hidhide {
                                 install_hidhide()

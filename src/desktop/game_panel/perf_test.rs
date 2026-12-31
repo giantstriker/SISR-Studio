@@ -182,7 +182,10 @@ fn panel_submission() {
     println!("SISR_PANEL_THEME {theme}");
     let mut d = Desk::default();
     if let Some(steam) = std::env::var_os("SISR_PERF_ART").map(std::path::PathBuf::from) {
-        d.art = ["x360", "ps4", "switch_pro"].map(|name| {
+        d.art = ["x360", "ps4", "switch_pro", "gordon"].map(|name| {
+            if name == "gordon" {
+                return slint::Image::load_from_path(&steam.join("cropped_controller_config_controller.png")).unwrap_or_default();
+            }
             slint::Image::load_from_path(
                 &steam.join(format!("controller_config_controller_{name}.png")),
             )

@@ -99,7 +99,9 @@ impl<'a> Diagram<'a> {
         let touch = |side: i32| {
             f.v[controls.clone()]
                 .iter()
-                .find(|t| t.kind == 13 && t.seq == side)
+                .find(|t| (t.kind == 13 && t.seq == side)
+                    || (is_gordon(u) && ((side == 0 && t.action == "qpad")
+                        || (side == 2 && t.action == "pad:17"))))
                 .map_or((cx + (side - 1) * 35, point(4).1), |t| (t.x + t.w / 2, t.y))
         };
         let mut above = Vec::with_capacity(5);

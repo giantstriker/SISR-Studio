@@ -43,6 +43,7 @@ fn needs_action(label: &str, state: State, requested: bool) -> Result<bool, Stri
         State::Unknown => Err(format!(
             "无法核实 {label} 驱动状态，请检查 Windows 权限后重试。"
         )),
+        State::Restart => Err(format!("{label} 正等待 Windows 完成驱动卸载。请重启电脑后重新运行安装包。")),
         State::Ready => Ok(requested),
         State::Missing | State::Incomplete => Ok(true),
     }
@@ -138,6 +139,9 @@ fn usbip(report: &Reporter, stage: &Path, target: &Path, repair: bool) -> Result
             "USB/IP 服务存在但缺少可核实的安装记录。已保留原驱动，请在 Windows 中检查。".into(),
         );
     }
+    if driver_status::usbip() == State::Restart {
+        return Err("USB/IP 卸载尚未完成。请重启电脑后重新运行安装包。".into());
+    }
     let code = run_hidden(&stage.join("Drivers/USBip-0.9.8.1-x64.exe"), &args);
     if code != 3010 {
         driver_exit("USB/IP 安装", code, false)?;
@@ -226,6 +230,9 @@ mod tests {
         assert_eq!(needs_action("HidHide", State::Ready, false), Ok(false));
         assert_eq!(needs_action("USB/IP", State::Ready, true), Ok(true));
         assert!(needs_action("USB/IP", State::Unknown, true).is_err());
+        for repair in [true, false] {
+            assert!(needs_action("USB/IP", State::Restart, repair).unwrap_err().contains("重启"));
+        }
     }
 
     #[test]

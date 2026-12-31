@@ -32,6 +32,19 @@ fn advance(step: Step, game: bool, ready: bool, expired: bool, busy: bool) -> St
     }
 }
 
+fn retry_idle(running: bool, stopping: bool, blocked: bool, recovering: bool) -> bool {
+    !running && !stopping && !blocked && !recovering
+}
+
+#[test]
+fn startup_retry_never_interrupts_enumeration_or_restore() {
+    assert!(retry_idle(false, false, false, false));
+    assert!(!retry_idle(true, false, false, false));
+    assert!(!retry_idle(false, true, false, false));
+    assert!(!retry_idle(false, false, true, false));
+    assert!(!retry_idle(false, false, false, true));
+}
+
 fn global(w: &Studio) -> Result<(), String> {
     if crate::hid::winusb::input_stopped() { return Ok(()); }
     if !engine::steam_session() {
@@ -95,50 +108,30 @@ pub fn start(w: &Studio, game: bool) -> std::rc::Rc<Timer> {
         } else if let Err(e) = global(&w) {
             notify(&w, -1, e);
         }
-        // Auto-recover virtual output if stopped or stuck after startup/shielding transitions.
+        // The engine owns recovery of a running output. Toggling it off here
+        // used to interrupt Steam enumeration before its own watchdog fired.
+        if !engine::steam_session() { return; }
         let retry_weak = w.as_weak();
-        let retry_timer = std::rc::Rc::new(Timer::default());
-        let keep_retry = retry_timer.clone();
-        let attempts = Cell::new(0u8);
-        let pending_restart = Cell::new(false);
-        retry_timer.start(TimerMode::Repeated, Duration::from_millis(1200), move || {
-            let Some(w) = retry_weak.upgrade() else {
-                keep_retry.stop();
-                return;
-            };
-            if w.get_game_mode() || w.get_paused() {
-                keep_retry.stop();
-                return;
-            };
-            if w.get_stopping()
-                || crate::hid::switcher::blocks_output()
-                || crate::hid::switcher::transitioning()
-            {
-                return;
-            }
-            if pending_restart.get() {
-                pending_restart.set(false);
-                if !w.get_running() {
+        let keep = stop.clone();
+        let deadline = Instant::now() + Duration::from_secs(45);
+        if let Some(timer) = stop.upgrade() {
+            timer.start(TimerMode::Repeated, Duration::from_secs(3), move || {
+                let Some(w) = retry_weak.upgrade() else { return };
+                if w.get_game_mode() || crate::hid::winusb::input_stopped()
+                    || w.get_pending_release_mask() != 0 || Instant::now() >= deadline
+                    || w.get_output_active() || w.get_output_stage() == 4
+                {
+                    if let Some(t) = keep.upgrade() { t.stop(); }
+                    return;
+                }
+                if retry_idle(w.get_running(), w.get_stopping(),
+                    crate::hid::switcher::blocks_output(), crate::hid::switcher::transitioning())
+                    && crate::desktop::usbip_installed()
+                {
                     let _ = global(&w);
                 }
-                return;
-            }
-            if w.get_running() && (w.get_output_active() || w.get_output_stage() == 4) {
-                keep_retry.stop();
-                return;
-            }
-            if attempts.get() >= 3 {
-                keep_retry.stop();
-                return;
-            }
-            attempts.set(attempts.get() + 1);
-            if !w.get_running() {
-                let _ = global(&w);
-                return;
-            }
-            pending_restart.set(true);
-            w.invoke_toggle();
-        });
+            });
+        }
     });
     timer
 }

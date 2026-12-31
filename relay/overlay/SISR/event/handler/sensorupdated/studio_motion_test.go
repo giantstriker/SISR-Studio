@@ -21,6 +21,24 @@ import (
 	"github.com/Alia5/VIIPER/viiperclient"
 )
 
+func TestGordonSixAxes(t *testing.T) {
+	host, client := net.Pipe()
+	stream, err := viiperclient.NewLocal(motionPipe{stream: client}).OpenStream(context.Background(), 1, "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := v.New(stream, &viiperclient.Device{Type: "dualshock4"}, nil)
+	defer pad.Close()
+	defer host.Close()
+	if !GordonMotion(pad, [6]int16{1024, -2048, 4096, 1024, -2048, 4096}) {
+		t.Fatal("not forwarded")
+	}
+	s := (*pad.State()).(*dualshock4.InputState)
+	if s.GyroX != 1000 || s.GyroY != 4000 || s.GyroZ != -2000 || s.AccelX != 512 || s.AccelY != 2048 || s.AccelZ != 1024 {
+		t.Fatalf("wrong axes %+v", s)
+	}
+}
+
 type motionStore struct {
 	input.DeviceStore
 	device *input.Device

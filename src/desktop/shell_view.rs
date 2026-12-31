@@ -1,6 +1,9 @@
 use super::*;
 
 pub(super) fn sync_badge(u: &Studio) -> (&'static str, &'static str) {
+    if u.get_steam_editor_busy() && u.get_target_mode() < 0 {
+        return ("Steam 编辑中", "");
+    }
     sync_status(u.get_sync_result(), u.get_target_mode() >= 0, u.get_dirty(), u.get_syncing())
 }
 
@@ -253,7 +256,7 @@ impl Desk {
         );
         f.icon(mode_x - 40, 6, 34, 32, "\u{e72c}", "refresh", DIM);
         px = mode_x - 55;
-        let ready = if game { self.flags[0] } else { self.flags[..3].iter().all(|b| *b) };
+        let ready = self.installer.is_none() && (if game { self.flags[0] } else { self.flags[..3].iter().all(|b| *b) });
         let (output_label, output_on) = output_badge(
             running, u.get_stopping(), u.get_paused(), u.get_output_active(),
             u.get_virtual_model() > 0, u.get_output_stage(),
@@ -291,7 +294,7 @@ impl Desk {
         f.text(16, 249, 165, 23, "系统与维护", 11, DIM);
         for (i, name, icon, y) in [
             (0, "按键映射", "\u{e7fc}", 79),
-            (rumble::PAGE, "手柄振动", "\u{e877}", 117),
+            (rumble::PAGE, "手柄检测", "\u{e877}", 117),
             (1, "手柄访问", "\u{ea18}", 155),
             (motion_view::PAGE, "体感检测", "\u{e9d9}", 193),
             (2, "配置备份", "\u{e74e}", 274),
@@ -354,7 +357,7 @@ impl Desk {
         let left = 201 + file_w + 8;
         let details = f.boxy(left, 50, state_w, 41, ROW);
         details.action = "details".into();
-        let failed = matches!(u.get_sync_result(), -1 | -2) && !detached;
+        let failed = (u.get_steam_editor_busy() || matches!(u.get_sync_result(), -1 | -2)) && !detached;
         let ok = !detached && !u.get_dirty() && !u.get_document_changed() &&
             u.get_target_mode() < 0 && matches!(u.get_sync_result(), 1 | 3);
         let tint = if failed || u.get_dirty() { 0xf4b556 } else if ok { 0xace485 } else { DIM };
@@ -456,36 +459,71 @@ impl Desk {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) enum MappingStatus { On, Off, Resuming, Stopping, Failed }
+pub(super) enum MappingStatus { On, Off, Resuming, Stopping, Failed, Blocked }
+
+impl MappingStatus {
+    fn checked(self) -> bool {
+        matches!(self, Self::On | Self::Resuming | Self::Blocked)
+    }
+}
+
+fn mapping_view(requested: bool, switching: bool, running: bool, stopping: bool,
+                pause: actions::PauseStatus) -> MappingStatus {
+    use actions::PauseStatus;
+    if !requested {
+        if stopping || pause == PauseStatus::Waiting { return MappingStatus::Stopping; }
+        if pause == PauseStatus::Failed { return MappingStatus::Failed; }
+        return MappingStatus::Off;
+    }
+    if switching || stopping || matches!(pause, PauseStatus::Resuming(_)) {
+        MappingStatus::Resuming
+    } else if running {
+        MappingStatus::On
+    } else {
+        MappingStatus::Blocked
+    }
+}
 
 pub(super) fn mapping_status(u: &Studio) -> MappingStatus {
-    use actions::PauseStatus;
-    let stopped = crate::hid::winusb::input_stopped();
-    let pause = actions::PAUSE.get();
-    if matches!(pause, PauseStatus::Resuming(_)) { MappingStatus::Resuming }
-    else if pause == PauseStatus::Waiting || u.get_stopping()
-        || (stopped && (u.get_running() || crate::hid::mapped::started())) { MappingStatus::Stopping }
-    else if stopped && pause == PauseStatus::Failed { MappingStatus::Failed }
-    else if !stopped && !u.get_paused() && u.get_running() { MappingStatus::On }
-    else { MappingStatus::Off }
+    let requested = actions::MAPPING_REQUESTED.get() && !u.get_game_mode()
+        && (crate::engine::steam_session() || u.get_running());
+    mapping_view(requested, !u.get_startup_check().is_empty() || crate::hid::switcher::transitioning(),
+        u.get_running() && !u.get_paused() && !crate::hid::winusb::input_stopped(),
+        u.get_stopping(), actions::PAUSE.get())
+}
+
+#[test]
+fn shield_transitions_preserve_both_mapping_choices() {
+    use actions::PauseStatus::Idle;
+    for requested in [true, false] {
+        for (switching, running, stopping) in [
+            (false,true,false), (false,true,true), (true,false,false),
+            (false,false,false), (false,true,false),
+        ] {
+            assert_eq!(mapping_view(requested, switching, running, stopping, Idle).checked(), requested);
+        }
+    }
+    assert_eq!(mapping_view(true,false,false,false,Idle), MappingStatus::Blocked);
+    assert_eq!(mapping_view(false,true,false,false,Idle), MappingStatus::Off);
 }
 
 pub(super) fn mapping_switch(f: &mut Frame, u: &Studio, x: i32) {
     let current = mapping_status(u);
-    let on = current == MappingStatus::On;
+    let on = current.checked();
     let status = match current {
         MappingStatus::On => "映射已开",
         MappingStatus::Off => "映射已关",
         MappingStatus::Stopping => "正在停止",
         MappingStatus::Resuming => "正在恢复",
         MappingStatus::Failed => "暂停未确认",
+        MappingStatus::Blocked => "输出受阻",
     };
     let action = "mappingtoggle";
     let key = game_panel::emergency_key();
     let chord = if u.get_stop_recording() { crate::i18n::tr("请按快捷键") }
         else if key == 0 { crate::i18n::tr("快捷键不可用") }
         else { game_panel::display_key(key).replace(' ', "") };
-    f.btn(x, 7, 76, 30, status, action, ROW).ink = col(if on { CYAN } else { WHITE });
+    f.btn(x, 7, 76, 30, status, action, ROW).ink = col(if current == MappingStatus::Blocked { 0xffbd62 } else if on { CYAN } else { WHITE });
     f.btn(x + 76, 7, 98, 30, chord, "stoprecord", if u.get_stop_recording() { BLUE } else { KEY }).font = 11;
     f.toggle(x + 179, 12, on, action);
 }

@@ -1,6 +1,18 @@
 use super::*;
 
+pub(super) fn ms_switch_available() -> bool {
+    use crate::hid::switcher;
+    switcher::shield_pref_enabled() && !switcher::transitioning() && !switcher::recovery_pending()
+}
+
 impl Desk {
+    pub(super) fn component_log(&self) -> String {
+        format!("内置文件 {}    USB/IP {}    HidHide {}\n{}",
+            if self.flags[1] { "校验通过" } else { "异常" },
+            components::state_label(self.driver_states[0]),
+            components::state_label(self.driver_states[1]), self.settings.log)
+    }
+
     // Match the target directory, not the display name. Two game IDs can
     // share a title. Keep original indices for the context menu and copying.
     pub(super) fn current_directory(&self, u: &Studio) -> Option<PathBuf> {
@@ -202,7 +214,7 @@ impl Desk {
         match u.get_page() {
             rumble::PAGE => self.rumble_panel(f, u),
             1 => {
-                self.access.draw_mode(f, self.snapshot_native_connected, u.get_game_mode());
+                self.access.draw_mode(f, self.snapshot_native_connected, u.get_game_mode(), is_gordon(u));
                 let device = document::physical_name(u);
                 f.text(227, 595, 125, 24, "实际连接", 13, DIM);
                 f.text(360, 595, w - 412, 24, device, 14, INK).verbatim = true;
@@ -406,9 +418,12 @@ impl Desk {
 
                 // The three global options share all typography. Only the
                 // switch and border indicate state, independent of theme.
-                let ms_on = crate::motion_ms::enabled();
+                let ms_available = ms_switch_available();
+                let ms_on = ms_available && crate::motion_ms::enabled();
                 let extended = u.get_extended_sequences();
-                let ms_hint = if ms_on && crate::motion_ms::relay_passes_through() {
+                let ms_hint = if !ms_available {
+                    "请先在「手柄访问」开启 HidHide 或 GIH 屏蔽模式。无屏蔽时无法启用 MS 曲线，已保存的曲线参数会保留。"
+                } else if ms_on && crate::motion_ms::relay_passes_through() {
                     "当前曲线保持六轴 1∶1 直通。自定义瞄准参数后，MS 会处理体感数据。"
                 } else if ms_on {
                     "MS 已接管中转，Z 轴角速度归零，加速度由姿态合成。关闭可恢复六轴直通，保留曲线参数。"
@@ -423,7 +438,7 @@ impl Desk {
                 for (n, title, hint, action, enabled, confirmed, retry) in [
                     (7, "解锁 Steam 轮询率（实验性）", self.polling.hint(), "steam_polling",
                         self.polling.enabled, self.polling.confirmed(), self.polling.retry_label()),
-                    (8, "中转手柄 · MS 瞄准曲线", ms_hint, "ms_gyro_toggle", ms_on, ms_on, None),
+                    (8, "中转手柄 · MS 瞄准曲线（仅开启屏蔽模式后生效）", ms_hint, "ms_gyro_toggle", ms_on, ms_on, None),
                     (9, "延长序列（不稳定）", delay_hint, "extended_sequences", extended, extended, None),
                 ] {
                     let y = row(n);
@@ -436,7 +451,14 @@ impl Desk {
                     if let Some(label) = retry {
                         f.btn(right - 172, y + 11, 98, 28, label, "steam_polling_retry", KEY);
                     }
-                    f.toggle(right - 57, y + 13, enabled, action);
+                    if action == "ms_gyro_toggle" && !ms_available {
+                        let track = f.tile(right - 57, y + 13, 40, 20, KEY);
+                        track.radius = 10;
+                        track.help_key = action.into();
+                        f.tile(right - 54, y + 16, 14, 14, DIM).radius = 8;
+                    } else {
+                        f.toggle(right - 57, y + 13, enabled, action);
+                    }
                 }
             }
             _ => {
@@ -452,7 +474,8 @@ impl Desk {
                     DIM,
                 );
                 f.btn(w - 110, 69, 89, 28, "重新检测", "refresh", KEY);
-                let [usbip_ok, hidhide_ok] = self.driver_ready;
+                use crate::driver_status::State;
+                let [usbip_ok, hidhide_ok] = self.driver_states.map(|s| s == State::Ready);
                 let busy = self.installer.is_some();
                 let game = u.get_game_mode();
                 let ready = self.flags[0] && (game || (self.flags[1] && usbip_ok && hidhide_ok)) && !busy;
@@ -464,6 +487,12 @@ impl Desk {
                     "Steam 已安装。请在目标游戏属性中确认 Steam 输入已启用。"
                 } else if !self.flags[1] {
                     "组件文件缺失或校验失败，请重新解压完整的便携包。"
+                } else if self.driver_states[0] == State::Restart {
+                    components::REBOOT_USBIP
+                } else if self.driver_states.contains(&State::Unknown) {
+                    "无法确认驱动状态，请重新检测。"
+                } else if self.driver_states.contains(&State::Incomplete) {
+                    "驱动未就绪，请先重启 Windows。若仍未就绪，可重装对应驱动。"
                 } else if !usbip_ok {
                     "点击「安装 USB/IP」即可安装虚拟手柄输出所需的驱动。"
                 } else if !hidhide_ok {
@@ -485,16 +514,18 @@ impl Desk {
                         "USB/IP 虚拟总线驱动",
                         "提供虚拟手柄输出通道（Xbox / PS / NS）",
                         "集成项目  ·  SISR、VIIPER、SDL3、USB/IP (usbip-win2)",
-                        if busy {
+                        if self.driver_states[0] == State::Restart {
+                            "等待重启"
+                        } else if busy && self.installing_index == 0 {
                             "安装中…"
-                        } else if usbip_ok {
+                        } else if self.driver_states[0] != State::Missing {
                             "重装 USB/IP"
                         } else {
                             "安装 USB/IP"
                         },
-                        if busy || !self.flags[1] {
+                        if busy || !self.flags[1] || matches!(self.driver_states[0], State::Unknown | State::Restart) {
                             ""
-                        } else if usbip_ok {
+                        } else if self.driver_states[0] != State::Missing {
                             "repairusbip"
                         } else {
                             "installusbip"
@@ -504,16 +535,16 @@ impl Desk {
                         "HidHide 屏蔽过滤驱动",
                         "按需隐藏实体和中转手柄，避免游戏收到重复输入",
                         "离线内置  ·  HidHide 1.5.230 (x64)",
-                        if busy {
+                        if busy && self.installing_index == 1 {
                             "安装中…"
-                        } else if hidhide_ok {
+                        } else if self.driver_states[1] != State::Missing {
                             "重装 HidHide"
                         } else {
                             "安装 HidHide"
                         },
-                        if busy || !self.flags[1] {
+                        if busy || !self.flags[1] || self.driver_states[1] == State::Unknown {
                             ""
-                        } else if hidhide_ok {
+                        } else if self.driver_states[1] != State::Missing {
                             "repairhidhide"
                         } else {
                             "installhidhide"
@@ -549,7 +580,7 @@ impl Desk {
                     }
                     f.btn(
                         w - 251, y + rh / 2 - 13, 90, 26,
-                        if ready && i == 3 { "已设置" } else if ready { "已可用" }
+                        if i < 2 { components::state_label(self.driver_states[i]) } else if ready && i == 3 { "已设置" } else if ready { "已可用" }
                         else if optional { "可选" } else { "需要处理" },
                         "", ROW,
                     ).ink = col(if ready {0xa5d879} else if optional {DIM} else {0xffbd62});
@@ -559,7 +590,7 @@ impl Desk {
                 f.boxy(209, h - 197, w - 230, 46, ROW);
                 f.text(224, h - 197, 120, 46, "安装日志", 11, DIM);
                 f.btn(w - 75, h - 188, 38, 28, "清空", "clearlog", KEY).font = 12;
-                f.text(222, h - 150, w - 260, 87, &self.settings.log, 12, WHITE).kind=21;
+                f.text(222, h - 150, w - 260, 87, &self.component_log(), 12, WHITE).kind=21;
                 f.btn(w - 210, h - 188, 126, 28, "复制日志", "copyinfo:log", KEY).font=12;
             }
         }

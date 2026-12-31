@@ -787,6 +787,7 @@ impl Stream {
             .ok_or("输出已停止")?
             .write_all(&f)
             .map_err(|e| e.to_string())?;
+        crate::detection::sent(false);
         self.last = f;
         self.at = Instant::now();
         Ok(())
@@ -797,6 +798,7 @@ impl Stream {
             .ok_or("输出已停止")?
             .write_all(f)
             .map_err(|e| e.to_string())?;
+        crate::detection::sent(true);
         self.last_raw = *f;
         self.at = Instant::now();
         Ok(())

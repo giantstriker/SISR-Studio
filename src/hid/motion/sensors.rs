@@ -108,6 +108,25 @@ impl Decoder {
         let id = *data.first()?;
         let mut dt = None;
         let s = match (model, id, data.len()) {
+            (7, 0, 65) | (7, 1, 64) => {
+                // ValveControllerStatePacket_t: signed accel XYZ followed
+                // by gyro XYZ. Exclude link/heartbeat and quaternion bytes.
+                let raw = if id == 0 { &data[1..] } else { data };
+                if raw[..4] != [1, 0, 1, 60] || blank(&raw[28..40]) {
+                    return None;
+                }
+                let seq = u32::from_le_bytes(raw[4..8].try_into().ok()?);
+                if self.previous.replace(seq) == Some(seq) {
+                    return None;
+                }
+                // Same controller coordinates as SDL's Steam HID driver.
+                // The sequence is not a timestamp. Trace uses host spacing.
+                let [ax, ay, az, gx, gy, gz] = words(&raw[28..40]).map(f32::from);
+                Axes {
+                    gyro: Vec3::new(gx, gz, gy) * (2000. / 32768.),
+                    accel: Vec3::new(ax, az, -ay) / 16384.,
+                }
+            }
             (2, 1, 64 | 128) | (2, 0x11, 78..) => {
                 let body = if id == 1 {
                     if data[31] & 4 != 0 {
@@ -204,6 +223,29 @@ mod tests {
             b[at + i * 2..at + i * 2 + 2].copy_from_slice(&v.to_le_bytes());
         }
     }
+    #[test]
+    fn gordon_decodes_all_axes_without_mistaking_status_or_quaternions_for_imu() {
+        let now = Instant::now();
+        let mut raw = [0u8; 65];
+        raw[1..5].copy_from_slice(&[1, 0, 1, 60]);
+        raw[41] = 1;
+        let mut decoder = Decoder::default();
+        assert!(decoder.decode(7, &raw, now).is_none());
+        values(&mut raw, 29, [8192, -4096, 16384, 16384, 8192, -4096]);
+        let p = decoder.decode(7, &raw, now).unwrap();
+        assert_eq!(p.count, 1);
+        assert_eq!(p.points[0].accel, Vec3::new(0.5, 1., 0.25));
+        assert_eq!(p.points[0].gyro, Vec3::new(1000., -250., 500.));
+        assert!(decoder.decode(7, &raw, now).is_none());
+        raw[5] = 1;
+        assert!(decoder.decode(7, &raw[1..], now).is_some());
+        raw[5] = 2;
+        raw[3] = 4;
+        assert!(decoder.decode(7, &raw, now).is_none());
+        raw[3] = 1;
+        assert!(decoder.decode(7, &raw[..42], now).is_none());
+    }
+
     #[test]
     fn sony_reports_bt_crc_disconnected_receiver_and_wrap() {
         for model in [2, 4, 5] {
@@ -353,13 +395,21 @@ fn physical_wire_to_actual_relay_round_trip() {
             dt_sec: Some(0.001),
             has_imu: true,
         };
-        let post = ms.process(&pkt.frame, pkt.ns1_subframes.as_ref(), pkt.dt_sec, pkt.has_imu);
+        let post = ms.process(
+            &pkt.frame,
+            pkt.ns1_subframes.as_ref(),
+            pkt.dt_sec,
+            pkt.has_imu,
+        );
         assert_eq!(post, frame);
         let a = Packet::bridge(now, &pkt, None).unwrap().points[0];
         let b = Packet::bridge(now, &pkt, Some(&post)).unwrap().points[0];
         let c = Decoder::default().decode(2, &post, now).unwrap().points[0];
         for sample in [a, b, c] {
-            assert!((physical.gyro - sample.gyro).length() <= 0.055, "model {model}");
+            assert!(
+                (physical.gyro - sample.gyro).length() <= 0.055,
+                "model {model}"
+            );
             assert!((sample.gyro - Vec3::new(125., -62.5, 31.25)).length() < 0.08);
             assert_eq!(sample.accel, Vec3::new(0.125, 1., -0.5));
         }

@@ -13,6 +13,7 @@ static CONFIRMED_SOURCE: AtomicU64 = AtomicU64::new(0);
 struct Peer {
     model: Option<Controller>,
     generation: u64,
+    input_revision: u64,
 }
 impl Peer {
     fn current() -> Option<Self> {
@@ -23,10 +24,11 @@ impl Peer {
             None
         };
         (generation == mapped::source_generation() && mapped::source_bridge() == model.is_some())
-            .then_some(Self { model, generation })
+            .then_some(Self { model, generation, input_revision: crate::physical::revision() })
     }
     fn gate(self, mut value: Value) -> Value {
         value["relayGeneration"] = json!(self.generation);
+        value["inputRevision"] = json!(self.input_revision);
         if let Some(model) = self.model {
             value["relayModel"] = json!(model as u8);
         }
@@ -37,6 +39,7 @@ impl Peer {
 pub(super) fn valid_gate(gate: &Value) -> bool {
     let Some(generation) = gate["relayGeneration"].as_u64() else { return true };
     Peer::current().is_some_and(|p| p.generation == generation
+        && gate["inputRevision"].as_u64().is_none_or(|r| r==p.input_revision)
         && p.model.map(|model| model as u64) == gate["relayModel"].as_u64())
 }
 
@@ -130,11 +133,6 @@ pub(super) fn submit(
     }
     let dir = src.parent()?;
     let Some(peer) = Peer::current() else { return Some(Err("中转手柄正在切换".into())) };
-    let controller = peer.model.map(Controller::steam_type).unwrap_or_else(physical_controller_type);
-    let mirrored = match catalog::physical_layout(text, controller) {
-        Ok(text) => text,
-        Err(e) => return Some(Err(e)),
-    };
     // Make a read-only check after acquiring SUBMIT. Recheck the same slot,
     // device identity and selection again in JS immediately before selection.
     let check = match request_input(
@@ -185,6 +183,22 @@ pub(super) fn submit(
         }
         return Some(res);
     }
+    // Use the Steam slot just verified under the mirror guard. A receiver
+    // can stay plugged in while every controller on it is asleep.
+    let controller = if peer.model.is_none()
+        && let Some(kind) = check["controllerType"].as_str().filter(|s| s.starts_with("controller_")
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'_'))
+    {
+        kind
+    } else if peer.model.is_none() && check["gordon"] == true {
+        crate::hid::gordon::TYPE
+    } else {
+        peer.model.map(Controller::steam_type).unwrap_or_else(physical_controller_type)
+    };
+    let mirrored = match catalog::physical_layout(text, controller) {
+        Ok(text) => text,
+        Err(e) => return Some(Err(e)),
+    };
     let mirrored = if crate::motion_ms::enabled() {
         crate::motion_ms::enforce_vdf_lossless_base(&mirrored)
             .map(|(s, _)| s)
@@ -237,6 +251,13 @@ pub(super) fn submit(
 
 // A Steam edit can change the contents without ever changing the selected URL.
 // Only repair the derived mirror for the already selected, clean main document.
+pub(super) fn wrong_model(src:&Path)->bool {
+    let Some(kind)=crate::physical::selected_kind() else {return false};
+    let dst=src.with_file_name("_studio_physical.vdf");
+    if dst.is_symlink(){return false}
+    std::fs::read_to_string(dst).ok().and_then(|s|crate::vdf::read(&s).ok())
+        .is_none_or(|doc| super::controller_type_mismatched(doc.text("controller_type"),kind))
+}
 pub(super) fn stale(src: &Path, source_url: &str) -> bool {
     let leaf = source_url
         .rsplit(['/', '\\'])
@@ -247,7 +268,7 @@ pub(super) fn stale(src: &Path, source_url: &str) -> bool {
         return false;
     }
     let dst = src.with_file_name("_studio_physical.vdf");
-    !catalog::is_internal_layout(src) && !dst.is_symlink() && is_newer_than(src, &dst)
+    !catalog::is_internal_layout(src) && !dst.is_symlink() && (!dst.exists() || is_newer_than(src, &dst))
 }
 
 // A user may deliberately select an older layout. In that case the previous
@@ -472,12 +493,12 @@ fn touchpad_edits_follow_the_input_across_every_game_output() {
 #[test]
 fn relay_hint_is_present_only_for_the_verified_source() {
     for model in Controller::ALL {
-        let guard = Peer { model: Some(model), generation: 19 }.gate(json!({}));
+        let guard = Peer { model: Some(model), generation: 19, input_revision: 0 }.gate(json!({}));
         assert_eq!(guard["relayModel"],model as u8);
         assert_eq!(guard["relayGeneration"],19);
         assert_eq!(super::target_controller_type(model as i32),Some(model.steam_type()));
     }
-    let direct = Peer { model: None, generation: 19 }.gate(json!({}));
+    let direct = Peer { model: None, generation: 19, input_revision: 0 }.gate(json!({}));
     assert!(direct.get("relayModel").is_none());
     assert!(super::target_controller_type(-1).is_none());
     assert!(super::target_controller_type(6).is_none());

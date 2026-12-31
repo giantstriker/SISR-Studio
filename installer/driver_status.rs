@@ -31,11 +31,13 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
 pub enum State {
     Ready,
     Missing,
     Incomplete,
+    Restart,
+    #[default]
     Unknown,
 }
 
@@ -58,6 +60,7 @@ fn service(name: &str) -> State {
     if handle.is_null() {
         return match std::io::Error::last_os_error().raw_os_error() {
             Some(1060) => State::Missing,
+            Some(1072) => State::Restart,
             _ => State::Unknown,
         };
     }
@@ -76,6 +79,7 @@ fn service(name: &str) -> State {
 fn pair(first: State, second: State) -> State {
     use State::*;
     match (first, second) {
+        (Restart, _) | (_, Restart) => Restart,
         (Ready, Ready) => Ready,
         (Missing, Missing) => Missing,
         (Unknown, _) | (_, Unknown) => Unknown,
@@ -83,9 +87,57 @@ fn pair(first: State, second: State) -> State {
     }
 }
 
+// Same interface as VIIPER's getDeviceInterfacePath. A loaded kernel
+// service can outlive removal of the virtual host controller until reboot.
+#[repr(C)]
+struct Guid {
+    a: u32,
+    b: u16,
+    c: u16,
+    d: [u8; 8],
+}
+
+#[link(name = "cfgmgr32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn CM_Get_Device_Interface_List_SizeW(
+        len: *mut u32, class: *const Guid, device: *const u16, flags: u32,
+    ) -> u32;
+}
+
+fn vhci() -> State {
+    // {b4030c06-dc5f-4fcc-87eb-e5515a0935c0}, little endian Windows GUID.
+    let class = Guid {
+        a: 0xb4030c06,
+        b: 0xdc5f,
+        c: 0x4fcc,
+        d: [0x87, 0xeb, 0xe5, 0x51, 0x5a, 0x09, 0x35, 0xc0],
+    };
+    let mut len = 0;
+    match unsafe { CM_Get_Device_Interface_List_SizeW(&mut len, &class, null(), 0) } {
+        0 if len > 1 => State::Ready,
+        0 => State::Missing,
+        _ => State::Unknown,
+    }
+}
+
+fn usbip_service(name: &str) -> State {
+    let key = wide(&format!(r"SYSTEM\CurrentControlSet\Services\{name}"));
+    let mut flag = 0u32;
+    let mut bytes = 4;
+    let rc = unsafe {
+        RegGetValueW(HKLM, key.as_ptr(), wide("DeleteFlag").as_ptr(), 0x10,
+            null_mut(), (&mut flag as *mut u32).cast(), &mut bytes)
+    };
+    match rc {
+        0 if flag != 0 => State::Restart,
+        0 | 2 | 3 => service(name),
+        _ => State::Unknown,
+    }
+}
+
 pub fn usbip() -> State {
-    // mausbip is shipped by Windows, not by usbip-win2.
-    pair(service("usbip2_ude"), service("usbip2_filter"))
+    let services = pair(usbip_service("usbip2_ude"), usbip_service("usbip2_filter"));
+    pair(services, vhci())
 }
 
 fn filter_attached() -> State {
@@ -155,6 +207,16 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn removed_bus_never_looks_ready_even_when_drivers_are_loaded() {
+        use State::*;
+        assert_eq!(pair(pair(Ready, Ready), Missing), Incomplete);
+        assert_eq!(pair(pair(Restart, Ready), Missing), Restart);
+        assert_eq!(pair(pair(Ready, Restart), Ready), Restart);
+        assert_eq!(pair(pair(Missing, Missing), Missing), Missing);
+        assert_eq!(pair(pair(Ready, Ready), Ready), Ready);
+    }
+
     #[test]
     fn read_only_inventory() {
         println!(

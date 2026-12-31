@@ -26,6 +26,14 @@ pub(super) fn types(game: bool) -> Family {
     } else {
         crate::ps::model()
     });
+    if game && !crate::hid::mapped::source_bridge()
+        && let Some(kind) = crate::physical::selected_kind()
+    {
+        for member in &mut family {
+            member.1 = kind;
+        }
+        return family;
+    }
     family[2].1 = if crate::ps::ns_model() == 2 {
         "controller_switch2_pro"
     } else {
