@@ -208,7 +208,11 @@ impl Context<'_> {
                 catalog::group(source, mode),
             ),
         };
-        l.header(title, tr("未设表示文件中没有此项。还原未设只移除这一项。"));
+        if !press && matches!(&base.zone, Zone::Source(s, true) if s.ends_with("gyro")) {
+            l.header(title, tr("只编辑按住切换键时使用的行为。"));
+        } else {
+            l.header(title, tr("未设表示文件中没有此项。还原未设只移除这一项。"));
+        }
         if !press && (source.ends_with("gyro") || mode == "touch_menu")
             || press && base.key().eq_ignore_ascii_case("chord")
         {

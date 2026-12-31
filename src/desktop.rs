@@ -573,7 +573,7 @@ impl Desk {
         }
         if u.get_panel_prompt() != 0 { game_panel::prompt(&mut f, u); }
         u.set_choosing_command(self.commands_open());
-        u.set_modal(self.ms_calib_open || self.ms_reset.is_some() || (!self.popup.is_empty() && !self.commands_open() && self.popup!="shift") || !self.edit.is_empty());
+        u.set_modal(self.ms_calib_open || self.ms_reset.is_some() || (!self.popup.is_empty() && !self.commands_open() && self.popup!="shift" && !self.shift_docked()) || !self.edit.is_empty());
         u.set_block_sync(self.ms_calib_open || self.ms_reset.is_some()
             || self.key_mode == 4
             || (self.commands_open() && (self.sub == 5 || self.key_mode == 3))
@@ -1698,6 +1698,9 @@ pub fn wire(
             if d.popup == "overview" {
                 if let Some(view) = &mut d.summary { view.scroll(&u,dy); }
             } else if d.popup == "layoutedit" {
+                if d.shift_docked() && (x < u.get_frame_w() - 435 || y < 97 || y >= u.get_frame_h() - 65) {
+                    return;
+                }
                 if let Some(editor) = &mut d.layout { editor.scroll(&u,dy); }
             } else if d.popup == "associations" {
                 d.links.scroll(dy as isize);

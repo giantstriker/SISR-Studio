@@ -262,10 +262,15 @@ impl Desk {
             self.popup = "picker".into();
             self.key_mode = 4;
         } else {
-            // A non-key region has no unique binding to edit. Keep its
-            // existing bindings intact and show the mode controls at right.
-            let source = e.active.strip_prefix("shift:").ok_or("目标已变化，请重新选择")?.to_owned();
-            return self.open_shift_panel(u, state, &source);
+            // Ambiguous bindings stay on their input page. A non-key region
+            // opens the alternate parameters without selecting a normal row.
+            if matches!(e.page, Page::Source(_)) {
+                let source = e.active.strip_prefix("shift:").ok_or("目标已变化，请重新选择")?.to_owned();
+                return self.open_layout(u, state, &format!("settings:shift:{source}"));
+            }
+            self.popup = "layoutedit".into();
+            self.key_mode = 0;
+            e.alternate = None;
         }
         self.filter.clear();
         self.command_page = 0;

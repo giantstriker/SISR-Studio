@@ -396,6 +396,9 @@ impl Layout {
                     self.change(u, state, &Edit::Put(n.clone(), value.to_string()), None)?;
                 }
             }
+            "shiftmode" if self.is_shift() => {
+                d.open_shift_panel(u, state, &self.active["shift:".len()..])?;
+            }
             "back" => self.back(u, &state.borrow().profile)?,
             "prev" | "next" => {
                 self.scroll(u, self.page_step(u) * if action == "prev" { -1 } else { 1 })
@@ -482,6 +485,15 @@ impl Desk {
             "button_diamond"
         };
         let z = Zone::source(name);
+        let settings = route.strip_prefix("settings:shift:");
+        let route = if let Some(source) = settings {
+            if !shift_view::has_settings(p, set, source) {
+                return Err("请先选择切换按键".into());
+            }
+            &route["settings:".len()..]
+        } else {
+            route
+        };
         let (active, page) = match route {
             r if r.starts_with("shift:") && layout::shiftable(&r[6..]) => {
                 let source = &r[6..];
@@ -514,6 +526,10 @@ impl Desk {
             pick_text: String::new(),
         };
         panel.rebuild(u, p)?;
+        if settings.is_some() && let Page::Source(zone) = &panel.page {
+            // Keep the alternate zone even when the physical selection is different.
+            panel.visit(u, p, Page::Settings(zone.node()))?;
+        }
         match route {
             "linked" => {
                 let tree = crate::vdf::read(&p.text)?;

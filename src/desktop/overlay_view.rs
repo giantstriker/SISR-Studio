@@ -460,6 +460,15 @@ impl Desk {
         }
         if self.inline_entry(u) || self.inline_number().is_some() { return; }
         if !self.edit.is_empty() {
+            if self.shift_docked() {
+                let (x, y) = (f.w - 422, f.h - 162);
+                f.tile(x - 12, y - 6, 434, 103, SURF).action = "block".into();
+                f.text(x, y, 408, 30, &self.edit, 13, WHITE).verbatim = true;
+                f.field(x, y + 36, 246, 36);
+                f.btn(x + 253, y + 36, 75, 36, "确定", "ok", BLUE);
+                f.btn(x + 334, y + 36, 74, 36, "取消", "cancelentry", KEY);
+                return;
+            }
             if matches!(
                 self.edit_cmd.as_str(),
                 "rename" | "newset" | "cloneset" | "addlayer"

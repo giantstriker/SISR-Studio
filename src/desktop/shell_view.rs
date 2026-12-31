@@ -376,7 +376,7 @@ impl Desk {
 
         // Leave the right editor at its original height. Secondary information
         // folds into Details before the target picker or the set selector shrink.
-        let inner = w - if u.get_input_name().is_empty() && !self.right_commands(u) && self.popup != "shift" { 0 } else { 435 };
+        let inner = w - if u.get_input_name().is_empty() && !self.right_commands(u) && self.popup != "shift" && !self.shift_docked() { 0 } else { 435 };
         f.tile(189, 97, inner - 189, 43, SIDE);
         f.tile(189, 140, inner - 189, 1, EDGE);
         let span = inner - 213;

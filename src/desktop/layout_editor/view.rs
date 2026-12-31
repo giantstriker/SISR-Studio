@@ -1,5 +1,7 @@
 use super::*;
 
+mod dock;
+
 const ROW_H: i32 = 54;
 fn height(h: i32) -> i32 {
     (h - 44).clamp(676, 856)
@@ -64,7 +66,7 @@ impl Layout {
         self.list
             .rows
             .len()
-            .saturating_sub(visible(u.get_frame_h()))
+            .saturating_sub(self.capacity(u.get_frame_h()))
     }
     pub(in crate::desktop) fn scroll(&mut self, u: &Studio, steps: i32) {
         if let Some(g) = self.gallery.as_mut() {
@@ -77,13 +79,16 @@ impl Layout {
             .min(self.max_first(u));
     }
     pub(super) fn page_step(&self, u: &Studio) -> i32 {
-        visible(u.get_frame_h()) as i32
+        self.capacity(u.get_frame_h()) as i32
     }
 
     pub(in crate::desktop) fn draw(&self, f: &mut Frame, u: &Studio) {
+        if self.is_shift() {
+            self.draw_dock(f);
+            return;
+        }
         let (w, h) = ((f.w - 48).clamp(1060, 1190), height(f.h));
         let (caption, sidebar) = match self.active.as_str() {
-            s if s.starts_with("shift:") => ("模式切换", 0),
             "menus" => ("虚拟菜单", 0),
             "global" => ("光标状态切换", 0),
             _ => ("输入设置", 219),

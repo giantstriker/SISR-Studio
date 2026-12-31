@@ -32,4 +32,4 @@
 - **按一次触发两次**　在「手柄访问」试用 HidHide。支持的有线手柄也可用 GIH。取消屏蔽时选「恢复直接访问」。
 - **HidHide 未就绪或恢复未确认**　备份布局，退出 Studio，在原目录重装最新版，再试「恢复直接访问」。
 
-[构建与打包](https://github.com/giantstriker/SISR-Studio/blob/v0.3.1-beta/docs/USER-GUIDE.zh-CN.md#development) · [许可与鸣谢](../Licenses/Studio.txt)
+[构建与打包](https://github.com/giantstriker/SISR-Studio/blob/v0.3.2-beta/docs/USER-GUIDE.zh-CN.md#development) · [许可与鸣谢](../Licenses/Studio.txt)

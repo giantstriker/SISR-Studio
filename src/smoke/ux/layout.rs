@@ -548,6 +548,16 @@ pub(super) fn verify(
             tap(&format!("shift:choose:{i}"));
         }
         assert!(has(&format!("shift:open:{src}")));
+        let before = snapshot();
+        tap(&format!("shift:open:{src}"));
+        assert!(has("le:done") && has("le:back") && has("le:shiftmode") && !w.get_modal());
+        for tile in w.get_tiles().iter().filter(|t| t.action.starts_with("le:")) {
+            assert!(tile.x >= w.get_frame_w() - 435 && tile.x + tile.w <= w.get_frame_w());
+        }
+        tap("le:back");
+        assert!(!w.get_modal() && has("le:done"));
+        tap("le:done");
+        assert_eq!(snapshot(), before);
     };
     for (src, mode) in [
         ("dpad", "dpad"),
@@ -626,6 +636,11 @@ pub(super) fn verify(
         create(src, mode);
     }
     assert_eq!(state.borrow().profile.sets[0].shifts.len(), 11);
+    tap("shift:open:gyro");
+    shot("layout-shift-gyro-dock.png")?;
+    tap("shift:open:joystick");
+    assert!(has("le:shiftmode") && !w.get_modal());
+    tap("le:done");
     for id in [
         "gyro:2",
         "left_gyro:3",
@@ -720,6 +735,8 @@ pub(super) fn verify(
     tap("pad:0");
     act("closequick");
     tap("shift:open:button_diamond");
+    assert!(has("le:shiftmode") && !w.get_modal());
+    tap("le:shiftmode");
     assert!(has("shift:cancel") && has("shift:choose:0") && !has("le:done") && !w.get_modal());
     tap("shift:cancel");
     assert_eq!(snapshot(), before_keys);

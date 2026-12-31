@@ -7,6 +7,10 @@ const TABS: [&str; 6] = ["手柄", "键盘", "数字键盘", "鼠标", "操作�
 const CATEGORIES: [i32; 4] = [2, 0, 3, 1];
 
 impl Desk {
+    pub(super) fn shift_docked(&self) -> bool {
+        self.popup == "layoutedit" && self.layout.as_ref().is_some_and(|e| e.is_shift())
+    }
+
     pub(super) fn commands_open(&self) -> bool {
         self.popup == "picker"
     }

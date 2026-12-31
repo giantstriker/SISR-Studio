@@ -89,7 +89,7 @@ impl Desk {
             _ => &[],
         };
         let input = u.get_input_name();
-        let quick = !input.is_empty() || self.right_commands(u) || self.popup == "shift";
+        let quick = !input.is_empty() || self.right_commands(u) || self.popup == "shift" || self.shift_docked();
         let w = f.w - 189 - if quick { 435 } else { 0 };
         let top = if !quick && u.get_panel_app() == 0 && u.get_first_visit() {
             guidance::welcome(f);
@@ -469,7 +469,7 @@ impl Desk {
             line.seq = row as i32;
             f.tile(189, f.h - offset, w, 1, EDGE);
         }
-        if quick && !self.right_commands(u) && self.popup != "shift" {
+        if quick && !self.shift_docked() && !self.right_commands(u) && self.popup != "shift" {
             self.mapping_panel(f, u, profile, Self::quick);
         }
     }

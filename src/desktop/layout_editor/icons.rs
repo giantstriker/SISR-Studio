@@ -252,7 +252,7 @@ impl Gallery {
             .and_then(|Thumb(name, image)| image.as_ref().map(|_| name.as_str()))
     }
     pub(super) fn draw(&self, f: &mut Frame, x: i32, y: i32, w: i32, h: i32, current: &str) {
-        let line = ((h - 46) / CATEGORIES.len() as i32).clamp(27, 36);
+        let line = ((h - 46) / CATEGORIES.len() as i32).clamp(20, 36);
         for (i, (_, s)) in CATEGORIES.iter().enumerate() {
             let label = if self.counts[i] > 0 {
                 format!("{}   {}", tr(s), self.counts[i])
@@ -291,7 +291,7 @@ impl Gallery {
                 format!("le:icon:{i}"),
                 if active { BLUE } else { ROW },
             );
-            let edge = (dx.min(dy) - 20).clamp(26, 79);
+            let edge = (dx.min(dy) - 20).clamp(26, 79).min(dx - 6);
             let image = f.tile(
                 tx + (dx - 6 - edge) / 2,
                 ty + (dy - 6 - edge) / 2,
@@ -315,6 +315,7 @@ impl Gallery {
         let count = self.counts[self.category];
         if count > LIMIT {
             let ty = y + h - 40;
+            let left = left.min(x + w - 317);
             let after = (self.first + LIMIT).min(count);
             f.btn(
                 left,

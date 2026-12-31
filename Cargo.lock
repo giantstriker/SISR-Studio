@@ -3495,7 +3495,7 @@ checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
 name = "sisr-studio"
-version = "0.3.1-beta"
+version = "0.3.2-beta"
 dependencies = [
  "crc32fast",
  "libloading",

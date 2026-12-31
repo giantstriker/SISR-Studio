@@ -255,6 +255,13 @@ impl Desk {
         if k == "rumb" && u.get_page() == rumble::PAGE && self.popup.is_empty() {
             return self.rumble_action(u, k, v);
         }
+        // A docked alternate leaves the physical controller and navigation live.
+        if self.shift_docked() && self.edit.is_empty()
+            && !matches!(k, "le" | "block" | "pageup" | "pagedown"
+                | "escape" | "dismiss" | "ok" | "cancelentry")
+        {
+            self.clear_layout(u);
+        }
         if self.overview_action(u,state,id)? { return Ok(()); }
         if self.shift_action(u,state,k,v)? { return Ok(()); }
         if k == "inline" {

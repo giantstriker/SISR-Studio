@@ -21,6 +21,37 @@ fn stub(source: &str, mode: &str) -> Profile {
     Profile::parse(data).unwrap()
 }
 
+#[test]
+fn shifted_gyro_settings_survive_independent_edits_and_resets() -> Result<()> {
+    let mut p = stub("gyro", "gyro_to_mouse")
+        .set_mode_shift(0, "gyro", "左肩键", "gyro_to_mouse")?;
+    assert!(shift_view::has_settings(&p, 0, "gyro"));
+    let shifted = Zone::Source("gyro".into(), true).node().child("settings");
+    for (key, normal, alternate) in [
+        ("gyro_natural_sensitivity", "250", "525"),
+        ("gyro_speed_deadzone", "12", "46"),
+        ("gyro_button_invert", "1", "0"),
+        (advanced::GYRO_MASK, "4", "16"),
+    ] {
+        let field = shifted.child(key);
+        p = p.write_setting(0, 0, "gyro", key, normal)?;
+        let tree = read(&p.text)?;
+        assert_eq!(field.value(&tree, layout::preset(&tree, &p, 0)?), None);
+        p = Edit::Put(field.clone(), alternate.into()).apply(&p, 0)?;
+        p = Profile::parse(p.text)?;
+        assert_eq!(p.read_setting(0, 0, "gyro", key).as_deref(), Some(normal));
+        p = p.write_setting(0, 0, "gyro", key, "0")?;
+        p = Profile::parse(p.text)?;
+        let tree = read(&p.text)?;
+        assert_eq!(field.value(&tree, layout::preset(&tree, &p, 0)?), Some(alternate));
+        p = Edit::Delete(field).apply(&p, 0)?;
+        assert_eq!(p.read_setting(0, 0, "gyro", key).as_deref(), Some("0"));
+    }
+    let p = p.set_mode_shift(0, "gyro", "", "")?;
+    assert!(!shift_view::has_settings(&p, 0, "gyro"));
+    Ok(())
+}
+
 fn values(f: &Field) -> Vec<i32> {
     match f.kind {
         Kind::Toggle => vec![0, 1],

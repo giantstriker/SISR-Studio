@@ -56,6 +56,12 @@ fn enabled<'a>(u: &Studio, p: &'a Profile) -> &'a [Shift] {
         .get(u.get_set_index() as usize)
         .map_or(&[], |s| &s.shifts)
 }
+pub(super) fn has_settings(p: &Profile, set: usize, source: &str) -> bool {
+    p.sets.get(set).is_some_and(|s| {
+        s.shifts.iter().any(|item| item.source == source && item.menu.is_none())
+    })
+}
+
 fn options(root: &crate::vdf::Entry, source: &str) -> Vec<Choice> {
     let mut items: Vec<_> = layout::modes(source)
         .into_iter()
@@ -334,7 +340,11 @@ impl Desk {
                 };
                 drop(e);
                 if op == "open" {
-                    self.open_shift_panel(u, state, source)?;
+                    if has_settings(&state.borrow().profile, set, source) {
+                        self.open_layout(u, state, &format!("settings:shift:{source}"))?;
+                    } else {
+                        self.open_layout(u, state, &format!("shift:{source}"))?;
+                    }
                     return Ok(true);
                 }
                 self.open_layout(u, state, &format!("shift:{source}"))?;
@@ -366,14 +376,14 @@ impl Desk {
                 && let Some(src) = area(name)
             {
                 let e = state.borrow();
+                if enabled(u, &e.profile).iter().any(|s| s.source == src) {
+                    drop(e);
+                    self.leave_shift();
+                    return self.shift_action(u, state, "shift", &format!("open:{src}"));
+                }
                 if src == "left_gyro" {
                     // This source has no physical hit area on a single gyro pad.
-                    let pane = if enabled(u, &e.profile).iter().any(|s| s.source == src) {
-                        Pane::Mode
-                    } else {
-                        Pane::Ready
-                    };
-                    *d = Draft::new(&e.profile, e.version, set, src, pane)?;
+                    *d = Draft::new(&e.profile, e.version, set, src, Pane::Ready)?;
                 } else {
                     drop(e);
                     self.leave_shift();
@@ -490,8 +500,16 @@ impl Desk {
                 })?;
             }
         }
+        let chose_behavior = d.pane == Pane::Mode || (!active && d.pane == Pane::Key);
         self.leave_shift();
         selection.restore(u);
+        // Keep key-oriented controls ready for the next press after choosing a mode.
+        // Gyros have no ordinary press target, so go straight to their settings.
+        if chose_behavior && source.ends_with("gyro")
+            && has_settings(&state.borrow().profile, set, source)
+        {
+            self.open_layout(u, state, &format!("settings:shift:{source}"))?;
+        }
         Ok(true)
     }
 }

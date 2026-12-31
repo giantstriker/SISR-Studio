@@ -8,6 +8,13 @@
 /Data/
 /Exports/
 /Backups/
+# Keep personal layout saves out of source control.
+*.vdf
+*.vdf.bak*
+!/examples/controller-test.vdf
+!/examples/demo.vdf
+!/templates/gamepad.vdf
+!/templates/keyboard-mouse-fps.vdf
 /Archive/
 /visual-tests/
 /*.exe
