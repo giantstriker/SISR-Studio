@@ -445,7 +445,11 @@ impl Desk {
                     let card = f.boxy(x, y, width, 46, SURF);
                     card.help_key = action.into();
                     card.edge = col(if confirmed { BLUE } else { EDGE });
-                    let available = width - if retry.is_some() { 200 } else { 88 };
+                    let curves = action == "ms_gyro_toggle" && ms_on;
+                    let available = width - if retry.is_some() || curves { 224 } else { 88 };
+                    if curves {
+                        f.btn(right - 194, y + 9, 124, 28, "MS 曲线设置", "open_ms_gyro", BLUE).font = 12;
+                    }
                     f.text(x + 17, y + 4, available, 20, title, 13, WHITE);
                     f.text(x + 17, y + 24, available, 18, hint, 11, DIM);
                     if let Some(label) = retry {

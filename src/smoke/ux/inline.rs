@@ -274,6 +274,12 @@ pub(super) fn verify(
     let ms_enabled = crate::motion_ms::enabled();
     crate::motion_ms::set_enabled_runtime(true);
     redraw();
+    assert!(has("open_ms_gyro"));
+    tap("open_ms_gyro");
+    assert!(has("mnav:0") || has("dismiss"));
+    act("dismiss");
+    redraw();
+    assert_eq!(kept, snapshot());
     w.invoke_vscroll_changed(318);
     assert!(has("msbtn:reset_defaults"));
     tap("msbtn:reset_defaults");

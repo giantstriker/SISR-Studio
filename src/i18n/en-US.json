@@ -5,6 +5,8 @@
   "fallback": "zh-CN",
   "strings": {
     "屏蔽未确认，正在恢复直接访问…": "Shielding not confirmed. Restoring direct access…",
+    "请先加载布局": "Load a layout first",
+    "请先选择陀螺仪转鼠标、转摇杆视角、转视角或转摇杆偏移": "Select gyro to mouse, joystick camera, camera angles or joystick deflection first.",
     "线性对照": "Linear",
     "稳瞄": "Steady",
     "均衡加速": "Balanced",

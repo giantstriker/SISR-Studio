@@ -59,6 +59,9 @@ impl Desk {
         if input == "陀螺仪" && shift_view::has_settings(profile, u.get_set_index() as usize, "gyro") {
             f.btn(x + 93, 103, 106, 28, "切换后参数", "shift:open:gyro", KEY).font = 12;
         }
+        if input == "陀螺仪" && crate::motion_ms::enabled() && matches!(u.get_gyro(), 1 | 2 | 3 | 5) {
+            f.btn(x + 216, 103, 156, 28, "MS 曲线设置", "open_ms_gyro", BLUE).font = 12;
+        }
         if input == "陀螺仪" && u.get_gyro() == 6 {
             f.btn(x + 204, 102, 170, 28, "编辑十字键方向指令", "gyrodir:上", BLUE);
         }

@@ -219,8 +219,30 @@ fn same_directory(raw: &str, path: &Path) -> bool {
 
 pub(crate) const OPTIONS: &str = "--engine --studio-relay";
 
+// Runtime lookup only. Registration and edits still require one unambiguous
+// entry across the whole library. Never pick a duplicate by order or title.
+fn runtime_slot(source: &[u8], exe: &Path) -> Res<Slot> {
+    let mut lib = Library::default();
+    let mut pos = 0;
+    scan(source, &mut pos, 0, &mut lib)?;
+    if pos != source.len() || lib.items.is_empty() {
+        return Err("未找到 SISR Studio 入口".into());
+    }
+    if lib.items.len() > 1 {
+        // Reject duplicate IDs and malformed identity fields before choosing.
+        let mut checked = Library { strict: true, ..Default::default() };
+        let mut cursor = 0;
+        scan(source, &mut cursor, 0, &mut checked)?;
+        lib.items.retain(|row| field(row, source, "exe").is_ok_and(|s| equivalent(s, exe)));
+    }
+    if lib.items.len() != 1 || lib.items[0].app == 0 {
+        return Err("请检查 Steam 库，确保仅保留一个 SISR Studio 快捷方式（可沿用旧名称）".into());
+    }
+    Ok(lib.items.remove(0))
+}
+
 fn launch_id(source: &[u8], exe: &Path) -> Res<u32> {
-    let info = slot(source)?;
+    let info = runtime_slot(source, exe)?;
     if !equivalent(field(&info, source, "exe")?, exe)
         || !matches!(field(&info, source, "launchoptions")?.trim(), "" | OPTIONS)
     {
@@ -273,7 +295,8 @@ pub fn path() -> Option<PathBuf> {
     )
 }
 pub fn identity() -> Option<(u32, String)> {
-    let item = slot(&registration::read_library(path()?).ok()?).ok()?;
+    let bytes = registration::read_library(path()?).ok()?;
+    let item = runtime_slot(&bytes, &std::env::current_exe().ok()?).ok()?;
     Some((item.app, item.title.to_ascii_lowercase()))
 }
 pub fn id() -> Option<u32> {
@@ -367,6 +390,11 @@ pub fn start(u: &Studio) -> Res<()> {
     let source = registration::read_library(&file)
         .map_err(|_| "无法读取 Steam 快捷方式，请确认库中已有 SISR Studio 或旧版入口")?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if slot(&source).is_err() && let Ok(id) = launch_id(&source, &exe) {
+        desktop::launch(&PathBuf::from(launch_uri(id)))?;
+        let _ = u.hide();
+        return Ok(());
+    }
     let (id, after) = update(&source, &exe)?;
     let uri = PathBuf::from(launch_uri(id));
     if source == after {
@@ -489,6 +517,19 @@ mod branding_tests {
     }
 
     #[test]
+    fn duplicate_titles_select_only_the_current_binary_without_redirecting_updates() {
+        let a = ("SISR Studio", "a/SISR Studio.exe");
+        let b = ("SISR Studio", "b/SISR Studio.exe");
+        let exe = Path::new("C:/Old/B/SISR Studio.exe");
+        let data = shortcuts(&[a,b]);
+        assert_eq!(launch_id(&data,exe).unwrap(),0xf1234568);
+        assert_eq!(launch_id(&shortcuts(&[b,a]),exe).unwrap(),0xf1234567);
+        assert!(update(&data,exe).is_err());
+        assert!(runtime_slot(&shortcuts(&[b,b]),exe).is_err());
+        assert!(runtime_slot(&data,Path::new("C:/Other/SISR Studio.exe")).is_err());
+    }
+
+    #[test]
     fn upgrade_keeps_original_appid_and_layout_directory_for_every_title() {
         let exe = Path::new("C:/New Folder").join(ENTRY_EXE);
         assert_eq!(ENTRY_EXE, "SISR Studio.exe");
@@ -568,7 +609,7 @@ pub(crate) fn forward_to_steam() -> Res<()> {
     let source = registration::read_library(path().ok_or("请先登录 Steam")?).map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let id = launch_id(&source, &exe)?;
-    if field(&slot(&source)?, &source, "launchoptions")?.trim() != OPTIONS {
+    if field(&runtime_slot(&source, &exe)?, &source, "launchoptions")?.trim() != OPTIONS {
         return Err("请先在界面更新 Steam 快捷方式".into());
     }
     desktop::launch(&PathBuf::from(launch_uri(id)))

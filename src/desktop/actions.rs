@@ -1848,22 +1848,23 @@ impl Desk {
                 }
             }
             "open_ms_gyro" => {
+                if !crate::motion_ms::enabled() { return Ok(()); }
+                if !u.get_layout_loaded() || i >= state.borrow().profile.sets.len() {
+                    return Err("请先加载布局".into());
+                }
                 u.set_page(0);
                 self.scroll = 0;
                 self.menu_scroll = 0;
-                {
-                    let mut ed = state.borrow_mut();
-                    if ed.profile.gyro(i) == 0
-                        && let Ok(next_p) = ed.profile.select_gyro(i, 1)
-                    {
-                        ed.apply(u, i, Ok(next_p), "已启用陀螺仪转鼠标（Steam 无损底座）");
-                    }
-                }
                 u.set_input_name("陀螺仪".into());
                 u.set_selected(-1);
-                self.motion_advanced = true;
-                self.group = "gyro".into();
-                menu = "group".into();
+                // Opening the settings must never switch an active gyro group.
+                if matches!(state.borrow().profile.gyro(i), 1 | 2 | 3 | 5) {
+                    self.motion_advanced = true;
+                    self.group = "gyro".into();
+                    menu = "group".into();
+                } else {
+                    notify(u, 0, "请先选择陀螺仪转鼠标、转摇杆视角、转视角或转摇杆偏移");
+                }
             }
             "steamfolder" => open(Path::new(self.settings.active_steam()))?,
             "clearlog" => { self.settings.log.clear(); self.install_log.clear(); }
