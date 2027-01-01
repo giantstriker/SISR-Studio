@@ -40,6 +40,9 @@ defer urbCancel()
 				    if !turn.Wait(urbCtx) { return }
 				}
 '@
+        # A private DS4 timeout with a pending update must retry the read,
+        # not replay cached rotation while a fresh frame is waiting.
+        'if expired {' = "if expired && turn != nil { continue }`n`t`t`t`t`tif expired {"
         'delete(pending, seq)' = @'
 if _, active := pending[seq]; turn != nil && !active {
 				    pendingMu.Unlock()
@@ -76,6 +79,21 @@ if len(respData) > 0 && len(respData) <= 64 {
     $single = "$build\rust-ui\go\mapped_usb_server.go"
     [IO.File]::WriteAllText($single,$body)
     $source[0].Value = $single
+    # Only the private helper understands the extra DS4 clock bytes.
+    $handler = "$build\rust-ui\go\sources\VIIPER\device\dualshock4\handler.go"
+    $wire = [IO.File]::ReadAllText($handler)
+    foreach ($pair in @(
+        @('buf := make([]byte, 31)', 'buf := make([]byte, ds4.studioPacketSize())'),
+        @('ds4.UpdateInputState(&state)', 'ds4.updateStudioPacket(&state, buf)')
+    )) {
+        if ($wire.IndexOf($pair[0]) -lt 0 -or $wire.IndexOf($pair[0]) -ne $wire.LastIndexOf($pair[0])) {
+            throw 'Review DS4 relay input framing'
+        }
+        $wire = $wire.Replace($pair[0], $pair[1])
+    }
+    $reader = "$build\rust-ui\go\mapped_ds4_handler.go"
+    [IO.File]::WriteAllText($reader, $wire)
+    $overlay.Replace | Add-Member -NotePropertyName $handler -NotePropertyValue $reader
     $map = "$build\rust-ui\go\mapped-overlay.json"
     [IO.File]::WriteAllText($map, ($overlay | ConvertTo-Json -Depth 4))
     $opts = @("-overlay=$map", '-tags=studio', '-trimpath')

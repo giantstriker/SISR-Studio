@@ -12,6 +12,15 @@ import (
 	"github.com/Alia5/VIIPER/usbip"
 )
 
+func pumpRaw(ctx context.Context, frames <-chan rawPacket, lost <-chan error, send func(*dualshock4.InputState) error, idle, timeout time.Duration) (err error) {
+	return pumpSource(ctx, frames, lost, func(f [64]byte) error {
+		if f[0] == 0 {
+			return send(dualshock4.NewInputState())
+		}
+		return send(rawDS4Frame(f))
+	}, idle, timeout)
+}
+
 func pressedSourceFrame() [64]byte {
 	var b [64]byte
 	b[0], b[5], b[35], b[39] = 1, 8|byte(dualshock4.ButtonCross), 0x80, 0x80

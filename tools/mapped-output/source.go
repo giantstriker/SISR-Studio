@@ -56,6 +56,21 @@ func (p sourcePad) options() *device.CreateOptions {
 	return &device.CreateOptions{DeviceSpecific: fmt.Sprintf(`{"serial_number":%q}`, p.serial())}
 }
 
+// Private DS4 stream only. Preserve the wrapping 16-bit hardware clock.
+// The validity byte distinguishes synthetic releases from a real zero tick.
+type timedDS4 struct {
+	encoding.BinaryMarshaler
+	clock [3]byte
+}
+
+func (s timedDS4) MarshalBinary() ([]byte, error) {
+	b, err := s.BinaryMarshaler.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	return append(b, s.clock[:]...), nil
+}
+
 func (p sourcePad) writer(stream *viiperclient.DeviceStream) func([64]byte) error {
 	return func(f [64]byte) error {
 		if err := stream.SetWriteDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
@@ -64,6 +79,9 @@ func (p sourcePad) writer(stream *viiperclient.DeviceStream) func([64]byte) erro
 		state := p.report(f)
 		if state == nil {
 			return fmt.Errorf("unknown private source %q", p.model)
+		}
+		if p.model == "dualshock4" {
+			state = timedDS4{state, [3]byte{f[10], f[11], f[0]}}
 		}
 		return stream.WriteBinary(state)
 	}

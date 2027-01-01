@@ -19,22 +19,12 @@ import (
 	"github.com/Alia5/VIIPER/device/ns2pro"
 	"github.com/Alia5/VIIPER/device/xbox360"
 	"github.com/Alia5/VIIPER/embedded"
-	"github.com/Alia5/VIIPER/viiperclient"
 )
 
 const sourceDS4Serial = dualshock4.MappedSourceSerial
 
 func sourceDS4Options() *device.CreateOptions {
 	return &device.CreateOptions{DeviceSpecific: fmt.Sprintf(`{"serial_number":%q}`, sourceDS4Serial)}
-}
-
-func sourceDS4Writer(stream *viiperclient.DeviceStream) func(*dualshock4.InputState) error {
-	return func(d *dualshock4.InputState) error {
-		if err := stream.SetWriteDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
-			return err
-		}
-		return stream.WriteBinary(d)
-	}
 }
 
 type state = xbox360.InputState
@@ -238,15 +228,6 @@ func rawPackets(ctx context.Context, in io.Reader) <-chan rawPacket {
 	return ch
 }
 
-func pumpRaw(ctx context.Context, frames <-chan rawPacket, lost <-chan error, send func(*dualshock4.InputState) error, idle, timeout time.Duration) (err error) {
-	return pumpSource(ctx, frames, lost, func(f [64]byte) error {
-		if f[0] == 0 {
-			return send(dualshock4.NewInputState())
-		}
-		return send(rawDS4Frame(f))
-	}, idle, timeout)
-}
-
 func pumpSource(ctx context.Context, frames <-chan rawPacket, lost <-chan error, send func([64]byte) error, idle, timeout time.Duration) (err error) {
 	defer func() { err = errors.Join(err, send([64]byte{})) }()
 	neutral := time.NewTimer(idle)
@@ -400,7 +381,7 @@ func run() (err error) {
 				}
 			}
 		}()
-		return pumpRaw(ctx, rawPackets(ctx, os.Stdin), lost, sourceDS4Writer(stream), 500*time.Millisecond, 45*time.Second)
+		return pumpSource(ctx, rawPackets(ctx, os.Stdin), lost, sendRaw, 500*time.Millisecond, 45*time.Second)
 	}
 	go func() { _, err := io.Copy(io.Discard, stream); lost <- err }()
 	var monitor *observer

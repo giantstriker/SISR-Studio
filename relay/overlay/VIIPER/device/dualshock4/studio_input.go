@@ -18,10 +18,12 @@ type inputReports struct {
 	inputCh      chan struct{}
 	inputState   InputState
 	pending      bool
+	motion       relayMotion
+	clock        relayClock
 	mappedSource bool
 	nextReport   time.Time
 	// A rapid press/release can reach the relay in one scheduler wakeup.
-	// Save at most one digital edge. Analog samples still use latest state.
+	// Save at most one digital edge. Sticks and triggers still use latest state.
 	changedAt, previousAt time.Time
 	previous              InputState
 	lastReport            time.Time
@@ -64,6 +66,10 @@ func (d *DualShock4) IdleReportInterval(ep uint32) time.Duration {
 }
 
 func (d *DualShock4) UpdateInputState(state *InputState) {
+	d.updateTimed(state, 0, false)
+}
+
+func (d *DualShock4) updateTimed(state *InputState, tick uint16, valid bool) {
 	if state == nil {
 		return
 	}
@@ -76,6 +82,12 @@ func (d *DualShock4) UpdateInputState(state *InputState) {
 			d.previousAt, d.previous = d.changedAt, d.inputState
 		}
 		d.changedAt = time.Now()
+	}
+	if d.mappedSource && !valid {
+		d.motion = relayMotion{}
+	}
+	if d.mappedSource && valid && (!unchanged || d.pending) {
+		d.motion.add(state, tick, valid, time.Now())
 	}
 	d.inputState = *state
 	if !unchanged && !d.pending {
@@ -110,13 +122,24 @@ func (d *DualShock4) interruptInput(ctx context.Context) []byte {
 		d.mtx.Lock()
 		// The USB/IP server can reuse its last report on an idle timeout.
 		// Never expose a release ahead of its queued press.
-		if !d.previousAt.IsZero() {
+		if !d.previousAt.IsZero() || (d.mappedSource && d.pending) {
 			d.mtx.Unlock()
 			return nil
 		}
 		is, ms := d.inputState, *d.metaState
+		var stamp uint16
+		if d.mappedSource {
+			// A keepalive is not a new angular-velocity observation.
+			// Preserve gravity, sticks, held buttons and the real input state.
+			is.GyroX, is.GyroY, is.GyroZ = 0, 0, 0
+			stamp = d.clock.advance(time.Now(), 0, false)
+		}
 		d.mtx.Unlock()
-		return d.buildUSBInputReport(&is, &ms)
+		b := d.buildUSBInputReport(&is, &ms)
+		if d.mappedSource {
+			b[10], b[11] = byte(stamp), byte(stamp>>8)
+		}
+		return b
 	case <-d.inputCh:
 	}
 	d.mtx.Lock()
@@ -149,7 +172,18 @@ func (d *DualShock4) interruptInput(ctx context.Context) []byte {
 		d.pending = false
 		d.changedAt = time.Time{}
 	}
+	var stamp uint16
+	if d.mappedSource {
+		if !d.pending {
+			d.motion.apply(&is)
+		}
+		stamp = d.clock.advance(now, d.motion.tick, !d.pending && d.motion.valid)
+	}
 	d.previousAt = time.Time{}
 	d.mtx.Unlock()
-	return d.buildUSBInputReport(&is, &ms)
+	b := d.buildUSBInputReport(&is, &ms)
+	if d.mappedSource {
+		b[10], b[11] = byte(stamp), byte(stamp>>8)
+	}
+	return b
 }

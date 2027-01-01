@@ -52,8 +52,8 @@ func replayWorker(t *testing.T) {
 	stream, info, err := client.AddDeviceAndConnect(ctx, bus.BusID, "dualshock4", opts)
 	mustReplay(t, err)
 	defer stream.Close()
-	send := sourceDS4Writer(stream)
-	mustReplay(t, send(dualshock4.NewInputState()))
+	send := (sourcePad{model: "dualshock4"}).writer(stream)
+	mustReplay(t, send([64]byte{}))
 	fmt.Printf("REPLAY %d %d-%s\n", port, bus.BusID, info.DevID)
 	var output dualshock4.OutputState
 	mustReplay(t, stream.SetReadDeadline(time.Now().Add(5*time.Second)))
@@ -64,7 +64,7 @@ func replayWorker(t *testing.T) {
 	}
 	lost := make(chan error, 1)
 	go func() { _, e := io.Copy(io.Discard, stream); lost <- e }()
-	err = pumpRaw(ctx, rawPackets(ctx, os.Stdin), lost, send, 500*time.Millisecond, 45*time.Second)
+	err = pumpSource(ctx, rawPackets(ctx, os.Stdin), lost, send, 500*time.Millisecond, 45*time.Second)
 	mustReplay(t, err)
 	cancel()
 	select {
@@ -104,6 +104,7 @@ func sampleFrame(n int) [64]byte {
 	var b [64]byte
 	b[0] = 1
 	binary.LittleEndian.PutUint16(b[1:], uint16(n))
+	binary.LittleEndian.PutUint16(b[10:], uint16(n*200))
 	b[3] = 0x45
 	b[4] = 0xef
 	b[5] = 8 | byte(((n/8)&1)<<5)
@@ -123,14 +124,45 @@ func sampleFrame(n int) [64]byte {
 	return b
 }
 
-func checkSample(b []byte, n int) bool {
+func checkSample(b []byte, n int, duplicate bool) bool {
 	want := sampleFrame(n)
-	for _, i := range [...]int{0, 1, 2, 3, 4, 5, 6, 8, 9, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 35, 36, 37, 38, 39} {
+	for _, i := range [...]int{0, 1, 2, 3, 4, 5, 6, 8, 9, 25, 35, 36, 37, 38, 39} {
 		if b[i] != want[i] {
 			return false
 		}
 	}
-	return b[7]&3 == want[7]
+	if duplicate && bytes.Equal(b[13:19], make([]byte, 6)) {
+		// An idle keepalive preserves the last physical acceleration only.
+		return b[7]&3 == want[7] && bytes.Equal(b[19:25], want[19:25])
+	}
+	if b[7]&3 != want[7] {
+		return false
+	}
+	// A short tap can be emitted ahead of its analog batch. All six axes
+	// must match the SAME contiguous window ending at n, including signed
+	// rounding. At 200 ticks/sample the bounded window holds at most 15.
+	var sum [6]int
+	for count := 1; count <= min(15, n); count++ {
+		src := sampleFrame(n - count + 1)
+		matches := true
+		for axis := range sum {
+			offset := 13 + 2*axis
+			sum[axis] += int(int16(binary.LittleEndian.Uint16(src[offset:])))
+			rounded := sum[axis]
+			if rounded >= 0 {
+				rounded += count / 2
+			} else {
+				rounded -= count / 2
+			}
+			if int16(rounded/count) != int16(binary.LittleEndian.Uint16(b[offset:])) {
+				matches = false
+			}
+		}
+		if matches {
+			return true
+		}
+	}
+	return false
 }
 
 type replayResult struct {
@@ -243,7 +275,7 @@ func receiveReports(conn net.Conn, clock replayClock, r *replayResult, ack chan<
 			return fmt.Errorf("unexpected neutral at %d", last)
 		}
 		n := int(binary.LittleEndian.Uint16(b[1:]))
-		if n < last || n <= 0 || n >= len(r.rx) || !checkSample(b, n) {
+		if n < last || n <= 0 || n >= len(r.rx) || !checkSample(b, n, n == last) {
 			return fmt.Errorf("wrong report %d after %d (%x)", n, last, b[:43])
 		}
 		if n == last {
