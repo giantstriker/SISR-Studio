@@ -251,8 +251,10 @@ impl Desk {
                 f.text(x, y, WIDTH, 26, "Steam 直连 · 防抖与加速", 14, CYAN).bold = true;
                 y += 28;
                 for (i, label) in native_gyro::LABELS.iter().enumerate() {
-                    f.btn(x + i as i32 * 102, y, 97, 28, *label,
-                        format!("inline:nativegyro:{}:{i}", panel.revision), KEY).font = 12;
+                    let button = f.btn(x + i as i32 * 102, y, 97, 28, *label,
+                        format!("inline:nativegyro:{}:{i}", panel.revision), KEY);
+                    button.font = 12;
+                    button.help_key = "nativegyro".into();
                 }
                 y += 34;
             } else if !u.get_game_mode() && crate::hid::switcher::shield_pref_enabled() {

@@ -85,7 +85,7 @@ impl Layout {
                         })
                     });
                 }
-                Edit::NativeGyro(..) => "le:nativegyro",
+                Edit::NativeGyro(..) => "nativegyro",
                 Edit::Delete(n) if hints::field(n.key()).is_some() => "le:unset",
                 Edit::Delete(_) => "le:remove",
                 Edit::Move(..) => "le:order",
