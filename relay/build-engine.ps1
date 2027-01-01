@@ -84,6 +84,9 @@ try {
     $safeLookup = 'var owningBus *virtualbus.VirtualBus' + "`n`t" + 'for _, id := range s.ListBuses() {'
     $safeLookup += "`n`t`t" + 'b := s.GetBus(id)' + "`n`t`t" + 'if b == nil { continue }'
     $src = $src.Replace($lookup, $safeLookup)
+    $poll = 'interval := endpointInterval(dev.GetDescriptor(), ep)'
+    if ($src.IndexOf($poll) -lt 0 -or $src.IndexOf($poll) -ne $src.LastIndexOf($poll)) { throw 'Review VIIPER endpoint scheduling' }
+    $src = $src.Replace($poll, $poll + [char]10 + '            if idle, ok := dev.(interface{ StudioIdleInterval(uint32, time.Duration) time.Duration }); ok { interval = idle.StudioIdleInterval(ep, interval) }')
     $hostFile = Join-Path $target 'studio_usb_server.go'
     [IO.File]::WriteAllText($hostFile, $src.Replace($hook, $hook + [char]10 + '    defer endStudioHost(ctx)'))
     $files[$usb] = $hostFile

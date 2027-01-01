@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Alia5/VIIPER/device"
 	"github.com/Alia5/VIIPER/internal/studiofeedback"
@@ -15,7 +17,8 @@ import (
 
 type Xbox360 struct {
 	tick       uint64
-	inputCh    chan InputState
+	publish    sync.Mutex
+	inputCh    chan pendingInput
 	rumble     studiofeedback.Slot[XRumbleState]
 	descriptor usb.Descriptor
 }
@@ -52,8 +55,13 @@ func New(o *device.CreateOptions) (*Xbox360, error) {
 			}
 		}
 	}
-	d.inputCh = make(chan InputState, 1)
-	d.inputCh <- *NewInputState()
+	depth := 1
+	if d.descriptor.Device.BcdDevice != device.StudioRelayXboxVersion {
+		depth = 2
+		d.descriptor.Interfaces[0].Endpoints[0].BInterval = 1
+	}
+	d.inputCh = make(chan pendingInput, depth)
+	d.inputCh <- pendingInput{}
 	return d, nil
 }
 
@@ -62,13 +70,35 @@ func (x *Xbox360) SetRumbleCallback(f func(XRumbleState)) {
 	x.rumble.BindWithExpiry(f, func(XRumbleState) (XRumbleState, bool) { return XRumbleState{}, true })
 }
 
-// UpdateInputState updates the device's current input state (thread-safe).
+type pendingInput struct {
+	state InputState
+	at    time.Time
+}
+
+// Let outstanding IN requests wait for fresh input. Idle repeats need not
+// wake all requests every millisecond. Relay timing remains unchanged.
+func (x *Xbox360) StudioIdleInterval(ep uint32, interval time.Duration) time.Duration {
+	if ep == 1 && cap(x.inputCh) == 2 {
+		return 8 * time.Millisecond
+	}
+	return interval
+}
+
+// Serialize producers only. Never block input behind a stalled USB host.
 func (x *Xbox360) UpdateInputState(state InputState) {
+	x.publish.Lock()
+	defer x.publish.Unlock()
+	item := pendingInput{state: state, at: time.Now()}
 	select {
-	case <-x.inputCh:
+	case x.inputCh <- item:
+		return
 	default:
 	}
-	x.inputCh <- state
+	select {
+	case <-x.inputCh: // evict oldest
+	default:
+	}
+	x.inputCh <- item
 }
 
 // HandleTransfer implements interrupt IN/OUT for Xbox360.
@@ -81,7 +111,15 @@ func (x *Xbox360) HandleTransfer(ctx context.Context, ep uint32, dir uint32, out
 			case <-ctx.Done():
 				return nil
 			case st := <-x.inputCh:
-				return st.BuildReport()
+				// Keep one extra sample for short bursts only. After a stall,
+				// prefer the newest available state, including a final release.
+				if cap(x.inputCh) == 2 && time.Since(st.at) > time.Millisecond {
+					select {
+					case st = <-x.inputCh: // skip stale
+					default:
+					}
+				}
+				return st.state.BuildReport()
 			}
 		default:
 			return nil
