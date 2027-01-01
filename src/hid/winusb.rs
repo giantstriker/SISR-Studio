@@ -672,6 +672,10 @@ fn consume(
                     super::mapped::follow_reader(&mut output, new_r.kind_code())?;
                     if !live() { break; }
                     reader = Some(new_r);
+                    if !cfg!(test) {
+                        crate::runtime_log::append(&crate::root().join("Data/output-switch.log"),
+                            "GIH WinUSB reader reattached");
+                    }
                     mark_connected();
                     refresh_output_ready();
                     prior = [false; crate::stick::COUNT];
@@ -699,7 +703,11 @@ fn consume(
         let Some(active) = reader.as_mut() else { continue };
         let pkt = match active.read_packet() {
             Ok(p) => p,
-            Err(_) if output.is_some() && super::mapped::source_bridge() => {
+            Err(error) if output.is_some() && super::mapped::source_bridge() => {
+                if !cfg!(test) && live() {
+                    crate::runtime_log::append(&crate::root().join("Data/output-switch.log"),
+                        &format!("GIH WinUSB reader interrupted: {error}"));
+                }
                 // Physical pad unplugged/re-enumerating while GIH shielding is active:
                 // drop stale WinUSB handle, keep Virtual A + Steam + Virtual B alive
                 // with neutral heartbeats, and seamlessly reattach in <40ms on replug.

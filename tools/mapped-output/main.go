@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -243,16 +244,16 @@ func pumpSource(ctx context.Context, frames <-chan rawPacket, lost <-chan error,
 				return nil
 			}
 			if p.err != nil {
-				return p.err
+				return fmt.Errorf("relay stdin: %w", p.err)
 			}
 			if err := send(p.frame); err != nil {
-				return err
+				return fmt.Errorf("relay write: %w", err)
 			}
 			neutral.Reset(idle)
 			limit.Reset(timeout)
 		case <-neutral.C:
 			if err := send([64]byte{}); err != nil {
-				return err
+				return fmt.Errorf("relay neutral: %w", err)
 			}
 		case <-limit.C:
 			return errors.New("Studio heartbeat timed out")
@@ -411,7 +412,7 @@ func run() (err error) {
 }
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, strings.ReplaceAll(err.Error(), "\n", " | "))
 		if errors.Is(err, errDetach) {
 			os.Exit(4)
 		}

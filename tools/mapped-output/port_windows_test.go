@@ -108,3 +108,25 @@ func TestAncestorsMatchUsbIpSerial(t *testing.T) {
 		t.Fatal("physical non-USBIP device must NOT match")
 	}
 }
+
+func TestHostAlreadyRemovedRelay(t *testing.T) {
+	pad := testPad()
+	other := pad
+	other.Where.Port++
+	other.Where.Service[0] = '7'
+	if !importGone(nil, pad) || !importGone([]imported{other}, pad) {
+		t.Fatal("already removed")
+	}
+	moved := pad
+	moved.Where.Port++
+	reused := pad
+	reused.ID++
+	for _, v := range []imported{pad, moved, reused} {
+		if importGone([]imported{v}, pad) {
+			t.Fatal("ambiguous import")
+		}
+	}
+	if importGone(nil, imported{}) {
+		t.Fatal("invalid claim")
+	}
+}

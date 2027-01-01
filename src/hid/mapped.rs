@@ -716,7 +716,14 @@ impl Stream {
                         last_line = t.to_owned();
                     }
                 }
-                let _ = err_tx.send(last_line);
+                // After READY the startup receiver is gone. Keep runtime failures
+                // visible instead of reporting just the subsequent broken pipe.
+                if let Err(err) = err_tx.send(last_line)
+                    && !err.0.is_empty() && !err.0.contains("level=INFO") && !cfg!(test)
+                {
+                    crate::runtime_log::append(&crate::root().join("winusb-errors.log"),
+                        &format!("relay stderr: {}", err.0.chars().take(512).collect::<String>()));
+                }
             });
         }
         let init = neutral_ds4();

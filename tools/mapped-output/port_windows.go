@@ -157,18 +157,42 @@ func stillOwned(rows []imported, want imported) bool {
 	}
 	return found
 }
+
+// A host disconnect can retire the import before the pump notices EOF.
+// Do not issue an unplug against a reused port or a moved import.
+func importGone(rows []imported, want imported) bool {
+	if !stillOwned([]imported{want}, want) {
+		return false
+	}
+	for _, r := range rows {
+		a, b := canonical(r), canonical(want)
+		if a.Where.Port == b.Where.Port || (a.Where.Bus == b.Where.Bus && a.Where.Service == b.Where.Service) {
+			return false
+		}
+	}
+	return true
+}
 func (s *sessionPort) release() error {
 	defer windows.CloseHandle(s.h)
 	rows, e := readImports(s.h)
 	if e != nil {
 		return e
 	}
+	if importGone(rows, s.item) {
+		return nil
+	}
 	if !stillOwned(rows, s.item) {
 		return fmt.Errorf("mapped import expired or changed; no detach issued")
 	}
 	request := [2]uint32{8, uint32(s.item.Where.Port)}
 	var n uint32
-	return windows.DeviceIoControl(s.h, releaseImport, (*byte)(unsafe.Pointer(&request[0])), 8, nil, 0, &n, nil)
+	err := windows.DeviceIoControl(s.h, releaseImport, (*byte)(unsafe.Pointer(&request[0])), 8, nil, 0, &n, nil)
+	if err != nil {
+		if after, readErr := readImports(s.h); readErr == nil && importGone(after, s.item) {
+			return nil
+		}
+	}
+	return err
 }
 
 var (
