@@ -634,7 +634,7 @@ fn consume(
         (None, out)
     };
     let mut verified = Instant::now();
-    let mut ms_proc = crate::motion_ms::Processor::default();
+    let mut ms_ref = crate::motion_ms::mouse::Reference::default();
     while live() && (output.is_none() || super::switcher::taking()) {
         if reader.is_none() {
             let mut last_hb = Instant::now();
@@ -674,7 +674,7 @@ fn consume(
                     refresh_output_ready();
                     prior = [false; crate::stick::COUNT];
                     gyro = GyroReports::default();
-                    ms_proc.reset_device();
+                    ms_ref = Default::default();
                     verified = Instant::now();
                     continue;
                 }
@@ -701,7 +701,7 @@ fn consume(
                 // Physical pad unplugged/re-enumerating while GIH shielding is active:
                 // drop stale WinUSB handle, keep Virtual A + Steam + Virtual B alive
                 // with neutral heartbeats, and seamlessly reattach in <40ms on replug.
-                ms_proc.reset_device();
+                ms_ref = Default::default();
                 PHYSICAL_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
                 PHYSICAL_KIND.store(0, std::sync::atomic::Ordering::Relaxed);
                 if let Some(ref mut stream) = output {
@@ -724,6 +724,7 @@ fn consume(
         if !live() || (output.is_some() && !super::switcher::taking()) { break; }
         let mut frame = decode(&pkt.frame, &prior, &mut gyro).ok_or("DS4 报告无效")?;
         crate::detection::input(pkt.frame[8],pkt.frame[9]);
+        ms_ref.observe(&pkt.frame,pkt.ns1_subframes.as_ref(),pkt.dt_sec,pkt.has_imu,pkt.native_buttons);
         frame.preview_buttons=pkt.native_buttons;
         let scope = super::motion::observation();
         let Some(s) = sink.upgrade() else { break };
@@ -732,17 +733,7 @@ fn consume(
                 raw_guard::verify()?;
                 verified = Instant::now();
             }
-            let relay_bytes = if super::mapped::source_bridge() {
-                ms_proc.process_input(
-                    &pkt.frame,
-                    pkt.ns1_subframes.as_ref(),
-                    pkt.dt_sec,
-                    pkt.has_imu,
-                    pkt.native_buttons,
-                )
-            } else {
-                pkt.frame
-            };
+            let relay_bytes = pkt.frame;
             stream.send_physical(&relay_bytes, pkt.native_buttons)?;
             if let Some(at) = scope {
                 super::motion::observe(at, &pkt, Some(&relay_bytes));
@@ -797,7 +788,7 @@ fn consume_hidhide(sink: &Weak<Mutex<super::PreviewWindow>>) -> Result<(), Strin
     }
     refresh_output_ready();
 
-    let mut ms_proc = crate::motion_ms::Processor::default();
+    let mut ms_ref = crate::motion_ms::mouse::Reference::default();
     while live() {
         if reader.is_none() {
             let mut last_hb = Instant::now();
@@ -832,7 +823,7 @@ fn consume_hidhide(sink: &Weak<Mutex<super::PreviewWindow>>) -> Result<(), Strin
                     refresh_output_ready();
                     prior = [false; crate::stick::COUNT];
                     gyro = GyroReports::default();
-                    ms_proc.reset_device();
+                    ms_ref = Default::default();
                     continue;
                 }
                 None => break,
@@ -844,7 +835,7 @@ fn consume_hidhide(sink: &Weak<Mutex<super::PreviewWindow>>) -> Result<(), Strin
         let pkt = match active.read_packet() {
             Ok(p) => p,
             Err(_) => {
-                ms_proc.reset_device();
+                ms_ref = Default::default();
                 PHYSICAL_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
                 PHYSICAL_KIND.store(0, std::sync::atomic::Ordering::Relaxed);
                 if let Some(ref mut stream) = output {
@@ -866,17 +857,12 @@ fn consume_hidhide(sink: &Weak<Mutex<super::PreviewWindow>>) -> Result<(), Strin
         if !live() { break; }
         let mut frame = decode(&pkt.frame, &prior, &mut gyro).ok_or("DS4 报告无效")?;
         crate::detection::input(pkt.frame[8],pkt.frame[9]);
+        ms_ref.observe(&pkt.frame,pkt.ns1_subframes.as_ref(),pkt.dt_sec,pkt.has_imu,pkt.native_buttons);
         frame.preview_buttons=pkt.native_buttons;
         let scope = super::motion::observation();
         let Some(s) = sink.upgrade() else { break };
         if let Some(ref mut stream) = output {
-            let relay_bytes = ms_proc.process_input(
-                &pkt.frame,
-                pkt.ns1_subframes.as_ref(),
-                pkt.dt_sec,
-                pkt.has_imu,
-                pkt.native_buttons,
-            );
+            let relay_bytes = pkt.frame;
             stream.send_physical(&relay_bytes, pkt.native_buttons)?;
             if let Some(at) = scope {
                 super::motion::observe(at, &pkt, Some(&relay_bytes));

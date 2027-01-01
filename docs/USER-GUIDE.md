@@ -99,7 +99,7 @@ The **original Steam Controller** supports direct access. To prevent duplicate d
 
 - **Control the mouse with motion**. In **Bindings**, select the gyro, choose **Gyro to mouse → Hold to enable** and set LT as the activation key. Apply the layout. Rotate while holding LT, then release LT and continue rotating. Pointer movement should stop on release. This works with Xbox 360 output if the game accepts mouse input.
 - **Send motion data to the game**. Choose a supported virtual PS or Switch model, enable **Forward motion sensors** and restart output. Check the physical controller and virtual output separately in **Motion monitor**. Virtual Xbox 360 has no motion channel.
-- **Use custom MS curves**. Enable controller hiding and establish a relay first. The switch is unavailable with direct access. Steam Input's own gyro settings remain available.
+- **MS mouse output curve (experimental)** works with direct input, HidHide and GIH. Apply Gyro to Mouse in Steam, then enable the curve in App Settings. The default profile passes movement through. A mouse stick temporarily bypasses the curve, which fades back in after recentering. Other simulated mouse input may be misidentified.
 
 If the game processes both mouse and native motion input, test each method separately to avoid counting the same rotation twice.
 

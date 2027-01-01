@@ -1,10 +1,5 @@
 use super::*;
 
-pub(super) fn ms_switch_available() -> bool {
-    use crate::hid::switcher;
-    crate::hid::mapped::source_bridge() && switcher::active_shield_mode().uses_relay() && !switcher::transitioning() && !switcher::recovery_pending()
-}
-
 impl Desk {
     pub(super) fn component_log(&self) -> String {
         format!("内置文件 {}    USB/IP {}    HidHide {}\n{}",
@@ -418,18 +413,9 @@ impl Desk {
 
                 // The three global options share all typography. Only the
                 // switch and border indicate state, independent of theme.
-                let ms_available = ms_switch_available();
-                let ms_on = ms_available && crate::motion_ms::enabled();
+                let ms_on = crate::motion_ms::enabled();
                 let extended = u.get_extended_sequences();
-                let ms_hint = if !ms_available {
-                    "仅 GIH 使用中转手柄。HidHide 和直连使用 Steam 原生体感预设。"
-                } else if ms_on && crate::motion_ms::relay_passes_through() {
-                    "当前曲线保持六轴 1∶1 直通。自定义瞄准参数后，MS 会处理体感数据。"
-                } else if ms_on {
-                    "MS 已接管中转，Z 轴角速度归零，加速度由姿态合成。关闭可恢复六轴直通，保留曲线参数。"
-                } else {
-                    "默认 1∶1 直通六轴。开启后会应用 MS 空间和曲线，并把所有布局的陀螺仪映射改为线性。"
-                };
+                let ms_hint = "直连、HidHide、GIH 均支持陀螺仪转鼠标。摇杆控制鼠标时暂停曲线，回中后平滑恢复。";
                 let delay_hint = if extended {
                     "所有布局可设置最长 60 秒的延迟。实时同步时尝试恢复被缩短的延迟，Steam 可能限制实际时长。"
                 } else {
@@ -438,7 +424,7 @@ impl Desk {
                 for (n, title, hint, action, enabled, confirmed, retry) in [
                     (7, "解锁 Steam 轮询率（实验性）", self.polling.hint(), "steam_polling",
                         self.polling.enabled, self.polling.confirmed(), self.polling.retry_label()),
-                    (8, "GIH 中转手柄 · MS 瞄准曲线", ms_hint, "ms_gyro_toggle", ms_on, ms_on, None),
+                    (8, "MS 鼠标输出曲线（实验性）", ms_hint, "ms_gyro_toggle", ms_on, ms_on, None),
                     (9, "延长序列（不稳定）", delay_hint, "extended_sequences", extended, extended, None),
                 ] {
                     let y = row(n);
@@ -455,14 +441,7 @@ impl Desk {
                     if let Some(label) = retry {
                         f.btn(right - 172, y + 11, 98, 28, label, "steam_polling_retry", KEY);
                     }
-                    if action == "ms_gyro_toggle" && !ms_available {
-                        let track = f.tile(right - 57, y + 13, 40, 20, KEY);
-                        track.radius = 10;
-                        track.help_key = action.into();
-                        f.tile(right - 54, y + 16, 14, 14, DIM).radius = 8;
-                    } else {
-                        f.toggle(right - 57, y + 13, enabled, action);
-                    }
+                    f.toggle(right - 57, y + 13, enabled, action);
                 }
             }
             _ => {

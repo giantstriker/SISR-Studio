@@ -1314,7 +1314,7 @@ impl Desk {
                 if name.starts_with("ms_") {
                     let num = val.parse::<i32>().map_err(|_| "选项无效")?;
                     ms_gyro_ui::write_ms_value(name, num, self.ms_selected_pt)?;
-                    u.set_status("已实时更新中转手柄 MS 陀螺仪开关".into());
+                    u.set_status("已更新 MS 鼠标输出曲线".into());
                 } else {
                     apply_change(u, state, i, |p| {
                         p.write_setting(i, row, &self.group, name, val)
@@ -1806,46 +1806,10 @@ impl Desk {
                 self.access.process(u, "accessrecover", &self.pending_mode, None)?;
             }
             "ms_gyro_toggle" => {
-                if !super::maintenance_view::ms_switch_available() {
-                    return Ok(());
-                }
                 let next = !crate::motion_ms::enabled();
-                if next {
-                    if self.live.borrow().editing_in_steam() {
-                        return Err("检测到外部布局正在编辑，请稍后再切换 MS 曲线".into());
-                    }
-                    let mut ed = state.borrow_mut();
-                    let previous_version = ed.version;
-                    let count = crate::motion_ms::enforce_all_catalog_vdfs(Some(&mut ed))
-                        .map_err(|e| format!("未开启 MS 进阶曲线 · {e}"))?;
-                    let saved = crate::motion_ms::persist_enabled_flag(true);
-                    if ed.version != previous_version {
-                        ed.draw(u, i);
-                    }
-                    if ed.profile.text == ed.base
-                        && ed.path.as_deref().is_some_and(|path| {
-                            catalog::is_current_layout(path, u.get_game_mode())
-                        })
-                    {
-                        self.live.borrow_mut().select(u, &ed, false);
-                    }
-                    saved.map_err(|e| format!("本次选择已生效，但未能保存偏好 · {e}"))?;
-                    notify(
-                        u,
-                        1,
-                        format!(
-                            "已开启 MS 瞄准曲线，已调整 {count} 份布局。默认参数保持六轴 1∶1 直通。"
-                        ),
-                    );
-                } else {
-                    crate::motion_ms::persist_enabled_flag(false)
-                        .map_err(|e| format!("本次选择已生效，但未能保存偏好 · {e}"))?;
-                    notify(
-                        u,
-                        0,
-                        "已关闭 MS 进阶曲线：中转手柄恢复原始传感器直通，陀螺仪设置恢复编辑 Steam VDF",
-                    );
-                }
+                crate::motion_ms::persist_enabled_flag(next)
+                    .map_err(|e| format!("本次选择已生效，但未能保存偏好 · {e}"))?;
+                notify(u, 0, if next { "已开启 MS 鼠标输出曲线，保留 Steam 布局" } else { "已关闭 MS 鼠标输出曲线，保留曲线参数" });
             }
             "open_ms_gyro" => {
                 if !crate::motion_ms::enabled() { return Ok(()); }

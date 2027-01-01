@@ -421,10 +421,7 @@ impl Desk {
                     let Kind::Slider(_, unit, _) = f.kind else {
                         unreachable!()
                     };
-                    let v = row
-                        .raw
-                        .as_deref()
-                        .and_then(|s| s.parse().ok())
+                    let v = fields::slider_value(&f,row.raw.as_deref())
                         .map(|v| f.number(v))
                         .unwrap_or_default();
                     (
@@ -480,7 +477,7 @@ impl Desk {
                         self.ms_selected_pt = 0;
                     }
                     self.inline.expanded = None;
-                    u.set_status("已实时更新中转手柄 MS 陀螺仪参数".into());
+                    u.set_status("已更新 MS 鼠标输出曲线".into());
                     return Ok(());
                 }
                 Edit::Put(path, n.to_string())

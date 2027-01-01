@@ -329,6 +329,7 @@ pub(super) fn scan(paths: &[String]) {
             let mut buf = [0u8; 128];
             let mut decoder = Decoder::default();
             let mut stalled = StalledMotion::default();
+            let mut ms_ref=crate::motion_ms::mouse::Reference::default();
             while !stop.load(Ordering::Acquire) {
                 let Ok(n @ 1..) = file.read(&mut buf) else {
                     break;
@@ -346,6 +347,18 @@ pub(super) fn scan(paths: &[String]) {
                         && crate::physical::gordon_source()
                     {
                         crate::engine::gordon_motion(words);
+                        let r=&buf[n-64..n];
+                        let mut raw=[0u8;64];
+                        raw[1..5].fill(128);
+                        if r[10]&8==0 {
+                            raw[1]=r[17].wrapping_add(128);
+                            raw[2]=127u8.wrapping_sub(r[19]);
+                        }
+                        raw[33]=u8::from(r[10]&24!=0);
+                        raw[8..10].copy_from_slice(&r[11..13]);
+                        raw[13..19].copy_from_slice(&r[34..40]);
+                        raw[19..25].copy_from_slice(&r[28..34]);
+                        ms_ref.observe(&raw,None,None,true,0);
                     }
                 }
                 let mut f = sink.lock().unwrap_or_else(|e| e.into_inner());

@@ -199,7 +199,7 @@ pub(super) fn submit(
         Ok(text) => text,
         Err(e) => return Some(Err(e)),
     };
-    let mirrored = if crate::motion_ms::enabled() {
+    let mirrored = if crate::motion_ms::owns_steam_mapping() {
         crate::motion_ms::enforce_vdf_lossless_base(&mirrored)
             .map(|(s, _)| s)
             .unwrap_or(mirrored)

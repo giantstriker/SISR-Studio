@@ -637,7 +637,7 @@ impl Profile {
             }
         }
         if mode != 0
-            && crate::motion_ms::enabled()
+            && crate::motion_ms::owns_steam_mapping()
             && let Ok((converted, true)) = crate::motion_ms::enforce_vdf_lossless_base(&out)
         {
             out = converted;

@@ -992,7 +992,7 @@ fn route_state() -> u64 {
     #[cfg(test)]
     let on = opted_in(&Value::Null);
     #[cfg(not(test))]
-    let on = opted_in(&crate::desktop::prefs()) && crate::hid::switcher::shield_mode().uses_relay();
+    let on = opted_in(&crate::desktop::prefs());
     let initial = 2 | u64::from(on);
     // A late first reader must never undo a concurrent settings change.
     match MS_ROUTE.compare_exchange(0, initial, Ordering::AcqRel, Ordering::Acquire) {
@@ -1000,6 +1000,12 @@ fn route_state() -> u64 {
         Err(current) => current,
     }
 }
+
+pub(crate) mod mouse;
+
+// Keep the legacy base converter available for explicit migration tests.
+// Output filtering must never rewrite Steam settings or lock native fields.
+pub(crate) fn owns_steam_mapping() -> bool { false }
 
 pub fn enabled() -> bool {
     route_state() & 1 != 0
@@ -1029,6 +1035,7 @@ pub fn sync_active_vdf(
     vdf_profile: &crate::profile::Profile,
     set_idx: usize,
 ) {
+    mouse::layout(vdf_profile, set_idx);
     let mut st = active_store().lock().unwrap_or_else(|e| e.into_inner());
     let new_key = path.map(profiles::vdf_profile_key);
     let label = file_label
@@ -1469,6 +1476,7 @@ impl FusedGravity {
 }
 
 pub struct Processor {
+    mouse_gain: [f32;2],
     cached_cfg: MsGyroConfig,
     cached_profile: VdfMsProfile,
     cached_rules: Vec<SetSwitchRule>,
@@ -1522,6 +1530,7 @@ impl Default for Processor {
             brake: Brake::default(),
             click_gate: ClickStabilityGate::default(),
             recovery: 1.0,
+            mouse_gain: [1.;2],
             rem_gx: 0.0,
             rem_gy: 0.0,
             q_virt: Quat::IDENTITY,
@@ -2040,6 +2049,11 @@ impl Processor {
         TELEM_GAIN_BITS.store((gain * brake_mult).to_bits(), Ordering::Relaxed);
         TELEM_OUT_BITS.store(rate.length().to_bits(), Ordering::Relaxed);
 
+        let base = gain * self.cached_cfg.sensitivity;
+        self.mouse_gain = mouse::gain([mx,my], [rate.x,rate.y], [
+            if self.cached_cfg.invert_x { -base } else { base },
+            base * self.cached_cfg.vertical_ratio * if self.cached_cfg.invert_y { -1. } else { 1. },
+        ]);
         // Convert screen-down Y back to +pitch_up for DS4 GyroX encoding
         Vec2::new(rate.x, -rate.y)
     }
@@ -2094,7 +2108,7 @@ fn required_base_pairs(mode: &str) -> Option<&'static [(&'static str, &'static s
 }
 
 pub(crate) fn owns_layout_key(mode: &str, key: &str) -> bool {
-    enabled() && required_base_pairs(mode).is_some_and(|common| {
+    owns_steam_mapping() && required_base_pairs(mode).is_some_and(|common| {
         common.iter().chain(extra_base_pairs(mode)).any(|(k, _)| k.eq_ignore_ascii_case(key))
     })
 }
@@ -2181,7 +2195,7 @@ pub fn enforce_vdf_lossless_base(text: &str) -> Result<(String, bool), String> {
 /// Returns `true` when MS Gyro Curve mode is enabled and `path` contains any
 /// non-lossless Steam gyro base parameters that need to be snapped back.
 pub fn vdf_needs_lossless_heal(path: &std::path::Path) -> bool {
-    if !enabled() || !path.is_file() {
+    if !owns_steam_mapping() || !path.is_file() {
         return false;
     }
     let Ok(raw) = fs::read_to_string(path) else {
@@ -2206,7 +2220,7 @@ fn heal_vdf_file_unconditional(path: &std::path::Path) -> bool {
 /// When MS Gyro Curve mode is enabled, atomically snaps any tampered gyro base
 /// parameters in `path` back to the lossless linear base. Returns `true` if healed.
 pub fn heal_vdf_file_in_place(path: &std::path::Path) -> bool {
-    enabled() && heal_vdf_file_unconditional(path)
+    owns_steam_mapping() && heal_vdf_file_unconditional(path)
 }
 
 /// Back up the exact on-disk originals before switching the Steam gyro base.

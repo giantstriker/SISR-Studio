@@ -242,7 +242,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
     let is_mouse = vdf_mode == "gyro_to_mouse";
     let is_stick = matches!(vdf_mode, "gyro_to_joystick" | "gyro_to_joystick_deflection");
     let mut rows = vec![
-        section("Steam 无损底座"),
+        section("Steam 原生设置"),
         Field::ms_banner(),
         picker(),
     ];
@@ -256,7 +256,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                 6545,
                 1.,
                 "px",
-                "线性底座校准系数：1 倍下转一圈对应的鼠标像素数，不影响 MS 曲线形状。",
+                "1 倍灵敏度下转一圈对应的鼠标像素数。",
             ),
             slider(
                 "Steam 底座基础灵敏度",
@@ -266,7 +266,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                 250,
                 100.,
                 "×",
-                "建议保持 2.5×–4.0× 线性放大底座，兼顾亚像素精度与 ±2000°/s 防削顶裕量。",
+                "Steam 先应用此倍率，再由 MS 调整鼠标位移。",
             ),
         ]);
     } else if is_stick {
@@ -960,58 +960,14 @@ pub(super) fn move_selected_point(
 }
 
 pub(super) fn draw_banner(f: &mut Frame, x: i32, y: i32, w: i32) {
-    let shield_on = crate::hid::mapped::source_bridge();
-    let phys_label = crate::hid::winusb::physical_label();
-    let xbox_no_imu = matches!(phys_label, Some("Xbox 360" | "Xbox One"));
     let t = motion_ms::telemetry();
     let direct = motion_ms::relay_passes_through();
-
-    let (dot_col, status_line) = if xbox_no_imu {
-        (
-            0xf19645,
-            format!(
-                "当前实体手柄（{}）无硬件陀螺仪 · 接入 PS4 / PS5 / Switch Pro / Switch 2 Pro 后自动接管",
-                phys_label.unwrap_or("Xbox")
-            ),
-        )
-    } else if direct && shield_on && motion_ms::output_bias_active() {
-        (GREEN, "中转手柄 · 已校准静止零偏，保留 1∶1 增益和原始加速度".into())
-    } else if direct && shield_on {
-        if crate::hid::winusb::physical_connected() {
-            (GREEN, "中转手柄 · 六轴 1∶1 直通，保留三轴角速度和三轴加速度".into())
-        } else {
-            (CYAN, "中转手柄 · 六轴 1∶1 直通，等待连接实体手柄".into())
-        }
-    } else if shield_on && crate::hid::winusb::physical_connected() {
-        let mode_tag = if crate::hid::switcher::is_hidhide_only() {
-            "HIDHIDE 免换驱动"
-        } else {
-            "GIH WinUSB"
-        };
-        (
-            GREEN,
-            format!(
-                "中转手柄 MS 引擎实时生效中（{mode_tag} · 实体: {}） · Steam VDF 底座已锁定为 1:1 零滤波无损线性",
-                phys_label.unwrap_or("已连接")
-            ),
-        )
-    } else if shield_on {
-        let mode_tag = if crate::hid::switcher::is_hidhide_only() {
-            "HIDHIDE"
-        } else {
-            "GIH"
-        };
-        (
-            CYAN,
-            format!(
-                "{mode_tag} 预备屏蔽已就绪 · 插入或蓝牙连接实体手柄即刻由中转手柄执行 MS 空间与响应曲线"
-            ),
-        )
+    let (dot_col, status_line) = if !motion_ms::mouse::configured() {
+        (CYAN, "当前布局未选择陀螺仪转鼠标，曲线参数仍可编辑")
+    } else if direct {
+        (CYAN, "当前曲线为 1∶1，保留 Steam 鼠标输出")
     } else {
-        (
-            0xf19645,
-            "当前未使用 GIH 中转 · 参数已保存，启用 GIH 后可使用 MS 曲线".into(),
-        )
+        (GREEN, "MS 鼠标输出曲线 · 摇杆控制鼠标时暂停，回中后平滑恢复")
     };
 
     let ctx = motion_ms::active_context();

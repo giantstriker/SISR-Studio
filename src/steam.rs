@@ -339,7 +339,7 @@ fn submit_layout(
     }
     let healed;
     if !catalog::is_internal_layout(src)
-        && crate::motion_ms::enabled()
+        && crate::motion_ms::owns_steam_mapping()
         && let Ok((converted, true)) = crate::motion_ms::enforce_vdf_lossless_base(expected)
     {
         catalog::replace_gyro_base(src, expected.to_owned(), converted.clone())?;
@@ -1401,7 +1401,7 @@ impl Sync {
                 let watching = resumed
                     || u.get_syncing()
                     || self.reading
-                    || crate::motion_ms::enabled();
+                    || crate::motion_ms::owns_steam_mapping();
                 if (!u.get_dirty() || resumed)
                     && !u.get_timeline()
                     && watching
@@ -1704,7 +1704,7 @@ impl Sync {
         }
         let watching = self.editing_in_steam()
             || u.get_syncing()
-            || crate::motion_ms::enabled();
+            || crate::motion_ms::owns_steam_mapping();
         if self.editing_in_steam()
             && let Some((_, p, version)) = self.pending.take()
         {

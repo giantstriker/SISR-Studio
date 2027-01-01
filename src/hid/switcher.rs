@@ -114,9 +114,6 @@ fn save_shield_mode(dir: &std::path::Path, mode: ShieldMode) -> Res<()> {
         } else if let Some(obj) = j.as_object_mut() {
             obj.remove("ShieldInstall");
         }
-        if !mode.uses_relay() {
-            crate::motion_ms::record_route(j, false);
-        }
         j["ShieldMode"] = mode.as_str().into();
         j["GihShieldEnabled"] = (mode != ShieldMode::None).into();
     })
@@ -125,9 +122,6 @@ fn save_shield_mode(dir: &std::path::Path, mode: ShieldMode) -> Res<()> {
 pub fn set_shield_mode(mode: ShieldMode) -> Res<()> {
     let mut guard = SHIELD_PREF.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(mode);
-    if !mode.uses_relay() {
-        crate::motion_ms::set_enabled_runtime(false);
-    }
     save_shield_mode(&crate::root().join("Data"), mode)
 }
 
@@ -1016,8 +1010,8 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(ShieldMode::from_json(&json), Some(ShieldMode::HidHide));
         assert_eq!(json["GihShieldEnabled"], true);
-        assert_eq!(json["MsGyroCurve"], false);
-        assert_ne!(json["RelayMotionMode"], "ms_aim");
+        assert_eq!(json["MsGyroCurve"], true);
+        assert_eq!(json["RelayMotionMode"], "ms_aim");
         assert_eq!(json["LiveSync"], true);
         for i in 0..16 { assert_eq!(json[format!("key{i}")], i); }
         for original in ["broken", "[]"] {

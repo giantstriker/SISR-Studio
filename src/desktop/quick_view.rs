@@ -77,9 +77,9 @@ impl Desk {
                     ("已校准 · 保持 1∶1 增益", GREEN)
                 }
             } else if ms_on && crate::motion_ms::relay_passes_through() {
-                ("MS 已开启 · 六轴 1∶1 直通", CYAN)
+                ("MS 已开启 · 1∶1 直通", CYAN)
             } else if ms_on {
-                ("MS 瞄准中 · 已处理六轴数据", CYAN)
+                ("MS 已开启 · 仅处理转鼠标", CYAN)
             } else if u.get_gyro_available() {
                 ("实体手柄陀螺仪可用", CYAN)
             } else {

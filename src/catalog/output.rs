@@ -131,7 +131,7 @@ pub(super) fn typed(source: &str, kind: &str) -> Result<String, String> {
         );
     }
     repair_shift_tokens(&mut text)?;
-    if crate::motion_ms::enabled()
+    if crate::motion_ms::owns_steam_mapping()
         && let Ok((converted, true)) = crate::motion_ms::enforce_vdf_lossless_base(&text)
     {
         text = converted;

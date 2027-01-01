@@ -1087,6 +1087,7 @@ impl Preview {
                 };
                 let mut b = [0u8; 256];
                 let mut prior = [false; crate::stick::COUNT];
+                let mut ms_ref = crate::motion_ms::mouse::Reference::default();
                 let mut reports = GyroReports::default();
                 while !stop.load(std::sync::atomic::Ordering::Acquire) && let Ok(n) = file.read(&mut b) {
                     if n == 0 {
@@ -1103,6 +1104,16 @@ impl Preview {
                                 (_,0x11,_)=>10, _=>8,
                             };
                             crate::detection::input(b[i],b[i+1]);
+                            if crate::motion_ms::enabled() && !switcher::taking() {
+                                let offset=match (model,b[0]) {(Sony::Ps4,0x11)=>2,(Sony::Ps5,0x31)=>1,_=>0};
+                                if n>=64+offset {
+                                    let mut raw=[0u8;64];
+                                    raw[0]=1;
+                                    raw[1..].copy_from_slice(&b[1+offset..64+offset]);
+                                    if model==Sony::Ps5 {raw=usb_transport::translate_dualsense(&raw,None);}
+                                    ms_ref.observe(&raw,None,None,true,preview::extra_buttons(kind,&b[..n]));
+                                }
+                            }
                         }
                         if let Ok(mut s) = state.lock() {
                             s.publish(

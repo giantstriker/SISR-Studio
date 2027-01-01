@@ -7,6 +7,33 @@ pub(super) fn number(f: &Field, value: &str) -> Result<String> {
     Ok(n.to_string())
 }
 
+// Fallback is presentation only. Keep absent, malformed and explicit
+// settings distinct for reset, undo, serialization and duplicate keys.
+pub(super) fn slider_value(f:&Field, raw:Option<&str>)->Option<i32>{
+    let n=match raw {Some(s)=>s.parse().ok()?,None=>f.default};
+    (f.lo..=f.hi).contains(&n).then_some(n)
+}
+
+pub(super) fn shown(f:&Field, raw:Option<&str>)->String {
+    if let Some(s)=raw {return display(f,s);}
+    if matches!(f.kind,Kind::Slider(..)) && let Some(n)=slider_value(f,None) {
+        return format!("{} {}",tr("默认"),display(f,&n.to_string()).trim());
+    }
+    tr("未设置")
+}
+
+#[cfg(test)]
+#[test]
+fn absent_slider_uses_default_without_masking_legacy_values(){
+    for (key,lo,hi,default,scale) in [("flickstick_rotation_sensitivity",1,32000,6545,1.),("gyro_natural_sensitivity",10,3000,250,100.)]{
+        let f=crate::desktop::motion::slider("",key,lo,hi,default,scale,"","");
+        assert_eq!(slider_value(&f,None),Some(default));
+        assert_eq!(slider_value(&f,Some("42")),Some(42));
+        assert_eq!(slider_value(&f,Some("old")),None);
+        assert_eq!(slider_value(&f,Some("99999")),None);
+    }
+}
+
 pub(super) fn display(f: &Field, raw: &str) -> String {
     let Ok(n) = raw.parse::<i32>() else {
         return raw.into();
@@ -87,7 +114,7 @@ impl Context<'_> {
 
     fn field(&self, l: &mut List, n: &Node, f: &Field, mode: &str) {
         let raw = self.value(n);
-        let current = raw.map_or_else(|| tr("未设置"), |s| display(f, s));
+        let current = shown(f,raw);
         let mut label = tr(f.label);
         if n.pos() != 0 {
             label.push_str(&format!("  #{}", n.pos() + 1));
@@ -113,8 +140,7 @@ impl Context<'_> {
                 ));
             }
             Kind::Slider(_, unit, hint) => {
-                let value = raw
-                    .and_then(|v| v.parse().ok())
+                let value = slider_value(f,raw)
                     .map(|n| f.number(n))
                     .unwrap_or_default();
                 let range = format!("{} – {} {}", f.number(f.lo), f.number(f.hi), tr(unit));

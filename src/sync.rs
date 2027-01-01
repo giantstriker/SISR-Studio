@@ -87,7 +87,7 @@ impl Editor {
             *self = replacement;
             return Ok(Change::Read);
         }
-        if crate::motion_ms::enabled()
+        if crate::motion_ms::owns_steam_mapping()
             && let Ok((converted, true)) =
                 crate::motion_ms::enforce_vdf_lossless_base(&self.profile.text)
             && let Ok(healed) = crate::profile::Profile::parse_selected(

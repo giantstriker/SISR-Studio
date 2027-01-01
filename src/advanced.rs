@@ -119,7 +119,7 @@ pub fn controls(group: &str) -> &'static [(&'static str, &'static str, i32, i32)
             ("外环绑定半径", "edge_binding_radius", 24995, 32767),
             ("触觉反馈强度", "haptic_intensity", 1, 3),
         ],
-        "gyro" if crate::motion_ms::enabled() => &[
+        "gyro" if crate::motion_ms::owns_steam_mapping() => &[
             ("启动键", GYRO_MASK, 0, 0),
             ("按键行为", "gyro_button_invert", 0, 2),
             ("陀螺仪角度灵敏度", "gyro_natural_sensitivity", 250, 3000),

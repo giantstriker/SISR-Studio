@@ -74,7 +74,7 @@ fn render_field(f: &mut Frame, x: i32, y: i32, row: &Row, rev: u64, i: usize, op
     let cy = if compact { y + 7 } else { y + 29 };
     let left = x + PAD;
     let width = WIDTH - 2 * PAD;
-    let current = raw.map_or_else(|| tr("未设置"), |s| fields::display(field, s));
+    let current = fields::shown(field,raw);
     match field.kind {
         Kind::Slider(_, unit, _) => {
             if !can_reset && !field.key.starts_with("ms_") {
@@ -92,9 +92,7 @@ fn render_field(f: &mut Frame, x: i32, y: i32, row: &Row, rev: u64, i: usize, op
             }
             let bar = f.tile(left, cy, width - 99, 28, 0);
             bar.kind = 14;
-            bar.seq = raw
-                .and_then(|s| s.parse::<i32>().ok())
-                .filter(|v| (field.lo..=field.hi).contains(v))
+            bar.seq = fields::slider_value(field,raw)
                 .map_or(-1, |v| fraction(field, v));
             bar.action = id("slide").into();
             let t = f.btn(left + width - 95, cy, 95, 28, current, id("value"), KEY);
@@ -365,9 +363,9 @@ impl Desk {
                             WIDTH - 2 * PAD,
                             36,
                             if crate::motion_ms::relay_passes_through() {
-                                "MS 已开启 · 六轴 1∶1 直通"
+                                "MS 已开启 · 1∶1 直通"
                             } else {
-                                "MS 瞄准中 · 已处理六轴数据"
+                                "MS 已开启 · 仅处理转鼠标"
                             },
                             12,
                             INK,

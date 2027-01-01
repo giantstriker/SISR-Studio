@@ -25,8 +25,7 @@ pub(super) fn supports(mode: &str) -> bool {
 
 pub(super) fn direct() -> bool {
     use crate::hid::{mapped, switcher, winusb};
-    !crate::motion_ms::enabled()
-        && !mapped::source_bridge()
+    !mapped::source_bridge()
         && !winusb::attached()
         && !switcher::shield_mode().uses_relay()
         && !switcher::transitioning()

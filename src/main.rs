@@ -316,7 +316,7 @@ impl Editor {
 
     fn load(p: &Path) -> Result<Self, String> {
         let raw_text = fs::read_to_string(p).map_err(|e| e.to_string())?;
-        let text = if !catalog::is_internal_layout(p) && motion_ms::enabled() {
+        let text = if !catalog::is_internal_layout(p) && motion_ms::owns_steam_mapping() {
             if let Ok((converted, true)) = motion_ms::enforce_vdf_lossless_base(&raw_text) {
                 if !p.starts_with(desktop::backup_dir()) {
                     catalog::replace_gyro_base(p,raw_text,converted.clone())?;
@@ -367,7 +367,7 @@ impl Editor {
         };
         let Some(revision) = source.last() else { return Ok(false) };
         let mut text = revision.text.clone();
-        if motion_ms::enabled()
+        if motion_ms::owns_steam_mapping()
             && let Ok((converted, true)) = motion_ms::enforce_vdf_lossless_base(&text)
         {
             text = converted;
@@ -478,7 +478,7 @@ impl Editor {
     fn apply(&mut self, w: &Studio, set: usize, next: Result<Profile, String>, msg: &str) {
         match next {
             Ok(mut new) => {
-                if motion_ms::enabled()
+                if motion_ms::owns_steam_mapping()
                     && let Ok((converted, true)) = motion_ms::enforce_vdf_lossless_base(&new.text)
                     && let Ok(healed) =
                         Profile::parse_selected(converted.clone(), new.layer.as_deref())
@@ -693,7 +693,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Choose the last-used layout before conversion changes modification times.
     // Take the snapshot before Editor::load can repair even the first file.
     let boot = regular && args.iter().all(|a| a == "--studio-relay" || a == "--engine");
-    let gyro_error = if boot && motion_ms::enabled() {
+    let gyro_error = if boot && motion_ms::owns_steam_mapping() {
         motion_ms::enforce_all_catalog_vdfs(None).err().inspect(|_| {
             motion_ms::set_enabled_runtime(false);
         })
@@ -780,6 +780,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(w) = weak.upgrade() {
                 crate::ui_watch::mark(crate::ui_watch::Phase::Engine);
                 eng.borrow_mut().tick(&w);
+                motion_ms::mouse::running(regular && w.get_running() && !w.get_paused()
+                    && !w.get_stopping() && !hid::switcher::transitioning() && !hid::switcher::recovery_pending());
                 crate::ui_watch::mark(crate::ui_watch::Phase::Access);
                 if hid::switcher::suspend_hid(){
                     if !suspended {
@@ -923,7 +925,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             // A delayed read may arrive after a drag, edit, change of
             // layout or MS toggle. Never let it trigger a save for a new draft.
-            let ms = motion_ms::enabled();
+            let ms = motion_ms::owns_steam_mapping();
             let reply = reply.filter(|r| r.current(&ed, ms));
             if ready && reply.is_none() { return; }
             if regular && physical::take_apply() {

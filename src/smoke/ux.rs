@@ -665,7 +665,10 @@ pub(super) fn check(
         let ms_row = w.get_tiles().iter().find(|t| t.help_key == "ms_gyro_toggle" && t.h == 46).unwrap();
         assert!(tile("steam_polling").y < ms_row.y);
         assert!(ms_row.y < tile("extended_sequences").y);
-        assert!(!w.get_tiles().iter().any(|t| t.action == "ms_gyro_toggle"));
+        assert!(w.get_tiles().iter().any(|t| t.action == "ms_gyro_toggle"));
+        w.invoke_operate("ms_gyro_toggle".into(), 0);
+        assert!(crate::motion_ms::enabled());
+        assert_eq!(state.borrow().profile.text, original);
         w.invoke_operate("ms_gyro_toggle".into(), 0);
         assert!(!crate::motion_ms::enabled());
         assert_eq!(state.borrow().profile.text, original);

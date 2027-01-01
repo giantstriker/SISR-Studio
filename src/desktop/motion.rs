@@ -182,10 +182,10 @@ fn page_with_ms(p: &Profile, set: usize, g: &str, ms_pt: usize) -> Option<Page> 
     let (title, fields) = if let Some(ref cfg) = ms_cfg {
         (
             match mode.as_str() {
-                "gyro_to_mouse" => "MS 中转引擎 · 陀螺仪转鼠标",
-                "gyro_to_joystick" => "MS 中转引擎 · 转摇杆视角",
-                "gyro_to_joystick_deflection" => "MS 中转引擎 · 转摇杆偏移",
-                _ => "MS 中转引擎 · 转相机角度",
+                "gyro_to_mouse" => "MS 鼠标输出曲线 · 陀螺仪转鼠标",
+                "gyro_to_joystick" => "MS 鼠标输出曲线 · 转摇杆视角",
+                "gyro_to_joystick_deflection" => "MS 鼠标输出曲线 · 转摇杆偏移",
+                _ => "MS 鼠标输出曲线 · 转相机角度",
             },
             ms_gyro_ui::fields(&mode, cfg, ms_pt),
         )

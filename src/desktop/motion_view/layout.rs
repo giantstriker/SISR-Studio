@@ -156,7 +156,7 @@ impl Monitor {
         let (route, bg, ink) = if !relay {
             ("Steam 直连", 0x163435, 0x74e6cd)
         } else if !crate::motion_ms::relay_passes_through() {
-            ("中转设置 · MS 空间与曲线", 0x392e20, 0xffc16a)
+            ("MS 鼠标输出曲线", 0x392e20, 0xffc16a)
         } else if crate::motion_ms::idle_bias_active() {
             ("闲置校准已生效 · 1∶1", 0x163435, 0x74e6cd)
         } else if calibrated {
