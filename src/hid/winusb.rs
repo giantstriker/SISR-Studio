@@ -552,6 +552,8 @@ fn consume(
     let mut prior = [false; crate::stick::COUNT];
     let mut gyro = GyroReports::default();
     let (mut reader, mut output) = if super::mapped::source_bridge() {
+        super::mapped::retry_reader_release()?;
+        if !live() { return Ok(()) }
         // Use the actual reader before publishing the relay. Empty standby
         // keeps the previous identity alive with neutral heartbeats.
         let attached_r = initial_path

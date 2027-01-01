@@ -27,11 +27,13 @@ type Process = Arc<Mutex<Child>>;
 struct OutputOwner {
     process: Option<Process>,
     pending: Option<Detach>,
+    retry_session: Option<u64>,
     error: Option<String>,
 }
 static OUTPUT: Mutex<OutputOwner> = Mutex::new(OutputOwner {
     process: None,
     pending: None,
+    retry_session: None,
     error: None,
 });
 fn owner() -> std::sync::MutexGuard<'static, OutputOwner> {
@@ -357,10 +359,39 @@ fn confirm_release_in(
             return Err(err);
         }
         let mut slot = lock();
+        slot.retry_session = None;
         slot.pending = None;
         slot.error = None;
     }
     Ok(())
+}
+
+// Called only by the exclusive WinUSB reader. Never kill a process on
+// reconnect. Only retry a previously published relay from this same lease.
+pub(super) fn retry_reader_release() -> Res<()> {
+    if !source_bridge() || !switcher::taking() || switcher::restoring() {
+        return Err("中转已停止".into());
+    }
+    retry_reader_in(&OUTPUT, session_id(), |target| {
+        target.wait(Duration::from_millis(250)) && !switcher::restoring()
+    })
+}
+
+fn retry_reader_in(
+    registry: &Mutex<OutputOwner>,
+    session: u64,
+    detached: impl FnOnce(&Detach) -> bool,
+) -> Res<()> {
+    {
+        let slot = registry.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(error) = &slot.error else { return Ok(()) };
+        if slot.process.is_some() || slot.retry_session != Some(session)
+            || !matches!(slot.pending, Some(Detach::Source(..)))
+        {
+            return Err(error.clone());
+        }
+    }
+    confirm_release_in(registry, true, detached)
 }
 
 pub(super) fn finish_shutdown() {
@@ -828,7 +859,8 @@ impl Stream {
 }
 impl Drop for Stream {
     fn drop(&mut self) {
-        ACTIVE.store(false, SeqCst);
+        let published = ACTIVE.swap(false, SeqCst);
+        let session = session_id();
         if self.raw_source.is_none() {preview::stop();}
         if self.raw_source.is_some() {
             *SOURCE_HID_ID.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -846,8 +878,22 @@ impl Drop for Stream {
         if stopped {
             slot.process = None;
         }
-        slot.pending = (!detached).then(|| self.detach.clone());
-        slot.error = exit_error(status.and_then(|s| s.code()), detached);
+        let code = status.and_then(|s| s.code());
+        slot.error = exit_error(code, detached);
+        // Even when Windows already removed the HID, retain its identity so
+        // the next reader can verify removal again. Binding/port errors still
+        // require explicit recovery, as do probes and standalone outputs.
+        slot.retry_session = (published && stopped && slot.error.is_some()
+            && matches!(self.detach, Detach::Source(..))
+            && !matches!(code, Some(3 | 4)) && !switcher::restoring())
+            .then_some(session);
+        slot.pending = (!detached || slot.retry_session.is_some()).then(|| self.detach.clone());
+        if slot.error.is_some() && !cfg!(test) {
+            let retry = slot.retry_session.is_some();
+            drop(slot);
+            crate::runtime_log::append(&crate::root().join("winusb-errors.log"),
+                &format!("relay exit={code:?} stopped={stopped} detached={detached} retry={retry}"));
+        }
     }
 }
 
@@ -941,6 +987,7 @@ fn release_failure_is_reported_then_rechecked_before_retry() {
     let state = Mutex::new(OutputOwner {
         process: None,
         pending: Some(Detach::Source(Controller::Ds4, "old".into())),
+        retry_session: None,
         error: exit_error(Some(4), false),
     });
     assert!(confirm_release_in(&state, false, |_| true).is_err());
@@ -989,6 +1036,7 @@ fn scoped_child_stop_and_pipe_eof_leave_identical_sibling_alive() {
     let in_flight = Mutex::new(OutputOwner {
         process: Some(other),
         pending: None,
+        retry_session: None,
         error: None,
     });
     assert!(confirm_release_in(&in_flight, true, |_| true).is_err());
@@ -1138,4 +1186,24 @@ pub(crate) fn run_for(layout: Layout, seconds: u64) -> Res<u64> {
     release_result()?;
     require_idle()?;
     Ok(COUNT.load(SeqCst))
+}
+
+#[test]
+fn reconnect_requires_same_lease_and_verified_relay_removal() {
+    let state = Mutex::new(OutputOwner {
+        process: None,
+        pending: Some(Detach::Source(Controller::Ds4, "old".into())),
+        retry_session: Some(8),
+        error: exit_error(Some(1), true),
+    });
+    assert!(retry_reader_in(&state, 9, |_| true).is_err());
+    assert!(retry_reader_in(&state, 8, |d| d.source_gone(None)).is_err());
+    assert!(retry_reader_in(&state, 8, |d| d.source_gone(Some(vec!["OLD".into()]))).is_err());
+    assert!(retry_reader_in(&state, 8, |d| d.source_gone(Some(vec!["other".into()]))).is_ok());
+    let mut slot = state.lock().unwrap();
+    assert!(slot.pending.is_none() && slot.error.is_none() && slot.retry_session.is_none());
+    slot.error = exit_error(Some(4), false);
+    slot.pending = Some(Detach::Source(Controller::Ds4, "old".into()));
+    drop(slot);
+    assert!(retry_reader_in(&state, 8, |_| true).is_err());
 }
