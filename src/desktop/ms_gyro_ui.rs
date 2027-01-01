@@ -338,7 +338,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
     }
     rows.push(slider(
         "曲线基础倍率", "ms_sens", 10, 500, 100, 100., "×",
-        "对 Steam 产生的鼠标位移应用倍率，1× 保持原速度。",
+        "整体调快或调慢。调大更易转身，调小更利于微瞄。",
     ));
 
     // 3. MotionStudio Response Curves & Interactive Canvas
@@ -376,7 +376,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                     100,
                     100.,
                     "×",
-                    "该输入转速位置对应的灵敏度倍率。",
+                    "上调加快附近转速的瞄准，下调减慢，低于 1× 可减速。",
                 ),
             ]);
         }
@@ -389,7 +389,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                 400,
                 10.,
                 "°/s",
-                "低于该手腕转速时，严格保持 1.00× 基础灵敏度不加速。",
+                "调高可保留更多原速微调，调低则更早提速。",
             ));
             if curve.uses_full_dps() {
                 rows.push(slider(
@@ -400,7 +400,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                     1800,
                     10.,
                     "°/s",
-                    "手腕转速达到该值时进入最高倍率，超过后保持此倍率不再继续增高。",
+                    "调高要转得更快才能到顶，调低更易快速转身。",
                 ));
             }
             rows.push(slider(
@@ -411,7 +411,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                 100,
                 100.,
                 "×",
-                "快速甩手时达到的最高灵敏度倍率。设为 1.00× 等同于关闭加速。",
+                "调大甩枪更远，调小更容易停准。",
             ));
             match curve {
                 CurveKind::Natural => rows.push(slider(
@@ -422,7 +422,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                     2000,
                     10.,
                     "°/s",
-                    "超过加速起点后，达到一半提速幅度所需的手腕转速；数值越小提速越快。",
+                    "调小更快接近高速倍率，调大保留更多慢瞄空间。",
                 )),
                 CurveKind::Power => rows.extend([
                     slider(
@@ -433,7 +433,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                         450,
                         10.,
                         "°/s",
-                        "幂函数曲线衡量快慢的参考转速，配合幂指数一起调节曲线弯度。",
+                        "调高会推迟提速，调低更容易放大中速跟枪。",
                     ),
                     slider(
                         "幂指数",
@@ -443,7 +443,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                         65,
                         100.,
                         "",
-                        "控制幂函数曲线的弯曲程度；小于 1 前段抬升快，大于 1 前段更平缓。",
+                        "调大后慢瞄更稳、甩枪更快，调小则两者差距缩小。",
                     ),
                 ]),
                 CurveKind::Sigmoid => rows.extend([
@@ -455,7 +455,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                         800,
                         10.,
                         "°/s",
-                        "超过加速起点后，S 曲线加速最明显的中心转速。",
+                        "调大要更快才明显提速，调小更早进入快速跟枪。",
                     ),
                     slider(
                         "过渡宽度",
@@ -465,7 +465,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                         240,
                         10.,
                         "°/s",
-                        "灵敏度从低倍率涨到高倍率的速度跨度。越宽过渡越平缓，越窄越像分档切换。",
+                        "调大提速更平顺，调小更像两档灵敏度。",
                     ),
                 ]),
                 CurveKind::Jump => rows.push(slider(
@@ -476,7 +476,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                     80,
                     10.,
                     "°/s",
-                    "灵敏度切换时的缓冲宽度。0 为瞬时跳变，越宽过渡越柔和。",
+                    "调大可提前提速，调小可让微瞄维持到接近满速。",
                 )),
                 _ => {}
             }
@@ -498,7 +498,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
             0,
             10.,
             "ms",
-            "平滑时间越长准星越稳，但手感越黏。设为 0 ms 关闭。",
+            "调长更稳但变向更迟，调短更跟手但保留更多抖动。",
         )),
         SmoothingKind::Decay => rows.extend([
             slider(
@@ -509,7 +509,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                 180,
                 10.,
                 "ms",
-                "静止微调时的平滑时间常数，随转速升高自动衰减至零延迟。",
+                "调长更稳但变向更迟，调短更跟手但保留更多抖动。",
             ),
             slider(
                 "退出平滑的转速",
@@ -519,7 +519,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                 600,
                 10.,
                 "°/s",
-                "手腕转得超过这个速度时，逐步撤掉平滑防抖，恢复直接跟手。",
+                "调高让中速跟枪更稳，调低让甩枪更早摆脱延迟。",
             ),
         ]),
         SmoothingKind::OneEuro => rows.extend([
@@ -531,7 +531,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                 80,
                 10.,
                 "Hz",
-                "静止瞄准时的低通截止频率。调低准星更稳但略黏手，调高更灵敏。",
+                "调低可压住微抖，调高让小幅修正更快。",
             ),
             slider(
                 "速度响应系数",
@@ -541,7 +541,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                 35,
                 100.,
                 "",
-                "手腕突然加速时，防抖放松得有多快。调大甩枪更跟手；设为 0 则保持恒定防抖。",
+                "调大让快速变向更跟手，调小让快速动作更平稳。",
             ),
         ]),
     }
@@ -556,7 +556,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
             0,
             100.,
             "°/s",
-            "过滤掉极微小的手部晃动与传感器底噪，防止静止时准星微微发飘。",
+            "调大更稳但慢瞄变慢，调小更容易保留细微动作。",
         ),
         slider(
             "死区",
@@ -566,7 +566,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
             0,
             100.,
             "°/s",
-            "手腕转速低于此值时不输出，防止停枪时准星晃动。",
+            "调大减少停枪漂移，调小让轻微转动也能起步。",
         ),
         slider(
             "离开死区后的恢复时间",
@@ -576,7 +576,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
             0,
             1.,
             "ms",
-            "手腕转速超过死区后，输出会在设定时间内平滑恢复到 100%，避免起步突兀。",
+            "调长起步柔和但慢半拍，调短更直接。",
         ),
         choice("刹车作用轴", "ms_brake_axis", 0, &AxisMask::NAMES),
         slider(
@@ -587,7 +587,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
             0,
             1.,
             "%",
-            "检测到手腕正在减速停枪时帮助收住惯性，让准星停得更准。0% 关闭。",
+            "调大更易停准，过高可能停在目标前。调小更适合连续跟枪。",
         ),
         slider(
             "刹车触发减速量",
@@ -597,7 +597,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
             25,
             1.,
             "°/s",
-            "10 ms 内手腕转速减少超过此值时触发减速刹车。",
+            "调大只在急停时刹车，调小让轻微减速也容易触发。",
         ),
     ]);
 
@@ -620,7 +620,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                 80,
                 1.,
                 "%",
-                "以触发前 30 ms 内的运动中位数为参考。强度越高，越接近按键前的运动。",
+                "调大更接近按键前的运动，调小更听从当前动作。",
             ),
             slider(
                 "扰动抑制时间",
@@ -630,7 +630,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                 25,
                 1.,
                 "ms",
-                "按键触发后保持稳定运动趋势的时间窗口（默认 25 ms）。",
+                "调长能覆盖持续较久的抖动，调短更快响应主动修正。",
             ),
             slider(
                 "扰动恢复时间",
@@ -640,7 +640,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                 35,
                 1.,
                 "ms",
-                "抑制时间结束后平滑过渡回实时陀螺仪信号的时长（默认 35 ms）。",
+                "调长过渡更柔和，调短更快恢复实时跟枪。",
             ),
         ]);
     }
@@ -1279,6 +1279,7 @@ pub(super) fn draw_curve_canvas(
     );
     let canvas = f.tile(plot_x, plot_y, plot_w, plot_h, 0);
     canvas.photo = img;
+    canvas.help_key = format!("field:ms_curve_{}", cfg.accel.curve as usize).into();
     if editable {
         canvas.kind = 15;
         canvas.action = "mscurve".into();

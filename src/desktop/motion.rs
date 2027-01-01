@@ -522,6 +522,9 @@ impl Desk {
                     if i as i32 == v { 0x165782 } else { KEY },
                 );
                 item.edge = col(0x303844);
+                if key == "ms_curve" {
+                    item.help_key = format!("field:ms_curve_{i}").into();
+                }
             }
         }
         if let Some(target) = &self.ms_reset {

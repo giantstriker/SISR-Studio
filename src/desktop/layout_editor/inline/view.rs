@@ -174,6 +174,9 @@ fn render_field(f: &mut Frame, x: i32, y: i32, row: &Row, rev: u64, i: usize, op
                         if selected { BLUE } else { KEY },
                     );
                     t.font = 12;
+                    if field.key == "ms_curve" {
+                        t.help_key = format!("field:ms_curve_{n}").into();
+                    }
                 }
             }
         }
@@ -202,7 +205,7 @@ fn render_field(f: &mut Frame, x: i32, y: i32, row: &Row, rev: u64, i: usize, op
     };
     let help: slint::SharedString = format!("field:{key}").into();
     for t in &mut f.v[start..] {
-        if t.action != "" || !t.label.is_empty() {
+        if t.help_key.is_empty() && (t.action != "" || !t.label.is_empty()) {
             t.help_key = help.clone();
         }
     }
