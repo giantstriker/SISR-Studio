@@ -6,7 +6,6 @@ use super::{
 };
 use crate::motion_ms::{
     self, AxisMask, CalibSnapshot, CalibUiPhase, MsGyroConfig, PHYS_BTN_LABELS, SmoothingKind,
-    SpaceKind,
     curves::{
         AccelParams, CurveKind, bezier_split, bezier_validate, default_bezier_points,
         default_custom_points, eval_gain,
@@ -234,10 +233,6 @@ pub(super) fn render_curve_image(
     Image::from_rgba8_premultiplied(pixel_buf)
 }
 
-/// MotionStudio `snapDirections` mapping: AxisMask stores the component being corrected
-/// (`Both=0`, `Horizontal=1` straightens vertical motion, `Vertical=2` straightens horizontal motion).
-const SNAP_DIRECTION_NAMES: [&str; 3] = ["水平与垂直", "垂直优先", "水平优先"];
-
 pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> Vec<Field> {
     let is_mouse = vdf_mode == "gyro_to_mouse";
     let is_stick = matches!(vdf_mode, "gyro_to_joystick" | "gyro_to_joystick_deflection");
@@ -280,7 +275,7 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
                 1800,
                 10.,
                 "°/s",
-                "摇杆推满 100% 对应的角速度上限（Steam 摇杆底座已锁定纯线性 raw 直通）。",
+                "摇杆推满 100% 对应的角速度上限。",
             ),
             slider(
                 "摇杆最小输出值（游戏死区补偿）",
@@ -326,9 +321,14 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
         ));
     }
 
-    // 2. MotionStudio Coordinate Space & Grip
+    // Space, roll, axis rotation and inversion are Steam VDF properties.
+    let native = if is_mouse { super::gyro_fields::fields() } else { super::gyro_extra::fields(vdf_mode) };
+    rows.extend(native.into_iter().filter(|field| matches!(field.key,
+        "gyro_to_2d_conversion_style" | "gyro_mouse_sample_angle_offset" | "gyro_roll_scale"
+        | "rotation_2" | "invert_x" | "invert_y" | "gyro_vertical_horizontal_ratio"
+        | "gyro_to_joystick_deflection_use_gravity_roll" | "gyro_to_joystick_deflection_use_gravity")));
     let ctx = motion_ms::active_context();
-    rows.push(section("坐标与握持方式"));
+    rows.push(section("MS 鼠标输出曲线"));
     if ctx.editor_set_id != "0" {
         rows.push(toggle(
             "此操作集使用独立曲线（如开镜/腰射分离）",
@@ -336,77 +336,10 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
             false,
         ));
     }
-    rows.extend([
-        choice("体感坐标", "ms_space", 0, &SpaceKind::NAMES),
-        slider(
-            "体感灵敏度",
-            "ms_sens",
-            10,
-            500,
-            100,
-            100.,
-            "×",
-            "手腕转同样角度，数值越大镜头转得越快（1.00× 为物理 1:1 等角速度）。",
-        ),
-        slider(
-            "垂直灵敏度比例",
-            "ms_vratio",
-            10,
-            250,
-            100,
-            100.,
-            "×",
-            "单独调整上下抬枪相对左右拉枪的速度。1.00× 表示上下左右一样快。",
-        ),
-        toggle("反转水平方向", "ms_inv_x", false),
-        toggle("反转垂直方向", "ms_inv_y", false),
-    ]);
-    if matches!(cfg.space, SpaceKind::LocalYaw | SpaceKind::YawPlusRoll) {
-        rows.push(slider(
-            "横滚参与水平转向",
-            "ms_roll",
-            -100,
-            100,
-            0,
-            1.,
-            "%",
-            "将横滚轴的侧倾动作按比例混入水平转向；正值补偿仰握时的横滚分量，负值反向，0% 关闭。",
-        ));
-    }
-    rows.extend([
-        slider(
-            "习惯握持角度 · 俯仰补偿",
-            "ms_hold_pitch",
-            -85,
-            85,
-            0,
-            1.,
-            "°",
-            "补偿平时握持手柄的俯仰角度（抬头/低头），让转轴贴合自然握姿。手感已经很正就留 0°。",
-        ),
-        slider(
-            "习惯握持角度 · 偏航补偿",
-            "ms_hold_yaw",
-            -85,
-            85,
-            0,
-            1.,
-            "°",
-            "补偿平时握持手柄的左右偏角，让转轴贴合自然握姿。手感已经很正就留 0°。",
-        ),
-        slider(
-            "习惯握持角度 · 横滚补偿",
-            "ms_hold_roll",
-            -85,
-            85,
-            0,
-            1.,
-            "°",
-            "补偿平时握持手柄的左右侧倾角度。玩家/世界空间由重力参考对正，默认留 0°。",
-        ),
-        Field::ms_grip_toolbar(),
-        toggle("自动校准陀螺仪偏移", "ms_autocal", false),
-    ]);
+    rows.push(slider(
+        "曲线基础倍率", "ms_sens", 10, 500, 100, 100., "×",
+        "对 Steam 产生的鼠标位移应用倍率，1× 保持原速度。",
+    ));
 
     // 3. MotionStudio Response Curves & Interactive Canvas
     rows.extend([
@@ -645,20 +578,6 @@ pub(super) fn fields(vdf_mode: &str, cfg: &MsGyroConfig, selected_pt: usize) -> 
             "ms",
             "手腕转速超过死区后，输出会在设定时间内平滑恢复到 100%，避免起步突兀。",
         ),
-        // 5. Aiming Assistance (Angle Snap & Deceleration Brake)
-        section("瞄准辅助"),
-        choice("吸附方向", "ms_snap_axis", 0, &SNAP_DIRECTION_NAMES),
-        slider(
-            "体感吸附角度",
-            "ms_snap_deg",
-            0,
-            300,
-            0,
-            10.,
-            "°",
-            "设为 0° 关闭吸附。接近水平或垂直方向时把运动拉向对应轴，角度越大越容易走直线。",
-        ),
-        toggle("柔和进入角度吸附", "ms_snap_ease", true),
         choice("刹车作用轴", "ms_brake_axis", 0, &AxisMask::NAMES),
         slider(
             "减速刹车强度",
@@ -768,16 +687,7 @@ fn point_x_limits(cfg: &MsGyroConfig, idx: usize) -> (f32, f32) {
 pub(super) fn read_ms_value(cfg: &MsGyroConfig, selected_pt: usize, key: &str) -> Option<i32> {
     let v = match key {
         "ms_set_override" => i32::from(motion_ms::active_context().has_set_override),
-        "ms_space" => cfg.space as i32,
         "ms_sens" => (cfg.sensitivity * 100.0).round() as i32,
-        "ms_vratio" => (cfg.vertical_ratio * 100.0).round() as i32,
-        "ms_inv_x" => i32::from(cfg.invert_x),
-        "ms_inv_y" => i32::from(cfg.invert_y),
-        "ms_roll" => cfg.roll_contribution.round() as i32,
-        "ms_hold_pitch" => cfg.hold_angles[0].round() as i32,
-        "ms_hold_yaw" => cfg.hold_angles[1].round() as i32,
-        "ms_hold_roll" => cfg.hold_angles[2].round() as i32,
-        "ms_autocal" => i32::from(cfg.auto_calibrate),
         "ms_curve" => cfg.accel.curve as i32,
         "ms_start_dps" => (cfg.accel.start_dps * 10.0).round() as i32,
         "ms_full_dps" => (cfg.accel.full_dps * 10.0).round() as i32,
@@ -814,9 +724,6 @@ pub(super) fn read_ms_value(cfg: &MsGyroConfig, selected_pt: usize, key: &str) -
         "ms_brake_str" => (cfg.brake_strength * 100.0).round() as i32,
         "ms_brake_thresh" => cfg.brake_threshold.round() as i32,
         "ms_brake_axis" => cfg.brake_axis as i32,
-        "ms_snap_deg" => (cfg.angle_snap * 10.0).round() as i32,
-        "ms_snap_ease" => i32::from(cfg.angle_snap_ease),
-        "ms_snap_axis" => cfg.snap_axis as i32,
         "ms_stab_en" => i32::from(cfg.stability_enabled),
         "ms_stab_axis" => cfg.stability_axis as i32,
         "ms_stab_press" => i32::from(cfg.stability_press),
@@ -835,16 +742,7 @@ pub(super) fn write_ms_value(key: &str, n: i32, selected_pt: usize) -> Result<()
     }
     motion_ms::update_config(|c| {
         match key {
-            "ms_space" => c.space = SpaceKind::from_i32(n),
             "ms_sens" => c.sensitivity = (n as f32 / 100.0).clamp(0.10, 5.00),
-            "ms_vratio" => c.vertical_ratio = (n as f32 / 100.0).clamp(0.10, 2.50),
-            "ms_inv_x" => c.invert_x = n != 0,
-            "ms_inv_y" => c.invert_y = n != 0,
-            "ms_roll" => c.roll_contribution = (n as f32).clamp(-100.0, 100.0),
-            "ms_hold_pitch" => c.hold_angles[0] = (n as f32).clamp(-85.0, 85.0),
-            "ms_hold_yaw" => c.hold_angles[1] = (n as f32).clamp(-85.0, 85.0),
-            "ms_hold_roll" => c.hold_angles[2] = (n as f32).clamp(-85.0, 85.0),
-            "ms_autocal" => c.auto_calibrate = n != 0,
             "ms_curve" => c.accel.curve = CurveKind::from_i32(n),
             "ms_start_dps" => {
                 c.accel.start_dps = (n as f32 / 10.0).clamp(0.0, 1000.0);
@@ -883,9 +781,6 @@ pub(super) fn write_ms_value(key: &str, n: i32, selected_pt: usize) -> Result<()
             "ms_brake_str" => c.brake_strength = (n as f32 / 100.0).clamp(0.0, 1.0),
             "ms_brake_thresh" => c.brake_threshold = (n as f32).clamp(1.0, 150.0),
             "ms_brake_axis" => c.brake_axis = AxisMask::from_i32(n),
-            "ms_snap_deg" => c.angle_snap = (n as f32 / 10.0).clamp(0.0, 30.0),
-            "ms_snap_ease" => c.angle_snap_ease = n != 0,
-            "ms_snap_axis" => c.snap_axis = AxisMask::from_i32(n),
             "ms_stab_en" => c.stability_enabled = n != 0,
             "ms_stab_axis" => c.stability_axis = AxisMask::from_i32(n),
             "ms_stab_press" => c.stability_press = n != 0,

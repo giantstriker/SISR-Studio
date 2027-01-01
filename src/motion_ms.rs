@@ -284,10 +284,14 @@ impl MsGyroConfig {
             && !self.invert_x && !self.invert_y
             && self.roll_contribution == 0.0
             && self.hold_angles == [0.0; 3]
-            && !self.auto_calibrate
-            && self.smoothing == SmoothingKind::Ema && self.smoothing_ms == 0.0
+            && !self.auto_calibrate && self.angle_snap == 0.0
+            && self.mouse_passthrough()
+    }
+
+    pub(crate) fn mouse_passthrough(&self)->bool{
+        self.sensitivity == 1.0 && self.smoothing == SmoothingKind::Ema && self.smoothing_ms == 0.0
             && self.noise_threshold == 0.0 && self.cutoff_dps == 0.0
-            && self.brake_strength == 0.0 && self.angle_snap == 0.0
+            && self.brake_strength == 0.0
             && !self.stability_enabled
             && match self.accel.curve {
                 CurveKind::Custom => self.accel.custom_points.iter().all(|p| p[1] == 1.0),
@@ -1149,7 +1153,7 @@ pub fn relay_passes_through() -> bool {
     }
     let st = active_store().lock().unwrap_or_else(|e| e.into_inner());
     st.profile.resolve_layered(&st.live_tracker.base_set_id, &st.live_tracker.active_layers)
-        .passes_through()
+        .mouse_passthrough()
 }
 
 #[derive(Clone, Debug)]
@@ -1476,7 +1480,6 @@ impl FusedGravity {
 }
 
 pub struct Processor {
-    mouse_gain: [f32;2],
     cached_cfg: MsGyroConfig,
     cached_profile: VdfMsProfile,
     cached_rules: Vec<SetSwitchRule>,
@@ -1530,7 +1533,6 @@ impl Default for Processor {
             brake: Brake::default(),
             click_gate: ClickStabilityGate::default(),
             recovery: 1.0,
-            mouse_gain: [1.;2],
             rem_gx: 0.0,
             rem_gy: 0.0,
             q_virt: Quat::IDENTITY,
@@ -1711,6 +1713,14 @@ impl Processor {
         ns1_subframes: Option<&[[i16; 6]; 3]>,
         dt_sec: Option<f32>,
     ) -> [u8; 64] {
+        self.track_set(frame);
+        if self.passthrough {
+            return self.process_direct(frame, dt_sec);
+        }
+        self.process_active(frame, ns1_subframes, dt_sec)
+    }
+
+    fn track_set(&mut self,frame:&[u8;64]) {
         if !self.cached_rules.is_empty()
             && self.set_tracker.update(profiles::extended_buttons_mask(frame), &self.cached_rules)
         {
@@ -1723,10 +1733,6 @@ impl Processor {
             }
             self.publish_tracker = false;
         }
-        if self.passthrough {
-            return self.process_direct(frame, dt_sec);
-        }
-        self.process_active(frame, ns1_subframes, dt_sec)
     }
 
     fn process_direct(&mut self, frame: &[u8; 64], dt_sec: Option<f32>) -> [u8; 64] {
@@ -1947,7 +1953,12 @@ impl Processor {
             }
         };
 
-        let mut rate = Vec2::new(mx, my);
+        let (rate, _) = self.filter_rate(Vec2::new(mx, my), btn_mask, dt, false);
+        Vec2::new(rate.x, -rate.y)
+    }
+
+    // Mouse mode enters here after Steam has resolved space, axes and inversion.
+    fn filter_rate(&mut self, mut rate: Vec2, btn_mask:u16, dt:f32, mouse_output:bool)->(Vec2, f32) {
 
         // ButtonStability (pre-click median hold across microswitch jolt)
         let stabilized = self.click_gate.filter(
@@ -2027,35 +2038,33 @@ impl Processor {
 
         // Base sensitivity & vertical ratio
         rate.x *= self.cached_cfg.sensitivity;
-        rate.y *= self.cached_cfg.sensitivity * self.cached_cfg.vertical_ratio;
+        if mouse_output {
+            rate.y *= self.cached_cfg.sensitivity;
+        } else {
+            rate.y *= self.cached_cfg.sensitivity * self.cached_cfg.vertical_ratio;
 
-        // Axial Angle Snap
-        let snapped = angle_snap(
-            self.cached_cfg.angle_snap,
-            self.cached_cfg.angle_snap_ease,
-            rate.x,
-            rate.y,
-        );
-        rate = self.cached_cfg.snap_axis.select(rate, snapped);
+            // Axial Angle Snap
+            let snapped = angle_snap(
+                self.cached_cfg.angle_snap,
+                self.cached_cfg.angle_snap_ease,
+                rate.x,
+                rate.y,
+            );
+            rate = self.cached_cfg.snap_axis.select(rate, snapped);
 
-        if self.cached_cfg.invert_x {
-            rate.x = -rate.x;
+            if self.cached_cfg.invert_x {
+                rate.x = -rate.x;
+            }
+            if self.cached_cfg.invert_y {
+                rate.y = -rate.y;
+            }
+
         }
-        if self.cached_cfg.invert_y {
-            rate.y = -rate.y;
-        }
-
         TELEM_SPEED_BITS.store(curve_speed.to_bits(), Ordering::Relaxed);
         TELEM_GAIN_BITS.store((gain * brake_mult).to_bits(), Ordering::Relaxed);
         TELEM_OUT_BITS.store(rate.length().to_bits(), Ordering::Relaxed);
 
-        let base = gain * self.cached_cfg.sensitivity;
-        self.mouse_gain = mouse::gain([mx,my], [rate.x,rate.y], [
-            if self.cached_cfg.invert_x { -base } else { base },
-            base * self.cached_cfg.vertical_ratio * if self.cached_cfg.invert_y { -1. } else { 1. },
-        ]);
-        // Convert screen-down Y back to +pitch_up for DS4 GyroX encoding
-        Vec2::new(rate.x, -rate.y)
+        (rate, gain * self.cached_cfg.sensitivity)
     }
 }
 

@@ -265,7 +265,7 @@ fn page_with_ms(p: &Profile, set: usize, g: &str, ms_pt: usize) -> Option<Page> 
     }
     Some(Page {
         title,
-        ms_passthrough: ms_cfg.as_ref().map(|cfg| cfg.passes_through()),
+        ms_passthrough: ms_cfg.as_ref().map(|cfg| cfg.mouse_passthrough()),
         rows,
         height,
     })
@@ -615,12 +615,12 @@ impl Desk {
         // conversion section above them intentionally keeps its own values.
         self.menu_scroll = page_with_ms(profile, u.get_set_index() as usize, "gyro", 0)
             .and_then(|page| {
-                let heading = page.rows.iter().take_while(|(_, field, _)| field.key != "ms_space")
+                let heading = page.rows.iter().take_while(|(_, field, _)| field.key != "ms_sens")
                     .filter(|(_, field, _)| matches!(field.kind, Kind::Section)).last()?;
                 Some(heading.0.min(page.max(u.get_frame_h())))
             })
             .unwrap_or(0);
-        notify(u, 1, "已恢复默认设置，当前曲线为六轴 1∶1 直通");
+        notify(u, 1, "已恢复默认曲线，保留 Steam 原生设置");
         Ok(())
     }
 

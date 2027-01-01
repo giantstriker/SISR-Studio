@@ -1,4 +1,4 @@
-//! Mouse-only output stage. Sensor reports are read-only references for gain.
+//! Steam supplies 2D movement. Physical reports only gate the filter and track buttons.
 //! Steam retains activation and mapping. Injected moves carry no source ID:
 //! stay neutral without recent motion or while another mouse binding is used.
 use super::Processor;
@@ -24,7 +24,39 @@ static ROUTE: AtomicU8 = AtomicU8::new(0);
 static LIVE: AtomicBool = AtomicBool::new(false);
 static WORKER: AtomicBool = AtomicBool::new(false);
 static EPOCH: AtomicU64 = AtomicU64::new(1);
-static SAMPLE: Mutex<Option<(Instant, u64, [f32; 2])>> = Mutex::new(None);
+static SAMPLE: Mutex<Option<Output>> = Mutex::new(None);
+static PIXELS_PER_DEGREE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(45f32.to_bits());
+struct Output {
+    proc: Processor,
+    epoch: u64,
+    sample: Instant,
+    last_event: Option<Instant>,
+    mix: f32,
+    buttons: u16,
+}
+impl Output {
+    fn response(&mut self, now: Instant, d: [i32; 2]) -> [f32; 2] {
+        if self.mix == 0. || self.proc.cached_cfg.mouse_passthrough() {
+            self.last_event = None;
+            return [1.; 2];
+        }
+        let elapsed = self
+            .last_event
+            .replace(now)
+            .map(|last| now.saturating_duration_since(last).as_secs_f32());
+        if elapsed.is_none_or(|dt| dt > 0.05) {
+            self.proc.reset_transform();
+        }
+        let dt = elapsed.unwrap_or(0.004).clamp(0.001, 0.016);
+        // Approximate angular speed solely from the Steam mouse output. Roll
+        // discarded by Steam must never contribute to acceleration.
+        let units = dt * f32::from_bits(PIXELS_PER_DEGREE.load(Relaxed));
+        let raw = super::Vec2::new(d[0] as f32 / units, d[1] as f32 / units);
+        let (out, base) = self.proc.filter_rate(raw, self.buttons, dt, true);
+        gain([raw.x, raw.y], [out.x, out.y], [base; 2]).map(|g| 1. + self.mix * (g - 1.))
+    }
+}
 pub(crate) fn configured() -> bool {
     ROUTE.load(Acquire) & GYRO != 0
 }
@@ -32,6 +64,16 @@ pub(crate) fn layout(p: &crate::profile::Profile, i: usize) {
     let mut flags = 0;
     if i < p.sets.len() && p.gyro(i) == 1 {
         flags = GYRO;
+        let setting = |key: &str, default: f32| {
+            p.read_setting(i, 0, "gyro", key)
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|x| x.is_finite() && *x > 0.)
+                .unwrap_or(default)
+        };
+        let px = setting("flickstick_rotation_sensitivity", 6545.)
+            * setting("gyro_natural_sensitivity", 250.)
+            / 36000.;
+        PIXELS_PER_DEGREE.store(px.clamp(0.01, 3000.).to_bits(), Relaxed);
         for (name, bit) in [
             ("joystick", LEFT),
             ("right_joystick", RIGHT),
@@ -112,7 +154,6 @@ impl Gate {
 }
 #[derive(Default)]
 pub(crate) struct Reference {
-    proc: Option<Processor>,
     gate: Gate,
     last: Option<Instant>,
     epoch: u64,
@@ -121,7 +162,7 @@ impl Reference {
     pub(crate) fn observe(
         &mut self,
         frame: &[u8; 64],
-        subs: Option<&[[i16; 6]; 3]>,
+        _subs: Option<&[[i16; 6]; 3]>,
         dt: Option<f32>,
         imu: bool,
         extra: u32,
@@ -136,24 +177,47 @@ impl Reference {
             .replace(now)
             .map(|t| now.duration_since(t).as_secs_f32());
         if self.epoch != epoch || elapsed.is_some_and(|d| d > 0.1) {
-            self.proc = None;
+            if let Ok(mut slot) = SAMPLE.lock() {
+                *slot = None;
+            }
             self.gate = Gate::default();
             self.epoch = epoch;
         }
-        let proc = self.proc.get_or_insert_with(Processor::default);
         let mix = self.gate.mix(now, ROUTE.load(Acquire), frame);
-        // Never send the synthesized frame to the relay.
-        proc.process_input(frame, subs, dt.or(elapsed), true, extra);
         let moving = [13, 15, 17]
             .into_iter()
             .any(|i| i16::from_le_bytes([frame[i], frame[i + 1]]).unsigned_abs() > 8);
-        let gain = if !moving || proc.passthrough || mix == 0. {
-            [1.; 2]
-        } else {
-            proc.mouse_gain.map(|x| 1. + mix * (x - 1.))
+        let Ok(mut slot) = SAMPLE.lock() else {
+            return;
         };
-        if let Ok(mut slot) = SAMPLE.lock() {
-            *slot = Some((now, epoch, gain));
+        let output = slot.get_or_insert_with(|| Output {
+            proc: Processor::default(),
+            epoch,
+            sample: now,
+            last_event: None,
+            mix: 0.,
+            buttons: 0,
+        });
+        let proc = &mut output.proc;
+        proc.sync_config();
+        proc.track_set(frame);
+        // Continue to supply the existing calibration monitor without
+        // projecting, correcting or re-encoding the original six axes.
+        let policy = super::IDLE_POLICY.load(Acquire);
+        if policy & 1 != 0 {
+            proc.observe_idle(now, policy, frame, _subs, extra);
+        }
+        if super::CALIB_STORE
+            .get()
+            .is_some_and(|store| store.open.load(Acquire))
+        {
+            proc.process_direct(frame, dt.or(elapsed));
+        }
+        output.buttons = super::physical_buttons_mask(frame);
+        output.sample = now;
+        output.mix = if moving { mix } else { 0. };
+        if mix == 0. {
+            output.last_event = None;
         }
     }
 }
@@ -216,19 +280,29 @@ fn output_move(pos: POINT, out: [i32; 2]) -> Option<(i32, i32, u32)> {
     }
 }
 fn intercept(m: &MSLLHOOKSTRUCT) -> bool {
-    let Some((t, e, g)) = SAMPLE.try_lock().ok().and_then(|s| *s) else {
-        return false;
-    };
-    if e != EPOCH.load(Acquire) || t.elapsed() > Duration::from_millis(18) || g == [1.; 2] {
-        FRACTION.with(|f| *f.borrow_mut() = (0, [0.; 2]));
-        return false;
-    }
+    let e = EPOCH.load(Acquire);
     let mut pos = POINT::default();
     if unsafe { GetCursorPos(&mut pos) } == 0 {
         return false;
     }
     let d = [m.pt.x.saturating_sub(pos.x), m.pt.y.saturating_sub(pos.y)];
     if d.iter().any(|a| a.unsigned_abs() > 128) || d == [0, 0] {
+        return false;
+    }
+    let g = {
+        let Ok(mut slot) = SAMPLE.try_lock() else {
+            return false;
+        };
+        let Some(output) = slot.as_mut() else {
+            return false;
+        };
+        if output.epoch != e || output.sample.elapsed() > Duration::from_millis(18) {
+            return false;
+        }
+        output.response(Instant::now(), d)
+    };
+    if g == [1.; 2] {
+        FRACTION.with(|f| *f.borrow_mut() = (0, [0.; 2]));
         return false;
     }
     let out = FRACTION.with(|f| {
@@ -316,6 +390,33 @@ mod tests {
             }
         }
         assert!(absolute_axis(1, 0, 0).is_none());
+    }
+    #[test]
+    fn legacy_space_settings_cannot_rotate_or_invert_steam_mouse_input() {
+        let now = Instant::now();
+        let mut o = Output {
+            proc: Processor::default(),
+            epoch: 1,
+            sample: now,
+            last_event: None,
+            mix: 1.,
+            buttons: 0,
+        };
+        let cfg = &mut o.proc.cached_cfg;
+        *cfg = super::super::MsGyroConfig::default();
+        cfg.space = super::super::SpaceKind::WorldLean;
+        cfg.invert_x = true;
+        cfg.invert_y = true;
+        cfg.roll_contribution = 100.;
+        cfg.angle_snap = 25.;
+        cfg.vertical_ratio = 2.;
+        cfg.hold_angles = [20.; 3];
+        assert!(cfg.mouse_passthrough());
+        assert_eq!(o.response(now, [7, -4]), [1.; 2]);
+        o.proc.cached_cfg.sensitivity = 0.5;
+        assert_eq!(o.response(now, [7, -4]), [0.5; 2]);
+        o.mix = 0.;
+        assert_eq!(o.response(now, [7, -4]), [1.; 2]);
     }
     #[test]
     fn preserves_fractional_motion() {
