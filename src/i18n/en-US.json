@@ -407,7 +407,7 @@
     "无法显示游戏浮窗，请使用窗口化或无边框全屏": "Cannot open the panel. Use windowed or borderless mode.",
     "游戏模式跟随前台游戏": "Game mode follows the foreground game",
     "游戏已切换，请返回游戏后重新打开浮窗": "Game changed. Return to the game and reopen the panel.",
-    "鸣谢": "Credits",
+    "致谢": "Credits",
     "感谢以下开源项目的作者和贡献者。": "Thank you to the authors and contributors of these open source projects.",
     "打开许可文件夹": "Open licenses",
     "核心项目": "Core projects",

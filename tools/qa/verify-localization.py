@@ -56,7 +56,7 @@ def validate(folder, output):
     assert translations['保留全局输出并编辑'] == 'Edit with global output'
     assert translations['停止全局输出，改用游戏模式'] == 'Stop output and use game mode'
     assert translations['保存宏到布局'] == 'Save macro to layout'
-    assert translations['鸣谢'] == 'Credits'
+    assert translations['致谢'] == 'Credits'
     assert translations['查看源码 ↗'] == 'Source ↗'
     assert translations['打开许可文件夹'] == 'Open licenses'
     assert translations['解锁 Steam 轮询率（实验性）'] == 'Unlock Steam polling rate (experimental)'

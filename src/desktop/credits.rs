@@ -88,7 +88,7 @@ pub(super) fn panel(f: &mut Frame) {
     let width = (f.w - 229).min(1000);
     let x = (f.w + 189 - width) / 2;
     let right = x + width;
-    f.text(x, 58, width - 160, 30, "鸣谢", 20, WHITE).bold = true;
+    f.text(x, 58, width - 160, 30, "致谢", 20, WHITE).bold = true;
     f.text(
         x,
         87,

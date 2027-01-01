@@ -295,12 +295,12 @@ impl Desk {
         for (i, name, icon, y) in [
             (0, "按键映射", "\u{e7fc}", 79),
             (rumble::PAGE, "手柄检测", "\u{e877}", 117),
-            (1, "手柄访问", "\u{ea18}", 155),
-            (motion_view::PAGE, "体感检测", "\u{e9d9}", 193),
+            (motion_view::PAGE, "体感检测", "\u{e9d9}", 155),
+            (1, "手柄访问", "\u{ea18}", 193),
             (2, "配置备份", "\u{e74e}", 274),
             (4, "组件管理", "\u{e896}", 312),
             (3, "应用设置", "\u{e713}", 350),
-            (credits::PAGE, "鸣谢", "\u{eb51}", 388),
+            (credits::PAGE, "致谢", "\u{eb51}", 388),
         ] {
             let sel = u.get_page() == i;
             f.tile(0, y, 188, 38, if sel { 0x323a47 } else { SIDE })
