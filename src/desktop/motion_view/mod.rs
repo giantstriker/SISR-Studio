@@ -275,9 +275,8 @@ impl Monitor {
         match id {
             "start" if self.live.is_none() => self.begin(u, owner),
             "stop" => self.stop(u),
-            "physical" | "relay" | "output" => {
+            "physical" | "output" => {
                 let src = match id {
-                    "relay" => Source::Relay,
                     "output" => Source::Output,
                     _ => Source::Physical,
                 };

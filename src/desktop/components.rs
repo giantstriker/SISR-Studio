@@ -81,6 +81,7 @@ pub(super) fn hidhide_installed() -> bool {
     crate::driver_status::hidhide() == crate::driver_status::State::Ready
 }
 
+#[cfg(test)]
 pub(crate) fn drivers_ready() -> bool {
     usbip_installed() && hidhide_installed()
 }

@@ -102,10 +102,7 @@ pub fn start(w: &Studio, game: bool) -> std::rc::Rc<Timer> {
         if w.get_game_mode() {
             return;
         }
-        if crate::hid::switcher::shield_pref_enabled() && crate::desktop::drivers_ready() {
-            // `access::Panel::poll` drives the unified zero-exit clean-slate shielding
-            // transition pipeline and starts `Engine` + Steam sync as soon as `output_ready()` settles.
-        } else if let Err(e) = global(&w) {
+        if let Err(e) = global(&w) {
             notify(&w, -1, e);
         }
         // The engine owns recovery of a running output. Toggling it off here

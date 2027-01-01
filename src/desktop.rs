@@ -51,11 +51,12 @@ mod backdrop;
 pub(crate) mod theme;
 use theme::Theme;
 
+#[cfg(test)]
 pub(crate) use components::drivers_ready;
 pub(crate) use mapping_keys::{choices, key_index, macro_caption};
 use mapping_keys::{all_choices, captured_key, mapping_caption};
 use components::{
-    HIDHIDE_INSTALLER, USBIP_INSTALLER, hidhide_installed, install_hidhide, install_usbip,
+    HIDHIDE_INSTALLER, USBIP_INSTALLER, install_hidhide, install_usbip,
     restart_steam_and_studio,
 };
 use crate::{
@@ -351,8 +352,6 @@ pub struct Desk {
     destinations: LayoutFiles,
     visible_files: RefCell<LayoutFilter>,
     running_games: Vec<(u32, String)>,
-    // A display-only fixture used by --smoke. Never feeds input or Steam routing.
-    pub(crate) replay_relay: Option<crate::controller::Controller>,
     // Read-only UI fixture. Never dispatch a fixture click to real hardware.
     pub(crate) replay_inputs: Option<Vec<(String, String, bool)>>,
     guide_tab: u8,

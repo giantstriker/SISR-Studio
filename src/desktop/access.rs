@@ -77,9 +77,6 @@ pub(super) struct Panel {
     pending_switch: Option<(switcher::ShieldMode, bool)>,
     target_in_flight: Option<switcher::ShieldMode>,
     scrub_sync_pending: bool,
-    manual_native_override: bool,
-    auto_shield_attempted: bool,
-    driver_retry: Option<Instant>,
     target_id: Option<String>,
     apps: Vec<String>,
     switch_status: Option<String>,
@@ -203,8 +200,6 @@ impl Panel {
             return Err("屏蔽模式切换正在后台执行中，请稍候".into());
         }
         if !u.get_game_mode() {
-            self.manual_native_override = target == switcher::ShieldMode::None;
-            self.auto_shield_attempted = true;
             if target == switcher::ShieldMode::None
                 && let Err(e) = switcher::set_shield_mode(target) {
                 u.set_status(format!("本次仍将切换，但未能保存屏蔽偏好 · {e}").into());
@@ -254,21 +249,6 @@ impl Panel {
         }
     }
 
-    pub(super) fn enter_global_mode(&mut self, u: &Studio) -> bool {
-        self.manual_native_override = false;
-        self.auto_shield_attempted = false;
-        let pref = switcher::shield_mode();
-        if crate::engine::steam_session() && pref != switcher::ShieldMode::None && super::drivers_ready() {
-            self.auto_shield_attempted = true;
-            if let Err(e) = self.begin_mode_transition(u, pref, false) {
-                notify(u, -1, format!("自动开启屏蔽失败 · {e}"));
-                return false;
-            }
-            return true;
-        }
-        false
-    }
-
     /// Returns `(needs_repaint, sync_and_output_action)`.
     pub(super) fn poll(&mut self, u: &Studio) -> (bool, PollAction) {
         let mut action = if std::mem::take(&mut self.scrub_sync_pending) {
@@ -278,39 +258,7 @@ impl Panel {
         };
         let now = Instant::now();
         let game_mode = u.get_game_mode();
-        let pref = switcher::shield_mode();
-
-        // 1. Auto-start saved shielding preference once initial hardware scan settles.
-        if !game_mode
-            && u.get_pending_release_mask() == 0
-            && u.get_startup_check().is_empty()
-            && crate::engine::steam_session()
-            && super::actions::MAPPING_REQUESTED.get()
-            && !winusb::input_stopped()
-            && pref != switcher::ShieldMode::None
-            && !self.manual_native_override
-            && !self.auto_shield_attempted
-            && !mapped::source_bridge()
-            && !winusb::attached()
-            && !self.is_transitioning()
-            && crate::hid::first_scan_done()
-            && self.driver_retry.is_none_or(|time| now >= time)
-            && {
-                // A missing driver must not cause service queries on every UI tick.
-                self.driver_retry = Some(now + std::time::Duration::from_secs(3));
-                super::drivers_ready()
-            }
-        {
-            self.auto_shield_attempted = true;
-            if let Err(e) = self.begin_mode_transition(u, pref, false) {
-                self.manual_native_override = true;
-                notify(u, -1, format!("自动开启屏蔽失败 · {e}"));
-                return (true, PollAction::RestartOutputAndSync);
-            }
-            return (true, PollAction::ScrubSyncOnly);
-        }
-
-        // 2. Once `Engine` (Virtual Controller B) finishes stopping, launch the serialized background scrub + switch.
+        // Wait for virtual output to stop before restoring legacy devices.
         if let Some((mut target, clear_archive)) = self.pending_switch {
             if !u.get_running() && !u.get_stopping() {
                 self.pending_switch = None;
@@ -319,7 +267,6 @@ impl Panel {
                 }
                 if !transition_allowed(target, u.get_pending_release_mask()) {
                     self.target_in_flight = None;
-                    self.manual_native_override = true;
                     self.resync_at.clear();
                     notify(
                         u,
@@ -350,7 +297,6 @@ impl Panel {
                     }
                     Err(e) => {
                         self.target_in_flight = None;
-                        self.manual_native_override = true;
                         self.refresh();
                         notify(u, -1, format!("启动后台模式切换失败 · {e}"));
                         return (true, PollAction::ScrubSyncOnly);
@@ -373,7 +319,6 @@ impl Panel {
             self.refresh();
             if switcher::recovery_pending() {
                 self.source_cloaked = false;
-                self.manual_native_override = true;
                 self.resync_at.clear();
                 if u.get_running() && !u.get_stopping() {
                     u.invoke_toggle();
@@ -439,7 +384,6 @@ impl Panel {
                 }
                 Err(err) => {
                     self.source_cloaked = false;
-                    self.manual_native_override = true;
                     // A failed takeover must not hide the same pad on every launch.
                     let err = if requested.is_some_and(|mode| mode != switcher::ShieldMode::None)
                         && let Err(save) = switcher::set_shield_mode(switcher::ShieldMode::None)
@@ -614,20 +558,6 @@ impl Panel {
             notify(u, 1, "已清空已记忆手柄存档");
             return Ok(());
         }
-        if key == "accesssource" || key == "accesshidhide" {
-            // Do not tear down working direct input or save a broken preference.
-            super::require_usbip()?;
-            if !super::hidhide_installed() {
-                return Err("HidHide 未就绪。请在「组件管理」安装 HidHide，再重试。".into());
-            }
-            crate::engine::confirm_release_for_retry(u)?;
-            let target_mode = if key == "accesshidhide" {
-                switcher::ShieldMode::HidHide
-            } else {
-                switcher::ShieldMode::Gih
-            };
-            return self.request_shield_mode(u, target_mode);
-        }
         if key == "accessusb" {
             crate::engine::confirm_release_for_retry(u)?;
             let busy = || output_busy(u) || pending_mode.get().is_some();
@@ -701,32 +631,6 @@ impl Panel {
             self.pending = None;
         }
         Ok(())
-    }
-
-    fn request_shield_mode(
-        &mut self,
-        u: &Studio,
-        target: switcher::ShieldMode,
-    ) -> Result<(), String> {
-        if u.get_game_mode() {
-            return Err("Steam 游戏模式直连原生实体手柄，无需开启屏蔽模式".into());
-        }
-        let current_active = if mapped::source_bridge() {
-            switcher::active_shield_mode()
-        } else {
-            switcher::ShieldMode::None
-        };
-        if current_active == target && !self.is_transitioning() && winusb::output_ready() {
-            if target == switcher::ShieldMode::None {
-                self.manual_native_override = true;
-                self.auto_shield_attempted = true;
-                if switcher::shield_pref_enabled() {
-                    switcher::set_shield_mode(target)?;
-                }
-            }
-            return Ok(());
-        }
-        self.begin_mode_transition(u, target, false)
     }
 
     pub(super) fn release_all(&mut self) -> Result<(), String> {
@@ -811,79 +715,6 @@ impl Panel {
             return;
         }
 
-        // Legacy standalone WinUSB local-layout takeover (`self.direct && !is_source`):
-        // only expose `重新检测` and `恢复直接访问` until native HID is restored.
-        if !(self.direct && !is_source) {
-            // Button 2: HIDHIDE 屏蔽模式 (mutually exclusive with GIH 屏蔽模式)
-            if active_mode == switcher::ShieldMode::HidHide && !transitioning {
-                let b = f.btn(x + w - 368, 58, 156, 31, "● HIDHIDE 屏蔽中", "", ROW);
-                b.ink = col(0x9ed474);
-                b.bold = true;
-            } else if transitioning {
-                f.btn(
-                    x + w - 368,
-                    58,
-                    156,
-                    31,
-                    if self.target_in_flight == Some(switcher::ShieldMode::HidHide)
-                        || (self.target_in_flight.is_none()
-                            && active_mode == switcher::ShieldMode::HidHide)
-                    {
-                        "正在切换 HIDHIDE…"
-                    } else {
-                        "HIDHIDE 屏蔽模式"
-                    },
-                    "",
-                    ROW,
-                )
-                .ink = col(DIM);
-            } else {
-                f.btn(
-                    x + w - 368,
-                    58,
-                    156,
-                    31,
-                    "HIDHIDE 屏蔽模式",
-                    "accesshidhide",
-                    KEY,
-                );
-            }
-
-            // Button 1: GIH 屏蔽模式 (mutually exclusive with HIDHIDE 屏蔽模式)
-            if active_mode == switcher::ShieldMode::Gih && !transitioning {
-                let b = f.btn(x + w - 518, 58, 142, 31, "● GIH 屏蔽中", "", ROW);
-                b.ink = col(0x9ed474);
-                b.bold = true;
-            } else if transitioning {
-                f.btn(
-                    x + w - 518,
-                    58,
-                    142,
-                    31,
-                    if self.target_in_flight == Some(switcher::ShieldMode::Gih)
-                        || (self.target_in_flight.is_none()
-                            && active_mode == switcher::ShieldMode::Gih)
-                    {
-                        "正在切换 GIH…"
-                    } else {
-                        "GIH 屏蔽模式"
-                    },
-                    "",
-                    ROW,
-                )
-                .ink = col(DIM);
-            } else {
-                f.btn(
-                    x + w - 518,
-                    58,
-                    142,
-                    31,
-                    "GIH 屏蔽模式",
-                    "accesssource",
-                    KEY,
-                );
-            }
-        }
         let (state, tint) = if switcher::recovery_pending() && !transitioning {
             ("手柄访问尚未恢复 · 输出已暂停", 0xffbd62)
         } else if self.direct || is_source {
@@ -951,18 +782,12 @@ impl Panel {
     fn draw_bridge_guide(f: &mut Frame, x: i32, w: i32) {
         f.boxy(x, 185, w, 265, SURF);
         f.boxy(x, 185, w, 46, ROW);
-        f.text(x + 18, 185, w - 36, 46, "三种手柄访问模式", 15, WHITE)
+        f.text(x + 18, 185, w - 36, 46, "Steam 直连", 15, WHITE)
             .bold = true;
         for (i, (mode, route)) in [
             ("原生 HID", "实体手柄直接连接 Steam 或游戏。"),
-            (
-                "HidHide",
-                "保留原驱动，隐藏实体手柄。Studio 通过中转手柄将输入交给 Steam。",
-            ),
-            (
-                "GIH",
-                "仅限有线手柄。切换为 WinUSB 驱动后经中转手柄输入，切换时请勿拔线。",
-            ),
+            ("Steam Input", "由 Steam 处理按键、体感、模式切换和操作集。"),
+            ("虚拟输出", "全局模式可输出虚拟手柄。游戏同时读取实体手柄时可能出现重复输入。"),
         ]
         .into_iter()
         .enumerate()
@@ -1101,7 +926,7 @@ mod tests {
         assert!(!switcher::recovery_pending());
         let mut f = Frame { w: 1400, h: 880, ..Frame::default() };
         panel.draw_mode(&mut f, None, false, false);
-        for action in ["accesssource", "accesshidhide", "accessrestore", "accessrefresh"] {
+        for action in ["accessrestore", "accessrefresh"] {
             assert!(f.v.iter().any(|tile| tile.action == action), "{action}");
         }
         let expected = if panel.connected {
@@ -1114,7 +939,7 @@ mod tests {
                     "无法连接手柄访问驱动", "手柄访问尚未恢复", "恢复尚未确认"] {
             assert!(!f.v.iter().any(|t| t.label.contains(msg)), "{msg}");
         }
-        println!("Controller access panel: {expected}, four controls available");
+        println!("Controller access panel: {expected}, direct controls available");
     }
 
     #[test]
@@ -1134,19 +959,14 @@ mod tests {
             t.action.as_str(),
             "" | "accessrefresh"
                 | "accessrestore"
-                | "accessusb"
-                | "accesssource"
-                | "accesshidhide"
                 | "accessforget"
         )));
         assert!(f.v.iter().any(|t| t.label.contains("实体手柄已连接")));
         assert!(!f.v.iter().any(|t| t.label.contains("仅连接一只")));
-        for label in ["原生 HID", "HidHide", "GIH", "未检测到驱动"] {
+        for label in ["原生 HID", "Steam Input", "虚拟输出", "未检测到驱动"] {
             assert!(f.v.iter().any(|t| t.label.as_str() == label));
         }
         for (label, action) in [
-            ("GIH 屏蔽模式", "accesssource"),
-            ("HIDHIDE 屏蔽模式", "accesshidhide"),
             ("恢复直接访问", "accessrestore"),
         ] {
             assert!(
@@ -1158,12 +978,12 @@ mod tests {
 
     #[test]
     fn restore_is_always_available_and_takeover_requires_idle_hid() {
-        for (busy, direct, active, pending, allow_usb, allow_source) in [
-            (false, false, false, false, true, true),
-            (true, false, false, false, false, true),
-            (false, true, false, false, false, false),
-            (false, false, true, false, false, true),
-            (false, false, false, true, false, true),
+        for (busy, direct, active, pending, allow_usb) in [
+            (false, false, false, false, true),
+            (true, false, false, false, false),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (false, false, false, true, false),
         ] {
             let panel = Panel {
                 direct,
@@ -1182,11 +1002,7 @@ mod tests {
             assert!(f.v.iter().any(|t| t.label == "切换状态"));
             assert!(f.v.iter().any(|t| t.action == "accessrestore"));
             assert_eq!(panel.take_blocker(busy).is_none(), allow_usb);
-            assert_eq!(f.v.iter().any(|t| t.action == "accesssource"), allow_source);
-            assert_eq!(
-                f.v.iter().any(|t| t.action == "accesshidhide"),
-                allow_source
-            );
+            assert!(!f.v.iter().any(|t| matches!(t.action.as_str(), "accesssource" | "accesshidhide" | "accessusb")));
         }
     }
 
@@ -1280,10 +1096,10 @@ mod tests {
     }
 
     #[test]
-    fn all_three_mode_buttons_disable_against_double_click_during_transition() {
+    fn only_recovery_is_visible_during_transition() {
         for (target, expected_label) in [
-            (switcher::ShieldMode::Gih, "正在切换 GIH…"),
-            (switcher::ShieldMode::HidHide, "正在切换 HIDHIDE…"),
+            (switcher::ShieldMode::Gih, "恢复直接访问"),
+            (switcher::ShieldMode::HidHide, "恢复直接访问"),
             (switcher::ShieldMode::None, "正在取消屏蔽…"),
         ] {
             let panel = Panel {

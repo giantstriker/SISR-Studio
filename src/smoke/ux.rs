@@ -20,7 +20,7 @@ impl<F: FnOnce()> Drop for Restore<F> {
     }
 }
 
-fn controller_cards(w: &Studio, models: [&str; 3]) -> Vec<String> {
+fn controller_cards(w: &Studio, models: [&str; 2]) -> Vec<String> {
     w.get_tiles()
         .iter()
         .filter(|t| t.x < 189 && t.y >= w.get_frame_h() - 189)
@@ -100,7 +100,7 @@ fn touch_binding(
     redraw();
     assert!(!w.get_modal() && w.get_dirty());
     assert!(tile("qbind:中触控板触摸").label.contains('A'));
-    let models = ["DualShock 4", "DualShock 4 (HidHide)", "Xbox 360"];
+    let models = ["DualShock 4", "Xbox 360"];
     assert_eq!(controller_cards(w, models), models);
     assert_eq!(
         (w.get_mode(), w.get_target_mode(), w.get_virtual_model()),
@@ -336,7 +336,6 @@ pub(super) fn check(
         w.get_output_stage(),
         w.get_virtual_readback(),
     );
-    let relay = desk.borrow().replay_relay;
     let selection = (
         w.get_input_name(),
         w.get_trigger_index(),
@@ -345,7 +344,6 @@ pub(super) fn check(
         w.get_entry(),
     );
     let restore = Restore(Some(|| {
-        desk.borrow_mut().replay_relay = relay;
         w.set_mode(old.0);
         w.set_target_mode(old.1);
         w.set_physical_count(old.2);
@@ -420,9 +418,6 @@ pub(super) fn check(
         ("Switch 2 Pro", "L", false),
     ] {
         w.set_physical_model(pad.into());
-        // Only the presentation layer sees this relay. No device is attached.
-        let controller = crate::controller::Controller::from_name(pad).unwrap();
-        desk.borrow_mut().replay_relay = Some(controller);
         for mode in 0..3 {
             w.set_mode(mode);
             let output = crate::ps::wanted(mode) + 1;
@@ -430,8 +425,7 @@ pub(super) fn check(
             for target in [-1, (mode + 1) % 3] {
                 w.set_target_mode(target);
                 redraw();
-                let relay_label = format!("{pad} (HidHide)");
-                let models = [pad, relay_label.as_str(), crate::pads::model_name(output)];
+                let models = [pad, crate::pads::model_name(output)];
                 let cards = controller_cards(w, models);
                 assert_eq!(cards, models, "{pad} -> {mode}, pending {target}");
                 if target == -1 {
@@ -440,8 +434,8 @@ pub(super) fn check(
                             .iter()
                             .filter(|t| t.x < 189 && t.label == "已连接")
                             .count(),
-                        3,
-                        "{pad} -> {mode} should show three connected controllers"
+                        2,
+                        "{pad} -> {mode} should show two connected controllers"
                     );
                 }
                 let button = w
@@ -587,7 +581,6 @@ pub(super) fn check(
         ("Xbox 360", 2, "LB", "A"),
     ] {
         w.set_physical_model(pad.into());
-        desk.borrow_mut().replay_relay = crate::controller::Controller::from_name(pad);
         w.set_mode(mode);
         w.set_virtual_model(crate::ps::wanted(mode) + 1);
         w.set_target_mode(-1);
@@ -660,11 +653,8 @@ pub(super) fn check(
                 title.ink, title.font, title.bold, note.ink, note.font, note.bold,
             )
         };
-        assert_eq!(look("steam_polling"), look("ms_gyro_toggle"));
         assert_eq!(look("steam_polling"), look("extended_sequences"));
-        let ms_row = w.get_tiles().iter().find(|t| t.help_key == "ms_gyro_toggle" && t.h == 46).unwrap();
-        assert!(tile("steam_polling").y < ms_row.y);
-        assert!(ms_row.y < tile("extended_sequences").y);
+        assert!(tile("steam_polling").y < tile("extended_sequences").y);
         assert!(!w.get_tiles().iter().any(|t| t.action == "ms_gyro_toggle"));
         w.invoke_operate("ms_gyro_toggle".into(), 0);
         assert!(!crate::motion_ms::enabled());

@@ -22,7 +22,6 @@ use windows_sys::Win32::{
 type Res<T> = Result<T, String>;
 
 static RELEASED: AtomicBool = AtomicBool::new(false);
-static SHIELD_PREF: Mutex<Option<ShieldMode>> = Mutex::new(None);
 /// Active session mode: 0 = None, 1 = GIH (WinUSB + Virtual A + HidHide), 2 = HidHide-only (+ Virtual A).
 static ACTIVE_MODE: AtomicU8 = AtomicU8::new(0);
 static TAKING: AtomicBool = AtomicBool::new(false);
@@ -60,6 +59,7 @@ impl ShieldMode {
             Self::HidHide => "hidhide",
         }
     }
+    #[cfg(test)]
     fn from_json(v: &serde_json::Value) -> Option<Self> {
         if let Some(s) = v.get("ShieldMode").and_then(|x| x.as_str()) {
             return match s.trim().to_ascii_lowercase().as_str() {
@@ -84,6 +84,7 @@ fn shield_install(dir: &std::path::Path) -> std::io::Result<Option<String>> {
     }
 }
 
+#[cfg(test)]
 fn saved_mode(prefs: &serde_json::Value, install: Option<&str>) -> ShieldMode {
     if prefs["ShieldInstall"].as_str() != install {
         return ShieldMode::None;
@@ -92,15 +93,17 @@ fn saved_mode(prefs: &serde_json::Value, install: Option<&str>) -> ShieldMode {
 }
 
 pub fn shield_mode() -> ShieldMode {
-    let mut guard = SHIELD_PREF.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = *guard {
-        return m;
+    // Ignore legacy relay preferences without destroying recovery data.
+    ShieldMode::None
+}
+
+#[test]
+fn direct_only_rejects_relay_before_touching_drivers_or_preferences() {
+    for mode in [ShieldMode::Gih, ShieldMode::HidHide] {
+        assert!(transition_to(mode, false).is_err());
+        assert!(set_shield_mode(mode).is_err());
     }
-    let mode = shield_install(&crate::root().join("Data"))
-        .map(|id| saved_mode(&crate::desktop::prefs(), id.as_deref()))
-        .unwrap_or(ShieldMode::None);
-    *guard = Some(mode);
-    mode
+    assert!(!shield_pref_enabled());
 }
 
 fn save_shield_mode(dir: &std::path::Path, mode: ShieldMode) -> Res<()> {
@@ -120,11 +123,8 @@ fn save_shield_mode(dir: &std::path::Path, mode: ShieldMode) -> Res<()> {
 }
 
 pub fn set_shield_mode(mode: ShieldMode) -> Res<()> {
-    let mut guard = SHIELD_PREF.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(mode);
-    if mode == ShieldMode::None {
-        crate::motion_ms::set_enabled_runtime(false);
-    }
+    if mode != ShieldMode::None { return Err("当前版本仅支持 Steam 直连".into()); }
+    crate::motion_ms::set_enabled_runtime(false);
     save_shield_mode(&crate::root().join("Data"), mode)
 }
 
@@ -832,6 +832,7 @@ fn start_transition_internal(
 
 /// Automated zero-exit clean-slate background transition between `None <-> Gih <-> HidHide`.
 pub fn transition_to(target: ShieldMode, clear_archive: bool) -> Res<()> {
+    if target != ShieldMode::None { return Err("当前版本仅支持 Steam 直连".into()); }
     start_transition_internal(target, clear_archive, true)
 }
 

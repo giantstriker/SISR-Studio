@@ -27,13 +27,13 @@ fn card(f: &mut Frame, r: [i32; 4]) {
     shell.edge = col(BORDER);
     shell.radius = 8;
 }
-fn group(f: &mut Frame, r: [i32; 4], entries: [(&str, &str); 3], choice: usize, enabled: bool) {
+fn group<const N: usize>(f: &mut Frame, r: [i32; 4], entries: [(&str, &str); N], choice: usize, enabled: bool) {
     let [x, y, w, h] = r;
     let tray = f.boxy(x, y, w, h, 0x101822);
     tray.edge = col(EDGE);
     for (i, (label, key)) in entries.into_iter().enumerate() {
-        let x1 = x + 3 + (w - 6) * i as i32 / 3;
-        let x2 = x + 3 + (w - 6) * (i as i32 + 1) / 3;
+        let x1 = x + 3 + (w - 6) * i as i32 / N as i32;
+        let x2 = x + 3 + (w - 6) * (i as i32 + 1) / N as i32;
         let selected = i == choice;
         let b = f.btn(
             x1,
@@ -145,18 +145,8 @@ impl Monitor {
         let h = f.h - top - 29 - 14;
         let ready = self.live.as_ref().is_some_and(|l| l.ready);
         f.text(x, 55, 164, 30, "体感检测", 20, WHITE).bold = true;
-        // This is the selected relay policy. Changing the monitor source must
-        // never enable/disable aiming or substitute samples from another tap.
         let calibrated = crate::motion_ms::output_bias_active();
-        let (route, bg, ink) = if !crate::motion_ms::relay_passes_through() {
-            ("中转设置 · MS 空间与曲线", 0x392e20, 0xffc16a)
-        } else if crate::motion_ms::idle_bias_active() {
-            ("闲置校准已生效 · 1∶1", 0x163435, 0x74e6cd)
-        } else if calibrated {
-            ("已校准 · 保持 1∶1 增益", 0x163435, 0x74e6cd)
-        } else {
-            ("中转设置 · 六轴 1∶1 直通", 0x163435, 0x74e6cd)
-        };
+        let (route, bg, ink) = ("Steam 直连", 0x163435, 0x74e6cd);
         let badge = (width - 515).clamp(140, 204);
         f.tile(x + 168, 58, badge, 25, bg).radius = 5;
         f.text(x + 168, 58, badge, 25, route, 12, ink).align = 1;
@@ -202,13 +192,12 @@ impl Monitor {
             [x + 62, 116, 331, 32],
             [
                 ("实体手柄", "scope:physical"),
-                ("中转手柄", "scope:relay"),
                 ("虚拟输出", "scope:output"),
             ],
             match self.source {
                 Source::Physical => 0,
-                Source::Relay => 1,
-                Source::Output => 2,
+                Source::Output => 1,
+                Source::Relay => usize::MAX,
             },
             true,
         );
