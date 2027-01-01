@@ -81,7 +81,31 @@ impl Desk {
         } else {
             format!("目标 · {}", crate::pads::model_name(selected_output(u)))
         };
-        f.boxy(11, h - 139, 167, 100, ROW);
+        let bridge_online = self.replay_relay.is_some() || crate::hid::mapped::source_active()
+            || (!crate::hid::mapped::source_bridge()
+                && crate::hid::winusb::attached()
+                && crate::hid::mapped::started());
+        let bridge_taking = !bridge_online && crate::hid::switcher::taking();
+        let bridge_state = if bridge_online {
+            "已连接"
+        } else if bridge_taking {
+            "切换中"
+        } else {
+            "未启用"
+        };
+        let bridge_name = if let Some(model) = self.replay_relay.or_else(crate::hid::mapped::source_controller) {
+            format!("{} (GIH)", model.name())
+        } else if bridge_online {
+            format!("{} (GIH)", crate::pads::model_name(crate::hid::mapped::model() + 1))
+        } else if bridge_taking {
+            "正在连接".to_owned()
+        } else {
+            "未开启屏蔽".to_owned()
+        };
+        let relay = self.replay_relay.is_some() || crate::hid::mapped::source_bridge();
+        let height = if relay { 150 } else { 100 };
+        f.boxy(11, h - height - 39, 167, height, ROW);
+        if relay { f.tile(22, h - 140, 145, 1, 0x343c48); }
         f.tile(22, h - 90, 145, 1, 0x343c48);
         let physical_display = if crate::hid::winusb::physical_connected() {
             crate::hid::winusb::physical_label().unwrap_or(physical.as_str())
@@ -89,14 +113,16 @@ impl Desk {
             physical.as_str()
         };
         for (y, title, state, name, online, accent) in [
-            (h - 135, "真实手柄",
+            (h - height - 35, "真实手柄",
                 if physical_online { "已连接" } else { "未检测到" },
                 if physical_online { physical_display } else { "等待真实手柄" },
                 physical_online, CYAN),
+            (h - 135, "中转手柄", bridge_state, bridge_name.as_str(),
+                bridge_online || bridge_taking, 0x7cb7ff),
             (h - 85, "虚拟输出手柄", virtual_status,
                 if virtual_online { crate::pads::model_name(virtual_id) } else { target.as_str() },
                 virtual_online, 0xabe98e),
-        ] {
+        ].into_iter().enumerate().filter_map(|(i, card)| (relay || i != 1).then_some(card)) {
             let tone = if !online { DIM } else if state == "已连接" { accent } else { 0xf1a742 };
             f.dot(21, y + 7, tone);
             f.text(34, y, 76, 20, title, 11, accent);
@@ -173,16 +199,34 @@ impl Desk {
             .font = 11;
         }
         {
+            let shield_ready =
+                crate::hid::mapped::source_bridge() && crate::hid::winusb::output_ready();
             let (badge, ink, width) = if game {
                 ("● 原生手柄直连", if u.get_physical_count() > 0 {0x9ed474} else {DIM}, 108)
             } else if crate::hid::switcher::restoring() {
                 ("● 正在清理旧屏蔽…", CYAN, 134)
+            } else if crate::hid::switcher::taking() && !shield_ready {
+                if crate::hid::switcher::is_hidhide_only() {
+                    ("● 正在启动 HIDHIDE…", CYAN, 146)
+                } else {
+                    ("● 正在启动 GIH 屏蔽…", CYAN, 146)
+                }
             } else if crate::hid::switcher::transitioning() {
                 ("● 正在切换模式…", CYAN, 122)
             } else if u.get_stopping() {
                 ("● 正在重置映射…", DIM, 114)
             } else if running && (u.get_output_active() || u.get_output_stage() == 4) {
-                ("● 映射运行中", 0x9ed474, 98)
+                if crate::hid::switcher::is_hidhide_only() {
+                    ("● HIDHIDE 屏蔽运行中", 0x9ed474, 152)
+                } else if self.replay_relay.is_some() || crate::hid::mapped::source_bridge() {
+                    if self.replay_relay.is_none() && !crate::hid::winusb::physical_connected() {
+                        ("● GIH 预备屏蔽 · 待插手柄", CYAN, 168)
+                    } else {
+                        ("● GIH 屏蔽运行中", 0x9ed474, 128)
+                    }
+                } else {
+                    ("● 映射运行中", 0x9ed474, 98)
+                }
             } else {
                 if running { ("● 正在连接映射…", CYAN, 114) } else { ("全局输出已停止", DIM, 112) }
             };

@@ -133,6 +133,11 @@ fn chart(f: &mut Frame, r: [i32; 4], gyro: bool, seconds: i32) -> (i32, i32) {
 
 impl Monitor {
     pub(in crate::desktop) fn panel(&mut self, f: &mut Frame, u: &Studio) {
+        let relay = crate::hid::mapped::source_bridge();
+        if !relay && self.source == Source::Relay {
+            self.stop(u);
+            *self = Self::default();
+        }
         let live = self.live.is_some();
         let x = 209;
         let edge = f.w - 20;
@@ -145,8 +150,20 @@ impl Monitor {
         let h = f.h - top - 29 - 14;
         let ready = self.live.as_ref().is_some_and(|l| l.ready);
         f.text(x, 55, 164, 30, "体感检测", 20, WHITE).bold = true;
+        // This is the selected relay policy. Changing the monitor source must
+        // never enable/disable aiming or substitute samples from another tap.
         let calibrated = crate::motion_ms::output_bias_active();
-        let (route, bg, ink) = ("Steam 直连", 0x163435, 0x74e6cd);
+        let (route, bg, ink) = if !relay {
+            ("Steam 直连", 0x163435, 0x74e6cd)
+        } else if !crate::motion_ms::relay_passes_through() {
+            ("中转设置 · MS 空间与曲线", 0x392e20, 0xffc16a)
+        } else if crate::motion_ms::idle_bias_active() {
+            ("闲置校准已生效 · 1∶1", 0x163435, 0x74e6cd)
+        } else if calibrated {
+            ("已校准 · 保持 1∶1 增益", 0x163435, 0x74e6cd)
+        } else {
+            ("中转设置 · 六轴 1∶1 直通", 0x163435, 0x74e6cd)
+        };
         let badge = (width - 515).clamp(140, 204);
         f.tile(x + 168, 58, badge, 25, bg).radius = 5;
         f.text(x + 168, 58, badge, 25, route, 12, ink).align = 1;
@@ -187,20 +204,15 @@ impl Monitor {
         run.bold = true;
         run.radius = 5;
         f.text(x, 116, 64, 32, "数据源", 12, SOFT);
-        group(
-            f,
-            [x + 62, 116, 331, 32],
-            [
-                ("实体手柄", "scope:physical"),
-                ("虚拟输出", "scope:output"),
-            ],
-            match self.source {
-                Source::Physical => 0,
-                Source::Output => 1,
-                Source::Relay => usize::MAX,
-            },
-            true,
-        );
+        let rect = [x + 62, 116, 331, 32];
+        let physical = ("实体手柄", "scope:physical");
+        let output = ("虚拟输出", "scope:output");
+        if relay {
+            group(f, rect, [physical, ("中转手柄", "scope:relay"), output],
+                match self.source { Source::Physical => 0, Source::Relay => 1, Source::Output => 2 }, true);
+        } else {
+            group(f, rect, [physical, output], usize::from(self.source == Source::Output), true);
+        }
         let multiple = self.live.as_ref().is_some_and(|a| a.capture.devices > 1);
         if multiple {
             secondary(f, x + 402, 116, 91, "下一只", "scope:next", true);

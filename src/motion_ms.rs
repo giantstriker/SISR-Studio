@@ -992,7 +992,7 @@ fn route_state() -> u64 {
     #[cfg(test)]
     let on = opted_in(&Value::Null);
     #[cfg(not(test))]
-    let on = opted_in(&crate::desktop::prefs()) && crate::hid::switcher::shield_pref_enabled();
+    let on = opted_in(&crate::desktop::prefs()) && crate::hid::switcher::shield_mode().uses_relay();
     let initial = 2 | u64::from(on);
     // A late first reader must never undo a concurrent settings change.
     match MS_ROUTE.compare_exchange(0, initial, Ordering::AcqRel, Ordering::Acquire) {

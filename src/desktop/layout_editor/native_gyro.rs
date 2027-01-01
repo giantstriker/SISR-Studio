@@ -28,10 +28,10 @@ pub(super) fn direct() -> bool {
     !crate::motion_ms::enabled()
         && !mapped::source_bridge()
         && !winusb::attached()
-        && !switcher::shield_pref_enabled()
+        && !switcher::shield_mode().uses_relay()
         && !switcher::transitioning()
         && !switcher::recovery_pending()
-        && switcher::active_shield_mode() == switcher::ShieldMode::None
+        && !switcher::active_shield_mode().uses_relay()
 }
 
 // Build a single undoable change. Node resolves the active group again after

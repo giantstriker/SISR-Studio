@@ -239,6 +239,7 @@ pub(crate) fn choose(id: &str) -> Result<(), String> {
     if hid::mapped::source_bridge()
         || hid::switcher::transitioning()
         || hid::switcher::taking()
+        || hid::switcher::is_hidhide_only()
         || hid::switcher::restoring()
     {
         return Err("请先在手柄访问中恢复直接访问，再切换真实手柄".into());

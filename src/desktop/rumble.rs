@@ -313,21 +313,23 @@ impl Desk {
             DIM,
         )
         .align = 2;
-        let w = (width - 12) / 2;
-        for (i, (channel, name, detail)) in [
-            (0, "真实手柄", "接收输入报告"),
-            (2, "虚拟手柄", "提交输出报告"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = left + i as i32 * (w + 12);
+        let bridge = crate::hid::mapped::source_bridge();
+        let w = if bridge { (width - 24) / 3 } else { (width - 12) / 2 };
+        for (i, (name, detail)) in [
+            ("真实手柄", "接收输入报告"),
+            ("中转手柄", "写入中转通道"),
+            ("虚拟手柄", "提交输出报告"),
+        ].into_iter().enumerate() {
+            if !bridge && i == 1 { continue; }
+            let column = if !bridge && i == 2 { 1 } else { i };
+            let x = left + column as i32 * (w + 12);
             let y = bottom + 44;
             f.boxy(x, y, w, 76, SURF);
             f.text(x + 15, y + 9, 125, 26, name, 14, WHITE).bold = true;
             f.text(x + 15, y + 37, 139, 24, detail, 12, DIM);
-            let hz = sample.rates[channel].filter(|_| match channel {
+            let hz = sample.rates[i].filter(|_| match i {
                 0 => online,
+                1 => bridge,
                 _ => u.get_virtual_model() > 0,
             });
             f.text(

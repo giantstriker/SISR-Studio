@@ -1010,7 +1010,7 @@ pub(super) fn draw_banner(f: &mut Frame, x: i32, y: i32, w: i32) {
     } else {
         (
             0xf19645,
-            "当前未开启屏蔽模式 · 参数已实时保存，开启「手柄访问 -> GIH 屏蔽模式 / HIDHIDE 屏蔽模式」后由中转手柄执行".into(),
+            "当前未使用 GIH 中转 · 参数已保存，启用 GIH 后可使用 MS 曲线".into(),
         )
     };
 

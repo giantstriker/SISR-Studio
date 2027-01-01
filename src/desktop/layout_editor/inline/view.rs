@@ -257,6 +257,9 @@ impl Desk {
                     button.help_key = "nativegyro".into();
                 }
                 y += 34;
+            } else if !u.get_game_mode() && crate::hid::switcher::shield_mode().uses_relay() {
+                f.btn(x, y, WIDTH, 29, "关闭屏蔽并切换到 Steam 直连", "gyro_direct", KEY);
+                y += 35;
             }
         }
         if panel.mode == "mouse_region" {

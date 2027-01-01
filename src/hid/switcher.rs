@@ -22,7 +22,8 @@ use windows_sys::Win32::{
 type Res<T> = Result<T, String>;
 
 static RELEASED: AtomicBool = AtomicBool::new(false);
-/// Active session mode: 0 = None, 1 = GIH (WinUSB + Virtual A + HidHide), 2 = HidHide-only (+ Virtual A).
+static SHIELD_PREF: Mutex<Option<ShieldMode>> = Mutex::new(None);
+/// Active session mode: 0 = None, 1 = GIH (WinUSB + Virtual A + HidHide), 2 = HidHide with native Steam input.
 static ACTIVE_MODE: AtomicU8 = AtomicU8::new(0);
 static TAKING: AtomicBool = AtomicBool::new(false);
 static STARTING: AtomicBool = AtomicBool::new(false);
@@ -52,6 +53,9 @@ pub enum ShieldMode {
 }
 
 impl ShieldMode {
+    pub(crate) fn uses_relay(self) -> bool {
+        self == Self::Gih
+    }
     fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -59,7 +63,6 @@ impl ShieldMode {
             Self::HidHide => "hidhide",
         }
     }
-    #[cfg(test)]
     fn from_json(v: &serde_json::Value) -> Option<Self> {
         if let Some(s) = v.get("ShieldMode").and_then(|x| x.as_str()) {
             return match s.trim().to_ascii_lowercase().as_str() {
@@ -84,7 +87,6 @@ fn shield_install(dir: &std::path::Path) -> std::io::Result<Option<String>> {
     }
 }
 
-#[cfg(test)]
 fn saved_mode(prefs: &serde_json::Value, install: Option<&str>) -> ShieldMode {
     if prefs["ShieldInstall"].as_str() != install {
         return ShieldMode::None;
@@ -93,17 +95,15 @@ fn saved_mode(prefs: &serde_json::Value, install: Option<&str>) -> ShieldMode {
 }
 
 pub fn shield_mode() -> ShieldMode {
-    // Ignore legacy relay preferences without destroying recovery data.
-    ShieldMode::None
-}
-
-#[test]
-fn direct_only_rejects_relay_before_touching_drivers_or_preferences() {
-    for mode in [ShieldMode::Gih, ShieldMode::HidHide] {
-        assert!(transition_to(mode, false).is_err());
-        assert!(set_shield_mode(mode).is_err());
+    let mut guard = SHIELD_PREF.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = *guard {
+        return m;
     }
-    assert!(!shield_pref_enabled());
+    let mode = shield_install(&crate::root().join("Data"))
+        .map(|id| saved_mode(&crate::desktop::prefs(), id.as_deref()))
+        .unwrap_or(ShieldMode::None);
+    *guard = Some(mode);
+    mode
 }
 
 fn save_shield_mode(dir: &std::path::Path, mode: ShieldMode) -> Res<()> {
@@ -114,7 +114,7 @@ fn save_shield_mode(dir: &std::path::Path, mode: ShieldMode) -> Res<()> {
         } else if let Some(obj) = j.as_object_mut() {
             obj.remove("ShieldInstall");
         }
-        if mode == ShieldMode::None {
+        if !mode.uses_relay() {
             crate::motion_ms::record_route(j, false);
         }
         j["ShieldMode"] = mode.as_str().into();
@@ -123,8 +123,11 @@ fn save_shield_mode(dir: &std::path::Path, mode: ShieldMode) -> Res<()> {
 }
 
 pub fn set_shield_mode(mode: ShieldMode) -> Res<()> {
-    if mode != ShieldMode::None { return Err("当前版本仅支持 Steam 直连".into()); }
-    crate::motion_ms::set_enabled_runtime(false);
+    let mut guard = SHIELD_PREF.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(mode);
+    if !mode.uses_relay() {
+        crate::motion_ms::set_enabled_runtime(false);
+    }
     save_shield_mode(&crate::root().join("Data"), mode)
 }
 
@@ -332,12 +335,11 @@ fn launch(take: bool, cloak_hid: Option<&str>, hidhide_only: bool) -> Res<OwnedH
         }
         if hidhide_only {
             cmd.push_str(" --hidhide-only --allow-unplugged");
-            let studio_exe = std::env::current_exe()
-                .map_err(|e| format!("无法读取当前程序路径 · {e}"))?;
-            let studio_str = studio_exe
-                .to_str()
-                .ok_or_else(|| "当前程序路径包含无效字符".to_string())?;
-            cmd.push_str(&format!(" --allow-exe \"{studio_str}\""));
+            // Native HidHide needs the same physical device visible to both
+            // Steam Input and Studio. Never add the mapping helper here.
+            for app in super::session::applications()? {
+                cmd.push_str(&format!(" --allow-exe \"{app}\""));
+            }
         } else {
             if cloak_hid.is_some()
                 || (!super::has_physical_usb_pad() && super::has_known_devices())
@@ -619,14 +621,18 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
     if super::winusb::input_stopped() {
         return Err("映射已暂停，请先开启映射再启用屏蔽。".into());
     }
-    crate::engine::verified("GIH.Mapped.exe")?;
     crate::engine::verified("GIH.Switch.exe")?;
     let hidhide_only = target == ShieldMode::HidHide;
     ACTIVE_MODE.store(if hidhide_only { 2 } else { 1 }, SeqCst);
-    super::mapped::prime_source();
-    super::mapped::enable_source_bridge();
-    STARTING.store(true, SeqCst);
-    TAKING.store(true, SeqCst);
+    // TAKING owns the HID reader and blocks native output. A HidHide
+    // lease is tracked by ACTIVE_MODE and ACTIVE_LEASE only.
+    if target.uses_relay() {
+        crate::engine::verified("GIH.Mapped.exe")?;
+        super::mapped::prime_source();
+        super::mapped::enable_source_bridge();
+        STARTING.store(true, SeqCst);
+        TAKING.store(true, SeqCst);
+    }
     // Keep STARTING=true before clearing RESTORING so suspend_hid() stays continuously true.
     RESTORING.store(false, SeqCst);
 
@@ -643,7 +649,7 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
     let event = confirmation_with_retry()?;
     let applied = named_confirmation("Applied")?;
     note(if hidhide_only {
-        "正在应用新模式：HIDHIDE 免换驱动屏蔽 + 中转手柄…"
+        "正在应用 HidHide 屏蔽 · Steam 直连…"
     } else {
         "正在应用新模式：GIH WinUSB 截流 + 中转手柄 + HidHide…"
     });
@@ -654,7 +660,7 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
     super::nudge_scan();
 
     let result = wait_for_shield(&child, &event, &applied, Duration::from_secs(90), || {
-        STEAM_READY.load(SeqCst) || super::winusb::output_ready_live()
+        hidhide_only || STEAM_READY.load(SeqCst) || super::winusb::output_ready_live()
     });
     let armed = result.is_ok();
     if !armed {
@@ -703,7 +709,7 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
     if let Err(failure) = result {
         // The helper may already have cloaked the physical pad. Wait for
         // its rollback and verify native access before allowing any output.
-        note("中转手柄未就绪，正在恢复直接访问…");
+        note("屏蔽未确认，正在恢复直接访问…");
         scrub_clean_slate(true, true)
             .map_err(|e| format!("{failure} · {e}"))?;
         RECOVERY_PENDING.store(false, SeqCst);
@@ -713,12 +719,12 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
     }
     let live = ACTIVE_LEASE.lock().unwrap_or_else(|e| e.into_inner())
         .as_ref().is_some_and(|task| !task.is_finished());
-    if !live || recovery_pending() || !taking() || active_shield_mode() != target {
+    if !live || recovery_pending() || taking() != target.uses_relay() || active_shield_mode() != target {
         return Err("驱动助手在准备阶段退出，未确认屏蔽生效".into());
     }
-    super::winusb::refresh_output_ready();
+    if target.uses_relay() { super::winusb::refresh_output_ready(); }
     note(if hidhide_only {
-        "HIDHIDE 屏蔽与中转手柄已就绪 · 免换驱动运行中"
+        "HidHide 屏蔽已就绪 · Steam 直连"
     } else {
         "WinUSB 中转手柄已就绪 · 正在由 HidHide 屏蔽"
     });
@@ -832,7 +838,6 @@ fn start_transition_internal(
 
 /// Automated zero-exit clean-slate background transition between `None <-> Gih <-> HidHide`.
 pub fn transition_to(target: ShieldMode, clear_archive: bool) -> Res<()> {
-    if target != ShieldMode::None { return Err("当前版本仅支持 Steam 直连".into()); }
     start_transition_internal(target, clear_archive, true)
 }
 
@@ -894,7 +899,7 @@ pub fn take_layout(text: &str, model: i32) -> Res<()> {
 
 pub(crate) fn begin(layout: super::layout::Layout) -> Res<()> {
     super::mapped::require_idle()?;
-    if taking() || restoring() || TRANSITIONING.load(SeqCst) || recovery_pending() {
+    if taking() || is_hidhide_only() || restoring() || TRANSITIONING.load(SeqCst) || recovery_pending() {
         return Err("请等待驱动切换结束".into());
     }
     crate::engine::verified("GIH.Mapped.exe")?;
@@ -984,6 +989,13 @@ mod tests {
     }
 
     #[test]
+    fn only_gih_requires_relay() {
+        assert!(ShieldMode::Gih.uses_relay());
+        assert!(!ShieldMode::HidHide.uses_relay());
+        assert!(!ShieldMode::None.uses_relay());
+    }
+
+    #[test]
     fn shield_preferences_share_a_transaction_with_other_settings() {
         use std::fs;
         let dir = std::env::temp_dir().join(format!("sisr-pref-{}-{}", std::process::id(), crate::version()));
@@ -999,6 +1011,7 @@ mod tests {
                 });
             }
         });
+        crate::desktop::update_settings(&dir, |j| crate::motion_ms::record_route(j, true)).unwrap();
         save_shield_mode(&dir, ShieldMode::HidHide).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(ShieldMode::from_json(&json), Some(ShieldMode::HidHide));

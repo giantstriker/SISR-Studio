@@ -275,8 +275,10 @@ impl Monitor {
         match id {
             "start" if self.live.is_none() => self.begin(u, owner),
             "stop" => self.stop(u),
-            "physical" | "output" => {
+            "relay" if !crate::hid::mapped::source_bridge() => return,
+            "physical" | "relay" | "output" => {
                 let src = match id {
+                    "relay" => Source::Relay,
                     "output" => Source::Output,
                     _ => Source::Physical,
                 };

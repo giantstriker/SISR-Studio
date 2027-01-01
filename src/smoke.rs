@@ -1176,7 +1176,8 @@ pub(super) fn run(
             use slint::Model;
             assert_eq!(w.get_page(), 6);
             assert!(!desk.borrow().motion_running());
-            assert!(!w.get_tiles().iter().any(|t| t.action == "scope:relay"));
+            let policy = "Steam 直连";
+            assert!(!w.get_tiles().iter().any(|t| t.action == "scope:relay" || t.label == "中转手柄"));
             for key in ["start", "physical", "output", "top", "side", "auto", "12"] {
                 assert!(w.get_tiles().iter().any(|t| t.action == format!("scope:{key}").as_str()));
             }
@@ -1185,7 +1186,7 @@ pub(super) fn run(
                 w.invoke_operate(format!("scope:{key}").into(), 0);
                 assert!(!desk.borrow().motion_running());
                 assert_eq!(motion_ms::enabled(), launch_ms);
-                assert!(w.get_tiles().iter().any(|t| t.label == "Steam 直连"));
+                assert!(w.get_tiles().iter().any(|t| t.label == policy));
             }
             w.invoke_operate("scope:start".into(), 0);
             assert!(desk.borrow().motion_running());
@@ -1333,8 +1334,9 @@ pub(super) fn run(
         use slint::Model;
         let tiles = w.get_tiles();
         let mut last = 0;
-        for action in ["steamdir", "backupdir", "confirm", "gamepanel", "steam_polling", "extended_sequences"] {
-            let tile = tiles.iter().find(|t| t.action == action).expect("missing setting");
+        for action in ["steamdir", "backupdir", "confirm", "gamepanel", "steam_polling", "ms_gyro_toggle", "extended_sequences"] {
+            let tile = tiles.iter().find(|t| t.action == action ||
+                (action == "ms_gyro_toggle" && t.help_key == action && t.h == 46)).expect("missing setting");
             assert!(tile.y > last && tile.x >= 189 && tile.x + tile.w <= w.get_frame_w());
             last = tile.y + tile.h;
             assert!(last <= w.get_frame_h() - 29);

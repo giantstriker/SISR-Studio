@@ -35,7 +35,7 @@ impl Desk {
             if since.elapsed() >= std::time::Duration::from_secs(15) {
                 PAUSE.set(PauseStatus::Idle);
                 crate::hid::winusb::stop_input(true);
-                notify(u, -1, "手柄访问尚未恢复 · 输出已暂停");
+                notify(u, -1, "中转手柄未就绪，映射仍暂停，请重新连接后重试");
             }
             return;
         }
@@ -709,7 +709,8 @@ impl Desk {
                 }
                 remember(u, "GameMode", game);
                 if k == "global" && crate::engine::steam_session() {
-                    if !u.get_running() {
+                    let shielding = self.access.enter_global_mode(u);
+                    if !shielding && !u.get_running() {
                         u.set_paused(false);
                         if !crate::hid::mapped::source_bridge() {
                             self.prepare_access(u);
@@ -1799,6 +1800,11 @@ impl Desk {
                 }
                 set_kbm_block_real_enabled(next);
             }
+            "gyro_direct" if u.get_page() == 0 && !u.get_game_mode()
+                && u.get_input_name() == "陀螺仪" =>
+            {
+                self.access.process(u, "accessrecover", &self.pending_mode, None)?;
+            }
             "ms_gyro_toggle" => {
                 if !super::maintenance_view::ms_switch_available() {
                     return Ok(());
@@ -1891,7 +1897,7 @@ impl Desk {
                     if !components::needs_driver(ready, k.starts_with("repair")) {
                         return Ok(());
                     }
-                    if crate::hid::switcher::taking() || crate::hid::switcher::transitioning()
+                    if crate::hid::switcher::taking() || crate::hid::switcher::is_hidhide_only() || crate::hid::switcher::transitioning()
                         || crate::hid::switcher::restoring() || crate::hid::kbm_guard::remaining_secs() > 0
                     {
                         return Err("请先恢复直接访问并结束键鼠屏蔽，再安装驱动。".into());
@@ -1921,10 +1927,18 @@ impl Desk {
                     }
                 }
             }
-            "accessrelease" | "accessrefresh" | "accessrestore" | "accessrecover" | "accessforget"
+            "accessenable" | "accessrelease" | "accessrefresh" | "accessusb" | "accessrestore"
+            | "accesssource" | "accesshidhide" | "accessrecover" | "accessforget"
                 if u.get_page() == 1 =>
             {
-                self.access.process(u, k, &self.pending_mode, None)?;
+                let snapshot = if k == "accessusb" {
+                    let editor = state.borrow();
+                    editor.path.as_ref().map(|_| editor.profile.text.clone())
+                } else {
+                    None
+                };
+                self.access
+                    .process(u, k, &self.pending_mode, snapshot.as_deref())?;
             }
             "ok" if !self.edit.is_empty() => {
                 let cmd = self.edit_cmd.clone();
