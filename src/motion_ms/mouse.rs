@@ -428,3 +428,6 @@ mod tests {
         assert_eq!(total, 25);
     }
 }
+
+#[cfg(test)]
+mod replay;
