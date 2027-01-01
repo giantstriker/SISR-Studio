@@ -383,6 +383,13 @@ impl Desk {
         {
             return Err("设置项已变动，请重新选择".into());
         }
+        if op == "nativegyro" && panel.group == "gyro" && native_gyro::supports(&panel.mode) {
+            let edit = Edit::NativeGyro(Zone::source("gyro"), index);
+            let selection = Selection::read(u);
+            apply_change(u, state, set, |p| edit.apply(p, set))?;
+            selection.restore(u);
+            return Ok(());
+        }
         if op == "binding" {
             let page = panel.commands.get(index).ok_or("选项无效")?.1.clone();
             self.open_layout(u, state, "bindings")?;

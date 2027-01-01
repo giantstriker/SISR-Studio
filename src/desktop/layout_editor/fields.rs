@@ -242,6 +242,12 @@ impl Context<'_> {
             };
             l.row(tr("组合键修饰键"), note, buttons);
         }
+        if !press && source.ends_with("gyro") && native_gyro::supports(mode) && native_gyro::direct() {
+            let controls = native_gyro::LABELS.iter().enumerate().map(|(i, label)| {
+                Button::new(tr(label), Op::Modify(Edit::NativeGyro(base.zone.clone(), i)))
+            }).collect();
+            l.row(tr("Steam 直连 · 防抖与加速"), tr("仅调整当前组，可撤销"), controls);
+        }
         let props = self.get(&section);
         let seen = self.each_field(&section, &fields, |path, f| {
             if self.get(path).is_some_and(|e| e.value.is_none()) {

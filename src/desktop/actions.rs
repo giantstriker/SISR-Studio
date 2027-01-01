@@ -1800,6 +1800,11 @@ impl Desk {
                 }
                 set_kbm_block_real_enabled(next);
             }
+            "gyro_direct" if u.get_page() == 0 && !u.get_game_mode()
+                && u.get_input_name() == "陀螺仪" =>
+            {
+                self.access.process(u, "accessrecover", &self.pending_mode, None)?;
+            }
             "ms_gyro_toggle" => {
                 if !super::maintenance_view::ms_switch_available() {
                     return Ok(());

@@ -19,6 +19,7 @@ mod inline;
 pub(super) use inline::Inline;
 mod help;
 mod icons;
+mod native_gyro;
 mod overview;
 mod pages;
 mod shift_key;
@@ -74,6 +75,7 @@ enum Ask {
 
 #[derive(Clone)]
 enum Edit {
+    NativeGyro(Zone, usize),
     Put(Node, String),
     Delete(Node),
     Move(Node, Node),

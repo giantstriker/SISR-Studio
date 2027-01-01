@@ -246,6 +246,20 @@ impl Desk {
         if visible <= 0 {
             return;
         }
+        if panel.group == "gyro" && native_gyro::supports(&panel.mode) {
+            if native_gyro::direct() {
+                f.text(x, y, WIDTH, 26, "Steam 直连 · 防抖与加速", 14, CYAN).bold = true;
+                y += 28;
+                for (i, label) in native_gyro::LABELS.iter().enumerate() {
+                    f.btn(x + i as i32 * 102, y, 97, 28, *label,
+                        format!("inline:nativegyro:{}:{i}", panel.revision), KEY).font = 12;
+                }
+                y += 34;
+            } else if !u.get_game_mode() && crate::hid::switcher::shield_pref_enabled() {
+                f.btn(x, y, WIDTH, 29, "关闭屏蔽并切换到 Steam 直连", "gyro_direct", KEY);
+                y += 35;
+            }
+        }
         if panel.mode == "mouse_region" {
             f.btn(
                 x,

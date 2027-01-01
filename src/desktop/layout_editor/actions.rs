@@ -5,6 +5,12 @@ impl Edit {
         let root = crate::vdf::read(&p.text)?;
         let pre = layout::preset(&root, p, i)?;
         match self {
+            Edit::NativeGyro(zone, preset) => {
+                if !native_gyro::direct() {
+                    return Err("请先恢复 Steam 直连，再应用体感预设".into());
+                }
+                native_gyro::apply(p, i, zone, *preset)
+            }
             Edit::Put(n, value) => {
                 let section = n.parent();
                 let chord = section.parent().key().eq_ignore_ascii_case("chord");
