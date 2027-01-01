@@ -24,6 +24,18 @@ impl Model for Tiles {
 }
 
 impl Tiles {
+    pub(super) fn patch(&self, start: usize, next: &mut [Tile]) {
+        for (i, tile) in next.iter_mut().enumerate() {
+            let row = start + i;
+            {
+                let mut rows = self.rows.borrow_mut();
+                if rows[row] == *tile { continue; }
+                std::mem::swap(&mut rows[row], tile);
+            }
+            self.notify.row_changed(row);
+        }
+    }
+
     pub(super) fn submit(&self, next: Vec<Tile>) -> Vec<Tile> {
         // Publish before notifying. A notification may synchronously read
         // the model, so never keep a RefCell borrow across one.
@@ -70,4 +82,13 @@ fn tile_edits_append_remove_and_replace_without_reordering() {
         assert_eq!(model.iter().map(|t| t.x).collect::<Vec<_>>(), row);
         assert!(model.row_data(row.len()).is_none());
     }
+}
+
+#[test]
+fn travel_patch_keeps_adjacent_controls_in_place() {
+    let model = Tiles::default();
+    let tile = |x| Tile { x, ..Default::default() };
+    model.submit(vec![tile(1), tile(2), tile(3), tile(4)]);
+    model.patch(1, &mut [tile(20), tile(3)]);
+    assert_eq!(model.iter().map(|t| t.x).collect::<Vec<_>>(), [1, 20, 3, 4]);
 }

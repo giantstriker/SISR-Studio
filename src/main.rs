@@ -772,6 +772,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let weak = w.as_weak();
+    let meter_view = Rc::new(std::cell::OnceCell::<std::rc::Weak<RefCell<desktop::Desk>>>::new());
+    let meter_target = meter_view.clone();
     let eng = engine.clone();
     timer.start(
         slint::TimerMode::Repeated,
@@ -826,6 +828,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 crate::ui_watch::mark(crate::ui_watch::Phase::Preview);
                 signals.tick(&w, pads.as_ref(),reports.as_ref());
                 live_rows::tick(&w);
+                if w.get_page() == 5 && !w.get_modal() && !w.get_covered()
+                    && let Some(view) = meter_target.get().and_then(std::rc::Weak::upgrade)
+                    && let Ok(mut view) = view.try_borrow_mut()
+                {
+                    view.refresh_travel(&w);
+                }
                 crate::ui_watch::mark(crate::ui_watch::Phase::Events);
             }
         },
@@ -1413,6 +1421,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (desk, draw_timer) = desktop::wire(&w, state.clone(), timeline_ref, live, files.clone(), destinations.clone(), menu_pending);
     desk.borrow_mut().fixture_settings = fixture_settings;
     let weak = w.as_weak();
+    let _ = meter_view.set(Rc::downgrade(&desk));
     let access = Rc::downgrade(&desk);
     let eng = engine.clone();
     w.on_toggle(move || {

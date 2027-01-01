@@ -1606,6 +1606,8 @@
     "写入中转通道": "Relay writes",
     "未启用中转": "Relay off",
     "提交输出报告": "Submitted",
+    "近 5 秒峰值": "5 s peak",
+    "每秒报告数 · 虚拟输出随映射变化，非 USB 轮询频率": "Reports per second · Virtual output varies with mapped input, independent of USB polling",
     "0% 关闭 · 最高 800%": "0% off · Max 800%",
     "切换时振动提示": "Vibrate on change",
     "游戏模式由游戏控制": "Controlled by game",

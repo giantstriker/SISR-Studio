@@ -21,6 +21,7 @@ pub struct Reading {
     pub axes: [i16; 4],
     pub triggers: [u8; 2],
     pub rates: [Option<u32>; 3],
+    pub peaks: [Option<u32>; 3],
 }
 #[derive(Default)]
 struct Meter {
@@ -31,6 +32,7 @@ struct Meter {
     recent: Option<Instant>,
     sdl: [u8; 2],
     reading: Reading,
+    history: std::collections::VecDeque<(Instant, [Option<u32>; 3])>,
 }
 impl Meter {
     fn tick(&mut self, now: Instant, counts: [u64; 3], route: (u64, bool, i32, bool)) {
@@ -39,6 +41,8 @@ impl Meter {
             self.counts = counts;
             self.route = route;
             self.reading.rates = [None; 3];
+            self.history.clear();
+            self.reading.peaks = [None; 3];
             self.recent = None;
             self.last_rx = counts[0];
         }
@@ -52,6 +56,14 @@ impl Meter {
                 let n = counts[i].saturating_sub(self.counts[i]);
                 (n > 0 && dt < Duration::from_secs(3))
                     .then(|| (n as f64 / dt.as_secs_f64()).round() as u32)
+            });
+            if dt >= Duration::from_secs(3) {
+                self.history.clear();
+            }
+            self.history.push_back((now, self.reading.rates));
+            self.history.retain(|(at, _)| now.duration_since(*at) < Duration::from_secs(5));
+            self.reading.peaks = std::array::from_fn(|i| {
+                self.history.iter().filter_map(|(_, rates)| rates[i]).max()
             });
             self.counts = counts;
             self.start = Some(now);
@@ -107,4 +119,20 @@ fn rates_are_elapsed_time_based_and_reset_on_switch() {
         (2, false, 2, false),
     );
     assert_eq!(m.reading.rates, [None; 3]);
+}
+
+#[test]
+fn peak_expires_without_changing_current_rate() {
+    let mut meter = Meter::default();
+    let t = Instant::now();
+    for i in 0..=6 {
+        let writes = if i == 0 { 0 } else { 900 + (i - 1) * 200 };
+        meter.tick(t + Duration::from_secs(i), [0, 0, writes], (1, false, 1, false));
+        if i >= 2 {
+            assert_eq!(meter.reading.rates[2], Some(200));
+            assert_eq!(meter.reading.peaks[2], Some(if i < 6 { 900 } else { 200 }));
+        }
+    }
+    meter.tick(t + Duration::from_secs(7), [0, 0, 5000], (1, false, 2, false));
+    assert_eq!(meter.reading.peaks, [None; 3]);
 }

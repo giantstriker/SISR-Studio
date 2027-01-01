@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 const SDL: &str = "8B2FA39BB73EB72431AFE9DD3599D1E36CCB95973CDB9DBBA8450464CC6DA9D1";
-const CORE: &str = "1321015F3336906C65FC9E10CB106F3C1D1E2121B00E9C276B2D8154330CA3FD";
+const CORE: &str = "C493160E17FA4B95F34A5B825314CFFE35D14ED5495D32826D335DD58C529354";
 pub(crate) mod output;
 // The embedded endpoint admits exactly one gamepad and rejects both HID
 // keyboard and mouse. Native Steam keyboard and mouse output is independent.

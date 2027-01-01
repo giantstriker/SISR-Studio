@@ -174,6 +174,37 @@ impl Desk {
 
         f.text(left, 269, half, 30, relay, 13, CYAN);
         let sample = crate::detection::read(u.get_virtual_model());
+        let start = f.v.len();
+        Self::travel(f, u, sample);
+        self.travel_range.set(Some((start, f.v.len() - start, f.w, f.h)));
+        self.travel_reading.set(Some(sample));
+    }
+
+    // Called after the existing 16 ms pad poll. Keep the shell, vibration
+    // controls and their active pointer delegates out of the fast path.
+    pub(crate) fn refresh_travel(&mut self, u: &Studio) {
+        let Some((start, count, w, h)) = self.travel_range.get() else { return };
+        if (w, h) != (u.get_frame_w().max(1120), u.get_frame_h().max(720)) { return; }
+        let sample = crate::detection::read(u.get_virtual_model());
+        if self.travel_reading.get() == Some(sample) { return; }
+        let mut f = Frame { w, h, v: std::mem::take(&mut self.travel_tiles) };
+        Self::travel(&mut f, u, sample);
+        if f.v.len() == count {
+            super::Theme::current(u).finish(&mut f.v);
+            self.tiles.patch(start, &mut f.v);
+            self.travel_reading.set(Some(sample));
+        } else {
+            self.last.clear();
+        }
+        f.v.clear();
+        self.travel_tiles = f.v;
+    }
+
+    fn travel(f: &mut Frame, u: &Studio, sample: crate::detection::Reading) {
+        let left = ((f.w + 189 - 1160) / 2).max(209);
+        let width = (f.w - left - 20).min(1160);
+        let half = (width - 12) / 2;
+        let right = left + half + 12;
         let extra = (f.h - 720).clamp(0, 180);
         let bottom = 525 + extra;
         let online = u.get_physical_count() > 0;
@@ -228,9 +259,7 @@ impl Desk {
             let span = half - 32;
             f.tile(x + 16, 382, span, 9, KEY).radius = 4;
             let fill = span * i32::from(value) / 255;
-            if fill > 0 {
-                f.tile(x + 16, 382, fill, 9, accent).radius = 4;
-            }
+            f.tile(x + 16, 382, fill, 9, if fill > 0 { accent } else { KEY }).radius = 4;
             for j in 1..4 {
                 f.tile(x + 16 + span * j / 4, 382, 1, 9, SURF);
             }
@@ -308,7 +337,7 @@ impl Desk {
             bottom + 10,
             width - 155,
             28,
-            "最近 1 秒 · 按报告计数，非 USB 轮询频率",
+            "每秒报告数 · 虚拟输出随映射变化，非 USB 轮询频率",
             12,
             DIM,
         )
@@ -327,14 +356,15 @@ impl Desk {
             f.boxy(x, y, w, 76, SURF);
             f.text(x + 15, y + 9, 125, 26, name, 14, WHITE).bold = true;
             f.text(x + 15, y + 37, 139, 24, detail, 12, DIM);
-            let hz = sample.rates[i].filter(|_| match i {
+            let connected = match i {
                 0 => online,
                 1 => bridge,
                 _ => u.get_virtual_model() > 0,
-            });
+            };
+            let hz = sample.rates[i].filter(|_| connected);
             f.text(
                 x + 139,
-                y + 17,
+                y + 3,
                 w - 154,
                 40,
                 hz.map_or_else(|| "—".to_string(), |n| format!("{n} Hz")),
@@ -342,6 +372,11 @@ impl Desk {
                 if hz.is_some() { CYAN } else { DIM },
             )
             .align = 2;
+            let peak = sample.peaks[i].filter(|_| connected);
+            let edge = x + w - 15;
+            f.text(edge - 150, y + 40, 80, 22, "近 5 秒峰值", 12, DIM).align = 2;
+            f.text(edge - 70, y + 40, 70, 22,
+                peak.map_or_else(|| "—".into(), |n| format!("{n} Hz")), 12, DIM).align = 2;
         }
         f.text(
             left,

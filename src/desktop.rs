@@ -285,6 +285,9 @@ pub struct Desk {
     pub(crate) fixture_settings: Option<PathBuf>,
     tiles: Rc<tiles::Tiles>,
     spare_tiles: Vec<Tile>,
+    travel_range: std::cell::Cell<Option<(usize, usize, i32, i32)>>,
+    travel_reading: std::cell::Cell<Option<crate::detection::Reading>>,
+    travel_tiles: Vec<Tile>,
     scope: Option<Box<motion_view::Monitor>>,
     scope_owner: std::rc::Weak<RefCell<Desk>>,
     // Render-only fixture label. All backup operations still use settings.backup().
@@ -521,6 +524,7 @@ impl Desk {
             h: u.get_frame_h().max(720),
             v: std::mem::take(&mut self.spare_tiles),
         };
+        self.travel_range.set(None);
         u.set_show_signals(u.get_page() == 0);
         if u.get_page() != motion_view::PAGE && self.scope.is_some() {
             self.leave_motion(u);
@@ -1971,7 +1975,7 @@ pub fn wire(
             }
             d.poll_resume(&u, &state);
             let mut sig = signature(&u);
-            if u.get_page() == rumble::PAGE { sig.push_str(&crate::rumble::status()); sig.push_str(&format!("{:?}", crate::detection::read(u.get_virtual_model()))); }
+            if u.get_page() == rumble::PAGE { sig.push_str(&crate::rumble::status()); }
             if crate::motion_ms::enabled() &&
                 (u.get_page() == motion_view::PAGE || u.get_page() == 3 || u.get_input_name() == "陀螺仪")
             {
