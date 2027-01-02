@@ -1,6 +1,12 @@
 use super::*;
 
 fn physical(name: &str) -> HelpCard {
+    if name == "PS / HOME" {
+        return card("PS / HOME 键独立映射",
+            "点击后在右侧选择指令。使用时按手柄上的 PS 或 HOME 键，不用按 Fn。",
+            "GIH 自动借用空闲的左 Fn 或右 Fn。两侧都已占用时，不会覆盖已有映射。",
+            "应用到 Steam 后生效。切回直连或 HidHide 后，PS / HOME 键恢复原用途。");
+    }
     let tip = match name {
         "下方键" => "面键下方的按键，常用来跳跃。可把轻按设为跳跃、长按设为翻越。",
         "右方键" => "面键右侧的按键，常用来取消或闪避。可把双击单独设为翻滚。",

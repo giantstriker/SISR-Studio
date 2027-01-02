@@ -17,6 +17,49 @@ fn compact_mouse_label(label: String, badge: bool) -> String {
     label
 }
 
+// Anchor to the artwork, including when the mapping drawer changes its scale.
+fn draw_guide_button(f: &mut Frame, (x, y): (i32, i32), scale: f64, mode: i32,
+                     slot: u8, selected: bool, mapped: bool) {
+    let action = "source:PS / HOME";
+    let size = 2 * ((19. * scale).round() as i32).clamp(14, 21);
+    let top = y + (16. * scale).ceil() as i32 + 6;
+    let title = if mode == 1 { "PS" } else { "主页" };
+    let key = f.btn(x - size / 2, top, size, size, title, action, if selected { BLUE } else { KEY });
+    key.radius = size / 2;
+    key.bold = true;
+    key.font = if size < 34 { 11 } else { 13 };
+    key.edge = col(if selected { WHITE } else if mapped { CYAN } else { EDGE });
+    key.ink = col(if selected { WHITE } else { CYAN });
+    let caption = match slot {
+        1 => "独立映射 · 左 Fn",
+        2 => "独立映射 · 右 Fn",
+        _ if mapped => "等待分配 Fn",
+        _ => "点击映射",
+    };
+    let label = f.text(x - 51, top + size + 2, 102, 16, caption, 11, if mapped { CYAN } else { INK });
+    label.align = 1;
+    label.action = action.into();
+}
+
+#[test]
+fn guide_button_follows_the_artwork_and_opens_the_same_input() {
+    for mode in 0..=2 {
+        for scale in [0.42, 0.8, 1.08] {
+            for (slot, expected) in [(0, "点击映射"), (1, "独立映射 · 左 Fn"), (2, "独立映射 · 右 Fn")] {
+                let mut f = Frame { v: vec![], w: 960, h: 640 };
+                draw_guide_button(&mut f, (317, 208), scale, mode, slot, slot == 2, slot != 0);
+                let key = &f.v[0];
+                assert_eq!(key.w, key.h);
+                assert_eq!(key.radius * 2, key.w);
+                assert_eq!(key.x + key.radius, 317);
+                assert!(key.y > 208 + (15. * scale) as i32);
+                assert_eq!(f.v[1].label, expected);
+                assert!(f.v.iter().all(|t| t.action == "source:PS / HOME"));
+            }
+        }
+    }
+}
+
 impl Desk {
     pub(super) fn artwork(&self, mode: usize, width: u32) -> Image {
         let original = &self.art[mode];
@@ -84,9 +127,10 @@ impl Desk {
         // These switches are not part of the front-face illustration.
         // Keep them accessible in either the main window or the overlay.
         use crate::controller::Controller;
+        let guide_button = crate::hid::mapped::source_controller() == Some(Controller::Edge)
+            && crate::guide_relay::eligible(crate::hid::winusb::physical_kind());
         let extra: &[&str] = match input_controller(u) {
-            _ if crate::hid::mapped::source_controller()==Some(Controller::Edge)
-                && crate::guide_relay::eligible(crate::hid::winusb::physical_kind()) => &["PS / HOME"],
+            _ if guide_button => &[],
             _ if gordon => &["左背键", "右背键"],
             Some(Controller::Edge) => &["左背键", "右背键"],
             Some(Controller::Switch2) => &["左背键", "截屏键", "右背键"],
@@ -419,6 +463,12 @@ impl Desk {
             capture.radius = 4;
             capture.edge = col(if input == "截屏键" { CYAN } else { 0x50627280 });
         }
+        if guide_button {
+            let slot = crate::guide_relay::route(crate::hid::mapped::source_generation());
+            let mapped = u.get_rows().iter().any(|row| row.source == "PS / HOME");
+            draw_guide_button(f, (sx(p[5].0), sy(p[5].1)), scale, mode, slot,
+                input == "PS / HOME", mapped);
+        }
         if !extra.is_empty() {
             let span = 128.min((w - 24) / extra.len() as i32);
             let left = cx - span * extra.len() as i32 / 2;
@@ -426,14 +476,7 @@ impl Desk {
                 let x = left + span * i as i32 + 4;
                 let y = canvas_h - 169;
                 let action = format!("source:{name}");
-                let title = if name == "PS / HOME" {
-                    match crate::guide_relay::route(crate::hid::mapped::source_generation()) {
-                        1 => "PS / HOME · Fn L",
-                        2 => "PS / HOME · Fn R",
-                        _ => name,
-                    }
-                } else { name };
-                let key = f.btn(x, y, span - 8, 28, title, &action,
+                let key = f.btn(x, y, span - 8, 28, name, &action,
                     if input == name || (gordon && u.get_shift_held() & (1 << (23+i)) != 0) {BLUE} else {KEY});
                 key.edge = col(if input == name {CYAN} else {EDGE});
                 if u.get_rows().iter().any(|row| row.source == name) {
