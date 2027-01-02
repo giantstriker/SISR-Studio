@@ -80,7 +80,11 @@ fn paint(dc: HDC, m: &Menu, slot: usize, w: i32, h: i32) {
     let old = unsafe { SelectObject(dc, font) };
     let cols = g.cols();
     let rows = g.n.div_ceil(cols);
-    let caption = format!("{}    /    {}", m.title, m.labels[slot]);
+    let caption = if g.shape == Shape::Bar && !m.source.ends_with("trackpad") {
+        format!("↓ 收起   ← → 选择   ↑ 执行    ·    {}", m.labels[slot])
+    } else {
+        format!("{}    /    {}", m.title, m.labels[slot])
+    };
     fill(dc, rect(0, 0, w, 36), BG);
     label(dc, rect(10, 0, w - 20, 36), &caption, CYAN);
     for (i, text) in m.labels.iter().enumerate() {

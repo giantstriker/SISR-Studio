@@ -9,6 +9,7 @@ pub(super) struct Board {
     n: usize,
     center: bool,
     dead: f32,
+    bar: std::cell::Cell<crate::menu_hud::bar::Bar>,
     art: Option<slint::Image>,
     highlights: Vec<(i32, i32, slint::Image)>,
     names: Vec<String>,
@@ -52,6 +53,7 @@ impl Board {
             n,
             center,
             dead,
+            bar: crate::menu_hud::bar::Bar::new(g).into(),
             sources: vec![],
             art: None,
             highlights: Vec::new(),
@@ -277,6 +279,13 @@ impl Desk {
                 (u.get_touch_down2(), u.get_touch_x2(), u.get_touch_y2()),
             ],
         );
+        let point = if b.shape == Shape::Bar && b.sources.iter().any(|s|s.ends_with("joystick"))
+            && !(u.get_touch_down() || u.get_touch_down2()) {
+            let mut bar=b.bar.get();
+            let slot=bar.step(b.n,point);
+            b.bar.set(bar);
+            slot.map(|i| ((i as f32+0.5)/b.n as f32,0.5))
+        }else{point};
         let (x, y) = point.unwrap_or((-1., -1.));
         if u.get_menu_px() != x {
             u.set_menu_px(x)
@@ -305,6 +314,7 @@ fn slot_geometry() {
             n,
             center: true,
             dead: 0.2,
+            bar: Default::default(),
             sources: vec![],
             art: None,
             highlights: Vec::new(),

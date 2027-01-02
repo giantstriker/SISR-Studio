@@ -169,7 +169,7 @@ impl Layout {
                 let tip=match kind {
                     0=>"推摇杆选方向，例如切换武器",
                     1=>"手指滑到对应格，例如打开地图",
-                    _=>"沿一排图标滑动，例如选择道具",
+                    _=>"下开关，左右选，上确认",
                 };
                 let t=f.btn(x,y+92,stride-8,32,&b.text,format!("le:tab:{j}"),KEY);
                 t.verbatim=true;

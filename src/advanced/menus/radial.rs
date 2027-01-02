@@ -48,6 +48,7 @@ pub(crate) fn fire_default(root: &Entry, g: &Entry) -> &'static str {
 }
 
 pub(crate) fn steam_menus(mut text: String) -> Result<String, String> {
+    text=super::hotbar::directional(text)?;
     if !text.contains("radial_menu") {
         return Ok(text);
     }

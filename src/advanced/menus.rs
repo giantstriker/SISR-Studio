@@ -417,6 +417,7 @@ impl Profile {
     }
 }
 
+mod hotbar;
 mod radial;
 pub(crate) use radial::{fire_default, steam_menus};
 

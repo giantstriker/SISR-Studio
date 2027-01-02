@@ -156,7 +156,7 @@ fn menu(mode: &str) -> Vec<Field> {
             toggle("循环滚动", "scroll_wrap", false),
             travel("快捷栏死区", "deadzone"),
             toggle("激活后收起快捷栏", "test_param_0", false),
-            toggle("每次打开时回到中心", "test_param_1", false),
+            toggle("每次打开时回到中心", "test_param_1", true),
             toggle("需要点击", "requires_click", false),
         ]);
     } else {

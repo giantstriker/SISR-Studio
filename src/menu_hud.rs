@@ -4,8 +4,10 @@ use crate::{
     profile::Profile,
 };
 use slint::Model;
+pub(crate) mod bar;
 pub(crate) mod geometry;
 mod window;
+use bar::Bar;
 use geometry::{Geometry, Shape};
 
 struct Menu {
@@ -17,6 +19,7 @@ struct Menu {
     labels: Vec<String>,
     outputs: Vec<Option<u32>>,
     opacity: u8,
+    bar: std::cell::Cell<Bar>,
 }
 fn output(s: &str) -> Option<u32> {
     let k = s.strip_prefix("xinput_button ")?;
@@ -109,6 +112,7 @@ fn catalog(p: &Profile, set: usize) -> Vec<Menu> {
                 source,
                 shifted,
                 modifiers,
+                bar: Bar::new(g).into(),
                 geometry: Geometry {
                     shape,
                     n,
@@ -189,9 +193,17 @@ impl Input {
             .enumerate()
             .filter_map(|(i, m)| {
                 if m.opacity == 0 || m.shifted != m.modifiers.iter().any(|key| self.held(key)) {
+                    let mut bar = m.bar.get();
+                    bar.dismiss();
+                    m.bar.set(bar);
                     return None;
                 }
-                let slot = if m.source.ends_with("gyro") {
+                let slot = if m.geometry.shape == Shape::Bar && !m.source.ends_with("trackpad") {
+                    let mut bar = m.bar.get();
+                    let slot = bar.step(m.geometry.n, self.point(m.source));
+                    m.bar.set(bar);
+                    slot?
+                } else if m.source.ends_with("gyro") {
                     // No pointer coordinates from Steam. Show confirmation only
                     // for an unambiguous virtual button, never invent a cursor.
                     let mut matches = m
@@ -231,6 +243,14 @@ pub(crate) struct Hud {
 }
 impl Hud {
     pub fn hide(&mut self) {
+        for m in &self.menus {
+            let mut bar = m.bar.get();
+            bar.dismiss();
+            m.bar.set(bar);
+        }
+        self.hide_window();
+    }
+    fn hide_window(&mut self) {
         if self.active.take().is_some() {
             self.window.hide()
         }
@@ -273,10 +293,10 @@ impl Hud {
             if self.window.show(&self.menus[i], slot) {
                 self.active = next
             } else {
-                self.hide()
+                self.hide_window()
             }
         } else {
-            self.hide()
+            self.hide_window()
         }
     }
 }
@@ -299,6 +319,7 @@ mod tests {
             labels: vec![],
             outputs: vec![],
             opacity: 220,
+            bar: Default::default(),
         }
     }
     #[test]
