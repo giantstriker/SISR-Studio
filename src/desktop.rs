@@ -22,7 +22,7 @@ mod gyro;
 mod gyro_extra;
 mod gyro_fields;
 mod layout_actions;
-mod layout_editor;
+pub(crate) mod layout_editor;
 pub(crate) mod library;
 mod mapping_keys;
 mod macro_view;

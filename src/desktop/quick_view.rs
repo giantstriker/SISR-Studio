@@ -23,6 +23,8 @@ impl Desk {
                 );
             }
             offset = 8;
+        } else if u.get_layout_loaded() && let Some(g)=behavior::menu_input(&input).filter(|s|behavior::button_group(s)) {
+            if behavior::header(self,f,u,profile,x,g){return;}
         } else if let Some(g) = behavior::source(&input) {
             offset = if g.contains("触控板") { 39 } else { 8 };
             if behavior::header(self, f, u, profile, x, g) {

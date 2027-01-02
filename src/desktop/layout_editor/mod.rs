@@ -19,7 +19,7 @@ mod fields;
 mod inline;
 pub(super) use inline::Inline;
 mod help;
-mod icons;
+pub(crate) mod icons;
 mod native_gyro;
 mod overview;
 mod pages;

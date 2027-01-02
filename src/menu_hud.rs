@@ -10,7 +10,25 @@ mod window;
 use bar::Bar;
 use geometry::{Geometry, Shape};
 
+pub(crate) fn colors(s: &str) -> Option<[u32; 2]> {
+    let mut words = s.split_whitespace();
+    let parse = |v: &str| {
+        let h = v.strip_prefix('#')?;
+        if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(h, 16).ok()
+    };
+    let pair = [parse(words.next()?)?, parse(words.next()?)?];
+    words.next().is_none().then_some(pair)
+}
+struct Art {
+    image: Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>,
+    colors: Option<[u32; 2]>,
+}
 struct Menu {
+    art: Vec<Art>,
+    scale: i32,
     source: &'static str,
     shifted: bool,
     modifiers: Vec<String>,
@@ -52,6 +70,7 @@ fn catalog(p: &Profile, set: usize) -> Vec<Menu> {
     let Ok(pre) = layout::preset(&root, p, set) else {
         return list;
     };
+    let steam = crate::catalog::steam().unwrap_or_default();
     for &(source, area) in layout::SOURCES {
         let shift = p.sets[set].shifts.iter().find(|s| s.source == source);
         for shifted in [true, false] {
@@ -68,7 +87,7 @@ fn catalog(p: &Profile, set: usize) -> Vec<Menu> {
             let entries = menus::slots(g);
             let center = entries.last().is_some_and(|(n, _)| *n == 20);
             let n = entries.len() - usize::from(center);
-            if !(1..=20).contains(&n) {
+            if n > 20 || (n == 0 && !center) {
                 continue;
             }
             let shape = match g.text("mode") {
@@ -82,6 +101,23 @@ fn catalog(p: &Profile, set: usize) -> Vec<Menu> {
             };
             let dead = setting("touchmenu_inner_deadzone")
                 .map_or(0.2, |d| d.clamp(0, 32767) as f32 / 32767.);
+            let art = entries
+                .iter()
+                .map(|(_, entry)| {
+                    let mut parts = menus::command(entry)
+                        .unwrap_or_default()
+                        .split(',')
+                        .map(str::trim);
+                    let name = parts.nth(2).unwrap_or_default();
+                    Art {
+                        image: crate::desktop::layout_editor::icons::pixels(
+                            &steam.to_string_lossy(),
+                            name,
+                        ),
+                        colors: parts.next().and_then(colors),
+                    }
+                })
+                .collect();
             let mut outputs = vec![];
             let labels = entries
                 .iter()
@@ -109,6 +145,8 @@ fn catalog(p: &Profile, set: usize) -> Vec<Menu> {
                 .collect();
             let modifiers = shift.map(|s| s.modifiers.clone()).unwrap_or_default();
             list.push(Menu {
+                art,
+                scale: setting("touch_menu_scale").unwrap_or(100).clamp(1, 200),
                 source,
                 shifted,
                 modifiers,
@@ -235,6 +273,7 @@ impl Input {
 
 #[derive(Default)]
 pub(crate) struct Hud {
+    theme: i32,
     window: window::Popup,
     text: String,
     set: usize,
@@ -286,11 +325,15 @@ impl Hud {
             out,
         };
         let next = input.select(&self.menus);
+        if self.theme != u.get_theme_index() {
+            self.hide_window();
+            self.theme = u.get_theme_index();
+        }
         if self.active == next {
             return;
         }
         if let Some((i, slot)) = next {
-            if self.window.show(&self.menus[i], slot) {
+            if self.window.show(&self.menus[i], slot, self.theme) {
                 self.active = next
             } else {
                 self.hide_window()
@@ -304,7 +347,14 @@ impl Hud {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn menu(shape: Shape, source: &'static str, shifted: bool) -> Menu {
+    #[test]
+    fn parses_steam_icon_colors() {
+        assert_eq!(colors("#232323 #00AD3D"), Some([0x232323, 0x00ad3d]));
+        for bad in ["", "#zzzzzz #123456", "#123456 #123456 extra", "#123456"] {
+            assert_eq!(colors(bad), None);
+        }
+    }
+    pub(super) fn menu(shape: Shape, source: &'static str, shifted: bool) -> Menu {
         Menu {
             source,
             shifted,
@@ -317,10 +367,21 @@ mod tests {
             },
             title: "HUD".into(),
             labels: vec![],
+            art: vec![],
+            scale: 100,
             outputs: vec![],
             opacity: 220,
             bar: Default::default(),
         }
+    }
+    #[test]
+    fn center_only_steam_radial() {
+        let mut m = menu(Shape::Ring, "joystick", false);
+        m.geometry.center = true;
+        m.geometry.n = 0;
+        assert_eq!(m.geometry.hit(0.5, 0.5, false), Some(0));
+        assert_eq!(m.geometry.hit(0.1, 0.5, false), None);
+        assert_eq!(m.geometry.hit(0.1, 0.5, true), Some(0));
     }
     #[test]
     fn directions_and_release() {

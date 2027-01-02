@@ -30,8 +30,14 @@ impl Geometry {
             if !live && r > 1. {
                 return None;
             }
+            if self.n == 0 && self.center {
+                return (live || r < 0.235).then_some(0);
+            }
             if r < if live { self.dead } else { 0.235 } {
                 return self.center.then_some(self.n);
+            }
+            if self.n == 0 {
+                return None;
             }
             return Some(
                 ((dx.atan2(-dy) / TAU * self.n as f32).round() as i32).rem_euclid(self.n as i32)

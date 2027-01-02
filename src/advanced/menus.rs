@@ -48,6 +48,18 @@ pub(crate) fn resolve<'a>(root: &'a Entry, g: &'a Entry) -> Option<&'a Entry> {
     layout::by_id(root, id).ok().filter(|m| menu(m))
 }
 
+// Older Studio layouts use the original scale and opacity as part of
+// their format fingerprint. Preserve slot identities before changing either.
+pub(crate) fn before_appearance(p:&Profile,g:&Entry)->Result<Option<Profile>,String>{
+    if g.text("mode")!="radial_menu" || native_ring(g){return Ok(None)}
+    let rows=slots(g);
+    if rows.windows(2).any(|w| w[0].0==w[1].0) || rows.iter().any(|(k,_)|*k>20){
+        return Err("菜单项编号重复或超出范围".into());
+    }
+    let edits=rows.into_iter().map(|(k,e)|(e.key_start..e.span.start,
+        format!(r#""touch_menu_button_{}" "#,wire_index(true,k)))).collect();
+    change(p,edits).map(Some)
+}
 fn native_ring(g: &Entry) -> bool {
     if g.text("mode") != "radial_menu" { return false; }
     let Some(inputs) = g.get("inputs") else { return true; };

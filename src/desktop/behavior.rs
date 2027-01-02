@@ -77,7 +77,21 @@ pub(super) fn selection(g: &str, mode: &str, current: &str) -> String {
     let selected = buttons.iter().find(|(_, key)| key == current);
     selected.unwrap_or(&buttons[0]).1.clone()
 }
+pub(super) fn button_group(g:&str)->bool {
+    matches!(g,"dpad"|"button_diamond")
+}
+pub(super) fn button_mode(p:&Profile,i:usize,g:&str)->Option<String>{
+    let root=crate::vdf::read(&p.text).ok()?;
+    let pre=layout::preset(&root,p,i).ok()?;
+    let active=layout::Zone::source(g).find(&root,pre).ok()?;
+    Some(match active.map(|e|e.text("mode")){
+        None=>"disabled",Some("buttons")=> "four_buttons",Some(s)=>s,
+    }.into())
+}
 fn label(g: &str, mode: &str) -> &'static str {
+    if button_group(g) {
+        return layout::modes(g).into_iter().find(|m|m.0==mode).map_or("自定义行为",|m|m.1)
+    }
     advanced::quick_modes(g)
         .iter()
         .find(|(key, _)| *key == mode)
@@ -87,8 +101,8 @@ fn label(g: &str, mode: &str) -> &'static str {
 pub(super) fn header(desk: &Desk, f: &mut Frame, u: &Studio, p: &Profile, x: i32, g: &str) -> bool {
     let i = u.get_set_index() as usize;
     let is_pad = g.contains("触控板");
-    let name = title(g);
     let input = u.get_input_name();
+    let name = if button_group(g){input_title(input_mode(u),&input)}else{title(g).to_owned()};
     let mode = desk.inline.quick.clone().unwrap_or_default();
     let linked = desk.inline.linked;
     let caption = if let Some(n) = linked {
@@ -131,6 +145,11 @@ pub(super) fn header(desk: &Desk, f: &mut Frame, u: &Studio, p: &Profile, x: i32
         }
     }
     let offset = if is_pad { 31 } else { 0 };
+    if button_group(g) && linked.is_none() {
+        let set=u.get_sets().row_data(i).unwrap_or_default();
+        f.text(x,134,401,20,format!("{}  ·  {}",crate::i18n::set_title(set.as_str()),crate::i18n::tr(group_label(&input))),11,DIM).verbatim=true;
+        return false;
+    }
     if linked.is_none() && matches!(mode.as_str(), "dpad" | "four_buttons") {
         let tabs = inputs(g, &mode);
         let width = 408 / tabs.len() as i32;
@@ -357,6 +376,12 @@ pub(super) fn options(
     let i = u.get_set_index() as usize;
     let mut list = vec![];
     match kind {
+        "qdevice" if button_group(g) => {
+            let keys=if g=="dpad"{["方向上","方向下","方向左","方向右"]}else{["上方键","下方键","左方键","右方键"]};
+            for key in keys{
+                list.push((input_title(input_mode(u),key),format!("qinput:{key}")));
+            }
+        }
         "qdevice" => {
             for key in ["左摇杆", "右摇杆"] {
                 let mode = p.quick_mode(i, key).unwrap_or_default();
@@ -380,8 +405,9 @@ pub(super) fn options(
             }
         }
         _ => {
-            let current = p.quick_mode(i, g).unwrap_or_default();
-            for (n, (key, name)) in advanced::quick_modes(g).iter().enumerate() {
+            let current = if button_group(g){button_mode(p,i,g)}else{p.quick_mode(i,g)}.unwrap_or_default();
+            let modes=if button_group(g){layout::modes(g)}else{advanced::quick_modes(g).to_vec()};
+            for (n, (key, name)) in modes.iter().enumerate() {
                 list.push((
                     format!("{}  {name}", if *key == current { "✓" } else { "　" }),
                     format!("qvalue:{n}"),
@@ -389,7 +415,7 @@ pub(super) fn options(
             }
             if advanced::quick_modes(g).is_empty() && p.linked_menu(i,g).is_some() {
                 list.push(("编辑菜单".into(),"layoutedit:linked".into()));
-                list.push(("解除关联".into(),"qunlink".into()));
+                if !button_group(g){list.push(("解除关联".into(),"qunlink".into()));}
             }
             for (n, t) in VIRTUAL.iter().enumerate() {
                 if !layout::menu_source(g,layout::MENU_TYPES[n]) {continue;}
@@ -474,6 +500,12 @@ impl Desk {
                     Some("dpad" | "four_buttons")
                 ) {
                     *menu = "picker".into();
+                }
+            }
+            "qvalue" if button_group(g) => {
+                let (mode,_)=layout::modes(g).get(j).copied().ok_or("无法识别输入行为")?;
+                if button_mode(&state.borrow().profile,i,g).as_deref()!=Some(mode) {
+                    self.change_behavior(u,state,i,g,|p|layout::Zone::source(g).select(p,i,mode))?;
                 }
             }
             "qvalue" => {

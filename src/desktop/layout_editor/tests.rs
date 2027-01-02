@@ -559,3 +559,23 @@ fn declared_game_action_round_trip() {
         "game actions: {sets} sets, {declarations} declarations, {digital} button and {analog} analog edits"
     );
 }
+
+#[test]
+fn resizing_old_ring_keeps_first_sector_and_steam_art() -> Result<()> {
+    let p=Profile::parse(r#""controller_mappings" {
+        "group" { "id" "42" "mode" "radial_menu"
+        "settings" { "touch_menu_scale" "55" "touch_menu_opacity" "85" "touch_menu_button_count" "1" }
+        "inputs" { "touch_menu_button_0" { "activators" { "Full_Press" {
+        "bindings" { "binding" "key_press U, 123, ghost_010_wpn_0410.png, #232323 #00AD3D" } } } } } }
+        "preset" { "id" "0" "name" "Play" "group_source_bindings" { "42" "joystick active" } }
+    }"#.into())?;
+    let key=Zone::Menu("42".into()).node().child("settings").child("touch_menu_scale");
+    let q=Edit::Put(key,"145".into()).apply(&p,0)?;
+    let tree=read(&q.text)?;
+    let g=layout::by_id(&tree,"42")?;
+    assert_eq!(g.get("settings").unwrap().text("touch_menu_scale"),"145");
+    let rows=menus::slots(g);
+    assert_eq!(rows[0].0,0);
+    assert_eq!(menus::command(rows[0].1),Some("key_press U, 123, ghost_010_wpn_0410.png, #232323 #00AD3D"));
+    Ok(())
+}

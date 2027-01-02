@@ -111,12 +111,25 @@ fn files(steam: &Path) -> [Vec<PathBuf>; CATEGORIES.len()] {
     lists
 }
 
-pub(super) fn preview(steam:&str,name:&str)->Option<slint::Image>{
+pub(super) fn preview(steam:&str,name:&str,colors:Option<[u32;2]>)->Option<slint::Image>{
+    let mut pic=pixels(steam,name)?;
+    if let Some([bg,fg])=colors{
+        let [_,r,g,b]=fg.to_be_bytes();
+        let [_,br,bg,bb]=bg.to_be_bytes();
+        for p in pic.make_mut_slice(){
+            let a=p.a as u32;
+            let blend=|f:u8,b:u8| ((f as u32*a+b as u32*(255-a)+127)/255) as u8;
+            *p=slint::Rgba8Pixel::new(blend(r,br),blend(g,bg),blend(b,bb),255);
+        }
+    }
+    Some(slint::Image::from_rgba8(pic))
+}
+pub(crate) fn pixels(steam:&str,name:&str)->Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>{
     category(name)?;
     let root=Path::new(steam);
     if !root.is_absolute(){return None}
     ["steamui/images/controller","tenfoot/resource/images/library/controller/binding_icons"]
-        .iter().find_map(|dir|decode(&root.join(dir).join(name))).map(slint::Image::from_rgba8)
+        .iter().find_map(|dir|decode(&root.join(dir).join(name)))
 }
 fn decode(path: &Path) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
     use std::io::{Cursor, Read};

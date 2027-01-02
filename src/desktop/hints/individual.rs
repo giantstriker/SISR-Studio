@@ -163,8 +163,8 @@ pub(super) fn explain(u: &Studio, t: &Tile, op: &str, v: &str) -> Option<HelpCar
         "qbehavior" if super::super::behavior::source(&input).is_none() => card(
             name,
             match super::super::behavior::menu_input(&input)? {
-                "dpad" => "用十字键的四个方向操作径向菜单或快捷栏。",
-                "button_diamond" => "用四个面键选择径向菜单或快捷栏中的项目。",
+                "dpad" => "选择十字键整组的输出行为。选「十字键」恢复方向映射，也可创建或关联径向菜单、快捷栏。",
+                "button_diamond" => "选择四个面键的输出行为。选「四按键」恢复按键映射，也可创建或关联径向菜单、快捷栏。",
                 _ => "用转动手柄的方式在触摸菜单中定位。",
             },
             "关联会改变整组输入的普通映射。想保留原用法可选模式切换。",

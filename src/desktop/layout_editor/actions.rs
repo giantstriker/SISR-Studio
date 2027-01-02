@@ -4,6 +4,12 @@ impl Edit {
     pub(super) fn apply(&self, p: &Profile, i: usize) -> Result<Profile> {
         let root = crate::vdf::read(&p.text)?;
         let pre = layout::preset(&root, p, i)?;
+        if let Edit::Put(n,_) | Edit::Delete(n)=self
+            && matches!(n.key(),"touch_menu_scale"|"touch_menu_opacity")
+            && let Some(g)=n.parent().parent().get(&root,pre)
+            && let Some(next)=menus::before_appearance(p,g)? {
+            return match self {Edit::Put(_,value)=>n.put(&next,i,value),_=>n.remove(&next,i)};
+        }
         match self {
             Edit::NativeGyro(zone, preset) => {
                 if !native_gyro::direct() {
@@ -87,6 +93,9 @@ impl Ask {
                 s.parse::<i32>().map_err(|_| "请输入整数")?.to_string(),
             ),
             Ask::Meta(n, index) => {
+                if *index == 3 && !s.is_empty() && crate::menu_hud::colors(s).is_none(){
+                    return Err("请填写背景色和图标色，例如 #232323 #00AD3D".into());
+                }
                 if *index == 2 && (s.contains(['/', '\\', ':']) || s.contains("..")) {
                     return Err("请只输入图标文件名".into());
                 }

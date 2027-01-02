@@ -12,7 +12,7 @@ pub(super) struct Board {
     bar: std::cell::Cell<crate::menu_hud::bar::Bar>,
     art: Option<slint::Image>,
     highlights: Vec<(i32, i32, slint::Image)>,
-    names: Vec<String>,
+    names: Vec<(String,Option<[u32;2]>)>,
     icons: Option<Vec<Option<slint::Image>>>,
 }
 impl Board {
@@ -24,7 +24,7 @@ impl Board {
             "touch_menu" => Shape::Grid,
             _ => Shape::Bar,
         };
-        if n == 0 || n > 20 || (center && shape != Shape::Ring) {
+        if (n == 0 && !center) || n > 20 || (center && shape != Shape::Ring) {
             return None;
         }
         let dead = g
@@ -34,17 +34,9 @@ impl Board {
         let names = entries
             .iter()
             .map(|(_, slot)| {
-                slot.get("activators")
-                    .into_iter()
-                    .flat_map(|a| &a.children)
-                    .filter_map(|a| a.get("bindings"))
-                    .flat_map(crate::profile::real_bindings)
-                    .filter_map(|b| b.value.as_deref())
-                    .filter_map(|s| s.split(',').nth(2))
-                    .map(str::trim)
-                    .find(|s| !s.is_empty())
-                    .unwrap_or_default()
-                    .to_owned()
+                let mut values=menus::command(slot).unwrap_or_default().split(',').map(str::trim);
+                let file=values.nth(2).unwrap_or_default();
+                (file.to_owned(),values.next().and_then(crate::menu_hud::colors))
             })
             .collect();
         let mut b = Self {
@@ -71,14 +63,14 @@ impl Board {
                 let r = x.hypot(y);
                 let angle = x.atan2(-y) / TAU * n as f32 + 0.5;
                 let a = angle.rem_euclid(1.);
-                let sector = (angle.floor() as i32).rem_euclid(n as i32) as usize;
+                let sector = (angle.floor() as i32).rem_euclid(n.max(1) as i32) as usize;
                 let divider = n > 1 && a.min(1. - a) * TAU * r / (n as f32) < 1.5;
-                if (61.0..253.0).contains(&r) && !divider {
+                if n>0 && (61.0..253.0).contains(&r) && !divider {
                     pixels[sector].push(i);
                 } else if center && r < 57.0 {
                     pixels[n].push(i);
                 }
-                let c = if r > 255. {
+                let c = if r > 255. || (n==0 && r>60.) {
                     [0; 4]
                 } else if (r - 255. * dead).abs() < 1. || r > 253. {
                     [90, 170, 212, 255]
@@ -264,7 +256,7 @@ impl Desk {
             && b.icons.is_none()
         {
             let steam = self.settings.active_steam();
-            b.icons = Some(b.names.iter().map(|s| icons::preview(steam, s)).collect());
+            b.icons = Some(b.names.iter().map(|(s,c)| icons::preview(steam, s,*c)).collect());
         }
     }
     pub(crate) fn menu_preview(&self, u: &Studio) {

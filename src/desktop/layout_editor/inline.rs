@@ -42,7 +42,7 @@ fn group(u: &Studio) -> &'static str {
         "左扳机" | "左扳机软拉" => "左扳机",
         "右扳机" | "右扳机软拉" => "右扳机",
         key if key.starts_with("陀螺仪") => "gyro",
-        _ => behavior::source(&input).unwrap_or(""),
+        _ => behavior::menu_input(&input).filter(|s|behavior::button_group(s)).or_else(||behavior::source(&input)).unwrap_or(""),
     }
 }
 
@@ -99,7 +99,7 @@ impl Inline {
         self.ms_enabled = enabled;
         // Steam also encodes a mouse stick as joystick_move with output 2.
         // Share the quick selector's interpretation, including menu links.
-        self.quick = p.quick_mode(set, name);
+        self.quick = if behavior::button_group(name){behavior::button_mode(p,set,name)}else{p.quick_mode(set,name)};
         self.linked = self.quick.as_ref().and_then(|_| p.linked_menu(set, name));
         self.expanded = None;
         self.reveal.set(None);
@@ -107,6 +107,7 @@ impl Inline {
         self.rows.clear();
         self.commands.clear();
         let old = std::mem::take(&mut self.mode);
+        if behavior::button_group(name){self.scroll.set(0);return;}
         if self.rebuild(u, p).is_err() {
             // Never guess between ambiguous groups. Ordinary mappings stay usable.
             self.rows.clear();
@@ -311,7 +312,7 @@ impl Inline {
         self.expanded.take().is_some()
     }
     pub(in crate::desktop) fn group(&self) -> &'static str {
-        self.group
+        if behavior::button_group(self.group){""}else{self.group}
     }
     pub(in crate::desktop) fn region(&self) -> bool {
         self.mode == "mouse_region" && self.active()
