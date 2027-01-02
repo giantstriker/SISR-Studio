@@ -520,6 +520,29 @@ fn packet(bytes: &[u8]) -> Option<(RawInputHeader, &[u8])> {
     Some((header, payload.get(..required)?))
 }
 
+// Steam keyboard injection can also arrive as WM_INPUT without a device.
+// Share the hook's source bit so a second down/up cannot double the chip.
+// Never treat device-less pointer packets (e.g. touchpads) as keyboard input.
+fn synthetic_keyboard(header: &RawInputHeader) -> bool {
+    header.dw_type == RIM_TYPEKEYBOARD && header.h_device.is_null()
+}
+
+fn observe_keyboard(b: &mut Buffer, payload: &[u8], bit: u16) {
+    if payload.len() < std::mem::size_of::<RawKeyboard>() {
+        return;
+    }
+    let kb = unsafe { payload.as_ptr().cast::<RawKeyboard>().read_unaligned() };
+    if kb.vkey <= 0xfe {
+        b.observe(
+            KbmEvent::Key {
+                vk: key_code(kb.vkey, kb.make_code, kb.flags & 2 != 0),
+                down: kb.flags & RI_KEY_BREAK == 0,
+            },
+            bit,
+        );
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: *mut c_void,
     msg: u32,
@@ -548,10 +571,14 @@ unsafe extern "system" fn wnd_proc(
             )
         };
         if let Some((header, payload)) = storage.0.get(..copied as usize).and_then(packet)
-            && is_usbip_device(&header)
+            && (synthetic_keyboard(&header) || is_usbip_device(&header))
             && let Ok(mut b) = BUF.lock()
             && CAPTURING.load(Ordering::Acquire)
-            && let Some(bit) = b.usb_bit(header.h_device as usize)
+            && let Some(bit) = (if synthetic_keyboard(&header) {
+                Some(1)
+            } else {
+                b.usb_bit(header.h_device as usize)
+            })
         {
             if header.dw_type == RIM_TYPEMOUSE {
                 let mouse = unsafe { payload.as_ptr().cast::<RawMouse>().read_unaligned() };
@@ -615,16 +642,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             } else {
-                let kb = unsafe { payload.as_ptr().cast::<RawKeyboard>().read_unaligned() };
-                if kb.vkey <= 0xfe {
-                    b.observe(
-                        KbmEvent::Key {
-                            vk: key_code(kb.vkey, kb.make_code, kb.flags & 2 != 0),
-                            down: kb.flags & RI_KEY_BREAK == 0,
-                        },
-                        bit,
-                    );
-                }
+                observe_keyboard(&mut b, payload, bit);
             }
         }
     }
@@ -809,6 +827,35 @@ mod tests {
         assert!(!expected_usb_product(0, Some((0x045e, 0x028e))));
         assert!(expected_usb_product(1, Some((0x2e8a, 0x0010))));
         assert!(expected_usb_product(0, Some((0x2e8a, 0x0011))));
+    }
+
+    #[test]
+    fn steam_keyboard_raw_fallback_shares_hook_and_ignores_physical_devices() {
+        let mut bytes = [0u8; 40];
+        bytes[..4].copy_from_slice(&RIM_TYPEKEYBOARD.to_le_bytes());
+        bytes[4..8].copy_from_slice(&40u32.to_le_bytes());
+        let (mut header, _) = packet(&bytes).unwrap();
+        assert!(synthetic_keyboard(&header));
+        header.dw_type = RIM_TYPEMOUSE;
+        assert!(!synthetic_keyboard(&header));
+        header.dw_type = RIM_TYPEKEYBOARD;
+        header.h_device = std::ptr::dangling_mut();
+        assert!(!synthetic_keyboard(&header));
+        let mut b = Buffer::new();
+        for digit in 1..=4u8 {
+            bytes[30] = b'0' + digit;
+            for down in [true, false] {
+                bytes[26] = u8::from(!down);
+                if digit % 2 == 0 {
+                    b.push_event(KbmEvent::Key { vk: bytes[30].into(), down });
+                }
+                observe_keyboard(&mut b, packet(&bytes).unwrap().1, 1);
+            }
+        }
+        let mut events = Vec::new();
+        b.take(&mut events);
+        assert_eq!(events.len(), 8);
+        assert_eq!(b.held_mask(), 0);
     }
 
     #[test]
