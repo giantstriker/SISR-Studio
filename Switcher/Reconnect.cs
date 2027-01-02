@@ -82,23 +82,15 @@ static partial class Ds4
     [System.Runtime.InteropServices.DllImport("cfgmgr32")]
     static extern int CM_Reenumerate_DevNode(int dev, int flags);
 
-    // Only discard the failed descriptor node. Never uninstall a driver,
-    // remove the controller's real identity or restart the whole USB hub.
+    // Cycle only the verified port. Removing a busy devnode may leave a pending reboot.
     static bool RescanFailed(string logPath, string expected, Action<string> log)
     {
         if (FailedPort(logPath, out var current) is not string broken || current != expected ||
             !Devices.Inventory().TryGetValue(broken, out var node) ||
             CM_Locate_DevNodeW(out int parent, node.Parent, 0) != 0) return false;
-        var info = new System.Diagnostics.ProcessStartInfo(
-            Path.Combine(Environment.SystemDirectory,"pnputil.exe")) {
-            UseShellExecute = false, CreateNoWindow = true
-        };
-        info.ArgumentList.Add("/remove-device");
-        info.ArgumentList.Add(broken);
-        using var p = System.Diagnostics.Process.Start(info);
-        if (p == null || !p.WaitForExit(8000) || p.ExitCode != 0) return false;
+        UsbHub.CyclePort(broken, "", log);
         int rc = CM_Reenumerate_DevNode(parent, 0);
-        log($"Removed failed descriptor and rescanned parent: {rc}");
+        log($"Cycled failed port and rescanned parent: {rc}");
         return rc == 0;
     }
 
