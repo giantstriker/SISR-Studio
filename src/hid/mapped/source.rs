@@ -42,7 +42,9 @@ pub(super) fn publish(model: Controller, id: String) {
 fn reader_model(kind: u8) -> Controller {
     // The generic HID reader has no model-specific protocol. Preserve its
     // previous compatibility path instead of guessing an Xbox identity.
-    Controller::from_reader(kind).unwrap_or(Controller::Ds4)
+    if crate::guide_relay::eligible(kind) { Controller::Edge }
+    else if kind == 10 { Controller::Xbox }
+    else { Controller::from_reader(kind).unwrap_or(Controller::Ds4) }
 }
 
 pub(in crate::hid) fn source_output(kind: Option<u8>) -> Res<Option<Stream>> {
@@ -195,7 +197,8 @@ mod tests {
             (2, "--source-ns", r"HID\VID_057E&PID_2009\5"),
             (8, "--source-ns2", r"HID\VID_057E&PID_2069&MI_00\6"),
         ] {
-            let model = reader_model(kind);
+            let model = Controller::from_reader(kind).unwrap();
+            assert_eq!(reader_model(kind), if matches!(kind,7|8) {model} else {Controller::Edge});
             assert_eq!(model.relay_arg(), arg);
             assert_eq!(valid_id(id), Some(model));
             assert_eq!(valid_id(&id.to_lowercase()), Some(model));

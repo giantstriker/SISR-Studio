@@ -648,6 +648,7 @@ pub(super) struct Stream {
     pipe: Option<ChildStdin>,
     layout: Option<Layout>,
     raw_source: Option<Controller>,
+    guide: crate::guide_relay::Held,
     last: [u8; 12],
     last_raw: [u8; 64],
     at: Instant,
@@ -682,6 +683,7 @@ impl Stream {
             pipe: Some(pipe),
             layout: Some(layout),
             raw_source: None,
+            guide: Default::default(),
             last: [0; 12],
             last_raw: [0; 64],
             at: Instant::now(),
@@ -733,6 +735,7 @@ impl Stream {
             pipe: Some(pipe),
             layout: None,
             raw_source: Some(model),
+            guide: Default::default(),
             last: [0; 12],
             last_raw: init,
             at: Instant::now(),
@@ -844,7 +847,13 @@ impl Stream {
     pub(super) fn send_physical(&mut self, report: &[u8;64], native_buttons:u32) -> Res<()> {
         match self.raw_source {
             None | Some(Controller::Ds4) => self.send(report),
-            Some(_) => self.send(&super::relay_wire::packet(*report, native_buttons)),
+            Some(model) => {
+                let mut packet = super::relay_wire::packet(*report, native_buttons);
+                if model == Controller::Edge && crate::guide_relay::eligible(super::winusb::physical_kind()) {
+                    packet = self.guide.translate(model, packet, crate::guide_relay::route(source_generation()));
+                }
+                self.send(&packet)
+            }
         }
     }
     pub(super) fn send(&mut self, report: &[u8; 64]) -> Res<()> {

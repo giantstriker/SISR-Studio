@@ -239,7 +239,7 @@ impl Desk {
         if mouse == 2 && !matches!(k, "block" | "layout" | "snapfile") {
             return Ok(());
         }
-        let extra_button = k == "source" && matches!(v, "左背键" | "右背键" | "截屏键");
+        let extra_button = k == "source" && matches!(v, "PS / HOME" | "左背键" | "右背键" | "截屏键");
         if mouse == 1
             && !extra_button
             && !matches!(

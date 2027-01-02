@@ -1752,6 +1752,7 @@ impl Reader {
         Err("WinUSB 未收到有效手柄输入报告".into())
     }
 
+    pub(super) fn relay_kind(&self) -> u8 { if self.xbox.elite() { 10 } else { self.kind_code() } }
     pub(super) fn kind_code(&self) -> u8 {
         match self.kind {
             DeviceKind::Ds4 => 1,

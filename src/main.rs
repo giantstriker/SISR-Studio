@@ -5,6 +5,7 @@ const _: Option<&str> = option_env!("SISR_BUILD_INPUT_SHA256");
 mod advanced;
 mod catalog;
 mod controller;
+mod guide_relay;
 mod cli;
 mod desktop;
 mod menu_hud;

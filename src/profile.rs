@@ -97,6 +97,7 @@ pub(crate) fn source(group: &str, key: &str) -> String {
         "touch" if group == "center_trackpad" => "中触控板触摸",
         "click" if group == "left_trackpad" => "左触控板",
         "click" if group == "center_trackpad" => "中触控板",
+        "button_guide" if group=="switch" => "PS / HOME",
         "button_back_left" => "左背键",
         "button_back_right" => "右背键",
         "button_capture" if group == "switch" => "截屏键",

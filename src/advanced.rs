@@ -42,7 +42,7 @@ fn src(n: &str) -> &str {
     }
     match n {
         "下方键" | "上方键" | "左方键" | "右方键" => "button_diamond",
-        "菜单" | "返回" | "左肩键" | "右肩键" | "左背键" | "右背键" | "截屏键" => "switch",
+        "菜单" | "返回" | "左肩键" | "右肩键" | "PS / HOME" | "左背键" | "右背键" | "截屏键" => "switch",
         "左扳机" | "左扳机软拉" => "left_trigger",
         "右扳机" | "右扳机软拉" => "right_trigger",
         n if n.starts_with("左摇杆") => "joystick",

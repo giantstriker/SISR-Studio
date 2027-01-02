@@ -36,6 +36,7 @@ impl Controls {
         }
     }
 
+    pub(super) fn elite(&self) -> bool { matches!(self.product, ELITE | ELITE_2) }
     pub(super) fn guide(&self) -> bool {
         self.guide
     }

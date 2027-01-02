@@ -199,6 +199,11 @@ pub(super) fn submit(
         Ok(text) => text,
         Err(e) => return Some(Err(e)),
     };
+    let guide = peer.model == Some(Controller::Edge)
+        && crate::guide_relay::eligible(crate::hid::winusb::physical_kind());
+    let (mirrored,slot)=match crate::guide_relay::mirror(mirrored,guide) {
+        Ok(v)=>v, Err(e)=>return Some(Err(e)),
+    };
     let mirrored = if crate::motion_ms::owns_steam_mapping() {
         crate::motion_ms::enforce_vdf_lossless_base(&mirrored)
             .map(|(s, _)| s)
@@ -240,6 +245,7 @@ pub(super) fn submit(
             return Some(Ok(json!({"mirrorChanged":true})));
         }
         if peer.model.is_some() && mres.as_ref().is_ok_and(|v| v["applied"] == true && v["verified"] == true) {
+            crate::guide_relay::confirm(peer.generation, slot);
             CONFIRMED_SOURCE.store(peer.generation, SeqCst);
         }
         log_sync(&mres, t0.elapsed().as_millis() as u64);
@@ -308,6 +314,8 @@ fn reproducible(dst: &Path, previous: &[u8]) -> bool {
             let Ok(copy) = catalog::physical_layout(&src, kind) else {
                 return false;
             };
+            if kind=="controller_ps5" && let Ok((alt,1|2))=crate::guide_relay::mirror(copy.clone(),true)
+                && (alt==text || crate::motion_ms::enforce_vdf_lossless_base(&alt).is_ok_and(|(s,_)|s==text)) {return true;}
             copy == text
                 || crate::motion_ms::enforce_vdf_lossless_base(&copy)
                     .is_ok_and(|(base, changed)| changed && base == text)

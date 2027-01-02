@@ -97,6 +97,7 @@ impl Profile {
                 continue;
             };
             let keys = &[
+                "button_guide",
                 "button_back_left",
                 "button_back_right",
                 "button_capture",
@@ -142,7 +143,7 @@ impl Profile {
                                 "button_a" | "button_b" | "button_x" | "button_y" => {
                                     matches!(group,"button_diamond"|"dpad"|"joystick"|"right_joystick") || group.ends_with("trackpad")
                                 }
-                                "button_back_left" | "button_back_right" | "button_capture" | "button_escape"
+                                "button_guide" | "button_back_left" | "button_back_right" | "button_capture" | "button_escape"
                                 | "button_menu" | "left_bumper" | "right_bumper" => {
                                     group == "switch"
                                 }
@@ -295,6 +296,7 @@ fn physical_grips_and_capture_keep_their_own_steam_keys_on_xbox_layouts() {
     }"#;
     let mut p = Profile::parse(src.to_owned()).unwrap();
     for (name, key, bind) in [
+        ("PS / HOME", "button_guide", "xinput_button A"),
         ("截屏键", "button_capture", "key_press F12"),
         ("左背键", "button_back_left", "key_press TAB"),
         ("右背键", "button_back_right", "xinput_button X"),
@@ -305,7 +307,7 @@ fn physical_grips_and_capture_keep_their_own_steam_keys_on_xbox_layouts() {
     for model in ["controller_ps5", "controller_switch2_pro", "controller_switch_pro"] {
         let copy = crate::catalog::physical_layout(&p.text,model).unwrap();
         let other = Profile::parse(copy).unwrap();
-        for name in ["左背键", "右背键", "截屏键"] {
+        for name in ["PS / HOME", "左背键", "右背键", "截屏键"] {
             assert_eq!(other.sets[0].rows.iter().filter(|row|row.source == name).count(), 1);
         }
         assert!(other.text.contains("keep me"));

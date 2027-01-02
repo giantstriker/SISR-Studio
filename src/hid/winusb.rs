@@ -560,7 +560,7 @@ fn consume(
             .filter(|p| verified(p))
             .and_then(|p| Reader::open(p).ok());
         if !live() { return Ok(()) }
-        let mut out = super::mapped::source_output(attached_r.as_ref().map(Reader::kind_code))?;
+        let mut out = super::mapped::source_output(attached_r.as_ref().map(Reader::relay_kind))?;
         if !live() { return Ok(()) }
         if let Some(ref r) = attached_r {
             PHYSICAL_KIND.store(r.kind_code(), std::sync::atomic::Ordering::Relaxed);
@@ -669,7 +669,7 @@ fn consume(
             };
             match reattached {
                 Some(new_r) => {
-                    super::mapped::follow_reader(&mut output, new_r.kind_code())?;
+                    super::mapped::follow_reader(&mut output, new_r.relay_kind())?;
                     if !live() { break; }
                     reader = Some(new_r);
                     if !cfg!(test) {
@@ -777,7 +777,7 @@ fn consume_hidhide(sink: &Weak<Mutex<super::PreviewWindow>>) -> Result<(), Strin
     if !live() { return Ok(()) }
     let mut reader = NativeReader::open_any();
     if !live() { return Ok(()) }
-    let mut output = super::mapped::source_output(reader.as_ref().map(NativeReader::kind_code))?;
+    let mut output = super::mapped::source_output(reader.as_ref().map(NativeReader::relay_kind))?;
     if !live() { return Ok(()) }
     if let Some(ref r) = reader {
         PHYSICAL_KIND.store(r.kind_code(), std::sync::atomic::Ordering::Relaxed);
@@ -826,7 +826,7 @@ fn consume_hidhide(sink: &Weak<Mutex<super::PreviewWindow>>) -> Result<(), Strin
             };
             match reattached {
                 Some(new_r) => {
-                    super::mapped::follow_reader(&mut output, new_r.kind_code())?;
+                    super::mapped::follow_reader(&mut output, new_r.relay_kind())?;
                     if !live() { break; }
                     reader = Some(new_r);
                     mark_connected();

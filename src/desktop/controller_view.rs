@@ -85,6 +85,8 @@ impl Desk {
         // Keep them accessible in either the main window or the overlay.
         use crate::controller::Controller;
         let extra: &[&str] = match input_controller(u) {
+            _ if crate::hid::mapped::source_controller()==Some(Controller::Edge)
+                && crate::guide_relay::eligible(crate::hid::winusb::physical_kind()) => &["PS / HOME"],
             _ if gordon => &["左背键", "右背键"],
             Some(Controller::Edge) => &["左背键", "右背键"],
             Some(Controller::Switch2) => &["左背键", "截屏键", "右背键"],
@@ -424,7 +426,14 @@ impl Desk {
                 let x = left + span * i as i32 + 4;
                 let y = canvas_h - 169;
                 let action = format!("source:{name}");
-                let key = f.btn(x, y, span - 8, 28, name, &action,
+                let title = if name == "PS / HOME" {
+                    match crate::guide_relay::route(crate::hid::mapped::source_generation()) {
+                        1 => "PS / HOME · Fn L",
+                        2 => "PS / HOME · Fn R",
+                        _ => name,
+                    }
+                } else { name };
+                let key = f.btn(x, y, span - 8, 28, title, &action,
                     if input == name || (gordon && u.get_shift_held() & (1 << (23+i)) != 0) {BLUE} else {KEY});
                 key.edge = col(if input == name {CYAN} else {EDGE});
                 if u.get_rows().iter().any(|row| row.source == name) {

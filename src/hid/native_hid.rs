@@ -424,6 +424,7 @@ impl NativeReader {
         Ok(reader)
     }
 
+    pub(super) fn relay_kind(&self) -> u8 { if matches!(self.output.product, Some((0x045e, 0x02e3 | 0x0b00))) { 10 } else { self.kind_code() } }
     pub(super) fn kind_code(&self) -> u8 {
         match self.output.kind {
             NativeKind::Ds4 => 1,
