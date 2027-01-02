@@ -394,8 +394,8 @@ impl Layout {
             u.set_entry("".into());
             return Ok(true);
         }
-        if (k == "escape" && !self.history.is_empty())
-            || (self.menu_child() && (k=="dismiss" || (k=="le" && v=="done"))) {
+        if (!self.history.is_empty() && (matches!(k, "dismiss" | "escape") || (k == "le" && v == "exit")))
+            || (self.menu_child() && k == "le" && v == "done") {
             self.back(u, &state.borrow().profile)?;
             return Ok(true);
         }
@@ -688,6 +688,11 @@ impl Desk {
                     return Ok(true);
                 }
                 return Ok(k != "ok" && k != "mousereturn");
+            }
+            // The shared picker handles display names after layout_event.
+            // Do not consume the click or close the active menu/shift target.
+            if k == "savelabel" && self.commands_open() {
+                return Ok(false);
             }
             if self.listen && matches!(k, "dismiss" | "escape") {
                 self.listen = false;

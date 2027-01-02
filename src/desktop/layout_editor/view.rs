@@ -95,11 +95,6 @@ impl Layout {
             _ => ("输入设置", 219),
         };
         let (x, y) = f.dialog(w, h, caption);
-        // Nested menus keep their history on Done, Esc and backdrop clicks.
-        // Only the explicit window close control exits the whole editor.
-        if self.menu_child() && let Some(close)=f.v.last_mut() && close.action=="dismiss" {
-            close.action="le:exit".into();
-        }
         let left = x + sidebar + 16;
         let width = w - sidebar - 32;
         let bottom = y + h - 51;

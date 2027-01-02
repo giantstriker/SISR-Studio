@@ -112,6 +112,47 @@ impl Desk {
         id: &str,
         mouse: i32,
     ) -> Result<(), String> {
+        let parent = self.popup.clone();
+        let anchor = self.menu_xy;
+        let scroll = self.menu_scroll;
+        let editing = !self.edit.is_empty();
+        self.dispatch_action(u, state, id, mouse)?;
+        if parent == self.popup && editing == !self.edit.is_empty() {
+            return Ok(());
+        }
+        let closing = matches!(id, "dismiss" | "escape" | "cancelentry");
+        if closing && self.popup.is_empty() && self.edit.is_empty()
+            && self.popup_parents.last().is_some_and(|(child, ..)| child == &parent)
+        {
+            if let Some((_, previous, xy, first)) = self.popup_parents.pop() {
+                self.popup = previous;
+                self.menu_xy = xy;
+                self.menu_scroll = first;
+            }
+        } else if !parent.is_empty() && !editing && (
+            matches!((parent.as_str(), self.popup.as_str()),
+                ("files", "filemenu" | "linked" | "newlayout" | "linkadd" | "linkremove")
+                | ("linked", "linkadd" | "linkremove")
+                | ("filemenu" | "onefile" | "copy" | "pickdelete" | "setmenu" | "sets", "confirmremove")
+                | ("sets", "setmenu" | "pickdelete" | "fromset")
+                | ("setmenu", "pickdelete" | "fromset")
+                | ("customgames", "associations")
+                | ("syncinfo" | "lastissue", "details")
+                | ("props", "actkind" | "chord")
+                | ("group", "gyroopts"))
+            || (self.popup.is_empty() && !self.edit.is_empty() && matches!(parent.as_str(),
+                "files" | "filemenu" | "sets" | "setmenu" | "props" | "group" | "customgames"))
+        ) {
+            self.popup_parents.push((self.popup.clone(), parent, anchor, scroll));
+        } else if let Some(i) = self.popup_parents.iter().rposition(|(_, p, ..)| p == &self.popup) {
+            self.popup_parents.truncate(i);
+        } else if self.popup != parent || self.edit.is_empty() {
+            self.popup_parents.clear();
+        }
+        Ok(())
+    }
+
+    fn dispatch_action(&mut self, u: &Studio, state: &State, id: &str, mouse: i32) -> Result<(), String> {
         if self.physical_prompt.is_some() && u.get_panel_prompt() == 0 {
             match id {
                 "escape" | "dismiss" | "cancelentry" => {
@@ -409,7 +450,7 @@ impl Desk {
         }
         let submenu=matches!(old.as_str(),"linked"|"linkadd"|"linkremove");
         let virtual_child = (k=="qlink" && matches!(old.as_str(),"qbehavior"|"qlink"))
-            || (old=="qlink" && k=="escape");
+            || (old=="qlink" && matches!(k,"escape"|"dismiss"));
         if (k=="gamegroup" && old=="files") || (k=="qlink" && old=="qbehavior") {
             self.group_scroll=self.menu_scroll;
         }
@@ -491,7 +532,7 @@ impl Desk {
                     self.listen = false
                 } else if k == "escape" && self.popup.is_empty() && self.inline.collapse_choice() {
                     // Close just the expanded choices, keeping the current control.
-                } else if k == "escape" && had_choice {
+                } else if matches!(k, "escape" | "dismiss") && had_choice {
                     // Closed only the open dropdown menu inside group settings.
                 } else if !self.popup.is_empty() {
                     self.removal = None;
@@ -2056,7 +2097,7 @@ impl Desk {
             let (_, label) = e.profile.command_label(i, u.get_selected() as usize);
             u.set_entry(label.into())
         }
-        if old=="qlink" && matches!(k,"escape"|"qlink") {
+        if old=="qlink" && matches!(k,"escape"|"dismiss"|"qlink") {
             menu="qbehavior".into();
         }
         if !menu.is_empty() {

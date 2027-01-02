@@ -198,6 +198,14 @@ pub(super) fn run(
             state.borrow_mut().profile = p;
             state.borrow().draw(&w, 0);
             let act = |id: &str| { w.invoke_operate(id.into(), 0); redraw(); };
+            act("sets");
+            act("setmenu:0");
+            act("rename:0");
+            act("dismiss");
+            assert!(w.get_tiles().iter().any(|t| t.action == "rename:0"));
+            act("escape");
+            assert!(w.get_tiles().iter().any(|t| t.action == "rename"));
+            act("dismiss");
             act("layoutedit:menus");
             for i in (base..base+3).rev() {
                 act(&format!("le:{i}:0"));
@@ -209,6 +217,37 @@ pub(super) fn run(
                     }
                     act("dismiss");
                 }
+                act("le:0:0");
+                act("picktab:1");
+                act("listen");
+                assert!(w.invoke_capture("m".into()));
+                redraw();
+                let save = |name: &str| {
+                    w.set_entry(name.into());
+                    let t = w.get_tiles().iter().find(|t| t.action == "savelabel").unwrap();
+                    click((t.x + t.w / 2) as f32, (t.y + t.h / 2) as f32);
+                    redraw();
+                };
+                let name = format!("123123中文菜单{i}");
+                save(&name);
+                let path = root().join("qa-menu-name.vdf");
+                fs::write(&path, &state.borrow().profile.text)?;
+                let loaded = Editor::load(&path)?;
+                assert!(loaded.profile.text.contains(&format!("key_press M, {name},")), "{}", w.get_status());
+                act("dismiss");
+                act("le:0:0");
+                assert_eq!(w.get_entry().as_str(), name.as_str());
+                act("le:0:1");
+                assert!(w.get_modal());
+                let close = w.get_tiles().iter().find(|t| t.action == "dismiss" && t.w == 34 && t.h == 31).unwrap();
+                click((close.x+17) as f32, (close.y+15) as f32);
+                redraw();
+                assert!(!w.get_modal() && w.get_tiles().iter().any(|t| t.action == "le:board"));
+                act("le:0:0");
+                assert_eq!(w.get_entry().as_str(), name.as_str());
+                save("");
+                assert!(!state.borrow().profile.text.contains(&name));
+                act("dismiss");
                 act("le:back");
                 let id = format!("le:{i}:1");
                 assert!(w.get_tiles().iter().any(|t| t.action == id.as_str()));

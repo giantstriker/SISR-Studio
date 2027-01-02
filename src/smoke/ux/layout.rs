@@ -1146,9 +1146,11 @@ pub(super) fn verify(
         Some(0)
     );
     shot("layout-links.png")?;
-    // Done leaves one level at a time. Close explicitly to return to mapping.
+    // Both Done and the title-bar close leave only the current level.
     tap("le:done");
     assert!(has("le:board") && !w.get_modal());
+    tap("le:exit");
+    assert!(!has("le:board") && has("le:exit"));
     tap("le:exit");
     // Menu references on the normal and shifted paths must stay separate.
     tap("pad:15");

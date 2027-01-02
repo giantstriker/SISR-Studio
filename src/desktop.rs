@@ -326,6 +326,8 @@ pub struct Desk {
     guide: region_guide::Guide,
     menu_scroll: i32,
     popup: String,
+    // For child dialogs outside the layout editor, keep the original menu anchor and scroll.
+    popup_parents: Vec<(String, String, (i32, i32), i32)>,
     edit: String,
     active: usize,
     sub: usize,

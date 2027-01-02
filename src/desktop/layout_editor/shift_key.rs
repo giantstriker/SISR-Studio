@@ -154,7 +154,7 @@ impl Layout {
         self.side_page() && self.alternate.is_some()
     }
 
-    pub(super) fn menu_key(&mut self, u: &Studio, p: &Profile, part: usize, press: usize) -> Result<bool> {
+    pub(super) fn menu_key(&mut self, _u: &Studio, p: &Profile, part: usize, press: usize) -> Result<bool> {
         let Some(Op::MenuKey(n)) = self.list.rows.get(part)
             .and_then(|row| row.controls.first()).map(|b| &b.op) else {
             return Err("请选择菜单项".into());
