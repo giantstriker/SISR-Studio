@@ -195,6 +195,11 @@ pub(super) fn submit(
     } else {
         peer.model.map(Controller::steam_type).unwrap_or_else(physical_controller_type)
     };
+    // Preserve Edge-specific switches on the synthetic GIH device only.
+    let controller = if peer.model == Some(Controller::Edge)
+        && crate::guide_relay::eligible(crate::hid::winusb::physical_kind()) {
+        "controller_ps5_edge"
+    } else { controller };
     let mirrored = match catalog::physical_layout(text, controller) {
         Ok(text) => text,
         Err(e) => return Some(Err(e)),
@@ -314,8 +319,20 @@ fn reproducible(dst: &Path, previous: &[u8]) -> bool {
             let Ok(copy) = catalog::physical_layout(&src, kind) else {
                 return false;
             };
-            if kind=="controller_ps5" && let Ok((alt,1|2))=crate::guide_relay::mirror(copy.clone(),true)
-                && (alt==text || crate::motion_ms::enforce_vdf_lossless_base(&alt).is_ok_and(|(s,_)|s==text)) {return true;}
+            if matches!(kind, "controller_ps5" | "controller_ps5_edge") {
+                for legacy in [false, true] {
+                    let rendered = if legacy {
+                        crate::guide_relay::previous_mirror(copy.clone())
+                    } else {
+                        crate::guide_relay::mirror(copy.clone(), true)
+                    };
+                    if let Ok((alt, 1 | 2)) = rendered
+                        && (alt == text || crate::motion_ms::enforce_vdf_lossless_base(&alt)
+                            .is_ok_and(|(s, _)| s == text)) {
+                        return true;
+                    }
+                }
+            }
             copy == text
                 || crate::motion_ms::enforce_vdf_lossless_base(&copy)
                     .is_ok_and(|(base, changed)| changed && base == text)

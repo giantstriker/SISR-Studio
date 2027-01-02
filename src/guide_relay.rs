@@ -16,7 +16,16 @@ pub fn eligible(kind: u8) -> bool {
     matches!(kind, 1 | 2 | 3 | 4 | 6 | 9)
 }
 
-pub fn mirror(mut text: String, enabled: bool) -> Result<(String, u8), String> {
+pub fn mirror(text: String, enabled: bool) -> Result<(String, u8), String> {
+    render(text, enabled, false)
+}
+
+// Only for byte-for-byte verification of an older generated mirror.
+pub fn previous_mirror(text: String) -> Result<(String, u8), String> {
+    render(text, true, true)
+}
+
+fn render(mut text: String, enabled: bool, previous: bool) -> Result<(String, u8), String> {
     if !enabled || !text.contains("button_guide") {
         return Ok((text, 0));
     }
@@ -28,6 +37,8 @@ pub fn mirror(mut text: String, enabled: bool) -> Result<(String, u8), String> {
             match entry.name.as_str() {
                 "button_fn_left" => occupied |= 1,
                 "button_fn_right" => occupied |= 2,
+                "button_back_left_upper" if !previous => occupied |= 1,
+                "button_back_right_upper" if !previous => occupied |= 2,
                 "button_guide" => ranges.push(entry.key_start..entry.span.start),
                 _ => {}
             }
@@ -37,6 +48,9 @@ pub fn mirror(mut text: String, enabled: bool) -> Result<(String, u8), String> {
         return Ok((text, 0));
     }
     let (slot, name) = match occupied {
+        // Steam's Edge layout routes HID Fn bits through the upper switches.
+        0 | 2 if !previous => (1, "button_back_left_upper"),
+        1 if !previous => (2, "button_back_right_upper"),
         0 | 2 => (1, "button_fn_left"),
         1 => (2, "button_fn_right"),
         _ => return Ok((text, 0)),
@@ -73,7 +87,11 @@ mod tests {
     fn reserves_existing_fn_keys_across_groups() {
         for (used, want) in [
             ("", 1),
-            ("button_back_left_upper {} button_back_right_upper {}", 1),
+            ("button_back_left_upper {} button_back_right_upper {}", 0),
+            ("button_back_left_upper {}", 2),
+            ("button_back_right_upper {}", 1),
+            ("button_back_left_upper {} button_fn_right {}", 0),
+            ("button_back_left {} button_back_right {}", 1),
             ("button_fn_left {}", 2),
             ("button_fn_right {}", 1),
             ("button_fn_left {} button_fn_right {}", 0),
@@ -86,6 +104,10 @@ mod tests {
             assert_eq!(slot, want);
             assert_eq!(output.contains("button_guide"), want == 0);
             assert!(output.contains("binding abc"));
+            if slot != 0 {
+                let key = if slot == 1 { "button_back_left_upper" } else { "button_back_right_upper" };
+                assert!(output.contains(&format!("\"{key}\" {{ binding abc }}")));
+            }
         }
     }
     #[test]
