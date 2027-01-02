@@ -33,6 +33,8 @@ fn draw_guide_button(f: &mut Frame, (x, y): (i32, i32), scale: f64, mode: i32,
     };
     let title = if mode == 1 { "PS" } else { "主页" };
     let key = f.btn(x - size / 2, top, size, size, title, action, if selected { BLUE } else { KEY });
+    // Use the physical Guide bit before GIH translates it to either Fn key.
+    key.pad = 5;
     key.radius = size / 2;
     key.bold = true;
     key.font = if size < 34 { 11 } else { 13 };
@@ -57,6 +59,8 @@ fn guide_button_follows_the_artwork_and_opens_the_same_input() {
                 let mut f = Frame { v: vec![], w: 960, h: 640 };
                 draw_guide_button(&mut f, (317, 208), scale, mode, slot, slot == 2, slot != 0, None);
                 let key = &f.v[0];
+                assert_eq!(NAMES[key.pad as usize], "主键");
+                assert_eq!(f.v[1].pad, -1);
                 assert_eq!(key.w, key.h);
                 assert_eq!(key.radius * 2, key.w);
                 assert_eq!(key.x + key.radius, 317);

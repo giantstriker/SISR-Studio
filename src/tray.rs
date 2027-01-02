@@ -21,6 +21,76 @@ pub fn set(value: bool) {
     ENABLED.store(value, Ordering::Relaxed);
 }
 
+// Draw a white underlay from the alpha mask at 4x the typical tray size.
+// Keep the executable and the taskbar icon unchanged.
+fn outlined_png() -> Option<Vec<u8>> {
+    const N: usize = 64;
+    let ico = include_bytes!("../assets/app.ico");
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let entry = ico
+        .get(6..6 + count * 16)?
+        .chunks_exact(16)
+        .find(|e| e[0] == N as u8 && e[1] == N as u8)?;
+    let start = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+    let len = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(ico.get(start..start + len)?))
+        .read_info()
+        .ok()?;
+    let mut src = vec![0; N * N * 4];
+    let info = decoder.next_frame(&mut src).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.buffer_size() != src.len() {
+        return None;
+    }
+    let mut pixels = src.clone();
+    for y in 0..N {
+        for x in 0..N {
+            let i = 4 * (y * N + x);
+            let a = src[i + 3] as u32;
+            if a == 255 {
+                continue;
+            }
+            let mut mask = 0;
+            for v in y.saturating_sub(3)..=(y + 3).min(N - 1) {
+                for u in x.saturating_sub(3)..=(x + 3).min(N - 1) {
+                    if u.abs_diff(x).pow(2) + v.abs_diff(y).pow(2) <= 10 {
+                        mask = mask.max(src[4 * (v * N + u) + 3] as u32);
+                    }
+                }
+            }
+            let white = (mask * (255 - a) + 127) / 255;
+            if white == 0 {
+                continue;
+            }
+            for c in i..i + 3 {
+                pixels[c] = ((src[c] as u32 * a + 255 * white) / (a + white)) as u8;
+            }
+            pixels[i + 3] = (a + white) as u8;
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, N as u32, N as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .ok()?
+        .write_image_data(&pixels)
+        .ok()?;
+    Some(bytes)
+}
+
+#[test]
+fn tray_outline_retains_color_and_transparency() {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(outlined_png().unwrap()))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; 64 * 64 * 4];
+    reader.next_frame(&mut pixels).unwrap();
+    assert!(pixels.chunks_exact(4).any(|p| p == [255, 255, 255, 255]));
+    assert!(pixels.chunks_exact(4).any(|p| p[3] == 0));
+    assert!(pixels.chunks_exact(4).any(|p| p[3] == 255 && p[0] != p[2]));
+}
+
 fn icon(hwnd: HWND, add: bool) -> bool {
     let mut data = NOTIFYICONDATAW::default();
     data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -32,7 +102,13 @@ fn icon(hwnd: HWND, add: bool) -> bool {
         }
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         data.uCallbackMessage = EVENT;
-        data.hIcon = SendMessageW(hwnd, WM_GETICON, ICON_SMALL as usize, 0) as _;
+        let owned = outlined_png().map_or(null_mut(), |bytes| {
+            CreateIconFromResourceEx(bytes.as_ptr(), bytes.len() as u32, 1, 0x30000, 0, 0, 0)
+        });
+        data.hIcon = owned;
+        if data.hIcon.is_null() {
+            data.hIcon = SendMessageW(hwnd, WM_GETICON, ICON_SMALL as usize, 0) as _;
+        }
         if data.hIcon.is_null() {
             data.hIcon = GetClassLongPtrW(hwnd, GCLP_HICON) as _;
         }
@@ -42,7 +118,11 @@ fn icon(hwnd: HWND, add: bool) -> bool {
         for (dest, src) in data.szTip.iter_mut().zip("SISR Studio".encode_utf16()) {
             *dest = src;
         }
-        Shell_NotifyIconW(NIM_ADD, &data) != 0
+        let added = Shell_NotifyIconW(NIM_ADD, &data) != 0;
+        if !owned.is_null() {
+            DestroyIcon(owned);
+        }
+        added
     }
 }
 
