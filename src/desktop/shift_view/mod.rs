@@ -10,7 +10,7 @@ use layout_editor::Selection;
 mod diagram;
 mod view;
 pub(super) use diagram::Diagram;
-pub(super) use view::{badge, short_label};
+pub(super) use view::{badge, modifier, short_label};
 
 #[derive(Default)]
 pub(super) struct Panel {

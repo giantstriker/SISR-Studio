@@ -61,6 +61,9 @@ func (d *Device) SetOutputMapped(mapped bool) {
 		id = generationID.Add(1)
 	}
 	d.EnableBridgePaddles(false)
+	d.menu.watch.Store(nil)
+	d.menu.pending.Store(nil)
+	d.menu.active = 0
 	h.generation.Store(id)
 	h.mapped = mapped
 	h.serial, h.count = 0, 0

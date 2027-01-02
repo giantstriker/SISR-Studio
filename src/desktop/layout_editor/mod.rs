@@ -55,6 +55,8 @@ enum Page {
     Menus(Option<String>),
     Menu(String),
     Links(String),
+    Activation(String, Option<String>),
+    EmptyArt(Node),
     GridSize(String),
     Global,
     Cursor(usize),
@@ -86,6 +88,7 @@ enum Edit {
     Mode(Zone, String),
     Route(Zone, Option<GameAction>),
     Cursor(usize, usize),
+    Activate(String,String,String),
     Menu(usize, usize, &'static str, String),
 }
 
@@ -335,6 +338,12 @@ impl<'a> Context<'a> {
             Page::Modifier(n) => self.modifier(list, n),
             Page::Menus(source) => self.menus(list, source.as_deref()),
             Page::Menu(id) => self.menu_view(list, id)?,
+            Page::Activation(id,source)=>self.activation(list,id,source.as_deref())?,
+            Page::EmptyArt(n)=>{
+                list.header("图标与名称","Steam 将外观保存在指令中。先绑定按键，返回菜单后点「外观」选择图标。");
+                self.input(list,n);
+                list.header("先绑定指令","添加按法并选择指令，返回菜单后点「外观」设置名称、图标和颜色。");
+            }
             Page::Links(id) => self.links(list, id)?,
             Page::GridSize(id) => self.grid_size(list, id)?,
             Page::Global => self.global(list),

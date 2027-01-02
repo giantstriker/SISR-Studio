@@ -3,7 +3,7 @@ use layout_editor::{mode_name, name_of};
 
 pub(super) const PAGE: usize = 12;
 const BAR: i32 = 38;
-fn modifier(pad: i32, key: &str) -> String {
+pub(in crate::desktop) fn modifier(pad: i32, key: &str) -> String {
     match key {
         "触控板" => tr("右触控板"),
         "左扳机软拉" | "右扳机软拉" => {

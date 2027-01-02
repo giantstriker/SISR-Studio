@@ -579,3 +579,22 @@ fn resizing_old_ring_keeps_first_sector_and_steam_art() -> Result<()> {
     assert_eq!(menus::command(rows[0].1),Some("key_press U, 123, ghost_010_wpn_0410.png, #232323 #00AD3D"));
     Ok(())
 }
+
+#[test]
+fn menu_activation_retains_primary_and_guards_conflicts()->Result<()>{
+    let mut p=stub("right_joystick","joystick_move");
+    for kind in 0..3{
+        p=p.virtual_edit(0,kind,0,"newmenu","test")?;
+        let tree=read(&p.text)?;
+        let id=tree.all("group").filter(|g|advanced::menu(g)).last().unwrap().text("id").to_string();
+        let action=|key:&str|Edit::Activate(id.clone(),"right_joystick".into(),key.into());
+        let q=action("右肩键").apply(&p,0)?;
+        assert_eq!(q.quick_mode(0,"right_joystick").as_deref(),Some("joystick_move"));
+        let r=action("左肩键").apply(&q,0)?;
+        assert_eq!(r.mode_shift(0,"right_joystick").unwrap().0,"左肩键");
+        let t=action("").apply(&r,0)?;
+        assert!(t.mode_shift(0,"right_joystick").is_none());
+        assert_eq!(t.quick_mode(0,"right_joystick").as_deref(),Some("joystick_move"));
+    }
+    Ok(())
+}

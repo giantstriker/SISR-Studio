@@ -76,6 +76,19 @@ impl Edit {
                 Ok(q)
             }
             Edit::Cursor(kind, target) => p.set_cursor(*kind, *target),
+            Edit::Activate(id,source,key)=>{
+                let zone=Zone::Source(source.clone(),true);
+                let mut next=p.clone();
+                if let Some(group)=zone.find(&root,pre)?{
+                    if menus::resolve(&root,group).is_none_or(|m|m.text("id")!=id)
+                        || p.sets[i].shifts.iter().any(|s|s.source==*source && s.modifiers.len()!=1){
+                        return Err("已存在其他模式切换，请先在对应区域解除。".into());
+                    }
+                    if !key.is_empty() && p.mode_shift(i,source).is_some_and(|(k,_)|k==*key){return Ok(next)}
+                    next=p.set_mode_shift(i,source,"","")?;
+                }
+                if key.is_empty(){Ok(next)}else{next.shift_to_menu(i,source,key,id)}
+            }
             Edit::Menu(menu, j, action, arg) => p.virtual_edit(i, *menu, *j, action, arg),
         }
     }
@@ -228,7 +241,7 @@ impl Layout {
         }
         if matches!(
             self.page,
-            Page::Choice(..) | Page::Modifier(_) | Page::GridSize(_) | Page::Confirm(..)
+            Page::Choice(..) | Page::Modifier(_) | Page::GridSize(_) | Page::Confirm(..) | Page::Activation(_,Some(_))
         ) || self.rebuild(u, p).is_err()
         {
             self.back(u, p)?;

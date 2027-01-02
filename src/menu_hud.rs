@@ -26,7 +26,9 @@ struct Art {
     image: Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>,
     colors: Option<[u32; 2]>,
 }
+const WAIT: usize = usize::MAX;
 struct Menu {
+    on_release: bool,
     art: Vec<Art>,
     scale: i32,
     source: &'static str,
@@ -124,7 +126,17 @@ fn catalog(p: &Profile, set: usize) -> Vec<Menu> {
                 .map(|(_, e)| {
                     let mut parts = menus::command(e).unwrap_or("").split(',').map(str::trim);
                     let cmd = parts.next().unwrap_or_default();
-                    outputs.push(output(cmd));
+                    let simple = e.get("activators").is_some_and(|a| {
+                        a.children.len() == 1
+                            && a.children[0].name.eq_ignore_ascii_case("Full_Press")
+                            && a.children[0]
+                                .get("bindings")
+                                .is_some_and(|b| b.all("binding").count() == 1)
+                            && a.children[0].get("settings").is_none_or(|s| {
+                                s.children.iter().all(|k| k.name == "haptic_intensity")
+                            })
+                    });
+                    outputs.push(if simple { output(cmd) } else { None });
                     let name = parts.next().unwrap_or_default();
                     let label = if !name.is_empty() {
                         name
@@ -145,6 +157,14 @@ fn catalog(p: &Profile, set: usize) -> Vec<Menu> {
                 .collect();
             let modifiers = shift.map(|s| s.modifiers.clone()).unwrap_or_default();
             list.push(Menu {
+                on_release: shifted
+                    && setting("touchmenu_button_fire_type").unwrap_or_else(|| {
+                        if shape == Shape::Ring && menus::fire_default(&root, g) == "2" {
+                            2
+                        } else {
+                            0
+                        }
+                    }) == 2,
                 art,
                 scale: setting("touch_menu_scale").unwrap_or(100).clamp(1, 200),
                 source,
@@ -230,7 +250,7 @@ impl Input {
             .iter()
             .enumerate()
             .filter_map(|(i, m)| {
-                if m.opacity == 0 || m.shifted != m.modifiers.iter().any(|key| self.held(key)) {
+                if m.shifted != m.modifiers.iter().any(|key| self.held(key)) {
                     let mut bar = m.bar.get();
                     bar.dismiss();
                     m.bar.set(bar);
@@ -273,6 +293,9 @@ impl Input {
 
 #[derive(Default)]
 pub(crate) struct Hud {
+    confirmed: Option<(usize, usize)>,
+    armed: Option<(usize, usize, u64)>,
+    pending: Option<(std::time::Instant, u64, u32)>,
     theme: i32,
     window: window::Popup,
     text: String,
@@ -282,6 +305,9 @@ pub(crate) struct Hud {
 }
 impl Hud {
     pub fn hide(&mut self) {
+        self.confirmed = None;
+        self.armed = None;
+        self.pending = None;
         for m in &self.menus {
             let mut bar = m.bar.get();
             bar.dismiss();
@@ -324,7 +350,75 @@ impl Hud {
             ],
             out,
         };
-        let next = input.select(&self.menus);
+        let selection = input.select(&self.menus);
+        if self.confirmed != selection {
+            self.confirmed = None;
+        }
+        if let Some((i, slot)) = selection {
+            let m = &self.menus[i];
+            if m.geometry.shape == Shape::Bar
+                && m.source.ends_with("joystick")
+                && input
+                    .point(m.source)
+                    .is_some_and(|(x, y)| y < 0.25 && (x - 0.5).abs() < 0.5 - y)
+            {
+                self.confirmed = Some((i, slot));
+            }
+        }
+        let now = std::time::Instant::now();
+        // syncing is the persistent LiveSync preference, not a busy indicator.
+        if u.get_dirty() || u.get_steam_editor_busy() {
+            self.armed = None;
+            self.pending = None;
+        } else {
+            if let Some((i, slot, cursor)) = self.armed.take() {
+                let m = &self.menus[i];
+                if !m.modifiers.iter().any(|key| input.held(key))
+                    && let Some(mask) = m.outputs[slot]
+                {
+                    self.pending = Some((now, cursor, mask));
+                }
+            }
+            if let Some((at, cursor, mask)) = self.pending
+                && now.duration_since(at).as_millis() >= 28
+            {
+                self.pending = None;
+                if now.duration_since(at).as_millis() < 150 {
+                    crate::engine::menu_release(cursor, mask);
+                }
+            }
+            if let Some((i, slot)) = selection {
+                let m = &self.menus[i];
+                if m.on_release
+                    && self.confirmed.is_none()
+                    && m.outputs[slot].is_some()
+                    && m.modifiers.len() == 1
+                    && (m.source.ends_with("joystick") || m.source.ends_with("trackpad"))
+                    && let Some(batch) = crate::engine::output::Reports::read(0)
+                    && batch.last.mapped
+                    && batch.last.keys & m.outputs[slot].unwrap() == 0
+                {
+                    crate::engine::menu_release(
+                        batch.last.cursor(),
+                        m.outputs[slot].unwrap() | (1 << 31),
+                    );
+                    self.armed = Some((i, slot, batch.last.cursor()));
+                }
+            }
+        }
+        if !u.get_menu_hud() {
+            self.hide_window();
+            return;
+        }
+        let waiting = self
+            .menus
+            .iter()
+            .position(|m| m.shifted && m.opacity != 0 && m.modifiers.iter().any(|k| input.held(k)));
+        let next = selection
+            .filter(|(i, _)| {
+                self.menus[*i].opacity != 0 && (waiting.is_none() || self.menus[*i].shifted)
+            })
+            .or_else(|| waiting.map(|i| (i, WAIT)));
         if self.theme != u.get_theme_index() {
             self.hide_window();
             self.theme = u.get_theme_index();
@@ -358,6 +452,7 @@ mod tests {
         Menu {
             source,
             shifted,
+            on_release: false,
             modifiers: vec!["右肩键".into()],
             geometry: Geometry {
                 shape,
@@ -419,6 +514,27 @@ mod tests {
             assert_eq!(input.select(&list), Some((1, slot)));
             input.touch[0].0 = false;
             assert_eq!(input.select(&list), None);
+        }
+    }
+    #[test]
+    fn held_menu_fixture() {
+        let Some(folder) = std::env::var_os("SISR_QA_HELD_MENUS") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(folder);
+        for (name, id) in [("HoldMenu", "59"), ("HoldBar", "61")] {
+            let text = std::fs::read_to_string(dir.join("base.vdf"))
+                .unwrap()
+                .replace("HudReady", name);
+            let mut p = Profile::parse(text).unwrap();
+            p = p.shift_to_menu(0, "right_joystick", "右肩键", id).unwrap();
+            p = p.shift_to_menu(0, "joystick", "左肩键", "60").unwrap();
+            let ms = catalog(&p, 0);
+            for source in ["joystick", "right_joystick"] {
+                let m = ms.iter().find(|m| m.shifted && m.source == source).unwrap();
+                assert!(m.on_release && m.outputs.iter().all(|k| k.is_some()));
+            }
+            std::fs::write(dir.join(format!("{name}.vdf")), p.text).unwrap();
         }
     }
     #[test]

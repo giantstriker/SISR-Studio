@@ -240,6 +240,11 @@ func StudioGordonMotion(a, b, c C.uint32_t) {
 	sisrcmd.PostGordonMotion(uint32(a), uint32(b), uint32(c))
 }
 
+//export StudioMenuRelease
+func StudioMenuRelease(cursor C.uint64_t, key C.uint32_t) {
+	sisrcmd.MenuRelease(uint64(cursor), uint32(key))
+}
+
 //export StudioBridgePaddles
 func StudioBridgePaddles(epoch C.uint64_t, keys C.uint8_t) C.int {
 	if epoch == 0 || keys > 15 {

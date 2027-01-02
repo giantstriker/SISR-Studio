@@ -834,7 +834,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 crate::ui_watch::mark(crate::ui_watch::Phase::Preview);
                 signals.tick(&w, pads.as_ref(),reports.as_ref());
                 live_rows::tick(&w);
-                if regular && w.get_menu_hud() && w.get_running() && !w.get_paused()
+                if regular && w.get_running() && !w.get_paused()
                     && !w.get_stopping() && !suspended && w.get_physical_count()>0
                     && !w.get_stale_mapping() && !w.get_modal()
                     && let Some(state)=hud_target.get().and_then(std::rc::Weak::upgrade)

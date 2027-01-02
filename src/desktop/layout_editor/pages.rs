@@ -413,6 +413,7 @@ impl Context<'_> {
             l.tabs
                 .push(Button::new(tr("添加中心按钮"), modify("vmcenter")));
         }
+        l.tabs.push(Button::to("激活键",Page::Activation(id.into(),None)).highlight());
         for (pos, (_, slot)) in entries.iter().enumerate() {
             let n = zone.node().child("inputs").child(&slot.name);
             let edit = |cmd| Edit::Menu(idx, pos, cmd, String::new());
@@ -427,6 +428,7 @@ impl Context<'_> {
                     }
                 }
             }
+            if controls.len()==1{controls.push(Button::to("外观",Page::EmptyArt(n.clone())));}
             if pos > 0 && entries[pos].0 < 20 {
                 controls.push(Button::new("↑", Op::Modify(edit("vmup"))));
             }
@@ -484,6 +486,44 @@ impl Context<'_> {
         Ok(())
     }
 
+    pub(super) fn activation(&self,l:&mut List,id:&str,selected:Option<&str>)->Result<()>{
+        let (_,g)=self.menu(id)?;
+        let bar=matches!(g.text("mode"),"hotbar"|"hotbar_menu");
+        let field=Zone::Menu(id.into()).node().child("settings").child("touchmenu_button_fire_type");
+        let fire=self.value(&field).unwrap_or_else(||if g.text("mode")=="radial_menu"{menus::fire_default(self.root,g)}else{"0"});
+        let caption=if bar {"摇杆向下打开，左右选择，向上执行。松键确认仅补发单个手柄按键。"}else{"按住激活键打开菜单，松开恢复原映射。确认方式由此菜单的所有关联共用。"};
+        l.header(format!("{} · 选择设备和激活键",menus::title(g)),caption);
+        if selected.is_none(){
+            for &(source,title) in layout::SOURCES {
+                if !(source.ends_with("joystick")||source.ends_with("trackpad")) || !layout::menu_source(source,g.text("mode")){continue}
+                let current=self.p.mode_shift(self.set,source);
+                let linked=self.link_id(self.pre,source,true)==Some(id);
+                let mut buttons=vec![];
+                let note:String=if current.is_some()&&!linked{"已有其他模式切换".into()}else{
+                    buttons.push(Button::to("选择激活键",Page::Activation(id.into(),Some(source.into()))));
+                    if let Some((k,_))=current{
+                        buttons.push(Button::new("解除",Op::Modify(Edit::Activate(id.into(),source.into(),String::new()))));
+                        format!("按住 {}",shift_view::modifier(input_mode(self.u),&k))
+                    }else{"保留普通映射".into()}
+                };
+                l.row(tr(title),note,buttons);
+            }
+            let mut buttons=vec![];
+            for (i,title) in ["按下确认","松开确认","抬手或松键","始终激活"].iter().enumerate(){
+                if bar && i!=0 && i!=2{continue}
+                let b=Button::new(if bar && i==0{"原生确认"}else{*title},Op::Modify(Edit::Put(field.clone(),i.to_string())));
+                buttons.push(if fire==i.to_string(){b.highlight()}else{b});
+            }
+            l.row("确认方式","同一菜单的所有关联共用",buttons);
+        }else if let Some(source)=selected{
+            let current=self.p.mode_shift(self.set,source);
+            for &key in layout::MODIFIERS {
+                let b=Button::new("选择",Op::Modify(Edit::Activate(id.into(),source.into(),key.into())));
+                l.row(shift_view::modifier(input_mode(self.u),key),format!("按住后用{}选择",tr(layout::SOURCES.iter().find(|s|s.0==source).map_or(source,|s|s.1))),vec![if current.as_ref().is_some_and(|(k,_)|k==key){b.highlight()}else{b}]);
+            }
+        }
+        Ok(())
+    }
     pub(super) fn links(&self, l: &mut List, id: &str) -> Result<()> {
         let (idx, g) = self.menu(id)?;
         l.header(

@@ -114,14 +114,23 @@ func (o *outputSession) flushGordon(enabled bool) {
 	}
 }
 
+func MenuRelease(cursor uint64, key uint32) {
+	if d := feedbackOwner.Load(); d != nil && outputActive.Load() {
+		d.RequestMenu(cursor, key)
+	}
+}
 func (o *outputSession) flushPaddles() {
-	if o.output == nil || o.output.Pad == nil || !o.output.Pad.HasBridgeWork() || o.owner == nil {
+	if o.output == nil || o.output.Pad == nil || (!o.output.Pad.HasBridgeWork() && !o.output.Pad.MenuWork()) || o.owner == nil {
 		return
 	}
 	d := o.owner
 	d.Lock()
 	defer d.Unlock()
-	if d.ViiperDevice == o.output.Pad && d.CheckOutputSource() && d.BridgeSource() {
+	valid := d.ViiperDevice == o.output.Pad && d.CheckOutputSource()
+	if o.output.Pad.MenuWork() {
+		o.output.Pad.FlushMenu(valid)
+	}
+	if valid && d.BridgeSource() {
 		d.ViiperDevice.FlushBridgePaddles()
 	}
 }

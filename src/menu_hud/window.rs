@@ -194,10 +194,14 @@ fn paint(dc: HDC, m: &Menu, slot: usize, w: i32, h: i32, theme: i32) {
     let old = unsafe { SelectObject(dc, font) };
     let cols = g.cols().max(1);
     let rows = g.n.div_ceil(cols);
-    let caption = if g.shape == Shape::Bar && !m.source.ends_with("trackpad") {
-        format!("↓ 收起   ← → 选择   ↑ 执行    ·    {}", m.labels[slot])
+    let selected = m.labels.get(slot).map(String::as_str).unwrap_or("请选择");
+    let caption = if slot == super::WAIT && g.shape == Shape::Bar && !m.source.ends_with("trackpad")
+    {
+        format!("{}  ·  ↓ 打开", m.title)
+    } else if g.shape == Shape::Bar && !m.source.ends_with("trackpad") {
+        format!("↓ 收起   ← → 选择   ↑ 执行    ·    {}", selected)
     } else {
-        format!("{}    /    {}", m.title, m.labels[slot])
+        format!("{}    /    {}", m.title, selected)
     };
     round(dc, rect(0, 0, w, 36), 14, base);
     if g.shape != Shape::Ring {
@@ -436,8 +440,8 @@ impl Popup {
                 format!(
                     "SISR Menu HUD · {} · {} · {}\0",
                     m.title,
-                    slot + 1,
-                    m.labels[slot]
+                    slot.wrapping_add(1),
+                    m.labels.get(slot).map(String::as_str).unwrap_or("请选择")
                 )
                 .encode_utf16()
                 .collect::<Vec<_>>()

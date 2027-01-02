@@ -97,7 +97,7 @@ func (d *Device) FlushBridgePaddles() bool {
 	return changed
 }
 
-func (d *Device) marshalState() ([]byte, error) {
+func (d *Device) marshalBase() ([]byte, error) {
 	b := d.paddles.applied
 	if b != 0 {
 		// Marshal a copy. A release must restore the mapped state, not

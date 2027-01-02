@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 const SDL: &str = "8B2FA39BB73EB72431AFE9DD3599D1E36CCB95973CDB9DBBA8450464CC6DA9D1";
-const CORE: &str = "C493160E17FA4B95F34A5B825314CFFE35D14ED5495D32826D335DD58C529354";
+const CORE: &str = "66DC370C9FB8700E84B969477FAC6850D13093BC52E3F652DB5CA6EE968539C0";
 pub(crate) mod output;
 // The embedded endpoint admits exactly one gamepad and rejects both HID
 // keyboard and mouse. Native Steam keyboard and mouse output is independent.
@@ -131,6 +131,7 @@ struct Api {
     completed: unsafe extern "C" fn() -> u64,
     read_output: unsafe extern "C" fn(*mut u8, i32, u64) -> i32,
     gordon_motion: unsafe extern "C" fn(u32,u32,u32),
+    menu_release:unsafe extern "C" fn(u64,u32),
     bridge_paddles: unsafe extern "C" fn(u64,u8)->i32,
 }
 fn writable_engine_log() -> PathBuf {
@@ -172,6 +173,9 @@ pub(crate) fn bridge_paddles(epoch:u64,keys:u8) {
         unsafe { (api.bridge_paddles)(epoch,keys); }
     }
 }
+pub(crate) fn menu_release(cursor:u64,key:u32){
+    if let Some(Ok(api))=API.get(){unsafe{(api.menu_release)(cursor,key);}}
+}
 fn load() -> Result<&'static Api, String> {
     API.get_or_init(|| {
         library("Engine/SDL3.dll")?;
@@ -190,6 +194,7 @@ fn load() -> Result<&'static Api, String> {
                 rumble: *lib.get(b"StudioRumble").map_err(|e|e.to_string())?,
                 snapshot: *lib.get(b"SisrSnapshot").map_err(|e| e.to_string())?,
                 gordon_motion:*lib.get(b"StudioGordonMotion").map_err(|e|e.to_string())?,
+                menu_release:*lib.get(b"StudioMenuRelease").map_err(|e|e.to_string())?,
                 bridge_paddles:*lib.get(b"StudioBridgePaddles").map_err(|e|e.to_string())?,
                 completed: *lib.get(b"StudioCompletedWrites").map_err(|e| e.to_string())?,
                 read_output: *lib.get(b"StudioReadOutput").map_err(|e| e.to_string())?,

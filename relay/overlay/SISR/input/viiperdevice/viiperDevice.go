@@ -47,6 +47,7 @@ type Device struct {
 	state     encoding.BinaryMarshaler
 	stateChan chan queuedState
 	paddles   paddleStream
+	menu      menuPress
 	release   atomic.Pointer[queuedState]
 	reports   reportHistory
 	done      chan struct{}
