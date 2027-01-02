@@ -93,7 +93,7 @@ pub(crate) fn slots(g: &Entry) -> Vec<(usize, &Entry)> {
     slots
 }
 
-fn command(e: &Entry) -> Option<&str> {
+pub(crate) fn command(e: &Entry) -> Option<&str> {
     e.get("activators")?
         .children
         .iter()

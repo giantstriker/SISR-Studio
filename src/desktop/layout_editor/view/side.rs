@@ -61,7 +61,7 @@ impl Layout {
         }
     }
 
-    pub(in crate::desktop) fn draw_side(&self, f: &mut Frame, width: i32) {
+    pub(in crate::desktop) fn draw_side(&self, f: &mut Frame, width: i32, hud: bool) {
         let x = 200;
         let w = width - 22;
         let bottom = f.h - 208;
@@ -73,7 +73,7 @@ impl Layout {
         let title = f.text(
             x + back,
             147,
-            w - back - 42,
+            w - back - 154,
             30,
             &self.list.title,
             15,
@@ -81,6 +81,7 @@ impl Layout {
         );
         title.bold = true;
         title.verbatim = true;
+        f.btn(x+w-146,147,108,30,if hud {"浮窗已开"} else {"浮窗已关"},"le:hud",if hud {BLUE} else {KEY});
         f.icon(x + w - 32, 147, 30, 30, "\u{e711}", "le:exit", DIM);
 
         if matches!(self.page, Page::Menus(None)) {

@@ -301,6 +301,7 @@ export component Studio inherits Window {
     in-out property<bool> stop-recording: false;
     in-out property<bool> panel-recording: false;
     in-out property<bool> choosing-command: false;
+    in-out property<bool> menu-hud: true;
     in-out property<bool> extended-sequences: false;
     in-out property<bool> panel-enabled: true;
     in property<bool> panel-conflict;

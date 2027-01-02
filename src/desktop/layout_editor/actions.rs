@@ -618,6 +618,12 @@ impl Desk {
         k: &str,
         v: &str,
     ) -> Result<bool> {
+        if k=="le" && v=="hud" {
+            let dir=self.fixture_settings.clone().unwrap_or_else(||root().join("Data"));
+            update_setting(&dir,"MenuHud",(!u.get_menu_hud()).into())?;
+            u.set_menu_hud(!u.get_menu_hud());
+            return Ok(true);
+        }
         if self.popup.is_empty() && self.edit.is_empty() && self.menu_panel.is_some()
             && matches!(k,"le"|"pageup"|"pagedown"|"escape") {
             if self.menu_text != state.borrow().profile.text || u.get_stale_mapping() {

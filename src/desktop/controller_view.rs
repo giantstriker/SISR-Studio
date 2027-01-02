@@ -436,7 +436,7 @@ impl Desk {
         }
         if let Some(panel) = self.menu_panel.as_ref().or_else(|| self.layout.as_ref().filter(|e| e.menu_picker())) {
             f.v.truncate(diagram_start);
-            panel.draw_side(f, w);
+            panel.draw_side(f, w, u.get_menu_hud());
         }
         f.tile(189, canvas_h - 131, w, 30, BASE);
         f.tile(189, canvas_h - 131, w, 1, EDGE);

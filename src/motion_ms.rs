@@ -1112,6 +1112,11 @@ pub fn reload_active_sidecar() {
     }
 }
 
+pub(crate) fn hud_set(p:&crate::profile::Profile)->Option<usize>{
+    let st=active_store().try_lock().ok()?;
+    p.sets.iter().position(|s|s.id==st.live_tracker.active_set_id())
+}
+
 pub fn active_context() -> ActiveContext {
     let st = active_store().lock().unwrap_or_else(|e| e.into_inner());
     let live_id = st.live_tracker.active_set_id();

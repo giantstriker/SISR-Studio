@@ -7,6 +7,7 @@ mod catalog;
 mod controller;
 mod cli;
 mod desktop;
+mod menu_hud;
 #[path = "../installer/driver_status.rs"]
 mod driver_status;
 #[path = "../installer/driver_support.rs"]
@@ -670,6 +671,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     i18n::install(&w, &preferences, smoke);
     desktop::theme::init(&w, &preferences, smoke);
     // UX tests run two isolated instances and check the same startup path.
+    w.set_menu_hud(preferences["MenuHud"].as_bool().unwrap_or(true));
     w.set_extended_sequences(desktop::extends_sequences(&preferences));
     if regular {
         motion_ms::init_idle_calibration(&preferences);
@@ -774,6 +776,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weak = w.as_weak();
     let meter_view = Rc::new(std::cell::OnceCell::<std::rc::Weak<RefCell<desktop::Desk>>>::new());
     let meter_target = meter_view.clone();
+    let hud_state = Rc::new(std::cell::OnceCell::<std::rc::Weak<RefCell<Editor>>>::new());
+    let hud_target = hud_state.clone();
+    let mut hud = menu_hud::Hud::default();
     let eng = engine.clone();
     timer.start(
         slint::TimerMode::Repeated,
@@ -809,6 +814,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // The independent engine and capture workers continue running.
                 crate::ui_watch::mark(crate::ui_watch::Phase::Switch);
                 if eng.borrow().changing() {
+                    hud.hide();
                     if let Some(p) = &mut pads {
                         p.resume_scan = true;
                         p.physical_reports.clear();
@@ -828,6 +834,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 crate::ui_watch::mark(crate::ui_watch::Phase::Preview);
                 signals.tick(&w, pads.as_ref(),reports.as_ref());
                 live_rows::tick(&w);
+                if regular && w.get_menu_hud() && w.get_running() && !w.get_paused()
+                    && !w.get_stopping() && !suspended && w.get_physical_count()>0
+                    && !w.get_stale_mapping() && !w.get_modal()
+                    && let Some(state)=hud_target.get().and_then(std::rc::Weak::upgrade)
+                    && let Ok(ed)=state.try_borrow() {
+                    hud.tick(&w,&ed.profile,reports.as_ref().map_or(0,|b|b.last.keys as u32));
+                } else { hud.hide(); }
                 if w.get_page()==0
                     && let Some(view)=meter_target.get().and_then(std::rc::Weak::upgrade)
                     && let Ok(view)=view.try_borrow(){
@@ -865,6 +878,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let state = Rc::new(RefCell::new(editor));
+    let _ = hud_state.set(Rc::downgrade(&state));
     macro_rules! bind{
         ($cb:ident,|$win:ident,$ed:ident $(,$arg:ident)*| $body:block)=>{
             {let weak=w.as_weak();let data=state.clone();
