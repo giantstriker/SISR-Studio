@@ -86,9 +86,11 @@ VDF 是 Steam Input 的布局文件。保存文件、Steam 选中布局、游戏
 
 | 访问方式 | 适用条件 |
 | --- | --- |
-| 原生 HID | 实体手柄由 Steam 或游戏直接读取。未启用中转时，中转手柄没有读数属于正常状态。 |
-| HidHide | 保留原驱动，对游戏隐藏实体手柄，由 Studio 经中转手柄向 Steam 提供输入。 |
-| GIH | 仅适用于受支持的有线手柄。切换期间不要拔线，等待驱动切换完成。 |
+| 原生 HID | 实体手柄 → Windows 原生驱动 → Steam Input<br>游戏也能直接读取实体手柄。若同时识别虚拟手柄，一次按键可能响应两次。 |
+| HidHide | 实体手柄 → 原生驱动 → HidHide 过滤 → Steam Input<br>保留原驱动。Steam 和 Studio 在允许列表中，可直接读取手柄。游戏看不到实体手柄。 |
+| GIH | 有线手柄 → WinUSB → GIH 中转手柄 → Steam Input<br>GIH.Switch 将所选手柄切到 WinUSB，游戏无法通过原驱动读取它。仅支持兼容的有线手柄。 |
+
+全局手柄输出：Steam Input → SISR → VIIPER（USB/IP）→ 虚拟手柄 → 游戏。键盘和鼠标指令由 Steam Input 直接发送。
 
 结束屏蔽时选择「恢复直接访问」，待恢复确认后再断开设备。暂停映射不会替代驱动恢复。
 

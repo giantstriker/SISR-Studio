@@ -86,9 +86,11 @@ If a game reads both physical and virtual devices, a single press may move a men
 
 | Access method | When to use it |
 | --- | --- |
-| Native HID | Steam or the game reads the physical controller directly. An unused relay has no readings. |
-| HidHide | Keeps the original driver and hides the physical device from the game. Studio passes input to Steam through a relay controller. |
-| GIH | Available for supported wired devices only. Keep the cable connected until the driver switch finishes. |
+| Native HID | Physical controller → Windows driver → Steam Input<br>Games can also read the physical device. Seeing both controllers may cause double input. |
+| HidHide | Physical controller → Native driver → HidHide filter → Steam Input<br>Steam and Studio retain direct access. The filter hides the physical controller from games. |
+| GIH | Wired controller → WinUSB → GIH relay controller → Steam Input<br>GIH.Switch replaces the native driver, blocking native game input. Supported wired devices only. |
+
+Global gamepad output: Steam Input → SISR → VIIPER (USB/IP) → Virtual controller → Game. Steam Input sends keyboard and mouse commands directly.
 
 To stop hiding the device, choose **Restore HID** and wait for confirmation before disconnecting. Pausing mapping alone does not restore device access.
 

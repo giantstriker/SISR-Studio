@@ -994,17 +994,24 @@ impl Panel {
     fn draw_bridge_guide(f: &mut Frame, x: i32, w: i32) {
         f.boxy(x, 185, w, 265, SURF);
         f.boxy(x, 185, w, 46, ROW);
-        f.text(x + 18, 185, w - 36, 46, "三种手柄访问模式", 15, WHITE)
+        f.text(x + 18, 185, 175, 46, "三种手柄访问模式", 15, WHITE)
             .bold = true;
-        for (i, (mode, route)) in [
-            ("原生 HID", "实体手柄直接连接 Steam 或游戏。"),
+        f.text(x + 185, 185, w - 203, 46, "全局手柄输出：Steam Input → SISR → VIIPER（USB/IP）→ 虚拟手柄 → 游戏", 12, CYAN).kind = 21;
+        for (i, (mode, route, detail)) in [
+            (
+                "原生 HID",
+                "实体手柄 → Windows 原生驱动 → Steam Input",
+                "游戏也能直接读取实体手柄。若同时识别虚拟手柄，一次按键可能响应两次。",
+            ),
             (
                 "HidHide",
-                "对游戏隐藏实体手柄，Steam 和 Studio 直接读取实体手柄。",
+                "实体手柄 → 原生驱动 → HidHide 过滤 → Steam Input",
+                "保留原驱动。Steam 和 Studio 在允许列表中，可直接读取手柄。游戏看不到实体手柄。",
             ),
             (
                 "GIH",
-                "仅限有线手柄。切换为 WinUSB 驱动后经中转手柄输入，切换时请勿拔线。",
+                "有线手柄 → WinUSB → GIH 中转手柄 → Steam Input",
+                "GIH.Switch 将所选手柄切到 WinUSB，游戏无法通过原驱动读取它。仅支持兼容的有线手柄。",
             ),
         ]
         .into_iter()
@@ -1015,7 +1022,8 @@ impl Panel {
                 f.tile(x + 18, y, w - 36, 1, EDGE);
             }
             f.text(x + 18, y, 128, 60, mode, 15, WHITE).bold = true;
-            f.text(x + 155, y + 4, w - 173, 52, route, 14, INK).kind = 21;
+            f.text(x + 155, y + 3, w - 173, 24, route, 14, INK);
+            f.text(x + 155, y + 26, w - 173, 33, detail, 12, DIM).kind = 21;
         }
         f.tile(x + 18, 411, w - 36, 1, EDGE);
         f.text(x + 18, 412, w - 36, 38,
