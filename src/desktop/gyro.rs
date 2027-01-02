@@ -118,7 +118,7 @@ pub(super) fn legacy(value: &str) -> Result<i64, String> {
         Ok(35) => (1_i64 << 31) | (1_i64 << 47),
         Ok(36) => (1_i64 << 30) | (1_i64 << 46) | (1 << 19),
         Ok(37) => (1_i64 << 31) | (1_i64 << 47) | (1 << 20),
-        _ => return Err("无法识别旧版陀螺仪启动键，请在陀螺仪设置中检查".into()),
+        _ => return Err("无法识别旧版陀螺仪激活键，请在陀螺仪设置中检查".into()),
     };
     Ok(mask)
 }
@@ -126,7 +126,7 @@ pub(super) fn legacy(value: &str) -> Result<i64, String> {
 pub(super) fn current(p: &Profile, set: usize) -> Result<i64, String> {
     if let Some(mask) = p.read_setting(set, 0, "gyro", GYRO_MASK) {
         mask.parse::<i64>()
-            .map_err(|_| "陀螺仪启动键数据无效，已保留原配置".into())
+            .map_err(|_| "陀螺仪激活键数据无效，已保留原配置".into())
     } else {
         legacy(
             &p.read_setting(set, 0, "gyro", "gyro_button")
@@ -152,7 +152,7 @@ pub(super) fn edit(p: &Profile, set: usize, source: Source, command: &str) -> Re
                 .parse::<u8>()
                 .ok()
                 .filter(|n| options.iter().any(|(b, _)| b == n))
-                .ok_or("该手柄不支持此启动键")?;
+                .ok_or("该手柄不支持此激活键")?;
             mask ^ (1_i64 << bit)
         }
     };
@@ -168,7 +168,7 @@ pub(super) fn draw_behavior(f: &mut Frame, p: &Profile, set: usize, x: i32, y: i
             y,
             w,
             27,
-            "选择启动键后，可设置按住开启、按住关闭或按下切换",
+            "选择激活键后，可设置按住开启、按住关闭或按下切换",
             12,
             DIM,
         )
@@ -216,7 +216,7 @@ pub(super) fn draw(f: &mut Frame, p: &Profile, set: usize, source: Source, x: i3
         y + 5,
         w - 135,
         24,
-        format!("陀螺仪启动键 · 已选 {count}{suffix}"),
+        format!("陀螺仪激活键 · 已选 {count}{suffix}"),
         12,
         CYAN,
     )

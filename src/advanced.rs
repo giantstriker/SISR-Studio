@@ -121,12 +121,12 @@ pub fn controls(group: &str) -> &'static [(&'static str, &'static str, i32, i32)
             ("触觉反馈强度", "haptic_intensity", 1, 3),
         ],
         "gyro" if crate::motion_ms::owns_steam_mapping() => &[
-            ("启动键", GYRO_MASK, 0, 0),
+            ("激活键", GYRO_MASK, 0, 0),
             ("按键行为", "gyro_button_invert", 0, 2),
             ("陀螺仪角度灵敏度", "gyro_natural_sensitivity", 250, 3000),
         ],
         "gyro" => &[
-            ("启动键", GYRO_MASK, 0, 0),
+            ("激活键", GYRO_MASK, 0, 0),
             ("按键行为", "gyro_button_invert", 0, 2),
             (
                 "3 自由度运动转 2D 方式",
@@ -430,7 +430,7 @@ impl Profile {
         if src(g) == "gyro" && k == GYRO_MASK {
             // Steam setting 157 is long_value. The legacy gyro_button is an
             // enum, not a mask; replace it only on an explicit settings edit.
-            v.parse::<i64>().map_err(|_| "陀螺仪启动键数据无效")?;
+            v.parse::<i64>().map_err(|_| "陀螺仪激活键数据无效")?;
             if let Some(o) = e.get("settings") {
                 if e.all("settings").count() != 1
                     || o.value.is_some()
@@ -439,7 +439,7 @@ impl Profile {
                             || o.get(key).is_some_and(|item| item.value.is_none())
                     })
                 {
-                    return Err("陀螺仪启动键设置重复或格式异常，已保留原配置".into());
+                    return Err("陀螺仪激活键设置重复或格式异常，已保留原配置".into());
                 }
                 let mut edits = vec![set(o, k, v)];
                 if let Some(old) = o.get("gyro_button") {

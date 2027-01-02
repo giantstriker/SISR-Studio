@@ -16,7 +16,7 @@ impl Edit {
                 let chord = section.parent().key().eq_ignore_ascii_case("chord");
                 let alternate = match n.key() {
                     advanced::GYRO_MASK => {
-                        value.parse::<i64>().map_err(|_| "启动键数据无效")?;
+                        value.parse::<i64>().map_err(|_| "激活键数据无效")?;
                         Some(if chord { "chord_button" } else { "gyro_button" })
                     }
                     "chord_button" if chord => {

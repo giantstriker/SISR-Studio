@@ -66,7 +66,9 @@ impl Layout {
             Op::Prompt(Ask::Field(_, f), ..) => return hints::field(f.key),
             Op::Prompt(Ask::Light(_), ..) | Op::Light(_) => "le:light",
             Op::Prompt(Ask::Camera(_), ..) | Op::Camera(_) => "le:camera",
-            Op::Prompt(Ask::NewMenu(..), ..) => "newmenu",
+            Op::Prompt(Ask::NewMenu(kind,_), ..) => match kind{
+                0=>"le:ring-guide",1=>"le:grid-guide",_=>"le:bar-guide",
+            },
             Op::Prompt(Ask::Name(_), ..) => "le:menu",
             Op::Prompt(Ask::Value(n), ..) => {
                 return hints::field(n.key()).or_else(|| hints::action_help("le:setting"));

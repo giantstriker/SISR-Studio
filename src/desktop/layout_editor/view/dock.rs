@@ -147,7 +147,7 @@ mod tests {
         for &(source, _) in layout::SOURCES.iter().filter(|s| layout::shiftable(s.0)) {
             let zone = Zone::Source(source.into(), true);
             let mut list = List::default();
-            list.tabs.push(Button::new("选择启动键", Op::Back));
+            list.tabs.push(Button::new("选择激活键", Op::Back));
             let field = motion::slider("灵敏度", "sensitivity", 0, 100, 50, 1., "%", "");
             for _ in 0..33 {
                 list.row(

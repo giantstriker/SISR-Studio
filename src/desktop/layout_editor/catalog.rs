@@ -168,7 +168,7 @@ fn menu(mode: &str) -> Vec<Field> {
                 &["按键按下", "按键松开", "触摸松开", "持续触摸"],
             ),
             choice(
-                "激活按键",
+                "激活键",
                 "activation_button",
                 0,
                 &[
@@ -424,7 +424,7 @@ pub(super) fn grouped(source: &str, mode: &str) -> Vec<Field> {
     if gyro || mode == "touch_menu" {
         out.extend([
             choice(
-                "启动键行为",
+                "激活键行为",
                 "gyro_button_invert",
                 0,
                 &["按住时关闭", "按住时开启", "按下切换"],
@@ -557,7 +557,7 @@ pub(super) fn existing(name: &str) -> Option<&'static str> {
         "gyro_axis" => "陀螺仪轴",
         "gyro_pointer_mode" => "陀螺仪指针模式",
         "gyro_neutral" => "陀螺仪中立点",
-        "gyro_button" => "旧版启动键",
+        "gyro_button" => "旧版激活键",
         "gyro_yaw_scale" => "偏航轴参与量",
         "mouse_warp_x" => "鼠标横坐标",
         "mouse_warp_y" => "鼠标纵坐标",
@@ -579,7 +579,7 @@ pub(super) fn existing(name: &str) -> Option<&'static str> {
         "curve_exponent" => "响应曲线",
         "custom_curve_exponent" => "自定义响应曲线",
         "play_haptic" => "触觉反馈",
-        "activation_button" => "激活按键编号",
+        "activation_button" => "激活键编号",
         "gyro_sensitivity_scale" => "陀螺仪灵敏度",
         "doubletap_beep" => "双击提示音",
         "gyro_ratchet_button_requireany_or_all" => "多键激活条件",

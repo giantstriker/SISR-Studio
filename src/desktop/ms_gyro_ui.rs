@@ -1178,7 +1178,7 @@ pub(super) fn draw_stab_buttons(f: &mut Frame, cfg: &MsGyroConfig, x: i32, y: i3
         y + 6,
         w - 28,
         22,
-        format!("触发按键（按下/松开时短暂保持之前的瞄准趋势） · 已选 {count} 项"),
+        format!("激活键（按下/松开时短暂保持之前的瞄准趋势） · 已选 {count} 项"),
         12,
         CYAN,
     )

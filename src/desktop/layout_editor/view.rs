@@ -162,9 +162,26 @@ impl Layout {
         );
         title.bold = true;
         title.verbatim = true;
-        f.text(left, y + 93, width, 24, &self.list.note, 12, DIM)
-            .verbatim = true;
-        draw_buttons(f, left, y + 124, width, "tab", &self.list.tabs, false);
+        if matches!(self.page,Page::Menus(_)) && !self.list.tabs.is_empty() {
+            let count=self.list.tabs.len() as i32;
+            let stride=(width+8)/count;
+            for (j,b) in self.list.tabs.iter().enumerate(){
+                let Op::Prompt(Ask::NewMenu(kind,_),..)=&b.op else {continue};
+                let x=left+stride*j as i32;
+                let tip=match kind {
+                    0=>"推摇杆选方向，例如切换武器",
+                    1=>"手指滑到对应格，例如打开地图",
+                    _=>"沿一排图标滑动，例如选择道具",
+                };
+                let t=f.btn(x,y+92,stride-8,32,&b.text,format!("le:tab:{j}"),KEY);
+                t.verbatim=true;
+                t.bold=true;
+                f.text(x,y+125,stride-8,28,tip,12,DIM).align=1;
+            }
+        }else{
+            f.text(left, y + 93, width, 24, &self.list.note, 12, DIM).verbatim = true;
+            draw_buttons(f, left, y + 124, width, "tab", &self.list.tabs, false);
+        }
         let first = self
             .first
             .min(self.list.rows.len().saturating_sub(visible(f.h)));

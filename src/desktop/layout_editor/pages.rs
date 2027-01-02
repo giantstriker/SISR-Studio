@@ -353,7 +353,11 @@ impl Context<'_> {
         l.board = board::Board::new(idx,g,&entries);
         l.header(
             menus::title(g),
-            tr("单击图形编辑，拖到另一项交换位置。摇杆或触摸板可预览选区。关联输入共享此菜单。"),
+            tr(match g.text("mode"){
+                "radial_menu"=>"点扇区设置按键，在「输入关联」选摇杆。推向对应方向选武器，在「菜单参数」选怎么确认。",
+                "touch_menu"=>"点格子设置按键，在「输入关联」选触摸板。手指滑到对应格，在「菜单参数」选按下或抬手触发。",
+                _=>"点图标设置按键，在「输入关联」选触摸板。沿快捷栏滑动选道具，需要按下确认时在「菜单参数」开启「需要点击」。",
+            }),
         );
         let mut links=Vec::new();
         for &(source,label) in layout::SOURCES {

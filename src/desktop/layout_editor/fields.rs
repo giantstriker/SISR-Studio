@@ -243,7 +243,7 @@ impl Context<'_> {
             || press && base.key().eq_ignore_ascii_case("chord")
         {
             l.tabs
-                .push(Button::to("选择启动键", Page::Mask(section.clone())).highlight());
+                .push(Button::to("选择激活键", Page::Mask(section.clone())).highlight());
         }
         if press && base.key().eq_ignore_ascii_case("chord") {
             let key = section.child("chord_button");
@@ -262,7 +262,7 @@ impl Context<'_> {
             {
                 modifier_label(input_mode(self.u), j).into()
             } else if mask.is_some() {
-                tr("已设启动键，选择单键后会替换")
+                tr("已设激活键，选择单键后会替换")
             } else {
                 legacy.map_or_else(|| tr("未设置"), str::to_owned)
             };
@@ -360,7 +360,7 @@ impl Context<'_> {
     pub(super) fn mask(&self, l: &mut List, section: &Node) -> Result<()> {
         let key = section.child(advanced::GYRO_MASK);
         let current = if let Some(v) = self.value(&key) {
-            v.parse::<i64>().map_err(|_| "启动键数据无效")?
+            v.parse::<i64>().map_err(|_| "激活键数据无效")?
         } else if section.parent().key().eq_ignore_ascii_case("chord") {
             match self.value(&section.child("chord_button")) {
                 Some(key) => modifier_mask(key).ok_or("无法识别旧修饰键，请先选择单个修饰键")?,
@@ -375,7 +375,7 @@ impl Context<'_> {
         }
         let bits = buttons.iter().fold(0, |m, (i, _)| m | (1i64 << i));
         let put = |v: i64| Op::Modify(Edit::Put(key.clone(), v.to_string()));
-        l.header(tr("选择启动键"), tr("只改变所选按键，保留其他设备的按键。"));
+        l.header(tr("选择激活键"), tr("只改变所选按键，保留其他设备的按键。"));
         l.tabs.push(Button::new(tr("全选"), put(current | bits)));
         l.tabs.push(Button::new(tr("清空"), put(current & !bits)));
         if self.value(&key).is_some() {
