@@ -333,6 +333,16 @@ impl Context<'_> {
                     ),
                 ));
             }
+            if source.is_none() {
+                let column = match g.text("mode") {
+                    "radial_menu" => 0,
+                    "touch_menu" => 1,
+                    _ => 2,
+                };
+                l.menu_columns[column].push(l.rows.len());
+                l.row(menus::title(g), format!("{} {}", menus::slots(g).len(), tr("菜单项")), buttons);
+                continue;
+            }
             l.row(
                 menus::title(g),
                 format!(

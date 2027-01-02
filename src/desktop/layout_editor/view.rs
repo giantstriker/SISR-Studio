@@ -64,10 +64,7 @@ fn draw_buttons(
 
 impl Layout {
     pub(super) fn max_first(&self, u: &Studio) -> usize {
-        self.list
-            .rows
-            .len()
-            .saturating_sub(self.capacity(u.get_frame_h()))
+        self.display_rows().saturating_sub(self.capacity(u.get_frame_h()))
     }
     pub(in crate::desktop) fn scroll(&mut self, u: &Studio, steps: i32) {
         if let Some(g) = self.gallery.as_mut() {

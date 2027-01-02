@@ -1227,6 +1227,18 @@ pub(super) fn verify(
     assert!(has("le:board"));
     tap("le:done");
     assert!(!w.get_modal() && !has("le:board") && has("le:done"));
+    inspect();
+    let mut top = None;
+    for i in 0..3 {
+        let tab = w.get_tiles().iter().find(|t| t.action == format!("le:tab:{i}")).unwrap();
+        let button = w.get_tiles().iter().find(|t| t.action == format!("le:{i}:0")).unwrap();
+        assert!(button.x >= tab.x && button.x + button.w <= tab.x + tab.w);
+        assert_eq!(*top.get_or_insert(button.y),button.y);
+    }
+    shot("layout-menu-columns.png")?;
+    tap("le:2:0");
+    assert!(has("le:board") && marker("Bar"));
+    tap("le:back");
     tap("le:done");
     assert!(!w.get_modal());
     // A change arriving between drawing a row and clicking it must not

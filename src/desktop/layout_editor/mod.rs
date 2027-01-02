@@ -145,6 +145,8 @@ struct Row {
 
 #[derive(Default)]
 struct List {
+    // Original row IDs, grouped for display only. Names need not be unique.
+    menu_columns: [Vec<usize>; 3],
     board: Option<board::Board>,
     fire: Vec<Button>,
     auto_fire: bool,

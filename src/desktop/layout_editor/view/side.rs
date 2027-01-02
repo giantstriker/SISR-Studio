@@ -35,6 +35,32 @@ impl Layout {
         self.active == "menus" && matches!(self.page, Page::Menus(None) | Page::Menu(_))
     }
 
+    pub(super) fn display_rows(&self) -> usize {
+        if self.side_page() && matches!(self.page, Page::Menus(None)) {
+            self.list.menu_columns.iter().map(Vec::len).max().unwrap_or(0)
+        } else {
+            self.list.rows.len()
+        }
+    }
+
+    fn draw_catalog(&self, f: &mut Frame, x: i32, w: i32, first: usize, cap: usize) {
+        let stride = (w + 8) / 3;
+        let width = stride - 8;
+        for (col, ids) in self.list.menu_columns.iter().enumerate() {
+            let left = x + col as i32 * stride;
+            for (line, &id) in ids.iter().skip(first).take(cap).enumerate() {
+                let row = &self.list.rows[id];
+                let y = 240 + line as i32 * ROW_H;
+                f.boxy(left, y, width, ROW_H - 4, SURF).help_key = format!("le:hint:{id}").into();
+                let end = draw_buttons(f, left + width - 60, y + 10, 54, &id.to_string(), &row.controls, true);
+                let title = f.text(left + 8, y + 2, end - left - 12, 24, &row.title, 14, WHITE);
+                title.verbatim = true;
+                title.bold = true;
+                f.text(left + 8, y + 25, end - left - 12, 21, &row.note, 12, DIM).verbatim = true;
+            }
+        }
+    }
+
     pub(in crate::desktop) fn draw_side(&self, f: &mut Frame, width: i32) {
         let x = 200;
         let w = width - 22;
@@ -99,51 +125,55 @@ impl Layout {
             (x, w)
         };
         let cap = self.capacity(f.h);
-        let count = self.list.rows.len();
+        let count = self.display_rows();
         let first = self.first.min(count.saturating_sub(cap));
-        for (id, row) in self.list.rows.iter().enumerate().skip(first).take(cap) {
-            let selected = self.alternate.as_ref().is_some_and(|a| a.part == id);
-            f.boxy(left, y, rw, ROW_H - 4, if selected { KEY } else { SURF }).help_key = format!("le:hint:{id}").into();
-            if self.list.board.is_some() {
-                let t = f.text(
-                    left + 6,
-                    y,
-                    rw - 12,
-                    20,
-                    format!("{}   {}", row.title, row.note),
-                    12,
-                    INK,
-                );
-                t.verbatim = true;
-                let start = f.v.len();
-                draw_buttons(
-                    f,
-                    left + 5,
-                    y + 20,
-                    rw - 10,
-                    &id.to_string(),
-                    &row.controls,
-                    false,
-                );
-                for tile in &mut f.v[start..] {
-                    tile.h = 26;
+        if matches!(self.page, Page::Menus(None)) {
+            self.draw_catalog(f, x, w, first, cap);
+        } else {
+            for (id, row) in self.list.rows.iter().enumerate().skip(first).take(cap) {
+                let selected = self.alternate.as_ref().is_some_and(|a| a.part == id);
+                f.boxy(left, y, rw, ROW_H - 4, if selected { KEY } else { SURF }).help_key = format!("le:hint:{id}").into();
+                if self.list.board.is_some() {
+                    let t = f.text(
+                        left + 6,
+                        y,
+                        rw - 12,
+                        20,
+                        format!("{}   {}", row.title, row.note),
+                        12,
+                        INK,
+                    );
+                    t.verbatim = true;
+                    let start = f.v.len();
+                    draw_buttons(
+                        f,
+                        left + 5,
+                        y + 20,
+                        rw - 10,
+                        &id.to_string(),
+                        &row.controls,
+                        false,
+                    );
+                    for tile in &mut f.v[start..] {
+                        tile.h = 26;
+                    }
+                } else {
+                    let end = draw_buttons(
+                        f,
+                        left + rw - 160,
+                        y + 10,
+                        150,
+                        &id.to_string(),
+                        &row.controls,
+                        true,
+                    );
+                    f.text(left + 10, y + 2, end - left - 16, 24, &row.title, 14, WHITE)
+                        .verbatim = true;
+                    f.text(left + 10, y + 25, end - left - 16, 21, &row.note, 12, DIM)
+                        .verbatim = true;
                 }
-            } else {
-                let end = draw_buttons(
-                    f,
-                    left + rw - 160,
-                    y + 10,
-                    150,
-                    &id.to_string(),
-                    &row.controls,
-                    true,
-                );
-                f.text(left + 10, y + 2, end - left - 16, 24, &row.title, 14, WHITE)
-                    .verbatim = true;
-                f.text(left + 10, y + 25, end - left - 16, 21, &row.note, 12, DIM)
-                    .verbatim = true;
+                y += ROW_H;
             }
-            y += ROW_H;
         }
         if count == 0 {
             f.text(x, y + 12, w, 32, "这里还没有指令", 13, DIM).align = 1;
