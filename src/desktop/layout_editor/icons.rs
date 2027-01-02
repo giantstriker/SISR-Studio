@@ -113,14 +113,8 @@ fn files(steam: &Path) -> [Vec<PathBuf>; CATEGORIES.len()] {
 
 pub(super) fn preview(steam:&str,name:&str,colors:Option<[u32;2]>)->Option<slint::Image>{
     let mut pic=pixels(steam,name)?;
-    if let Some([bg,fg])=colors{
-        let [_,r,g,b]=fg.to_be_bytes();
-        let [_,br,bg,bb]=bg.to_be_bytes();
-        for p in pic.make_mut_slice(){
-            let a=p.a as u32;
-            let blend=|f:u8,b:u8| ((f as u32*a+b as u32*(255-a)+127)/255) as u8;
-            *p=slint::Rgba8Pixel::new(blend(r,br),blend(g,bg),blend(b,bb),255);
-        }
+    if let Some([_,fg])=colors{
+        tint(pic.make_mut_slice(),fg);
     }
     Some(slint::Image::from_rgba8(pic))
 }
@@ -416,4 +410,20 @@ fn selected_icon_decodes_from_installed_art_without_exposing_arbitrary_paths() {
 fn missing_steam_install_is_an_empty_gallery() {
     assert!(files(Path::new("")).iter().all(Vec::is_empty));
     assert!(files(Path::new("../")).iter().all(Vec::is_empty));
+}
+
+fn tint(pixels: &mut [slint::Rgba8Pixel], color: u32) {
+    let [_, r, g, b] = color.to_be_bytes();
+    for p in pixels {
+        *p = slint::Rgba8Pixel::new(r, g, b, p.a);
+    }
+}
+
+#[test]
+fn preview_keeps_transparent_and_antialiased_edges() {
+    let mut pixels = [0, 128, 255].map(|a| slint::Rgba8Pixel::new(255,255,255,a));
+    tint(&mut pixels, 0xffb547);
+    for (p, alpha) in pixels.iter().zip([0, 128, 255]) {
+        assert_eq!([p.r,p.g,p.b,p.a], [255,181,71,alpha]);
+    }
 }

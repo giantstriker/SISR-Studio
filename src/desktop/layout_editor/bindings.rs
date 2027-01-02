@@ -253,13 +253,14 @@ impl Context<'_> {
             let colors=parts.next().unwrap_or("");
             let mut buttons=Vec::new();
             for (name,hex,rgb) in [("白","#F1F6FF",[241,246,255]),("绿","#00AD3D",[0,173,61]),("蓝","#55C8FF",[85,200,255]),("金","#FFB547",[255,181,71]),("红","#FF656A",[255,101,106]),("紫","#C995FF",[201,149,255])] {
-                let value=format!("#232323 {hex}");
+                let bg=crate::menu_hud::colors(colors).map_or(0x232323,|c|c[0]);
+                let value=format!("#{bg:06X} {hex}");
                 buttons.push(extra::with_color(Button::new(name,Op::Modify(Edit::Put(n.clone(),layout::component(raw,3,&value)?))),rgb));
             }
-            l.row(tr("图标配色"),tr("深色背景，选择图标颜色"),buttons);
+            l.row(tr("图标配色"),tr("Studio 使用透明背景，只显示图标颜色"),buttons);
             let mut custom=vec![Button::new(tr("自定义"),Op::Prompt(Ask::Meta(n.clone(),3),"背景色 图标色 · #232323 #00AD3D".into(), colors.into()))];
             if !colors.is_empty(){custom.push(Button::new(tr("清除"),Op::Modify(Edit::Put(n.clone(),layout::component(raw,3,"")?))));}
-            l.row(tr("背景色和图标色"),if colors.is_empty(){tr("跟随主题")}else{colors.into()},custom);
+            l.row(tr("Steam 背景色和图标色"),if colors.is_empty(){tr("跟随主题")}else{colors.into()},custom);
         }
         if let Some(camera) = camera::Camera::parse(raw) {
             l.link(tr("视角参数"), cmd, Page::Camera(target, camera));

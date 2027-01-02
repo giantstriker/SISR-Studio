@@ -92,7 +92,8 @@ fn icon(dc: HDC, art: &super::Art, area: RECT, bg: u32) {
     let (dw, dh) = fit(w, h, area.right - area.left, area.bottom - area.top);
     let x = (area.left + area.right - dw) / 2;
     let y = (area.top + area.bottom - dh) / 2;
-    let back = art.colors.map_or(rgb(bg), |c| c[0]);
+    // Composite PNG alpha over the actual cell, including its selected state.
+    let back = rgb(bg);
     let front = art.colors.map(|c| c[1]);
     let mut pixels = Vec::with_capacity(pic.as_slice().len());
     for px in pic
@@ -109,7 +110,6 @@ fn icon(dc: HDC, art: &super::Art, area: RECT, bg: u32) {
         pixels.push(channel(16) | channel(8) | channel(0));
     }
 
-    round(dc, rect(x - 3, y - 3, dw + 6, dh + 6), 6, rgb(back));
     unsafe {
         SetStretchBltMode(dc, HALFTONE);
         SetBrushOrgEx(dc, 0, 0, null_mut());
@@ -555,6 +555,10 @@ fn steam_art_offscreen() {
         assert!(
             buf.chunks_exact(4)
                 .any(|p| p[1] > 130 && p[0] < 15 && p[2] < 90)
+        );
+        assert!(
+            !buf.chunks_exact(4).any(|p| p == [35, 35, 35, 255]),
+            "Steam icon background leaked into HUD"
         );
         let file =
             std::fs::File::create(std::path::Path::new(&folder).join(format!("hud-{theme}.png")))
