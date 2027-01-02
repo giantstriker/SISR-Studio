@@ -261,7 +261,7 @@ impl Panel {
         if crate::engine::steam_session() && pref != switcher::ShieldMode::None && super::drivers_ready() {
             self.auto_shield_attempted = true;
             if let Err(e) = self.begin_mode_transition(u, pref, false) {
-                notify(u, -1, format!("自动开启屏蔽失败 · {e}"));
+                notify(u, -1, format!("自动开启屏蔽失败 · {e} · 切换或恢复结束后若无响应，可重新插拔 USB"));
                 return false;
             }
             return true;
@@ -304,7 +304,7 @@ impl Panel {
             self.auto_shield_attempted = true;
             if let Err(e) = self.begin_mode_transition(u, pref, false) {
                 self.manual_native_override = true;
-                notify(u, -1, format!("自动开启屏蔽失败 · {e}"));
+                notify(u, -1, format!("自动开启屏蔽失败 · {e} · 切换或恢复结束后若无响应，可重新插拔 USB"));
                 return (true, PollAction::RestartOutputAndSync);
             }
             return (true, PollAction::ScrubSyncOnly);
@@ -324,7 +324,7 @@ impl Panel {
                     notify(
                         u,
                         -1,
-                        "虚拟手柄释放未确认，已取消屏蔽切换，请检查设备后重试",
+                        "虚拟手柄释放未确认，已取消屏蔽切换，请检查设备后重试 · 切换或恢复结束后若无响应，可重新插拔 USB",
                     );
                     return (true, PollAction::ScrubSyncOnly);
                 }
@@ -352,7 +352,7 @@ impl Panel {
                         self.target_in_flight = None;
                         self.manual_native_override = true;
                         self.refresh();
-                        notify(u, -1, format!("启动后台模式切换失败 · {e}"));
+                        notify(u, -1, format!("启动后台模式切换失败 · {e} · 切换或恢复结束后若无响应，可重新插拔 USB"));
                         return (true, PollAction::ScrubSyncOnly);
                     }
                 }
@@ -382,13 +382,13 @@ impl Panel {
                 notify(
                     u,
                     -1,
-                    format!("{err} · 恢复尚未确认，已暂停输出，请重试「恢复直接访问」"),
+                    format!("{err} · 恢复尚未确认，已暂停输出，请重试「恢复直接访问」 · 切换或恢复结束后若无响应，可重新插拔 USB"),
                 );
                 return (true, PollAction::ScrubSyncOnly);
             }
             if game_mode {
                 if let Err(e) = &outcome {
-                    notify(u, -1, format!("切换屏蔽模式失败 · {e}"));
+                    notify(u, -1, format!("切换屏蔽模式失败 · {e} · 切换或恢复结束后若无响应，可重新插拔 USB"));
                 }
                 self.source_cloaked = false;
                 self.resync_at.clear();
@@ -405,7 +405,7 @@ impl Panel {
                 notify(
                     u,
                     -1,
-                    format!("{status} · 虚拟手柄释放未确认，输出保持暂停"),
+                    format!("{status} · 虚拟手柄释放未确认，输出保持暂停 · 切换或恢复结束后若无响应，可重新插拔 USB"),
                 );
                 return (true, PollAction::ScrubSyncOnly);
             }
@@ -450,7 +450,7 @@ impl Panel {
                     notify(
                         u,
                         -1,
-                        format!("切换屏蔽模式失败 · {err} · 正在尝试无屏蔽映射"),
+                        format!("切换屏蔽模式失败 · {err} · 正在尝试无屏蔽映射 · 切换或恢复结束后若无响应，可重新插拔 USB"),
                     );
                     return (true, PollAction::RestartOutputAndSync);
                 }
@@ -544,7 +544,7 @@ impl Panel {
                 notify(
                     u,
                     -1,
-                    "未确认 GIH 授权。请检查过滤驱动、USB 手柄和 Steam 进程。",
+                    "未确认 GIH 授权。请检查过滤驱动、USB 手柄和 Steam 进程。 · 切换或恢复结束后若无响应，可重新插拔 USB",
                 );
                 return (true, action);
             }
@@ -967,13 +967,17 @@ impl Panel {
         .into_iter()
         .enumerate()
         {
-            let y = 231 + i as i32 * 73;
+            let y = 231 + i as i32 * 60;
             if i > 0 {
                 f.tile(x + 18, y, w - 36, 1, EDGE);
             }
-            f.text(x + 18, y, 128, 73, mode, 15, WHITE).bold = true;
-            f.text(x + 155, y + 4, w - 173, 65, route, 14, INK).kind = 21;
+            f.text(x + 18, y, 128, 60, mode, 15, WHITE).bold = true;
+            f.text(x + 155, y + 4, w - 173, 52, route, 14, INK).kind = 21;
         }
+        f.tile(x + 18, 411, w - 36, 1, EDGE);
+        f.text(x + 18, 412, w - 36, 38,
+            "切换或恢复期间请勿拔线。结束后若手柄仍无响应，可重新插拔手柄的 USB 线，再点「重新检测」。",
+            12, CYAN).kind = 21;
     }
 
     fn direct_headline_for(
@@ -1274,7 +1278,8 @@ mod tests {
                     .filter(|t| t.y >= 185 && t.y < 450 && !t.label.is_empty())
                     .map(|t| (t.x, t.y, t.label.clone()))
                     .collect();
-            assert_eq!(guide.len(), 7);
+            assert_eq!(guide.len(), 8);
+            assert!(guide.iter().any(|(_, _, text)| text.contains("重新插拔") && text.contains("USB")));
             assert_eq!(&guide, reference.get_or_insert_with(|| guide.clone()));
         }
     }
