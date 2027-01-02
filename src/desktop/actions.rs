@@ -327,6 +327,21 @@ impl Desk {
             }
             return Ok(());
         }
+        if k == "savelabel" && self.commands_open() && self.edit.is_empty() {
+            let entry = u.get_entry();
+            let label = entry.trim();
+            match self.key_mode {
+                4 => self.rename_layout_binding(u, state, label)?,
+                0 if u.get_selected() >= 0 => {
+                    apply_change(u, state, i, |p| p.update_cmd(i, row, "renamecmd", label))?;
+                    u.invoke_select_row(row as i32);
+                }
+                _ => return Err("请先选择要绑定的指令，再保存显示名".into()),
+            }
+            u.set_entry(label.into());
+            u.set_status(if label.is_empty() { "已清除显示名" } else { "显示名已更新到当前布局" }.into());
+            return Ok(());
+        }
         let old = self.popup.clone();
         let ms_panel = old == "group" || (old.is_empty() && self.edit.is_empty() && self.inline.ms());
         let in_group_sync = old == "group"
@@ -2050,7 +2065,10 @@ impl Desk {
                 self.listen = false;
                 self.command_page = 0;
                 self.filter.clear();
-                u.set_entry("".into())
+                let label = if self.key_mode == 0 && u.get_selected() >= 0 {
+                    state.borrow().profile.command_label(i, u.get_selected() as usize).1
+                } else { String::new() };
+                u.set_entry(label.into())
             }
             self.menu_scroll = if (submenu && menu=="files") || (old=="qlink" && menu=="qbehavior") {self.group_scroll} else {0};
             self.popup = menu;

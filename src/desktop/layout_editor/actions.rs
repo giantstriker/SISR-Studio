@@ -310,14 +310,14 @@ impl Layout {
                 let pre = layout::preset(&root, p, self.set)?;
                 self.pick_text = target.original(&root, pre).unwrap_or("").to_string();
                 self.pick = Some(target);
-                self.pick_label.clear();
+                self.pick_label = self.pick_text.split(',').nth(1).unwrap_or("").trim().to_owned();
                 d.sub = 0;
                 d.command_page = 0;
                 d.filter.clear();
                 d.listen = false;
                 d.key_mode = 4;
                 d.popup = "picker".into();
-                u.set_entry("".into());
+                u.set_entry(self.pick_label.as_str().into());
             }
         }
         Ok(())
@@ -817,6 +817,24 @@ impl Desk {
         result.map(|_| true)
     }
 
+    pub(in crate::desktop) fn rename_layout_binding(
+        &mut self, u: &Studio, state: &State, label: &str,
+    ) -> Result<()> {
+        let editor = self.layout.as_mut().ok_or("目标已变化，请重新选择")?;
+        let Some(Fire::Replace(node) | Fire::Legacy(node)) = editor.pick.clone() else {
+            return Err("请先选择要绑定的指令，再保存显示名".into());
+        };
+        let raw = layout::component(&editor.pick_text, 1, label)?;
+        let set = editor.set;
+        editor.apply(u, state, |p| Edit::Put(node, raw.clone()).apply(p, set))?;
+        editor.pick_text = raw;
+        editor.pick_label = label.to_owned();
+        if editor.alternate.is_some() {
+            self.refresh_shift_binding(u, state)?;
+        }
+        Ok(())
+    }
+
     pub(in crate::desktop) fn assign_layout(
         &mut self,
         u: &Studio,
@@ -859,10 +877,10 @@ impl Desk {
             {
                 editor.pick_text = raw.to_owned();
                 editor.pick = Some(next);
-                editor.pick_label.clear();
+                editor.pick_label = raw.split(',').nth(1).unwrap_or("").trim().to_owned();
                 self.listen = false;
                 self.popup = "picker".into();
-                u.set_entry("".into());
+                u.set_entry(editor.pick_label.as_str().into());
                 return editor.rebuild(u, p);
             }
         }

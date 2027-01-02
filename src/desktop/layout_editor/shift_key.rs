@@ -267,7 +267,7 @@ impl Layout {
             })
             .unwrap_or_else(|| tr("未绑定"));
         self.pick = Some(fire);
-        self.pick_label.clear();
+        self.pick_label = self.pick_text.split(',').nth(1).unwrap_or("").trim().to_owned();
         self.alternate = Some(Alternate {
             source: source.to_owned(),
             part,

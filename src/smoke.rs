@@ -188,6 +188,24 @@ pub(super) fn run(
                 button: PointerEventButton::Left,
             });
         };
+        if std::env::var_os("SISR_QA_PICK_LABEL").is_some() {
+            use slint::Model;
+            let act = |id: &str| w.invoke_operate(id.into(), 0);
+            let initial = state.borrow().profile.command_label(0, 0);
+            act("bind:0");
+            assert!(w.get_tiles().iter().any(|t| t.action == "savelabel"));
+            w.set_entry("测试显示名".into());
+            act("savelabel");
+            assert_eq!(state.borrow().profile.command_label(0, 0), (initial.0.clone(), "测试显示名".into()));
+            act("dismiss");
+            act("bind:0");
+            assert_eq!(w.get_entry().as_str(), "测试显示名");
+            w.set_entry("".into());
+            act("savelabel");
+            assert_eq!(state.borrow().profile.command_label(0, 0), (initial.0, String::new()));
+            w.hide()?;
+            return Ok(());
+        }
         if let Some(dir) = std::env::var_os("SISR_QA_UX") {
             ux::check(&w, &state, &desk, Path::new(&dir), &click, &shot)?;
             w.hide()?;
@@ -518,6 +536,17 @@ pub(super) fn run(
         act("savelabel");
         assert_eq!(state.borrow().profile.command_label(0, 0).1, "测试按键");
         act("dismiss");
+        act("bind:0");
+        assert_eq!(w.get_entry().as_str(), "测试按键");
+        w.set_entry("新名称".into());
+        act("savelabel");
+        assert_eq!(state.borrow().profile.command_label(0, 0).1, "新名称");
+        w.set_entry("".into());
+        act("savelabel");
+        assert_eq!(state.borrow().profile.command_label(0, 0).1, "");
+        act("dismiss");
+        act("undo");
+        act("undo");
         act("undo");
         assert_eq!(state.borrow().profile.text, snapshot);
         act("props:0");

@@ -98,7 +98,8 @@ impl Desk {
         let field_y = if alternate.is_some() { 201 } else { 143 };
         if self.key_mode != 3 {
             f.text(x, field_y, 91, 30, "显示名", 12, DIM);
-            f.field(x + 95, field_y, 307, 30);
+            f.field(x + 95, field_y, 235, 30);
+            f.btn(x + 337, field_y, 65, 30, "保存", "savelabel", BLUE).font = 12;
         }
         let y = if self.key_mode == 3 {
             149
