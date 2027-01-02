@@ -393,10 +393,12 @@ impl Desk {
             self.popup.clear()
         }
         let submenu=matches!(old.as_str(),"linked"|"linkadd"|"linkremove");
-        if k=="gamegroup" && old=="files" {
+        let virtual_child = (k=="qlink" && matches!(old.as_str(),"qbehavior"|"qlink"))
+            || (old=="qlink" && k=="escape");
+        if (k=="gamegroup" && old=="files") || (k=="qlink" && old=="qbehavior") {
             self.group_scroll=self.menu_scroll;
         }
-        if (u.get_panel_app()==-1 && matches!(k,"linkadd"|"linkremove")) || k=="gamegroup" || (submenu && matches!(k,"files"|"linkadd"|"linkremove"|"linked"|"bindfile"|"unbindfile")) {
+        if virtual_child || (u.get_panel_app()==-1 && matches!(k,"linkadd"|"linkremove")) || k=="gamegroup" || (submenu && matches!(k,"files"|"linkadd"|"linkremove"|"linked"|"bindfile"|"unbindfile")) {
             // Keep the original toolbar anchor for both columns.
         } else if mouse == 1
             && matches!(k, "pick" | "layout" | "snapfile" | "livepane" | "snappane")
@@ -2039,6 +2041,9 @@ impl Desk {
             let (_, label) = e.profile.command_label(i, u.get_selected() as usize);
             u.set_entry(label.into())
         }
+        if old=="qlink" && matches!(k,"escape"|"qlink") {
+            menu="qbehavior".into();
+        }
         if !menu.is_empty() {
             if menu == "picker" {
                 self.sub = if u.get_timeline() { 6 } else { 0 };
@@ -2047,7 +2052,7 @@ impl Desk {
                 self.filter.clear();
                 u.set_entry("".into())
             }
-            self.menu_scroll = if submenu && menu=="files" {self.group_scroll} else {0};
+            self.menu_scroll = if (submenu && menu=="files") || (old=="qlink" && menu=="qbehavior") {self.group_scroll} else {0};
             self.popup = menu;
         }
         if old == "picker" && self.popup.is_empty() {

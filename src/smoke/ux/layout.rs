@@ -1178,6 +1178,15 @@ pub(super) fn verify(
     tap("shift:open:joystick");
     assert!(has("le:board") && has("shift:mode:joystick") && !w.get_modal());
     shot("layout-menu-side.png")?;
+    tap("qbehavior");
+    tap("qlink");
+    let parent = w.get_tiles().iter().find(|t|t.action=="qlink").unwrap();
+    let child = w.get_tiles().iter().find(|t|t.action=="qlinkto:0").unwrap();
+    assert!(child.x + child.w <= parent.x && (child.y-parent.y).abs() <= 2);
+    shot("layout-menu-cascade.png")?;
+    act("escape");
+    assert!(has("qlink") && !has("qlinkto:0"));
+    act("dismiss");
     let menu_before = snapshot();
     tap("shift:mode:joystick");
     assert!(has("le:board") && has("shift:choose:4"));

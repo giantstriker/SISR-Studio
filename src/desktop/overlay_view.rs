@@ -127,10 +127,15 @@ impl Desk {
                 if let Some(editor)=&self.layout { editor.draw(f, u, p); }
             }
             requested => {
-                let cascade=u.get_panel_app()!=-1 && matches!(requested,"linked"|"linkadd"|"linkremove");
+                let cascade_parent = match requested {
+                    "qlink" => Some("qbehavior"),
+                    "linked" | "linkadd" | "linkremove" if u.get_panel_app()!=-1 => Some("files"),
+                    _ => None,
+                };
+                let cascade = cascade_parent.is_some();
                 let mut anchor:Option<(i32,i32,i32)>=None;
-                for kind in [if cascade {Some("files")} else {None}, Some(requested)].into_iter().flatten() {
-                let parent=cascade && kind=="files";
+                for kind in [cascade_parent, Some(requested)].into_iter().flatten() {
+                let parent=cascade_parent==Some(kind);
                 let mut scroll=if parent {self.group_scroll} else {self.menu_scroll};
                 let mut entries = Vec::new();
                 let mut add = |s: &str, id: &str| entries.push((s.to_owned(), id.to_owned()));
@@ -402,7 +407,16 @@ impl Desk {
                             4 + i as i32 * rh
                         };
                         if kind == "qbehavior" {
-                            behavior::draw_option(f, x, top, width, rh, s, id);
+                            if id == "qlink" {
+                                if parent { anchor = Some((x, top, x + width + 3)); }
+                                let label = if x + width * 2 + 5 <= f.w { s.clone() }
+                                    else { "‹  使用现有虚拟菜单".to_owned() };
+                                let start = f.v.len();
+                                behavior::draw_option(f, x, top, width, rh, &label, id);
+                                if parent { f.v[start].bg = col(0x244966); }
+                            } else {
+                                behavior::draw_option(f, x, top, width, rh, s, id);
+                            }
                             continue;
                         }
                         let header = id == "setmenu";
@@ -429,7 +443,7 @@ impl Desk {
                             SURF,
                         );
                         a.align = 0;
-                        a.verbatim=id.starts_with("usegroup:") || matches!(kind,"languages"|"snapgames") || (kind=="filemenu" && id=="dismiss")
+                        a.verbatim=id.starts_with("usegroup:") || matches!(kind,"languages"|"snapgames"|"qlink") || (kind=="filemenu" && id=="dismiss")
                             || matches!(id.split(':').next(),Some("set"|"pair"|"copyfrom"|"pickdelete")) && id.contains(':');
                         if parent && id.strip_prefix("gamegroup:").and_then(|v|v.parse::<usize>().ok())
                             .and_then(|i|self.custom_games.get(i)).is_some_and(|p|game_panel::normalized(p)==self.group_exe) {

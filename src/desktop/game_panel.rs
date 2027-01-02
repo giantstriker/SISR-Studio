@@ -417,6 +417,9 @@ pub(crate) fn wire(u: &Studio, d: &Rc<RefCell<Desk>>, state: &State) -> Rc<slint
         else {
             return;
         };
+        // Install main-window sizing even when the game-panel shortcut is disabled.
+        // Registration stays gated by the foreground/scope checks below.
+        if key.is_none() { key = Shortcut::new(&u); }
         if window::requested() {
             u.invoke_operate("mappingtoggle".into(), 0);
         }
@@ -534,7 +537,6 @@ pub(crate) fn wire(u: &Studio, d: &Rc<RefCell<Desk>>, state: &State) -> Rc<slint
             pace(idle);
             return;
         };
-        if key.is_none() { key = Shortcut::new(&u); }
         let Some(k) = key.as_mut() else {
             u.set_panel_conflict(true);
             return;

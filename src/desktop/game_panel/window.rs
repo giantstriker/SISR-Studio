@@ -304,6 +304,39 @@ fn queue_request(window: HWND) {
     });
 }
 
+// The frameless main window still has WS_THICKFRAME. Expose native sizing
+// borders inside the client area, including on negative-coordinate monitors.
+fn resize_hit(r: RECT, x: i32, y: i32, edge: i32) -> Option<u32> {
+    if !(r.left..r.right).contains(&x) || !(r.top..r.bottom).contains(&y) { return None; }
+    let left = x-r.left < edge;
+    let right = r.right-x <= edge;
+    let top = y-r.top < edge;
+    let bottom = r.bottom-y <= edge;
+    Some(match (left, right, top, bottom) {
+        (true, _, true, _) => HTTOPLEFT,
+        (_, true, true, _) => HTTOPRIGHT,
+        (true, _, _, true) => HTBOTTOMLEFT,
+        (_, true, _, true) => HTBOTTOMRIGHT,
+        (true, _, _, _) => HTLEFT,
+        (_, true, _, _) => HTRIGHT,
+        (_, _, true, _) => HTTOP,
+        (_, _, _, true) => HTBOTTOM,
+        _ => return None,
+    })
+}
+
+#[test]
+fn frameless_resize_edges() {
+    let r = RECT {left:-1400,top:-100,right:0,bottom:780};
+    for (x,y,hit) in [(-1400,-100,HTTOPLEFT),(-1,-100,HTTOPRIGHT),
+        (-1400,779,HTBOTTOMLEFT),(-1,779,HTBOTTOMRIGHT),(-1395,50,HTLEFT),
+        (-5,50,HTRIGHT),(-700,-97,HTTOP),(-700,776,HTBOTTOM)] {
+        assert_eq!(resize_hit(r,x,y,6),Some(hit));
+    }
+    assert_eq!(resize_hit(r,-700,50,6),None);
+    assert_eq!(resize_hit(r,0,50,6),None);
+}
+
 unsafe extern "system" fn messages(
     hwnd: HWND,
     msg: u32,
@@ -314,6 +347,15 @@ unsafe extern "system" fn messages(
 ) -> LRESULT {
     unsafe {
         match msg {
+            WM_NCHITTEST if !OPEN.get() && !RESTORING.get() && IsZoomed(hwnd)==0 => {
+                let mut r = RECT::default();
+                let edge = (GetDpiForWindow(hwnd).max(96) as i32 * 6 + 48) / 96;
+                if GetWindowRect(hwnd, &mut r) != 0
+                    && let Some(hit) = resize_hit(r, l as i16 as i32, (l >> 16) as i16 as i32, edge)
+                {
+                    return hit as LRESULT;
+                }
+            }
             WM_PAINT if FIRST_FRAME.get().is_some_and(|p| p.host == hwnd && p.ready) => {
                 // Winit dispatches RedrawRequested inside WM_PAINT. Let Slint
                 // submit its software buffer before making the HWND visible.
@@ -1110,6 +1152,14 @@ mod tests {
         }
         let mut key = Shortcut::new(&u).expect("Slint window handle not ready");
         let host = key.host;
+        unsafe {
+            let mut bounds = RECT::default();
+            assert_ne!(GetWindowRect(host,&mut bounds),0);
+            if IsZoomed(host)==0 {
+                let point = ((bounds.top+1) << 16) | ((bounds.left+1)&0xffff);
+                assert_eq!(SendMessageW(host,WM_NCHITTEST,0,point as isize),HTTOPLEFT as isize);
+            }
+        }
         let game = fake();
         let mut next = Shortcut::attach(game).unwrap();
         assert!(next.enable(true));
