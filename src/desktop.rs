@@ -276,6 +276,8 @@ pub struct Desk {
     physical_page: Option<(u64, usize)>,
     physical_prompt: Option<physical_picker::Prompt>,
     layout: Option<Box<layout_editor::Layout>>,
+    menu_panel: Option<Box<layout_editor::Layout>>,
+    menu_text: String,
     summary: Option<Box<layout_editor::Overview>>,
     shifts: shift_view::Panel,
     inline: layout_editor::Inline,
@@ -506,6 +508,7 @@ impl Desk {
         }
         if let Some(editor)=self.layout.as_mut(){editor.collect_icons();}
         if u.get_stale_mapping() {
+            self.menu_panel = None;
             if self.layout.is_some() { self.clear_layout(u); }
             self.popup.clear();
             self.filter.clear();
@@ -524,6 +527,7 @@ impl Desk {
             h: u.get_frame_h().max(720),
             v: std::mem::take(&mut self.spare_tiles),
         };
+        self.sync_menu_panel(u, p);
         self.prepare_board_icons();
         self.travel_range.set(None);
         u.set_show_signals(u.get_page() == 0);
@@ -1723,6 +1727,10 @@ pub fn wire(
             }
             if d.popup == "overview" {
                 if let Some(view) = &mut d.summary { view.scroll(&u,dy); }
+            } else if d.popup.is_empty() && d.menu_panel.is_some() && x >= 189
+                && (u.get_input_name().is_empty() || x < u.get_frame_w()-435)
+                && (141..u.get_frame_h()-167).contains(&y) {
+                if let Some(panel) = &mut d.menu_panel { panel.scroll(&u,dy); }
             } else if d.popup == "layoutedit" {
                 if d.shift_docked() && (x < u.get_frame_w() - 435 || y < 97 || y >= u.get_frame_h() - 65) {
                     return;

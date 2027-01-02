@@ -412,6 +412,7 @@ impl Desk {
                     let menu=zone.find(&tree,pre)?.and_then(|g|menus::resolve(&tree,g)).ok_or("请选择虚拟菜单")?;
                     let route=format!("menu-id:{}",menu.text("id"));
                     drop(e);
+                    representative(u,state,source);
                     self.open_layout(u,state,&route)?;
                     return Ok(true);
                 }

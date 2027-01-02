@@ -1,6 +1,7 @@
 use super::*;
 
 mod dock;
+mod side;
 
 const ROW_H: i32 = 54;
 fn height(h: i32) -> i32 {

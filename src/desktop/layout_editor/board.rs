@@ -284,13 +284,13 @@ impl Board {
 impl Desk {
     pub(in crate::desktop) fn board_hit(&self, x: f32, y: f32) -> i32 {
         self.layout
-            .as_ref()
+            .as_ref().or(self.menu_panel.as_ref())
             .and_then(|p| p.list.board.as_ref())
             .and_then(|b| b.hit(x, y, false))
             .map_or(0, |i| i as i32 + 1)
     }
     pub(in crate::desktop) fn prepare_board_icons(&mut self) {
-        if let Some(b) = self.layout.as_mut().and_then(|p| p.list.board.as_mut())
+        if let Some(b) = self.layout.as_mut().or(self.menu_panel.as_mut()).and_then(|p| p.list.board.as_mut())
             && b.icons.is_none()
         {
             let steam = self.settings.active_steam();
@@ -298,7 +298,7 @@ impl Desk {
         }
     }
     pub(crate) fn menu_preview(&self, u: &Studio) {
-        let Some(b) = self.layout.as_ref().and_then(|p| p.list.board.as_ref()) else {
+        let Some(b) = self.layout.as_ref().or(self.menu_panel.as_ref()).and_then(|p| p.list.board.as_ref()) else {
             return;
         };
         let axes = crate::detection::read(u.get_virtual_model()).axes;

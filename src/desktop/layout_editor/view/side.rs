@@ -1,0 +1,180 @@
+use super::*;
+
+impl Desk {
+    // Only the catalog and board live beside the mapping pane. Nested editors
+    // keep their own history, command picker and confirmation dialogs.
+    pub(in crate::desktop) fn sync_menu_panel(&mut self, u: &Studio, p: &Profile) {
+        if u.get_page() != 0 || !u.get_layout_loaded() || u.get_stale_mapping() {
+            self.menu_panel = None;
+        } else if self.popup == "layoutedit"
+            && self.edit.is_empty()
+            && self.layout.as_ref().is_some_and(|e| e.side_page())
+        {
+            self.menu_panel = self.layout.take();
+            self.popup.clear();
+            self.menu_text.clone_from(&p.text);
+        } else if let Some(panel) = self.menu_panel.as_mut() {
+            if panel.set != u.get_set_index() as usize {
+                self.menu_panel = None;
+            } else if self.menu_text != p.text {
+                // A right-side edit can change links, menu slots or group IDs.
+                if panel.rebuild(u, p).is_err() {
+                    self.menu_panel = None;
+                }
+                self.menu_text.clone_from(&p.text);
+            }
+        }
+        if self.menu_panel.is_none() {
+            self.menu_text.clear();
+        }
+    }
+}
+
+impl Layout {
+    pub(super) fn side_page(&self) -> bool {
+        self.active == "menus" && matches!(self.page, Page::Menus(None) | Page::Menu(_))
+    }
+
+    pub(in crate::desktop) fn draw_side(&self, f: &mut Frame, width: i32) {
+        let x = 200;
+        let w = width - 22;
+        let bottom = f.h - 208;
+        f.tile(189, 141, width, bottom - 100, BASE).action = "block".into();
+        let back = if self.history.is_empty() { 0 } else { 76 };
+        if back > 0 {
+            f.btn(x, 147, 68, 30, "‹  返回", "le:back", ROW);
+        }
+        let title = f.text(
+            x + back,
+            147,
+            w - back - 42,
+            30,
+            &self.list.title,
+            15,
+            WHITE,
+        );
+        title.bold = true;
+        title.verbatim = true;
+        f.icon(x + w - 32, 147, 30, 30, "\u{e711}", "le:exit", DIM);
+
+        if matches!(self.page, Page::Menus(None)) {
+            let stride = (w + 8) / 3;
+            for (i, tip) in [
+                "推摇杆选方向，例如切换武器",
+                "手指滑到对应格，例如打开地图",
+                "沿一排图标滑动，例如选择道具",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let b = &self.list.tabs[i];
+                f.btn(
+                    x + stride * i as i32,
+                    181,
+                    stride - 8,
+                    30,
+                    &b.text,
+                    format!("le:tab:{i}"),
+                    KEY,
+                )
+                .verbatim = true;
+                f.text(x + stride * i as i32, 212, stride - 8, 26, *tip, 12, DIM)
+                    .align = 1;
+            }
+        } else {
+            draw_buttons(f, x, 181, w, "tab", &self.list.tabs, false);
+            f.text(x, 212, w, 26, &self.list.note, 12, DIM).verbatim = true;
+        }
+        let mut y = 240;
+        let (left, rw) = if let Some(board) = &self.list.board {
+            let split = (w * 56 / 100).min(w - 220).min(550);
+            board.draw(f, &self.list.rows, x, y, split - 8, bottom - y);
+            (x + split, w - split)
+        } else {
+            (x, w)
+        };
+        let cap = self.capacity(f.h);
+        let count = self.list.rows.len();
+        let first = self.first.min(count.saturating_sub(cap));
+        for (id, row) in self.list.rows.iter().enumerate().skip(first).take(cap) {
+            f.boxy(left, y, rw, ROW_H - 4, SURF).help_key = format!("le:hint:{id}").into();
+            if self.list.board.is_some() {
+                let t = f.text(
+                    left + 6,
+                    y,
+                    rw - 12,
+                    20,
+                    format!("{}   {}", row.title, row.note),
+                    12,
+                    INK,
+                );
+                t.verbatim = true;
+                let start = f.v.len();
+                draw_buttons(
+                    f,
+                    left + 5,
+                    y + 20,
+                    rw - 10,
+                    &id.to_string(),
+                    &row.controls,
+                    false,
+                );
+                for tile in &mut f.v[start..] {
+                    tile.h = 26;
+                }
+            } else {
+                let end = draw_buttons(
+                    f,
+                    left + rw - 160,
+                    y + 10,
+                    150,
+                    &id.to_string(),
+                    &row.controls,
+                    true,
+                );
+                f.text(left + 10, y + 2, end - left - 16, 24, &row.title, 14, WHITE)
+                    .verbatim = true;
+                f.text(left + 10, y + 25, end - left - 16, 21, &row.note, 12, DIM)
+                    .verbatim = true;
+            }
+            y += ROW_H;
+        }
+        if count == 0 {
+            f.text(x, y + 12, w, 32, "这里还没有指令", 13, DIM).align = 1;
+        }
+        let y = bottom + 5;
+        f.btn(x, y, 56, 30, "撤销", "le:undo", KEY);
+        f.btn(x + 62, y, 56, 30, "重做", "le:redo", KEY);
+        if count > cap {
+            f.btn(
+                x + 126,
+                y,
+                65,
+                30,
+                "上一页",
+                if first > 0 { "le:prev" } else { "" },
+                KEY,
+            );
+            f.text(
+                x + 192,
+                y,
+                106,
+                30,
+                format!("{}–{} / {}", first + 1, (first + cap).min(count), count),
+                12,
+                DIM,
+            )
+            .align = 1;
+            f.btn(
+                x + 300,
+                y,
+                65,
+                30,
+                "下一页",
+                if first + cap < count { "le:next" } else { "" },
+                KEY,
+            );
+        }
+        f.btn(x + w - 78, y, 78, 30, "完成", "le:done", BLUE);
+    }
+}

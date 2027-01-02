@@ -602,6 +602,15 @@ impl Desk {
         k: &str,
         v: &str,
     ) -> Result<bool> {
+        if self.popup.is_empty() && self.edit.is_empty() && self.menu_panel.is_some()
+            && matches!(k,"le"|"pageup"|"pagedown"|"escape") {
+            if self.menu_text != state.borrow().profile.text || u.get_stale_mapping() {
+                return Ok(true);
+            }
+            self.layout = self.menu_panel.take();
+            if let Some(panel) = &mut self.layout { panel.version = state.borrow().version; }
+            self.popup = "layoutedit".into();
+        }
         if self.popup != "layoutedit" && self.key_mode != 4 {
             self.layout = None;
             if k == "layoutedit" {

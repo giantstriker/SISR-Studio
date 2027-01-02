@@ -77,6 +77,7 @@ impl Desk {
         image
     }
     pub(super) fn overview(&self, f: &mut Frame, u: &Studio, profile: &Profile) {
+        let diagram_start = f.v.len();
         let mode = input_mode(u);
         let gordon = is_gordon(u);
         let target = output_mode(u);
@@ -432,6 +433,10 @@ impl Desk {
                     dot.radius = 3;
                 }
             }
+        }
+        if let Some(panel) = &self.menu_panel {
+            f.v.truncate(diagram_start);
+            panel.draw_side(f, w);
         }
         f.tile(189, canvas_h - 131, w, 30, BASE);
         f.tile(189, canvas_h - 131, w, 1, EDGE);

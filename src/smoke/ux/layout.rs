@@ -1127,7 +1127,7 @@ pub(super) fn verify(
     shot("layout-links.png")?;
     // Done leaves one level at a time. Close explicitly to return to mapping.
     tap("le:done");
-    assert!(has("le:board") && w.get_modal());
+    assert!(has("le:board") && !w.get_modal());
     tap("le:exit");
     // Menu references on the normal and shifted paths must stay separate.
     tap("pad:15");
@@ -1154,8 +1154,12 @@ pub(super) fn verify(
         Some(("左肩键".into(), "Tools".into()))
     );
     assert_eq!(state.borrow().profile.linked_menu(0, "joystick"), Some(0));
+    tap("shift:open:joystick");
+    assert!(has("le:board") && has("shift:mode:joystick") && !w.get_modal());
+    shot("layout-menu-side.png")?;
     let menu_before = snapshot();
     tap("shift:mode:joystick");
+    assert!(has("le:board") && has("shift:choose:4"));
     tap("shift:choose:4");
     assert_eq!(
         state.borrow().profile.mode_shift(0, "joystick"),
@@ -1171,7 +1175,7 @@ pub(super) fn verify(
     tap("le:done");
     assert!(has("le:board"));
     tap("le:back");
-    assert!(w.get_modal() && !has("le:board"));
+    assert!(!w.get_modal() && !has("le:board") && has("le:done"));
     tap("le:tab:1");
     w.set_entry("Grid".into());
     tap("ok");
@@ -1181,7 +1185,7 @@ pub(super) fn verify(
     assert_eq!(state.borrow().profile.menus()[1].1.len(), 7);
     shot("layout-touch-menu.png")?;
     tap("le:done");
-    assert!(w.get_modal() && !has("le:board"));
+    assert!(!w.get_modal() && !has("le:board") && has("le:done"));
     tap("le:tab:2");
     w.set_entry("Bar".into());
     tap("ok");
@@ -1192,7 +1196,7 @@ pub(super) fn verify(
     tap("le:done");
     assert!(has("le:board"));
     tap("le:done");
-    assert!(w.get_modal() && !has("le:board"));
+    assert!(!w.get_modal() && !has("le:board") && has("le:done"));
     tap("le:done");
     assert!(!w.get_modal());
     // A change arriving between drawing a row and clicking it must not

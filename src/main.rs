@@ -828,7 +828,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 crate::ui_watch::mark(crate::ui_watch::Phase::Preview);
                 signals.tick(&w, pads.as_ref(),reports.as_ref());
                 live_rows::tick(&w);
-                if w.get_page()==0 && w.get_modal()
+                if w.get_page()==0
                     && let Some(view)=meter_target.get().and_then(std::rc::Weak::upgrade)
                     && let Ok(view)=view.try_borrow(){
                     view.menu_preview(&w);

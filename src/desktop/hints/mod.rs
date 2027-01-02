@@ -106,7 +106,7 @@ fn explain(d: &Desk, u: &Studio, t: &Tile) -> Option<HelpCard> {
                 id.rsplit_once(':')
                     .and_then(|(prefix, _)| actions::explain(prefix))
             })
-            .or_else(|| d.layout.as_ref()?.explain(value)),
+            .or_else(|| d.layout.as_ref().or(d.menu_panel.as_ref())?.explain(value)),
         "option_to" => field(&d.option).or_else(|| actions::explain("option")),
         "mslide" | "slide" | "mvalue" | "mlist" | "mselect" | "mnumber" | "field" | "flag"
         | "numeric" => field(part),

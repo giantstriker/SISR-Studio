@@ -18,7 +18,8 @@ impl Layout {
         if self.is_shift() {
             ((height.max(720) - FOOT - self.rows_top()) / PITCH).max(1) as usize
         } else {
-            visible(height)
+            if self.side_page() { ((height.max(720)-455)/ROW_H).max(1) as usize }
+            else { visible(height) }
         }
     }
 
