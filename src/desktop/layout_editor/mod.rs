@@ -10,6 +10,23 @@ use crate::{i18n::tr, vdf::Entry};
 use motion::{Field, Kind};
 mod board;
 mod actions;
+
+pub(super) fn bind_menu(p:&Profile,i:usize,source:&str,key:&str,id:&str)->Result<Profile>{
+    Edit::Activate(id.into(),source.into(),key.into()).apply(p,i)
+}
+
+pub(super) fn set_menu_fire(p:&Profile,i:usize,source:&str,value:&str)->Result<Profile>{
+    let root=crate::vdf::read(&p.text)?;
+    let pre=layout::preset(&root,p,i)?;
+    let menu=Zone::Source(source.into(),true).find(&root,pre)?
+        .and_then(|g|menus::resolve(&root,g)).ok_or("未关联菜单")?;
+    if !matches!(value,"0"|"2") && (matches!(menu.text("mode"),"hotbar"|"hotbar_menu") || !matches!(value,"1"|"3")){
+        return Err("该菜单不支持此确认方式".into());
+    }
+    let field=Zone::Menu(menu.text("id").into()).node().child("settings").child("touchmenu_button_fire_type");
+    Edit::Put(field,value.into()).apply(p,i)
+}
+
 pub(super) use actions::Selection;
 mod bindings;
 mod camera;
@@ -55,7 +72,6 @@ enum Page {
     Menus(Option<String>),
     Menu(String),
     Links(String),
-    Activation(String, Option<String>),
     MenuArt(Node),
     GridSize(String),
     Global,
@@ -340,7 +356,6 @@ impl<'a> Context<'a> {
             Page::Modifier(n) => self.modifier(list, n),
             Page::Menus(source) => self.menus(list, source.as_deref()),
             Page::Menu(id) => self.menu_view(list, id)?,
-            Page::Activation(id,source)=>self.activation(list,id,source.as_deref())?,
             Page::MenuArt(n) => self.binding(list, n, true)?,
             Page::Links(id) => self.links(list, id)?,
             Page::GridSize(id) => self.grid_size(list, id)?,

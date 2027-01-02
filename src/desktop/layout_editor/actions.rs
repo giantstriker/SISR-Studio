@@ -241,7 +241,7 @@ impl Layout {
         }
         if matches!(
             self.page,
-            Page::Choice(..) | Page::Modifier(_) | Page::GridSize(_) | Page::Confirm(..) | Page::Activation(_,Some(_))
+            Page::Choice(..) | Page::Modifier(_) | Page::GridSize(_) | Page::Confirm(..)
         ) || self.rebuild(u, p).is_err()
         {
             self.back(u, p)?;

@@ -128,6 +128,7 @@ pub(super) fn explain(u: &Studio, t: &Tile, op: &str, v: &str) -> Option<HelpCar
             )
         }
         "pad" => physical(crate::pads::NAMES.get(v.parse::<usize>().ok()?)?),
+        "hold" => card("按住按键打开虚拟菜单","在手柄图上点选激活键，再选用哪个摇杆或触控板操作菜单。","普通映射保留，松开激活键后恢复。","在顶部的虚拟菜单中编辑菜单项。"),
         "source" | "hot" | "qinput" | "qbind" => physical(v),
         "gyrodir" => card(
             name,

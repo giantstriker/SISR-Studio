@@ -331,6 +331,7 @@ impl Desk {
         {
             self.clear_layout(u);
         }
+        if self.hold_action(u,state,k,v)? { return Ok(()); }
         if self.overview_action(u,state,id)? { return Ok(()); }
         if self.shift_action(u,state,k,v)? { return Ok(()); }
         if k == "inline" {

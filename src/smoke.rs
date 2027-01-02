@@ -198,6 +198,27 @@ pub(super) fn run(
             state.borrow_mut().profile = p;
             state.borrow().draw(&w, 0);
             let act = |id: &str| { w.invoke_operate(id.into(), 0); redraw(); };
+            act("pad:9");
+            let tap_hold = |id: &str| {
+                let tile=w.get_tiles().iter().find(|t| t.action==id).unwrap_or_else(||panic!("missing {id}"));
+                assert!(tile.x>=w.get_frame_w()-435 && tile.x+tile.w<=w.get_frame_w());
+                click((tile.x+tile.w/2) as f32,(tile.y+tile.h/2) as f32);
+                redraw();
+                assert!(!w.get_modal());
+            };
+            tap_hold("hold:open");
+            shot("layout-hold-areas.png")?;
+            tap_hold("hold:area:1");
+            shot("layout-hold-menus.png")?;
+            let menu=w.get_tiles().iter().find(|t| t.action.starts_with("hold:use:")).unwrap();
+            tap_hold(menu.action.as_str());
+            tap_hold("hold:fire:2");
+            shot("layout-hold-linked.png")?;
+            tap_hold("hold:remove");
+            tap_hold("hold:back");
+            act("escape");
+            assert!(w.get_tiles().iter().any(|t|t.action=="hold:open"));
+            act("closequick");
             act("sets");
             act("setmenu:0");
             act("rename:0");

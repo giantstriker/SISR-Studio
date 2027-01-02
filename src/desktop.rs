@@ -36,6 +36,7 @@ mod palette;
 mod ps_model;
 pub(crate) use ps_model::with_replay_model;
 mod quick_view;
+mod hold_menu;
 mod region_fields;
 mod region_guide;
 mod region_pixels;
@@ -281,6 +282,7 @@ pub struct Desk {
     summary: Option<Box<layout_editor::Overview>>,
     shifts: shift_view::Panel,
     inline: layout_editor::Inline,
+    hold_picker: Option<hold_menu::Picker>,
     pages: library::Pages,
     reader: library::Reader,
     pub(crate) background_scan: bool,

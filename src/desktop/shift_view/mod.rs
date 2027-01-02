@@ -102,7 +102,7 @@ fn options(root: &crate::vdf::Entry, source: &str) -> Vec<Choice> {
     items
 }
 
-fn create_shift_menu(p: &Profile, set:usize, source:&str, kind:usize, key:Option<&str>) -> Result<Profile,String> {
+pub(super) fn create_shift_menu(p: &Profile, set:usize, source:&str, kind:usize, key:Option<&str>) -> Result<Profile,String> {
     let name = format!("{} {}", crate::i18n::tr(["径向菜单","触摸菜单","快捷栏"][kind]),p.menus().len()+1);
     let q=p.virtual_edit(set,kind,0,"newmenu",&name)?;
     let tree=crate::vdf::read(&q.text)?;

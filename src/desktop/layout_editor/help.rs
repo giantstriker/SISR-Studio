@@ -68,7 +68,6 @@ impl Layout {
                 Page::GridSize(_) => return menu_tip("格数","选择菜单可用的位置数量。缩小前先检查末尾是否有已绑定的指令。"),
                 Page::Menus(_) => return menu_tip("选择菜单","查看可以关联的虚拟菜单，选择已有菜单或新建一份。"),
                 Page::Menu(_) => return menu_tip("编辑菜单","打开这份菜单，单击项目修改按键，拖到另一项交换位置。"),
-                Page::Activation(..)=>return menu_tip("激活键","先选摇杆或触摸板，再选择按住哪个键打开菜单。松开后恢复原来的行为。"),
                 Page::MenuArt(_)=>return menu_tip("图标与名称","编辑显示名、图标和颜色。修改按键请点菜单项的编辑按钮。"),
                 Page::Links(_) => "le:menu-links",
                 Page::Global => "layoutedit:global",

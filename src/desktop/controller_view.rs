@@ -555,7 +555,7 @@ impl Desk {
             f.tile(189, f.h - offset, w, 1, EDGE);
         }
         if quick && !self.shift_docked() && !self.right_commands(u) && self.popup != "shift" {
-            self.mapping_panel(f, u, profile, Self::quick);
+            self.hold_view(f, u, profile);
         }
     }
 }
