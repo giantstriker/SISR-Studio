@@ -1323,9 +1323,9 @@ pub(super) fn draw_curve_canvas(
             format!("控制点 {}", idx + 1)
         };
         let add_label = if cfg.accel.curve == CurveKind::Bezier {
-            "＋ 添加锚点"
+            "添加锚点"
         } else {
-            "＋ 添加控制点"
+            "添加控制点"
         };
         f.btn(x + 14, bar_y, 76, 28, "‹ 上一点", "msbtn:pt_prev", KEY)
             .font = 12;

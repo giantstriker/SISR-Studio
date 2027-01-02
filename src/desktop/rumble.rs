@@ -21,17 +21,17 @@ fn intensity(current: u16, value: &str) -> Result<u16, String> {
 fn motor(f: &mut Frame, x: i32, y: i32, width: i32, label: &str, channel: &str, level: u16) {
     f.text(x + 17, y, 96, 30, label, 14, INK);
     let action = format!("rumb:{channel}");
-    let slider = f.tile(x + 82, y + 1, width - 239, 28, 0);
+    let slider = f.tile(x + 82, y + 1, width - 263, 28, 0);
     slider.kind = 14;
     slider.seq = i32::from(level) * POSITION_STEP as i32;
     slider.action = action.clone().into();
     // Use the same track inset as the Slint thumb, including at minimum width.
-    let unity = x + 91 + (width - 257) * 100 / i32::from(MAX_GAIN);
+    let unity = x + 91 + (width - 281) * 100 / i32::from(MAX_GAIN);
     f.tile(unity, y + 22, 1, 5, CYAN);
     f.text(unity - 28, y + 27, 56, 15, "100%", 11, DIM).align = 1;
     for (offset, symbol, suffix, enabled) in [
-        (width - 136, "−", "dec", level > 0),
-        (width - 45, "+", "inc", level < MAX_GAIN),
+        (width - 160, "调低", "dec", level > 0),
+        (width - 57, "调高", "inc", level < MAX_GAIN),
     ] {
         let id = if enabled {
             format!("{action}:{suffix}")
@@ -41,7 +41,7 @@ fn motor(f: &mut Frame, x: i32, y: i32, width: i32, label: &str, channel: &str, 
         let t = f.btn(
             x + offset,
             y + 1,
-            28,
+            40,
             28,
             symbol,
             id,
@@ -51,7 +51,7 @@ fn motor(f: &mut Frame, x: i32, y: i32, width: i32, label: &str, channel: &str, 
             t.ink = col(DIM);
         }
     }
-    let percent = f.text(x + width - 108, y, 63, 30, format!("{level}%"), 14, CYAN);
+    let percent = f.text(x + width - 120, y, 63, 30, format!("{level}%"), 14, CYAN);
     percent.align = 1;
     percent.bold = true;
 }

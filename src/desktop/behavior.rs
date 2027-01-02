@@ -141,7 +141,7 @@ pub(super) fn header(desk: &Desk, f: &mut Frame, u: &Studio, p: &Profile, x: i32
         if items.len() > count {
             f.btn(x, y, 403, 30, "全部菜单项", "layoutedit:linked", KEY);
         } else {
-            f.btn(x, y, 403, 30, "＋ 添加菜单项", "qadd", KEY);
+            f.btn(x, y, 403, 30, "添加菜单项", "qadd", KEY);
         }
         return true;
     }
@@ -275,8 +275,6 @@ pub(super) fn draw_option(f: &mut Frame, x: i32, y: i32, width: i32, h: i32, tex
     let selected = text.starts_with('✓');
     let caption = text
         .trim_start_matches('✓')
-        .trim_start()
-        .trim_start_matches('＋')
         .trim_start();
     let icon = match caption {
         "无" => "\u{e711}",
@@ -369,7 +367,7 @@ pub(super) fn options(
                 ));
             }
             for (n, t) in VIRTUAL.iter().enumerate() {
-                list.push((format!("＋  创建{t}…"), format!("qnew:{n}")));
+                list.push((format!("创建{t}…"), format!("qnew:{n}")));
             }
             if !p.menus().is_empty() {
                 list.push(("使用现有虚拟菜单  ›".into(), "qlink".into()));

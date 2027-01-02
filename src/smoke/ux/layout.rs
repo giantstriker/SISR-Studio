@@ -1125,8 +1125,11 @@ pub(super) fn verify(
         Some(0)
     );
     shot("layout-links.png")?;
-    // Menu references on the normal and shifted paths must stay separate.
+    // Done leaves one level at a time. Close explicitly to return to mapping.
     tap("le:done");
+    assert!(has("le:board") && w.get_modal());
+    tap("le:exit");
+    // Menu references on the normal and shifted paths must stay separate.
     tap("pad:15");
     tap("layoutedit:trigger");
     tap("le:nav:joystick");
@@ -1166,7 +1169,9 @@ pub(super) fn verify(
     tap("le:tab:1");
     assert!(marker("模式切换"));
     tap("le:done");
-    tap("layoutedit:menus");
+    assert!(has("le:board"));
+    tap("le:back");
+    assert!(w.get_modal() && !has("le:board"));
     tap("le:tab:1");
     w.set_entry("Grid".into());
     tap("ok");
@@ -1176,7 +1181,7 @@ pub(super) fn verify(
     assert_eq!(state.borrow().profile.menus()[1].1.len(), 7);
     shot("layout-touch-menu.png")?;
     tap("le:done");
-    tap("layoutedit:menus");
+    assert!(w.get_modal() && !has("le:board"));
     tap("le:tab:2");
     w.set_entry("Bar".into());
     tap("ok");
@@ -1184,6 +1189,10 @@ pub(super) fn verify(
     assert!(marker("循环滚动"));
     inspect();
     shot("layout-hotbar.png")?;
+    tap("le:done");
+    assert!(has("le:board"));
+    tap("le:done");
+    assert!(w.get_modal() && !has("le:board"));
     tap("le:done");
     assert!(!w.get_modal());
     // A change arriving between drawing a row and clicking it must not

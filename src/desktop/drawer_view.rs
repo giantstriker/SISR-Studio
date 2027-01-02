@@ -86,7 +86,7 @@ impl Desk {
             f.tile(x, y + 110, width, 192, ROW);
             for (i, (top, s, id)) in [
                 (110, "更改指令", "picker"),
-                (196, "＋  添加额外指令 (Extra Command)", "extra"),
+                (196, "添加额外指令 (Extra Command)", "extra"),
                 (232, "↳  添加子指令 (Sub Command)", "macro"),
                 (267, "移除指令", "clear"),
             ]

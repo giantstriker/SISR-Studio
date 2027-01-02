@@ -347,8 +347,10 @@ impl Profile {
                     }
                 }
             }
-            "vmup" | "vmdown" => {
-                let k = if action == "vmup" {
+            "vmup" | "vmdown" | "vmswap" => {
+                let k = if action=="vmswap" {
+                    arg.parse::<usize>().ok().filter(|&v|v<slots.len()).ok_or("菜单项无效")?
+                } else if action == "vmup" {
                     j.saturating_sub(1)
                 } else {
                     (j + 1).min(slots.len() - 1)
@@ -387,4 +389,47 @@ impl Profile {
         }
         change(self, edits)
     }
+}
+
+// Steam resolves references as it reads groups. A forward reference can
+// invalidate the entire layout. Move only those wrappers, keeping all menu
+// indices, IDs, modifier bindings, and unknown group fields intact.
+pub(crate) fn ordered(text:&str)->Result<Option<String>,String>{
+    if !text.contains("referenced_mode"){return Ok(None)}
+    let root=read(text)?;
+    let mut moved=Vec::new();
+    for g in root.all("group").filter(|g|g.text("mode")=="reference"){
+        if let Some(target)=resolve(&root,g) && target.key_start>g.key_start {
+            moved.push(g.key_start..g.span.end);
+        }
+    }
+    if moved.is_empty(){return Ok(None)}
+    let mut out=String::with_capacity(text.len()+moved.len()*2);
+    let mut start=0;
+    for span in &moved {
+        out.push_str(&text[start..span.start]);
+        start=span.end;
+    }
+    let end=root.span.end-1;
+    out.push_str(&text[start..end]);
+    for span in moved {
+        out.push('\n');
+        out.push_str(&text[span]);
+    }
+    out.push('\n');
+    out.push_str(&text[end..]);
+    Ok(Some(out))
+}
+
+#[test]
+fn steam_requires_definitions_before_references(){
+    let src=r#""controller_mappings" {
+        "group" { "id" "58" "mode" "reference" "settings" { "referenced_mode" "68" "unknown" "ok" } }
+        "group" { "id" "68" "mode" "radial_menu" }
+        "preset" { "group_source_bindings" { "58" "right_joystick active modeshift" } }
+    }"#;
+    let s=ordered(src).unwrap().unwrap();
+    assert!(s.find("radial_menu")<s.find("reference"));
+    assert!(s.contains("right_joystick active modeshift") && s.contains(r#""unknown" "ok""#));
+    assert!(ordered(&s).unwrap().is_none());
 }

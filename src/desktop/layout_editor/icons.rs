@@ -111,6 +111,13 @@ fn files(steam: &Path) -> [Vec<PathBuf>; CATEGORIES.len()] {
     lists
 }
 
+pub(super) fn preview(steam:&str,name:&str)->Option<slint::Image>{
+    category(name)?;
+    let root=Path::new(steam);
+    if !root.is_absolute(){return None}
+    ["steamui/images/controller","tenfoot/resource/images/library/controller/binding_icons"]
+        .iter().find_map(|dir|decode(&root.join(dir).join(name))).map(slint::Image::from_rgba8)
+}
 fn decode(path: &Path) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
     use std::io::{Cursor, Read};
     const CAP: u64 = 512 * 1024;

@@ -61,7 +61,7 @@ impl Context<'_> {
             tr("每条按法独立设置。相同按法可添加多次，同时触发的指令放在同一条内。"),
         );
         l.tabs
-            .push(Button::to("＋ 添加按法", Page::Add(n.clone())).highlight());
+            .push(Button::to("添加按法", Page::Add(n.clone())).highlight());
         for (key, on) in [("activators", true), ("disabled_activators", false)] {
             let list = n.child(key);
             let Some(a) = self.get(&list) else { continue };
@@ -173,7 +173,7 @@ impl Context<'_> {
         }
         let add = Fire::Extra(n.clone());
         l.tabs
-            .push(Button::new(tr("＋ 同时触发"), Op::Pick(add.clone())));
+            .push(Button::new(tr("同时触发"), Op::Pick(add.clone())));
         l.tabs.push(Button::to("更多指令", Page::More(add)));
         let list = n.child("bindings");
         if let Some(b) = self.get(&list) {

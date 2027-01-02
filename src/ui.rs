@@ -322,6 +322,11 @@ export component Studio inherits Window {
     out property<int> frame-w:round(root.width/1px);
     out property<int> frame-h:round(root.height/1px);
     callback operate(string,int);
+    callback board-hit(float,float)->int;
+    private property<int> board-hover: 0;
+    private property<int> board-from: 0;
+    private property<int> board-center: 0;
+    private property<int> board-active: board-from>0 || menu-slot==0 ? board-hover : menu-slot;
     // Window-relative logical pixels, valid only during the right-click callback.
     out property<int> context-x: -1;
     out property<int> context-y: -1;
@@ -377,6 +382,9 @@ export component Studio inherits Window {
     in property <int> shift-held;
     pure callback matches-shift(int,int)->bool;
     in property <[bool]> pressed;
+    in property <float> menu-px;
+    in property <float> menu-py;
+    in property <int> menu-slot;
     in property <float> touch-x;
     in property <float> touch-y;
     in property <float> touch-x2;
@@ -548,6 +556,8 @@ export component Studio inherits Window {
             private property<int> part: rr>2401 ? -1 : rr<=729 ? (t.shift-copy ? -1 : 0) :
                 rr<784 || abs(abs(ux) - abs(uy))<1.8 ? -1 :
                 abs(uy)>abs(ux) ? (uy<0 ? 1 : 2) : (ux<0 ? 3 : 4);
+            private property<int> board-x: -1;
+            private property<int> board-y: -1;
             private property<int> started: -1;
             private property<bool> valid-hit: t.kind!=9 || (part>=0 && started==part);
             private property<string> target-action: t.kind!=9 || part==0 ? t.action : t.seq==1 ? t.action + ":" + part : "pad:" + ((t.pad==7 ? 17 : 21) + part);
@@ -555,7 +565,7 @@ export component Studio inherits Window {
             x:0px; y:0px - t.crop-top*1px;
             width:t.w*1px; height:t.h*1px;
             border-radius:t.radius*1px;
-            background:t.kind==9 || t.kind==20 ? t.bg : self.gyro-lit ? (root.eclipse ? #99531b : hit.pressed ? #1277aa : hit.has-hover ? #229ddb : #007fbf) :
+            background:t.kind==23 ? transparent : t.kind==22 && root.board-active==t.seq ? #1384bf : t.kind==22 && root.board-from==t.seq ? #4c667e : t.kind==9 || t.kind==20 ? t.bg : self.gyro-lit ? (root.eclipse ? #99531b : hit.pressed ? #1277aa : hit.has-hover ? #229ddb : #007fbf) :
                 self.held ? (root.eclipse ? #c06318 : #12a7fb) : self.touched ? (root.eclipse ? #704729 : #225775) :
                 hit.pressed && self.hoverable ? (root.eclipse && (t.kind==5 || t.bg==#ff8e30) ? #f19742 : root.press-bg) :
                 hit.has-hover && self.hoverable ? (root.eclipse && (t.kind==5 || t.bg==#ff8e30) ? #ffbc77 : root.hover-bg) :
@@ -577,6 +587,12 @@ export component Studio inherits Window {
                 if hit.pressed || t.seq>=0: Rectangle {x:9px; y:12px; height:5px; width:(parent.width - 18px)*parent.ratio; background:root.theme-index==0 ? #549fff : root.accent;border-radius:3px;}
                 if hit.pressed || t.seq>=0: Rectangle {x:(parent.width - 18px)*parent.ratio;y:5px;width:18px;height:18px;border-radius:9px;background:white;}
             }
+            if t.kind==23 && root.menu-px>=0: Rectangle {
+                width:10px; height:10px; border-radius:5px;
+                background:#7cdcff; border-width:1px; border-color:#ffffff;
+                x:(parent.width - 10px)*root.menu-px; y:(parent.height - 10px)*root.menu-py;
+            }
+            if t.kind==24 && (root.board-active==t.seq || root.board-from==t.seq): Image {opacity:root.board-active==t.seq ? 1 : 0.5;width:100%;height:100%;source:t.photo;image-fit:fill;}
             if t.kind==1: Image {width:100%;height:100%;source:t.photo;image-fit:contain;}
             if t.kind==15: Image {width:100%;height:100%;source:t.photo;image-fit:fill;}
             if t.kind==17: Image {
@@ -711,7 +727,9 @@ export component Studio inherits Window {
             }
             if t.label!="" || t.kind==18:Text {
                 x:t.clock ? 18px : 0px; width:parent.width - self.x; height:100%;
-                text:t.kind==18 ? root.scope-text[t.seq] : t.icon || t.verbatim ? t.label : root.display-label(t.label);
+                text:t.kind==25 && root.board-from>0 ? (root.board-hover==0 ? root.display-label("移到菜单外取消") : root.board-center>0 && (root.board-center==root.board-from || root.board-center==root.board-hover) ? root.display-label("中心按钮不可交换") : root.board-hover==root.board-from ? root.display-label("拖动交换位置") + "  ·  " + root.board-from : root.display-label("松开交换") + "  " + root.board-from + " ↔ " + root.board-hover) :
+                    t.kind==25 && root.board-hover>0 ? "" + root.board-hover + "  ·  " + root.display-label("单击编辑 · 拖动交换位置") :
+                    t.kind==18 ? root.scope-text[t.seq] : t.icon || t.verbatim ? t.label : root.display-label(t.label);
                 wrap:t.kind==21 || (root.language-revision!=0 && !t.verbatim && t.h>=t.font*3) ? word-wrap : no-wrap;
                 color:parent.held?#fff:t.ink; overflow:elide;
                 horizontal-alignment:t.align==1?center:t.align==2?right:left;
@@ -721,12 +739,13 @@ export component Studio inherits Window {
             }
             hit:=TouchArea {width:100%;height:100%;
                 changed has-hover => {
+                    if t.kind==23 && !self.has-hover {root.board-hover=0;}
                     if self.has-hover && (parent.hoverable || t.help-key!="" || t.kind==14 || t.kind==15) && !self.pressed && root.pointer-owner==0 {
                         root.hover-slot=n;
                     } else if root.hover-slot==n { root.hover-slot=-1; }
                 }
                 enabled:(t.action!="" || t.help-key!="") && (t.kind!=19 || root.modal);
-                mouse-cursor:t.action=="" || t.action=="block" || t.action=="title" || t.action=="mlist:" || t.action=="livepane" || t.action=="snappane" || (t.action=="dismiss" && (t.w>=190 || t.h>60)) || (t.kind==9 && parent.part<0) ? default : pointer;
+                mouse-cursor:t.kind==23 && (root.board-hover>0 || root.board-from>0) ? move : t.action=="" || t.action=="block" || t.action=="title" || t.action=="mlist:" || t.action=="livepane" || t.action=="snappane" || (t.action=="dismiss" && (t.w>=190 || t.h>60)) || (t.kind==9 && parent.part<0) ? default : pointer;
                 scroll-event(ev)=>{
                     root.hover-slot=-1;
                     if ev.delta-y != 0px {
@@ -746,6 +765,20 @@ export component Studio inherits Window {
                     }
                     if e.kind==PointerEventKind.up && e.button==PointerEventButton.left && t.kind==14 && root.pointer-owner==1 {
                         root.operate(t.action + ":" + round(100000 * clamp((self.mouse-x - 9px)/(self.width - 18px),0,1)),0);
+                    }
+                    if t.kind==23 && e.button==PointerEventButton.left {
+                        if e.kind==PointerEventKind.down {
+                            root.board-center=t.seq;
+                            root.board-from=root.board-hit(self.mouse-x/self.width,self.mouse-y/self.height);
+                            root.board-hover=root.board-from;
+                            parent.board-x=round(10000*self.mouse-x/self.width);
+                            parent.board-y=round(10000*self.mouse-y/self.height);
+                        }
+                        if e.kind==PointerEventKind.up && root.pointer-owner==1 {
+                            root.board-from=0;
+                            root.board-hover=0;
+                            root.operate(t.action + ":" + parent.board-x + ":" + parent.board-y + ":" + round(10000*self.mouse-x/self.width) + ":" + round(10000*self.mouse-y/self.height),0);
+                        }
                     }
                     if e.kind==PointerEventKind.up {root.pointer-owner=0;}
                     if e.kind==PointerEventKind.down && t.kind==9 {parent.started=parent.part;}
@@ -769,14 +802,17 @@ export component Studio inherits Window {
                             root.operate(t.action + ":down:" + round(10000 * clamp(self.mouse-x/self.width,0,1)) + ":" + round(10000 * clamp(self.mouse-y/self.height,0,1)), 0);
                         }
                     }
-                    if e.kind==PointerEventKind.cancel {parent.started=-1;root.cancel-interaction();}
+                    if e.kind==PointerEventKind.cancel {root.board-from=0;root.board-hover=0;parent.started=-1;root.cancel-interaction();}
                 }
                 moved=>{
+                    if t.kind==23 {
+                        root.board-hover=root.board-hit(self.mouse-x/self.width,self.mouse-y/self.height);
+                    }
                     if self.pressed && t.kind==15 && root.pointer-owner==1 {
                         root.operate(t.action + ":drag:" + round(10000 * clamp(self.mouse-x/self.width,0,1)) + ":" + round(10000 * clamp(self.mouse-y/self.height,0,1)), 0);
                     }
                 }
-                clicked=>{if t.action!="" && parent.valid-hit && t.kind!=14 && t.kind!=15 && t.kind!=6 && t.action!="block" && t.action!="title" {root.operate(parent.target-action,0);}}
+                clicked=>{if t.kind!=23 && t.action!="" && parent.valid-hit && t.kind!=14 && t.kind!=15 && t.kind!=6 && t.action!="block" && t.action!="title" {root.operate(parent.target-action,0);}}
                 double-clicked=>{
                     if t.action=="" || (t.kind==9 && t.shift-copy) { return; }
                     if t.kind==15 {

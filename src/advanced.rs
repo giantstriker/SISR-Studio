@@ -22,6 +22,7 @@ fn change(p: &Profile, mut edits: Vec<Change>) -> Result<Profile, String> {
         end = range.start;
         text.replace_range(range, &value);
     }
+    if let Some(ordered)=menus::ordered(&text)? {text=ordered;}
     Profile::parse_selected(text, p.layer.as_deref())
 }
 fn append(e: &Entry, s: String) -> Change {

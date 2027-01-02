@@ -46,6 +46,7 @@ enum Pane {
 enum Choice {
     Mode(&'static str, &'static str),
     Menu(String, String),
+    Create(usize, String),
 }
 
 fn areas() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -74,16 +75,41 @@ fn options(root: &crate::vdf::Entry, source: &str) -> Vec<Choice> {
         .filter(|(key, _)| *key != "disabled")
         .map(|(key, label)| Choice::Mode(key, label))
         .collect();
+    // Keep the common stick modes first, then creation and saved menus.
+    // Rare camera/scroll modes must not push all saved menus off page one.
+    let mut extra=Vec::new();
+    if matches!(source,"joystick"|"right_joystick") {
+        let common=advanced::quick_modes(source).iter().filter(|m|m.0!="disabled").count();
+        extra=items.split_off(common);
+        for (i, label) in ["径向菜单","触摸菜单","快捷栏"].iter().enumerate() {
+            items.push(Choice::Create(i,tr(&format!("创建{label}"))));
+        }
+    }
     for menu in root
         .all("group")
         .filter(|g| advanced::menu(g) && layout::menu_source(source, g.text("mode")))
     {
         items.push(Choice::Menu(
             menu.text("id").into(),
-            menus::title(menu).to_owned(),
+            format!("{} · {}", crate::i18n::tr(match menu.text("mode") {
+                "radial_menu"=>"径向菜单", "touch_menu"=>"触摸菜单", _=>"快捷栏"
+            }), menus::title(menu)),
         ));
     }
+    items.extend(extra);
     items
+}
+
+fn create_shift_menu(p: &Profile, set:usize, source:&str, kind:usize, key:Option<&str>) -> Result<Profile,String> {
+    let name = format!("{} {}", crate::i18n::tr(["径向菜单","触摸菜单","快捷栏"][kind]),p.menus().len()+1);
+    let q=p.virtual_edit(set,kind,0,"newmenu",&name)?;
+    let tree=crate::vdf::read(&q.text)?;
+    let menu=tree.all("group").filter(|g|advanced::menu(g)).last().ok_or("请选择虚拟菜单")?;
+    let id=menu.text("id");
+    match key {
+        Some(k)=>q.shift_to_menu(set,source,k,id),
+        None=>layout::Zone::Source(source.into(),true).retarget_shift(&q,set,"reference",Some(id))
+    }
 }
 
 impl Draft {
@@ -148,7 +174,7 @@ impl Panel {
     pub(super) fn behavior(&self, index: usize) -> Option<&'static str> {
         match self.pending.as_ref()?.options.get(index)? {
             Choice::Mode(mode, _) => Some(mode),
-            Choice::Menu(..) => None,
+            Choice::Create(..) | Choice::Menu(..) => None,
         }
     }
     pub(super) fn clear(&mut self) {
@@ -379,6 +405,16 @@ impl Desk {
                 let Ok(part @ 0..=4) = part.parse::<usize>() else {
                     return Ok(true);
                 };
+                if op=="open" && enabled(u,&e.profile).iter().any(|s|s.source==source && s.menu.is_some()){
+                    let tree=crate::vdf::read(&e.profile.text)?;
+                    let pre=layout::preset(&tree,&e.profile,set)?;
+                    let zone=layout::Zone::Source(source.into(),true);
+                    let menu=zone.find(&tree,pre)?.and_then(|g|menus::resolve(&tree,g)).ok_or("请选择虚拟菜单")?;
+                    let route=format!("menu-id:{}",menu.text("id"));
+                    drop(e);
+                    self.open_layout(u,state,&route)?;
+                    return Ok(true);
+                }
                 drop(e);
                 if op == "open" {
                     if has_settings(&state.borrow().profile, set, source) {
@@ -505,6 +541,7 @@ impl Desk {
                             apply_change(u, state, set, |p| {
                                 let zone = layout::Zone::Source(source.into(), true);
                                 match choice {
+                                    Choice::Create(kind,_)=>create_shift_menu(p,set,source,*kind,None),
                                     Choice::Mode(mode, _) => {
                                         zone.retarget_shift(p, set, mode, None)
                                     }
@@ -530,6 +567,7 @@ impl Desk {
                 };
                 apply_change(u, state, set, |p| {
                     let next = match target {
+                        Choice::Create(kind,_)=>create_shift_menu(p,set,source,*kind,Some(key))?,
                         Choice::Mode(mode, _) => p.set_mode_shift(set, source, key, mode)?,
                         Choice::Menu(id, _) => p.shift_to_menu(set, source, key, id)?,
                     };
@@ -543,7 +581,17 @@ impl Desk {
             }
         }
         let chose_behavior = d.pane == Pane::Mode || (!active && d.pane == Pane::Key);
+        let created = d.mode.and_then(|i|d.options.get(i)).is_some_and(|c|matches!(c,Choice::Create(..))) && !active
+            || active && op=="choose" && name.parse::<usize>().ok().and_then(|i|d.options.get(i)).is_some_and(|c|matches!(c,Choice::Create(..)));
         selection.restore(u);
+        if created {
+            self.leave_shift();
+            let tree=crate::vdf::read(&state.borrow().profile.text)?;
+            if let Some(g)=tree.all("group").filter(|g|advanced::menu(g)).last(){
+                self.open_layout(u,state,&format!("menu-id:{}",g.text("id")))?;
+            }
+            return Ok(true);
+        }
         if active && op == "button" {
             self.resume_shift(u, state)?;
         } else {
@@ -557,5 +605,28 @@ impl Desk {
             self.open_layout(u, state, &format!("settings:shift:{source}"))?;
         }
         Ok(true)
+    }
+}
+
+#[test]
+fn create_menu_on_shift_and_retarget_without_changing_primary() {
+    let p=Profile::parse(r#""controller_mappings" {
+        "group" { "id" "0" "mode" "switches" "inputs" {} }
+        "group" { "id" "1" "mode" "joystick_move" }
+        "preset" { "id" "0" "group_source_bindings" { "0" "switch active" "1" "right_joystick active" } }
+    }"#.into()).unwrap();
+    let mut q=p;
+    for (kind,mode) in ["radial_menu","touch_menu","hotbar"].iter().enumerate(){
+        q=create_shift_menu(&q,0,"right_joystick",kind,(kind==0).then_some("左肩键")).unwrap();
+        let tree=crate::vdf::read(&q.text).unwrap();
+        let pre=layout::preset(&tree,&q,0).unwrap();
+        let shifted=layout::Zone::Source("right_joystick".into(),true).find(&tree,pre).unwrap().unwrap();
+        assert_eq!(menus::resolve(&tree,shifted).unwrap().text("mode"),*mode);
+        assert_eq!(layout::Zone::source("right_joystick").find(&tree,pre).unwrap().unwrap().text("mode"),"joystick_move");
+        assert_eq!(q.sets[0].shifts[0].modifiers,["左肩键"]);
+        let bound=q.virtual_edit(0,kind,0,"vmpick","key_press K").unwrap();
+        let moved=bound.virtual_edit(0,kind,0,"vmswap","3").unwrap();
+        assert_ne!(bound.text,moved.text);
+        assert_eq!(moved.virtual_edit(0,kind,3,"vmswap","0").unwrap().text,bound.text);
     }
 }

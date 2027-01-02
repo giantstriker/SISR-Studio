@@ -8,6 +8,7 @@ use crate::advanced::{
 };
 use crate::{i18n::tr, vdf::Entry};
 use motion::{Field, Kind};
+mod board;
 mod actions;
 pub(super) use actions::Selection;
 mod bindings;
@@ -144,6 +145,7 @@ struct Row {
 
 #[derive(Default)]
 struct List {
+    board: Option<board::Board>,
     title: String,
     note: String,
     rows: Vec<Row>,

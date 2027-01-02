@@ -524,6 +524,7 @@ impl Desk {
             h: u.get_frame_h().max(720),
             v: std::mem::take(&mut self.spare_tiles),
         };
+        self.prepare_board_icons();
         self.travel_range.set(None);
         u.set_show_signals(u.get_page() == 0);
         if u.get_page() != motion_view::PAGE && self.scope.is_some() {
@@ -1631,6 +1632,8 @@ pub fn wire(
     let weak = w.as_weak();
     focus::wire(w);
     hints::wire(w, &desk);
+    let target=Rc::downgrade(&desk);
+    w.on_board_hit(move |x,y|target.upgrade().and_then(|d|d.try_borrow().ok().map(|v|v.board_hit(x,y))).unwrap_or(0));
     w.on_operate(move |id, mouse| {
         let Some(u) = weak.upgrade() else { return };
         let Ok(mut desk) = d.try_borrow_mut() else {

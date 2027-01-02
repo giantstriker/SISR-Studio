@@ -299,7 +299,7 @@ impl Context<'_> {
                 continue;
             }
             l.tabs.push(Button::new(
-                format!("＋ {}", tr(label)),
+                tr(&format!("创建{label}")),
                 Op::Prompt(
                     Ask::NewMenu(kind, source.map(str::to_owned)),
                     tr("创建虚拟菜单"),
@@ -350,10 +350,21 @@ impl Context<'_> {
         let (idx, g) = self.menu(id)?;
         let zone = Zone::Menu(id.into());
         let entries = menus::slots(g);
+        l.board = board::Board::new(idx,g,&entries);
         l.header(
             menus::title(g),
-            tr("所有使用此菜单的输入共享以下设置。删除前请先解除关联。"),
+            tr("单击图形编辑，拖到另一项交换位置。摇杆或触摸板可预览选区。关联输入共享此菜单。"),
         );
+        let mut links=Vec::new();
+        for &(source,label) in layout::SOURCES {
+            for shifted in [false,true] {
+                if self.link_id(self.pre,source,shifted)==Some(id){
+                    if let Some(board)=l.board.as_mut(){board.sources.push(source.to_owned());}
+                    links.push(if shifted{format!("{} · {}",tr("模式切换"),tr(label))}else{tr(label)});
+                }
+            }
+        }
+        if !links.is_empty(){l.title.push_str(&format!("     /     {}",links.join("、")));}
         let modify = |cmd| Op::Modify(Edit::Menu(idx, 0, cmd, String::new()));
         l.tabs
             .push(Button::to("菜单参数", Page::Settings(zone.node())));
@@ -369,7 +380,7 @@ impl Context<'_> {
         let limit = if touch { 16 } else { 20 };
         if entries.iter().filter(|(i, _)| *i < 20).count() < limit {
             l.tabs
-                .push(Button::new(tr("＋ 添加菜单项"), modify("vmadd")).highlight());
+                .push(Button::new(tr("添加菜单项"), modify("vmadd")).highlight());
         }
         if g.text("mode") == "radial_menu" && !entries.iter().any(|(i, _)| *i == 20) {
             l.tabs

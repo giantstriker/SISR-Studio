@@ -828,6 +828,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 crate::ui_watch::mark(crate::ui_watch::Phase::Preview);
                 signals.tick(&w, pads.as_ref(),reports.as_ref());
                 live_rows::tick(&w);
+                if w.get_page()==0 && w.get_modal()
+                    && let Some(view)=meter_target.get().and_then(std::rc::Weak::upgrade)
+                    && let Ok(view)=view.try_borrow(){
+                    view.menu_preview(&w);
+                }
                 if w.get_page() == 5 && !w.get_modal() && !w.get_covered()
                     && let Some(view) = meter_target.get().and_then(std::rc::Weak::upgrade)
                     && let Ok(mut view) = view.try_borrow_mut()

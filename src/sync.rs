@@ -98,6 +98,9 @@ impl Editor {
         {
             self.profile = healed;
         }
+        if allow && let Some(text)=crate::advanced::menus::ordered(&self.profile.text)? {
+            self.profile=Profile::parse_selected(text,self.profile.layer.as_deref())?;
+        }
         if !allow || self.profile.text == self.base {
             return Ok(Change::No);
         }

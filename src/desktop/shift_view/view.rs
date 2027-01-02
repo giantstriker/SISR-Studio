@@ -109,7 +109,7 @@ impl Choice {
     fn label(&self) -> String {
         match self {
             Choice::Mode(_, label) => tr(label),
-            Choice::Menu(_, name) => name.clone(),
+            Choice::Create(_, name) | Choice::Menu(_, name) => name.clone(),
         }
     }
 }
@@ -376,7 +376,7 @@ impl Panel {
                 let left = x + 207 * (n % 2) as i32;
                 let top = y + pitch * (n / 2) as i32;
                 let label = match c {
-                    Choice::Menu(_, name) => format!("{} · {name}", tr("虚拟菜单")),
+                    Choice::Menu(_, name) => name.clone(),
                     _ => c.label(),
                 };
                 let b = f.btn(

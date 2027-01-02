@@ -335,6 +335,11 @@ impl Layout {
         Ok(())
     }
 
+    pub(super) fn menu_child(&self) -> bool {
+        !self.history.is_empty() && (self.active=="menus" || matches!(self.page,Page::Menu(_))
+            || self.history.iter().any(|(p,_)|matches!(p,Page::Menu(_)|Page::Menus(_))))
+    }
+
     fn operate(
         &mut self,
         d: &mut Desk,
@@ -353,11 +358,12 @@ impl Layout {
             u.set_entry("".into());
             return Ok(true);
         }
-        if k == "escape" && !self.history.is_empty() {
+        if (k == "escape" && !self.history.is_empty())
+            || (self.menu_child() && (k=="dismiss" || (k=="le" && v=="done"))) {
             self.back(u, &state.borrow().profile)?;
             return Ok(true);
         }
-        if matches!(k, "dismiss" | "escape") || (k == "le" && v == "done") {
+        if matches!(k, "dismiss" | "escape") || (k == "le" && matches!(v,"done"|"exit")) {
             return Ok(false);
         }
         let action = match k {
@@ -368,6 +374,16 @@ impl Layout {
             _ => return Ok(true),
         };
         match action {
+            s if s.starts_with("board:") => {
+                if let Some(b)=&self.list.board && let Some((from,to))=b.gesture(&s[6..]){
+                    if from==to {
+                        let op=self.list.rows[from].controls[0].op.clone();
+                        self.dispatch(d,u,state,op)?;
+                    } else {
+                        self.change(u,state,&Edit::Menu(b.index,from,"vmswap",to.to_string()),None)?;
+                    }
+                }
+            }
             s if s.starts_with("category:") => {
                 if let Some(g) = self.gallery.as_mut()
                     && let Ok(i) = s[9..].parse()
@@ -512,8 +528,9 @@ impl Desk {
             }
             "global" => ("global", Page::Global),
             "menus" => ("menus", Page::Menus(None)),
+            r if r.starts_with("menu-id:") || r=="linked" => ("menus",Page::Menus(None)),
             "trigger" if name.ends_with("_trigger") => (name, Page::Source(z.clone())),
-            "source" | "linked" | "gyro" | "bindings" => (name, Page::Source(z.clone())),
+            "source" | "gyro" | "bindings" => (name, Page::Source(z.clone())),
             _ => return Ok(()),
         };
         let mut panel = Layout {
@@ -537,6 +554,9 @@ impl Desk {
             panel.visit(u, p, Page::Settings(zone.node()))?;
         }
         match route {
+            r if r.starts_with("menu-id:") => {
+                panel.visit(u,p,Page::Menu(r[8..].into()))?;
+            }
             "linked" => {
                 let tree = crate::vdf::read(&p.text)?;
                 let pre = layout::preset(&tree, p, set)?;
