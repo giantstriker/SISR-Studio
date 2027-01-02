@@ -1964,7 +1964,7 @@ impl Desk {
                 }
             }
             "accessenable" | "accessrelease" | "accessrefresh" | "accessusb" | "accessrestore"
-            | "accesssource" | "accesshidhide" | "accessrecover" | "accessforget"
+            | "accesssource" | "accesshidhide" | "accessrecover" | "accessforget" | "accessreconnect"
                 if u.get_page() == 1 =>
             {
                 let snapshot = if k == "accessusb" {

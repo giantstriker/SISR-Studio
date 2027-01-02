@@ -308,7 +308,47 @@ fn signal_stop(include_global: bool) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cleanup { Keep, Forget, Reconnect, Automatic }
+
+impl Cleanup {
+    pub fn reconnect(self) -> bool { matches!(self, Self::Reconnect | Self::Automatic) }
+    fn command(self) -> &'static str {
+        match self {
+            Self::Reconnect => "--reconnect",
+            Self::Automatic => "--auto-reconnect",
+            _ => "--restore",
+        }
+    }
+}
+
+#[test]
+fn reconnect_is_explicit_and_never_part_of_uninstall_or_restore() {
+    assert_eq!(Cleanup::Automatic.command(), "--auto-reconnect");
+    assert_eq!(Cleanup::Reconnect.command(), "--reconnect");
+    for mode in [Cleanup::Keep, Cleanup::Forget] {
+        assert!(!mode.reconnect());
+        assert_eq!(mode.command(), "--restore");
+    }
+    for target in [ShieldMode::Gih, ShieldMode::HidHide] {
+        assert!(transition_to(target, Cleanup::Reconnect).is_err());
+    }
+}
+
+pub fn recovery_candidate() -> bool {
+    use std::os::windows::process::CommandExt;
+    let path = crate::root().join("GIH.Switch.exe");
+    let Ok(_pin) = OpenOptions::new().read(true).share_mode(1).open(path) else { return false };
+    crate::engine::verified("GIH.Switch.exe").is_ok_and(|exe|
+        std::process::Command::new(exe).arg("--probe-reconnect").creation_flags(0x08000000)
+            .status().is_ok_and(|s| s.success()))
+}
+
 fn launch(take: bool, cloak_hid: Option<&str>, hidhide_only: bool) -> Res<OwnedHandle> {
+    launch_with_cleanup(take, cloak_hid, hidhide_only, Cleanup::Keep)
+}
+
+fn launch_with_cleanup(take: bool, cloak_hid: Option<&str>, hidhide_only: bool, cleanup: Cleanup) -> Res<OwnedHandle> {
     let path = crate::root().join("GIH.Switch.exe");
     // Keep the verified file locked against replacement until ShellExecute completes.
     let _pin = OpenOptions::new()
@@ -355,12 +395,12 @@ fn launch(take: bool, cloak_hid: Option<&str>, hidhide_only: bool) -> Res<OwnedH
         }
         cmd
     } else {
-        "--restore".to_string()
+        cleanup.command().to_string()
     };
     // When Studio is already elevated (e.g. launched from Admin Steam), spawn directly
     // with CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW so force-killing Studio via
     // Steam "Stop" (Job Object kill) does NOT kill GIH.Switch.exe before it restores drivers.
-    {
+    if !cleanup.reconnect() {
         use std::os::windows::process::CommandExt;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -451,6 +491,8 @@ fn result_message(code: u32) -> String {
             "HidHide 未就绪，请先到「组件管理」安装 HidHide",
         3 => "无法确认已恢复，请接回原端口并单独运行 GIH.Switch.exe",
         4 => "另一个驱动切换任务正在运行",
+        12 => "无法确认手柄重连。请检查 USB 连接，必要时重新插拔手柄。",
+        13 => "已自动重连手柄，本次改用原生直连",
         5 => "20 秒内未收到有效报告，已回退到原生 HID",
         6 => "已取消驱动切换",
         7 => "Windows 要求重启才能切换驱动，已恢复原生 HID。请先关闭占用手柄的程序再重试",
@@ -506,7 +548,7 @@ fn wait_for_restore_child(child: OwnedHandle) -> Res<()> {
 }
 
 /// Deterministic clean-slate teardown & cache scrub executed before every mode transition.
-fn scrub_clean_slate(require_explicit_restore_when_no_lease: bool, retry: bool) -> Res<()> {
+fn scrub_clean_slate(require_explicit_restore_when_no_lease: bool, retry: bool, cleanup: Cleanup) -> Res<()> {
     RESTORING.store(true, SeqCst);
     note("正在后台清理旧屏蔽与缓存…");
     super::mapped::disable_source_bridge();
@@ -570,9 +612,15 @@ fn scrub_clean_slate(require_explicit_restore_when_no_lease: bool, retry: bool) 
     let need_explicit_restore = ((require_explicit_restore_when_no_lease || had_lease)
         && lease_exit != Some(0))
         || super::winusb::attached();
-    if need_explicit_restore {
+    // Driver rollback is mandatory even if the output lease could not be
+    // released. Only touch a port after both owners have actually stopped.
+    let cleanup = if output_result.is_ok() && gih_result.is_ok() && !CLOSING.load(SeqCst) {
+        cleanup
+    } else { Cleanup::Keep };
+    if need_explicit_restore || cleanup.reconnect() {
         note("正在后台恢复原生驱动和原有 HidHide 规则…");
-        let child = launch(false, None, false)?;
+        if cleanup.reconnect() { note("正在重新连接 USB 手柄，请勿拔线…"); }
+        let child = launch_with_cleanup(false, None, false, cleanup)?;
         wait_for_restore_child(child)?;
     }
 
@@ -631,17 +679,17 @@ fn xusb_settle_restarts_after_disappearance_and_renumbering() {
     assert!(check(Some("IG_02"), 8));
 }
 
-fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<ShieldMode> {
+fn execute_transition(seq: u64, target: ShieldMode, cleanup: Cleanup) -> Res<ShieldMode> {
     let retry = RECOVERY_PENDING.swap(true, SeqCst) || super::mapped::release_pending();
     let _op_guard = transition_guard(&OP_LOCK, Duration::from_secs(60), signal_local_stop)?;
     let xbox_parent = crate::physical::selected_xinput_parent();
-    scrub_clean_slate(retry || target == ShieldMode::None, retry)?;
+    scrub_clean_slate(retry || target == ShieldMode::None, retry, cleanup)?;
     if CLOSING.load(SeqCst) {
         return Err("应用正在退出，已取消启动手柄输出".into());
     }
     RECOVERY_PENDING.store(false, SeqCst);
     STEAM_READY.store(false, SeqCst);
-    if clear_archive {
+    if cleanup == Cleanup::Forget {
         super::clear_known_devices()?;
     }
 
@@ -651,7 +699,8 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
         } else {
             thread::sleep(Duration::from_millis(350));
         }
-        note("已清理旧屏蔽与缓存，当前使用原生 HID 直连");
+        note(if cleanup.reconnect() { "USB 手柄已重连，当前使用原生直连" }
+             else { "已清理旧屏蔽与缓存，当前使用原生 HID 直连" });
         super::nudge_scan();
         return Ok(ShieldMode::None);
     }
@@ -667,10 +716,10 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
     ACTIVE_MODE.store(if hidhide_only { 2 } else { 1 }, SeqCst);
     // TAKING owns the HID reader and blocks native output. A HidHide
     // lease is tracked by ACTIVE_MODE and ACTIVE_LEASE only.
-    let mut wait_xusb = false;
+    let mut wait_bus = false;
     if target.uses_relay() {
         crate::engine::verified("GIH.Mapped.exe")?;
-        wait_xusb = super::mapped::prime_source();
+        wait_bus = super::mapped::prime_source();
         super::mapped::enable_source_bridge();
         STARTING.store(true, SeqCst);
         TAKING.store(true, SeqCst);
@@ -697,11 +746,11 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
     });
     let child = launch(true, cloak_hid.as_deref(), hidhide_only)?;
     RECOVERY_PENDING.store(true, SeqCst);
-    // XUSB may keep the PnP lock through driver installation and a USB port
+    // XUSB and Switch Pro may keep the PnP lock through driver installation and a USB port
     // cycle. Do not start a standby USB/IP import while that lock is held.
     // Keep the worker interruptible and retain the normal unplugged fallback.
-    if wait_xusb {
-        note("正在等待 Xbox 手柄切换到 WinUSB…");
+    if wait_bus {
+        note("正在等待 USB 手柄切换到 WinUSB…");
         let start = Instant::now();
         let mut stable = None;
         while start.elapsed() < Duration::from_secs(12) && !CLOSING.load(SeqCst) {
@@ -730,6 +779,17 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
             // These exits either did not touch the driver or explicitly rolled back.
             if matches!(exit_code(&child), Some(0 | 2 | 5 | 6 | 7)) {
                 RECOVERY_PENDING.store(false, SeqCst);
+            }
+            if exit_code(&child) == Some(13) {
+                super::mapped::set_expected_cloak_id(None);
+                super::mapped::scrub_runtime(false);
+                super::winusb::clear_state();
+                ACTIVE_MODE.store(0, SeqCst);
+                TAKING.store(false, SeqCst);
+                RECOVERY_PENDING.store(false, SeqCst);
+                note(result_message(13));
+                super::nudge_scan();
+                return Ok(ShieldMode::None);
             }
             return result.map(|_| target);
         }
@@ -772,7 +832,7 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
         // The helper may already have cloaked the physical pad. Wait for
         // its rollback and verify native access before allowing any output.
         note("屏蔽未确认，正在恢复直接访问…");
-        scrub_clean_slate(true, true)
+        scrub_clean_slate(true, true, Cleanup::Keep)
             .map_err(|e| format!("{failure} · {e}"))?;
         RECOVERY_PENDING.store(false, SeqCst);
         STEAM_READY.store(false, SeqCst);
@@ -854,9 +914,12 @@ fn wait_for_shield(
 
 fn start_transition_internal(
     target: ShieldMode,
-    clear_archive: bool,
+    cleanup: Cleanup,
     publish_ui_result: bool,
 ) -> Res<()> {
+    if cleanup.reconnect() && target != ShieldMode::None {
+        return Err("重连前必须恢复直接访问".into());
+    }
     let _admission = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
     if STARTING.load(SeqCst) || TRANSITIONING.swap(true, SeqCst) {
         return Err("屏蔽模式切换正在进行中，请稍候".into());
@@ -875,7 +938,7 @@ fn start_transition_internal(
     note("正在后台清理旧屏蔽与缓存…");
 
     thread::spawn(move || {
-        let outcome = execute_transition(seq, target, clear_archive);
+        let outcome = execute_transition(seq, target, cleanup);
         if let Err(ref e) = outcome {
             super::mapped::set_expected_cloak_id(None);
             super::mapped::scrub_runtime(false);
@@ -902,8 +965,8 @@ fn start_transition_internal(
 }
 
 /// Automated zero-exit clean-slate background transition between `None <-> Gih <-> HidHide`.
-pub fn transition_to(target: ShieldMode, clear_archive: bool) -> Res<()> {
-    start_transition_internal(target, clear_archive, true)
+pub fn transition_to(target: ShieldMode, cleanup: Cleanup) -> Res<()> {
+    start_transition_internal(target, cleanup, true)
 }
 
 pub(crate) fn restore_result() -> Res<()> {
@@ -1008,7 +1071,7 @@ pub fn restore() -> Res<()> {
         note("已解除 GIH 限制，当前使用原生 HID");
         return Ok(());
     }
-    start_transition_internal(ShieldMode::None, false, false)
+    start_transition_internal(ShieldMode::None, Cleanup::Keep, false)
 }
 
 #[cfg(test)]

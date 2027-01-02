@@ -29,7 +29,7 @@ pub(in crate::hid) fn prime_source() -> bool {
         && let Some(kind) = crate::hid::native_hid::relay_hint(id)
     {
         PREFERRED.store(reader_model(kind) as u8, SeqCst);
-        return matches!(kind, 3 | 4 | 10);
+        return matches!(kind, 2 | 3 | 4 | 10);
     }
     false
 }

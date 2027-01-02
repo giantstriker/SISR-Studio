@@ -322,6 +322,7 @@ internal static class Program
             : knownDevicesPath;
         if (ScrubCleanSlate(archivePath, "gih-pre-take") != 0)
             return 3;
+        if (Ds4.CanRecover(LogPath)) return Ds4.Reconnect(LogPath, Log, true) ? 13 : 12;
         var (archivedUsbs, archivedHids) = Archive.LoadForThisMachine(archivePath);
 
         Target? target=null;
@@ -630,6 +631,8 @@ internal static class Program
             if (ScrubCleanSlate(archivePath, "gih-teardown") != 0)
                 outcome = 3;
         }
+        if (outcome is 1 or 5 && Ds4.CanRecover(LogPath))
+            return Ds4.Reconnect(LogPath, Log, true) ? 13 : 12;
         return outcome;
     }
     static bool IsVirtualRelayHid(string hid)
@@ -671,6 +674,7 @@ internal static class Program
 
         if (ScrubCleanSlate(archivePath, "hidhide-pre-take") != 0)
             return 3;
+        if (Ds4.CanRecover(LogPath)) return Ds4.Reconnect(LogPath, Log, true) ? 13 : 12;
 
         HidHideSession? hidHide = null;
         int outcome = 1;
@@ -811,6 +815,7 @@ internal static class Program
     static int Run(string[] args)
     {
         if(args is ["--check"]) {Inspect(readOnly:true); return 0;}
+        if(args is ["--probe-reconnect"]) return Ds4.CanRecover(LogPath) ? 0 : 12;
         if(!Admin) return 2;
         int? targetPid = args.Length >= 2 && args[0] == "--take" && int.TryParse(args[1], out int p) && p > 0 ? p : null;
         bool canPreempt = args is ["--restore"] || targetPid.HasValue;
@@ -828,6 +833,8 @@ internal static class Program
             }
         }
         try {
+            if(args is ["--reconnect"]) return Reconnect(false);
+            if(args is ["--auto-reconnect"]) return Reconnect(true);
             if(args is ["--restore"])return Restore();
             if(args.Length>=2 && args[0]=="--take" && int.TryParse(args[1],out int pid) && pid>0)
             {
@@ -854,6 +861,11 @@ internal static class Program
             return 1;
         } finally {gate.ReleaseMutex();}
     }
+    static int Reconnect(bool automatic)
+    {
+        if (Restore() != 0) return 3;
+        return Ds4.Reconnect(LogPath, Log, automatic) ? 0 : 12;
+    }
     static int Manual()
     {
         if(MessageBoxW(0,"停止 GIH 直读并恢复本工具接管的 USB DS4 至 Microsoft HidUsb？\n请将手柄连接至接管时的同一端口。","GIH · 恢复实体手柄",0x124)!=6) return 6;
@@ -873,7 +885,7 @@ internal static class Program
     }
     static int Main(string[] args)
     {
-        bool check=args is ["--check"];
+        bool check=args is ["--check"] or ["--probe-reconnect"];
         try {
             int code=args.Length==0?Manual():Run(args);
             if(!check)Log($"command={args.FirstOrDefault()??"manual"} exit={code}");

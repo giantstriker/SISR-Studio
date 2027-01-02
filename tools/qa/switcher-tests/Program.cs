@@ -62,6 +62,21 @@ static class Tests
     static void Main()
     {
         HandshakeTests.Run(Check, Fails);
+        var now = DateTimeOffset.UtcNow;
+        var recent = $"{now:O} take PID=1 device=test";
+        Check(Ds4.RecentTake([recent], now, true) == recent, "fresh takeover");
+        Check(Ds4.RecentTake([recent], now.AddHours(3), true) == null, "expired takeover");
+        Check(Ds4.RecentTake([recent], now.AddSeconds(-2), true) == null, "future takeover");
+        Check(Ds4.RecentTake([recent, "Reconnect automatic=True"], now, true) == null, "no retry loop");
+        Check(Ds4.RecentTake([recent, "Reconnect automatic=False"], now, true) == null, "manual supersedes automatic");
+        Check(Ds4.RecentTake([recent, "Reconnect automatic=True",recent], now, true) == recent, "new takeover");
+        byte[] ns = new byte[64];
+        ns[0]=0x30;
+        Check(Ds4.ReportOk(ns,49) && !Ds4.ReportOk(ns,48), "Switch standard report");
+        ns[0]=0x3f;
+        Check(Ds4.ReportOk(ns,12) && !Ds4.ReportOk(ns,11), "Switch simple report");
+        ns[0]=0x81;
+        Check(!Ds4.ReportOk(ns,64), "no handshake as input");
         var d = new Device();
         d.Recover();
         Check(d.Opens == 0 && d.State.Same(Device.Original), "never clear without ownership");

@@ -1,5 +1,6 @@
 //! HidHide filters physical HID reads independently of the Steam output lifecycle.
 use super::*;
+use crate::hid::switcher::Cleanup;
 use crate::hid::{gih, mapped, session, switcher, winusb};
 
 fn selected_layout(snapshot: Option<&str>) -> (&str, &'static str) {
@@ -74,7 +75,9 @@ pub(super) struct Panel {
     compat: bool,
     pending_recovery: bool,
     source_cloaked: bool,
-    pending_switch: Option<(switcher::ShieldMode, bool)>,
+    pending_switch: Option<(switcher::ShieldMode, Cleanup)>,
+    probe_started: bool,
+    probe: Option<std::thread::JoinHandle<bool>>,
     target_in_flight: Option<switcher::ShieldMode>,
     scrub_sync_pending: bool,
     manual_native_override: bool,
@@ -182,7 +185,7 @@ impl Panel {
         &mut self,
         u: &Studio,
         target: switcher::ShieldMode,
-        clear_archive: bool,
+        cleanup: Cleanup,
     ) -> Result<(), String> {
         if target != switcher::ShieldMode::None {
             if crate::physical::choices().len() > 1 {
@@ -195,6 +198,9 @@ impl Panel {
             if !super::actions::MAPPING_REQUESTED.get() || winusb::input_stopped() {
                 return Err("映射已暂停，请先开启映射再启用屏蔽。".into());
             }
+        }
+        if cleanup.reconnect() && u.get_pending_release_mask() != 0 {
+            return Err("请先恢复直接访问，等待虚拟手柄释放".into());
         }
         if !transition_allowed(target, u.get_pending_release_mask()) {
             return Err("上次虚拟手柄尚未释放，请检查设备后重试".into());
@@ -220,13 +226,13 @@ impl Panel {
             if !u.get_stopping() {
                 u.invoke_toggle();
             }
-            self.pending_switch = Some((target, clear_archive));
+            self.pending_switch = Some((target, cleanup));
             self.refresh();
             notify(u, 0, "正在后台清理旧屏蔽与缓存…");
             return Ok(());
         }
 
-        if let Err(e) = switcher::transition_to(target, clear_archive) {
+        if let Err(e) = switcher::transition_to(target, cleanup) {
             self.target_in_flight = None;
             self.scrub_sync_pending = false;
             return Err(e);
@@ -260,7 +266,7 @@ impl Panel {
         let pref = switcher::shield_mode();
         if crate::engine::steam_session() && pref != switcher::ShieldMode::None && super::drivers_ready() {
             self.auto_shield_attempted = true;
-            if let Err(e) = self.begin_mode_transition(u, pref, false) {
+            if let Err(e) = self.begin_mode_transition(u, pref, Cleanup::Keep) {
                 notify(u, -1, format!("自动开启屏蔽失败 · {e} · 切换或恢复结束后若无响应，可重新插拔 USB"));
                 return false;
             }
@@ -280,6 +286,27 @@ impl Panel {
         let game_mode = u.get_game_mode();
         let pref = switcher::shield_mode();
 
+        // A direct session has no elevated takeover helper. Probe once, off
+        // the UI thread, and recheck eligibility before stopping output.
+        let idle_direct = (!self.probe_started || self.probe.is_some()) && !game_mode && pref == switcher::ShieldMode::None
+            && u.get_pending_release_mask() == 0 && !self.is_transitioning()
+            && !self.manual_native_override && u.get_startup_check().is_empty()
+            && super::actions::MAPPING_REQUESTED.get() && !winusb::input_stopped()
+            && crate::engine::steam_session() && crate::hid::first_scan_done()
+            && !mapped::source_bridge() && !switcher::is_hidhide_only() && !winusb::attached();
+        if idle_direct && !self.probe_started {
+            self.probe_started = true;
+            if !crate::hid::has_physical_usb_pad() && crate::root().join("Data/gih_switch.log").is_file() {
+                self.probe = Some(std::thread::spawn(switcher::recovery_candidate));
+            }
+        }
+        if self.probe.as_ref().is_some_and(|job| job.is_finished())
+            && self.probe.take().is_some_and(|job| job.join().unwrap_or(false))
+            && idle_direct && !crate::hid::has_physical_usb_pad()
+            && let Err(e) = self.begin_mode_transition(u, switcher::ShieldMode::None, Cleanup::Automatic)
+        {
+            notify(u, -1, e);
+        }
         // 1. Auto-start saved shielding preference once initial hardware scan settles.
         if !game_mode
             && u.get_pending_release_mask() == 0
@@ -302,7 +329,7 @@ impl Panel {
             }
         {
             self.auto_shield_attempted = true;
-            if let Err(e) = self.begin_mode_transition(u, pref, false) {
+            if let Err(e) = self.begin_mode_transition(u, pref, Cleanup::Keep) {
                 self.manual_native_override = true;
                 notify(u, -1, format!("自动开启屏蔽失败 · {e} · 切换或恢复结束后若无响应，可重新插拔 USB"));
                 return (true, PollAction::RestartOutputAndSync);
@@ -311,13 +338,14 @@ impl Panel {
         }
 
         // 2. Once `Engine` (Virtual Controller B) finishes stopping, launch the serialized background scrub + switch.
-        if let Some((mut target, clear_archive)) = self.pending_switch {
+        if let Some((mut target, cleanup)) = self.pending_switch {
             if !u.get_running() && !u.get_stopping() {
                 self.pending_switch = None;
                 if game_mode {
                     target = switcher::ShieldMode::None;
                 }
-                if !transition_allowed(target, u.get_pending_release_mask()) {
+                if !transition_allowed(target, u.get_pending_release_mask())
+                    || (cleanup.reconnect() && (game_mode || u.get_pending_release_mask() != 0)) {
                     self.target_in_flight = None;
                     self.manual_native_override = true;
                     self.resync_at.clear();
@@ -328,7 +356,7 @@ impl Panel {
                     );
                     return (true, PollAction::ScrubSyncOnly);
                 }
-                match switcher::transition_to(target, clear_archive) {
+                match switcher::transition_to(target, cleanup) {
                     Ok(()) => {
                         self.refresh();
                         notify(
@@ -429,12 +457,18 @@ impl Panel {
                     return (true, PollAction::RestartOutputAndSync);
                 }
                 Ok(switcher::ShieldMode::None) => {
+                    if requested.is_some_and(|mode| mode != switcher::ShieldMode::None) {
+                        self.manual_native_override = true;
+                        notify(u, 0, "已自动重连手柄，本次改用原生直连");
+                    }
                     self.source_cloaked = false;
                     self.resync_at = vec![
                         now + std::time::Duration::from_millis(1500),
                         now + std::time::Duration::from_millis(3800),
                     ];
-                    notify(u, 1, "已切换至原生直连模式（已取消屏蔽），映射运行中");
+                    if requested == Some(switcher::ShieldMode::None) {
+                        notify(u, 1, "已恢复原生直连，正在刷新映射");
+                    }
                     return (true, PollAction::RestartOutputAndSync);
                 }
                 Err(err) => {
@@ -584,6 +618,12 @@ impl Panel {
         pending_mode: &std::cell::Cell<Option<(i32, u64)>>,
         snapshot: Option<&str>,
     ) -> Result<(), String> {
+        if key == "accessreconnect" {
+            if u.get_game_mode() || super::is_gordon(u) || crate::physical::choices().len() > 1 {
+                return Err("请在全局模式下仅连接一只有线手柄".into());
+            }
+            return self.begin_mode_transition(u, switcher::ShieldMode::None, Cleanup::Reconnect);
+        }
         if key == "accessrestore" || key == "accessrecover" {
             if key == "accessrecover" && self.pending_recovery {
                 let was_source = mapped::source_bridge();
@@ -598,7 +638,7 @@ impl Panel {
             return self.begin_mode_transition(
                 u,
                 switcher::ShieldMode::None,
-                key == "accessrestore",
+                if key == "accessrestore" { Cleanup::Forget } else { Cleanup::Keep },
             );
         }
         if key == "accessforget" {
@@ -726,7 +766,7 @@ impl Panel {
             }
             return Ok(());
         }
-        self.begin_mode_transition(u, target, false)
+        self.begin_mode_transition(u, target, Cleanup::Keep)
     }
 
     pub(super) fn release_all(&mut self) -> Result<(), String> {
@@ -789,6 +829,9 @@ impl Panel {
             }
         }
         Self::draw_bridge_guide(f, x, w);
+        if !game_mode && !gordon && !transitioning && (!self.direct || is_source) {
+            f.btn(x + w - 326, 192, 126, 32, "强制重新连接", "accessreconnect", KEY);
+        }
         if let Some(status) = &self.switch_status {
             f.boxy(x, 473, w, 38, ROW);
             f.text(x + 14, 473, w - 28, 38, status, 13, CYAN);
@@ -1141,6 +1184,7 @@ mod tests {
                 | "accessusb"
                 | "accesssource"
                 | "accesshidhide"
+                | "accessreconnect"
                 | "accessforget"
         )));
         assert!(f.v.iter().any(|t| t.label.contains("实体手柄已连接")));
@@ -1152,6 +1196,7 @@ mod tests {
             ("GIH 屏蔽模式", "accesssource"),
             ("HIDHIDE 屏蔽模式", "accesshidhide"),
             ("恢复直接访问", "accessrestore"),
+            ("强制重新连接", "accessreconnect"),
         ] {
             assert!(
                 f.v.iter()
@@ -1275,12 +1320,26 @@ mod tests {
             panel.draw_mode(&mut f, None, game, false);
             let guide: Vec<_> =
                 f.v.iter()
-                    .filter(|t| t.y >= 185 && t.y < 450 && !t.label.is_empty())
+                    // The reconnect action in the heading is tested separately.
+                    .filter(|t| t.y >= 185 && t.y < 450 && !t.label.is_empty()
+                        && t.action != "accessreconnect")
                     .map(|t| (t.x, t.y, t.label.clone()))
                     .collect();
             assert_eq!(guide.len(), 8);
             assert!(guide.iter().any(|(_, _, text)| text.contains("重新插拔") && text.contains("USB")));
             assert_eq!(&guide, reference.get_or_insert_with(|| guide.clone()));
+        }
+    }
+
+    #[test]
+    fn reconnect_only_offered_in_idle_global_access_view() {
+        let panel = Panel::default();
+        for (game, gordon, expected) in [(false,false,true),(true,false,false),(false,true,false)] {
+            let mut f = Frame { w: 960, h: 720, ..Frame::default() };
+            panel.draw_mode(&mut f, None, game, gordon);
+            let button = f.v.iter().find(|t| t.action == "accessreconnect");
+            assert_eq!(button.is_some(), expected);
+            if let Some(t) = button { assert!(t.x + t.w < f.w - 211); }
         }
     }
 
@@ -1293,7 +1352,7 @@ mod tests {
         ] {
             let panel = Panel {
                 target_in_flight: Some(target),
-                pending_switch: Some((target, target == switcher::ShieldMode::None)),
+                pending_switch: Some((target, Cleanup::Keep)),
                 ..Panel::default()
             };
             assert!(panel.is_transitioning());
@@ -1305,7 +1364,7 @@ mod tests {
             panel.draw(&mut f, false);
             assert!(!f.v.iter().any(|t| matches!(
                 t.action.as_str(),
-                "accesssource" | "accesshidhide" | "accessrestore"
+                "accesssource" | "accesshidhide" | "accessrestore" | "accessreconnect"
             )));
             assert!(f.v.iter().any(|t| t.label.as_str() == expected_label));
         }

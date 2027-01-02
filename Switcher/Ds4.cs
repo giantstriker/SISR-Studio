@@ -11,7 +11,7 @@ sealed record Target(string Id, Guid Container, string Location, string Hid, str
     public Snapshot Baseline => new(Id, Hid, Container, true, true, 1, 1, 1, 5, false, NativeService, 64);
 }
 
-static class Ds4
+static partial class Ds4
 {
     internal static readonly Guid Interface = DeviceRecovery.Interface;
     const string Owner="GIH.Switch.Owner", Interfaces="DeviceInterfaceGUIDs";
