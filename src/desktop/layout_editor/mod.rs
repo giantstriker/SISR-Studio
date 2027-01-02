@@ -56,7 +56,7 @@ enum Page {
     Menu(String),
     Links(String),
     Activation(String, Option<String>),
-    EmptyArt(Node),
+    MenuArt(Node),
     GridSize(String),
     Global,
     Cursor(usize),
@@ -94,6 +94,7 @@ enum Edit {
 
 #[derive(Clone)]
 enum Op {
+    MenuKey(Node),
     To(Page),
     Shift(String),
     Back,
@@ -317,11 +318,12 @@ impl<'a> Context<'a> {
             Page::Source(z) => self.source(list, z)?,
             Page::Modes(z) => self.modes(list, z)?,
             Page::Settings(n) => self.settings(list, n)?,
+            Page::Input(n) if matches!(n.zone, Zone::Menu(_)) => return Err("请在右侧映射区选择菜单按键".into()),
             Page::Input(n) => self.input(list, n),
             Page::Press(n) => self.press(list, n)?,
             Page::Add(n) => self.press_type(list, n, false),
             Page::ChangePress(n) => self.press_type(list, n, true),
-            Page::Binding(n) => self.binding(list, n)?,
+            Page::Binding(n) => self.binding(list, n, false)?,
             Page::Icons(n) => {
                 let cmd = self.value(n).ok_or("未找到绑定")?;
                 list.header(tr("选择图标"), cmd.split(',').nth(2).unwrap_or("").trim());
@@ -339,11 +341,7 @@ impl<'a> Context<'a> {
             Page::Menus(source) => self.menus(list, source.as_deref()),
             Page::Menu(id) => self.menu_view(list, id)?,
             Page::Activation(id,source)=>self.activation(list,id,source.as_deref())?,
-            Page::EmptyArt(n)=>{
-                list.header("图标与名称","Steam 将外观保存在指令中。先绑定按键，返回菜单后点「外观」选择图标。");
-                self.input(list,n);
-                list.header("先绑定指令","添加按法并选择指令，返回菜单后点「外观」设置名称、图标和颜色。");
-            }
+            Page::MenuArt(n) => self.binding(list, n, true)?,
             Page::Links(id) => self.links(list, id)?,
             Page::GridSize(id) => self.grid_size(list, id)?,
             Page::Global => self.global(list),

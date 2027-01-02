@@ -155,15 +155,14 @@ impl Layout {
     }
 
     pub(super) fn menu_key(&mut self, u: &Studio, p: &Profile, part: usize, press: usize) -> Result<bool> {
-        let Some(Op::To(Page::Input(n))) = self.list.rows.get(part)
+        let Some(Op::MenuKey(n)) = self.list.rows.get(part)
             .and_then(|row| row.controls.first()).map(|b| &b.op) else {
             return Err("请选择菜单项".into());
         };
         let tree = crate::vdf::read(&p.text)?;
         let pre = layout::preset(&tree, p, self.set)?;
         let Some((fire, populated)) = target(n, n.get(&tree, pre), press) else {
-            self.visit(u, p, Page::Input(n.clone()))?;
-            return Ok(false);
+            return Err("该按法包含多条指令或受保护的绑定，请选择其他按法".into());
         };
         let raw = fire.original(&tree, pre).unwrap_or("");
         self.pick_text = raw.to_owned();

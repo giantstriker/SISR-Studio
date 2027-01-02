@@ -200,6 +200,16 @@ pub(super) fn run(
             let act = |id: &str| { w.invoke_operate(id.into(), 0); redraw(); };
             act("layoutedit:menus");
             for i in (base..base+3).rev() {
+                act(&format!("le:{i}:0"));
+                for button in ["le:0:1", "le:0:0"] {
+                    act(button);
+                    assert!(!w.get_modal());
+                    for key in ["le:board", "picktab:1", "shiftpress:2"] {
+                        assert!(w.get_tiles().iter().any(|t| t.action == key), "{key}");
+                    }
+                    act("dismiss");
+                }
+                act("le:back");
                 let id = format!("le:{i}:1");
                 assert!(w.get_tiles().iter().any(|t| t.action == id.as_str()));
                 let old = state.borrow().profile.text.clone();

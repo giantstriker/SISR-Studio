@@ -1132,8 +1132,8 @@ pub(super) fn verify(
     assert!(w.invoke_capture("m".into()));
     assert!(snapshot().contains("key_press M") && has("le:board"));
     shot("layout-menu-picker.png")?;
-    tap("le:1:0");
-    assert!(has("le:advanced") && has("le:board"));
+    tap("le:1:1");
+    assert!(!has("le:advanced") && has("le:board") && has("picktab:1") && !w.get_modal());
     tap("dismiss");
     tap("le:undo");
     assert_eq!(snapshot(), before_slot);

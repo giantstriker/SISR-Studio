@@ -214,16 +214,18 @@ impl Context<'_> {
         }
         Ok(())
     }
-    pub(super) fn binding(&self, l: &mut List, n: &Node) -> Result<()> {
+    pub(super) fn binding(&self, l: &mut List, n: &Node, appearance: bool) -> Result<()> {
         let raw = self.value(n).ok_or("未找到绑定")?;
         let mut parts = raw.split(',').map(str::trim);
         let cmd = parts.next().unwrap_or("");
-        l.header(tr("指令详情"), cmd);
         let target = Fire::Replace(n.clone());
-        l.tabs
-            .push(Button::new(tr("选择指令"), Op::Pick(target.clone())).highlight());
-        l.tabs
-            .push(Button::to("更多指令", Page::More(target.clone())));
+        if appearance {
+            l.header(tr("外观"), tr("修改按键请返回菜单，点击「编辑」。"));
+        } else {
+            l.header(tr("指令详情"), cmd);
+            l.tabs.push(Button::new(tr("选择指令"), Op::Pick(target.clone())).highlight());
+            l.tabs.push(Button::to("更多指令", Page::More(target.clone())));
+        }
         for (i, label) in [(1, "显示名"), (2, "图标文件名")] {
             let value = parts.next().unwrap_or("");
             let mut controls = vec![Button::new(
@@ -262,6 +264,7 @@ impl Context<'_> {
             if !colors.is_empty(){custom.push(Button::new(tr("清除"),Op::Modify(Edit::Put(n.clone(),layout::component(raw,3,"")?))));}
             l.row(tr("Steam 背景色和图标色"),if colors.is_empty(){tr("跟随主题")}else{colors.into()},custom);
         }
+        if appearance { return Ok(()); }
         if let Some(camera) = camera::Camera::parse(raw) {
             l.link(tr("视角参数"), cmd, Page::Camera(target, camera));
         } else if let Some(light) = extra::Light::parse(raw) {

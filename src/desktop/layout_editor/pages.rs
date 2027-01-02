@@ -452,18 +452,18 @@ impl Context<'_> {
         for (pos, (_, slot)) in entries.iter().enumerate() {
             let n = zone.node().child("inputs").child(&slot.name);
             let edit = |cmd| Edit::Menu(idx, pos, cmd, String::new());
-            let mut controls = vec![Button::to("编辑", Page::Input(n.clone()))];
+            let mut controls = vec![Button::new(tr("编辑"), Op::MenuKey(n.clone()))];
             if let Some(acts)=slot.get("activators") {
                 for (act, entry) in row_paths(&n.child("activators"),acts) {
                     let Some(bindings)=entry.get("bindings") else {continue};
                     if let Some((path,_))=row_paths(&act.child("bindings"),bindings).find(|(_,b)|
                         b.name=="binding" && b.value.as_deref().is_some_and(|s| !crate::profile::placeholder(s) && !bindings::locked(s))) {
-                        controls.push(Button::to("外观",Page::Binding(path)));
+                        controls.push(Button::to("外观",Page::MenuArt(path)));
                         break;
                     }
                 }
             }
-            if controls.len()==1{controls.push(Button::to("外观",Page::EmptyArt(n.clone())));}
+            if controls.len()==1{controls.push(Button::new(tr("外观"), Op::MenuKey(n.clone())));}
             if pos > 0 && entries[pos].0 < 20 {
                 controls.push(Button::new("↑", Op::Modify(edit("vmup"))));
             }

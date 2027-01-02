@@ -47,6 +47,7 @@ impl Layout {
     fn op_help(&self, op: &Op) -> Option<HelpCard> {
         let menu_tip = |title:&str, tip:&str| Some(hints::card(title, tip, "所有关联此菜单的输入共用这份设置。","应用到 Steam 后生效。"));
         let key = match op {
+            Op::MenuKey(_) => return menu_tip("菜单项映射", "在右侧选择按键，绑定后可设置显示名、图标和颜色。"),
             Op::Shift(_) => "shift:toggle",
             Op::To(page) => match page {
                 Page::Input(_) | Page::Source(_) => "le:group",
@@ -68,7 +69,7 @@ impl Layout {
                 Page::Menus(_) => return menu_tip("选择菜单","查看可以关联的虚拟菜单，选择已有菜单或新建一份。"),
                 Page::Menu(_) => return menu_tip("编辑菜单","打开这份菜单，单击项目修改按键，拖到另一项交换位置。"),
                 Page::Activation(..)=>return menu_tip("激活键","先选摇杆或触摸板，再选择按住哪个键打开菜单。松开后恢复原来的行为。"),
-                Page::EmptyArt(_)=>return menu_tip("图标与名称","请先绑定指令，Steam 将图标和名称保存在指令中。"),
+                Page::MenuArt(_)=>return menu_tip("图标与名称","编辑显示名、图标和颜色。修改按键请点菜单项的编辑按钮。"),
                 Page::Links(_) => "le:menu-links",
                 Page::Global => "layoutedit:global",
                 Page::Cursor(_) => "le:cursor",

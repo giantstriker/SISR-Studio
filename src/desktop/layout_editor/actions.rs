@@ -268,9 +268,9 @@ impl Layout {
                 self.check(u, state)?;
                 d.open_shift_panel(u, state, &source, false)?;
             }
-            Op::To(Page::Input(n)) if self.side_page() && self.list.board.is_some() => {
+            Op::MenuKey(n) => {
                 let part = self.list.rows.iter().position(|row| {
-                    matches!(row.controls.first().map(|b| &b.op), Some(Op::To(Page::Input(node))) if node.key()==n.key())
+                    matches!(row.controls.first().map(|b| &b.op), Some(Op::MenuKey(node)) if node == &n)
                 }).ok_or("请选择菜单项")?;
                 if self.menu_key(u, &state.borrow().profile, part, 0)? {
                     d.key_mode = 4;
@@ -697,19 +697,13 @@ impl Desk {
                 && (matches!(k,"dismiss"|"escape"|"closequick"|"pageup"|"pagedown"|"undo"|"redo")
                     || (k=="le" && v!="more")) {
                 let editor = self.layout.as_mut().ok_or("请选择菜单项")?;
-                let part = editor.alternate.take().ok_or("请选择菜单项")?.part;
+                editor.alternate = None;
                 editor.pick = None;
                 self.popup = "layoutedit".into();
                 self.filter.clear();
                 self.key_mode = 0;
                 self.listen = false;
                 u.set_entry("".into());
-                if k=="le" && v=="advanced" {
-                    if let Op::To(page) = editor.list.rows[part].controls[0].op.clone() {
-                        editor.visit(u, &state.borrow().profile, page)?;
-                    }
-                    return Ok(true);
-                }
                 if matches!(k,"dismiss"|"escape"|"closequick") { return Ok(true); }
                 return self.layout_event(u,state,k,v);
             }
