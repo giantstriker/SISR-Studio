@@ -1333,7 +1333,10 @@ mod tests {
                         && t.action != "accessreconnect")
                     .map(|t| (t.x, t.y, t.label.clone()))
                     .collect();
-            assert_eq!(guide.len(), 8);
+            assert_eq!(guide.len(), 12);
+            for route in ["Windows 原生驱动", "HidHide 过滤", "GIH 中转手柄", "VIIPER（USB/IP）"] {
+                assert!(guide.iter().any(|(_, _, text)| text.contains(route)));
+            }
             assert!(guide.iter().any(|(_, _, text)| text.contains("重新插拔") && text.contains("USB")));
             assert_eq!(&guide, reference.get_or_insert_with(|| guide.clone()));
         }
