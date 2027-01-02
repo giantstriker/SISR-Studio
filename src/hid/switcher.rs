@@ -588,9 +588,53 @@ fn scrub_clean_slate(require_explicit_restore_when_no_lease: bool, retry: bool) 
     output_result
 }
 
+// A port cycle can publish a replacement IG_nn before Steam recreates its
+// mapped XInput slot. Opening SDL in that interval leaves only raw handles.
+// Debounce the selected USB collection on the worker, never the UI thread.
+fn stable_xusb(last: &mut Option<(String, Instant)>, current: Option<String>, now: Instant) -> bool {
+    let Some(id) = current else { *last = None; return false };
+    if let Some((previous, since)) = last && *previous == id {
+        return now.duration_since(*since) >= Duration::from_secs(3);
+    }
+    *last = Some((id, now));
+    false
+}
+
+fn settle_native_xusb(parent: &str) {
+    note("正在等待 Xbox 手柄重新连接到 Steam…");
+    let start = Instant::now();
+    let mut last = None;
+    while start.elapsed() < Duration::from_secs(7) && !CLOSING.load(SeqCst) {
+        let current = super::checked_pads().and_then(|pads| {
+            let mut ids = pads.into_iter().filter_map(|(id, _)| {
+                (super::xinput_parent(&id).as_deref() == Some(parent)).then_some(id)
+            });
+            let id = ids.next()?;
+            ids.next().is_none().then_some(id)
+        });
+        if stable_xusb(&mut last, current, Instant::now()) { break; }
+        thread::sleep(Duration::from_millis(150));
+    }
+    super::nudge_scan();
+}
+
+#[test]
+fn xusb_settle_restarts_after_disappearance_and_renumbering() {
+    let mut last = None;
+    let start = Instant::now();
+    let mut check = |id: Option<&str>, seconds| stable_xusb(&mut last, id.map(String::from), start + Duration::from_secs(seconds));
+    assert!(!check(Some("IG_01"), 0));
+    assert!(!check(None, 2));
+    assert!(!check(Some("IG_01"), 3));
+    assert!(!check(Some("IG_02"), 5));
+    assert!(!check(Some("IG_02"), 7));
+    assert!(check(Some("IG_02"), 8));
+}
+
 fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<ShieldMode> {
     let retry = RECOVERY_PENDING.swap(true, SeqCst) || super::mapped::release_pending();
     let _op_guard = transition_guard(&OP_LOCK, Duration::from_secs(60), signal_local_stop)?;
+    let xbox_parent = crate::physical::selected_xinput_parent();
     scrub_clean_slate(retry || target == ShieldMode::None, retry)?;
     if CLOSING.load(SeqCst) {
         return Err("应用正在退出，已取消启动手柄输出".into());
@@ -602,8 +646,11 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
     }
 
     if target == ShieldMode::None {
-        // Let Windows HID PnP & Steam settle uncloaked physical controllers before Engine starts.
-        thread::sleep(Duration::from_millis(350));
+        if let Some(parent) = xbox_parent.as_deref() {
+            settle_native_xusb(parent);
+        } else {
+            thread::sleep(Duration::from_millis(350));
+        }
         note("已清理旧屏蔽与缓存，当前使用原生 HID 直连");
         super::nudge_scan();
         return Ok(ShieldMode::None);
@@ -620,9 +667,10 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
     ACTIVE_MODE.store(if hidhide_only { 2 } else { 1 }, SeqCst);
     // TAKING owns the HID reader and blocks native output. A HidHide
     // lease is tracked by ACTIVE_MODE and ACTIVE_LEASE only.
+    let mut wait_xusb = false;
     if target.uses_relay() {
         crate::engine::verified("GIH.Mapped.exe")?;
-        super::mapped::prime_source();
+        wait_xusb = super::mapped::prime_source();
         super::mapped::enable_source_bridge();
         STARTING.store(true, SeqCst);
         TAKING.store(true, SeqCst);
@@ -649,6 +697,26 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
     });
     let child = launch(true, cloak_hid.as_deref(), hidhide_only)?;
     RECOVERY_PENDING.store(true, SeqCst);
+    // XUSB may keep the PnP lock through driver installation and a USB port
+    // cycle. Do not start a standby USB/IP import while that lock is held.
+    // Keep the worker interruptible and retain the normal unplugged fallback.
+    if wait_xusb {
+        note("正在等待 Xbox 手柄切换到 WinUSB…");
+        let start = Instant::now();
+        let mut stable = None;
+        while start.elapsed() < Duration::from_secs(12) && !CLOSING.load(SeqCst) {
+            if unsafe { WaitForSingleObject(child.as_raw_handle(), 100) } != WAIT_TIMEOUT {
+                break;
+            }
+            if super::winusb::single_verified_interface() {
+                if stable.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(400) {
+                    break;
+                }
+            } else {
+                stable = None;
+            }
+        }
+    }
     *TAKE_LAUNCH_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     STARTING.store(false, SeqCst);
     super::nudge_scan();
@@ -710,6 +778,9 @@ fn execute_transition(seq: u64, target: ShieldMode, clear_archive: bool) -> Res<
         STEAM_READY.store(false, SeqCst);
         super::nudge_scan();
         return Err(failure);
+    }
+    if hidhide_only && let Some(parent) = xbox_parent.as_deref() {
+        settle_native_xusb(parent);
     }
     let live = ACTIVE_LEASE.lock().unwrap_or_else(|e| e.into_inner())
         .as_ref().is_some_and(|task| !task.is_finished());

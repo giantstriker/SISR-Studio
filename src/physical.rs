@@ -14,6 +14,7 @@ struct Device {
     vid: u16,
     pid: u16,
     serial: String,
+    parent: Option<String>,
 }
 
 impl Device {
@@ -37,6 +38,7 @@ impl Device {
 struct Inventory {
     devices: Vec<Device>,
     active: Option<String>,
+    active_parent: Option<String>,
     busy: bool,
     error: Option<String>,
     // Do not silently adopt a different controller on unplug.
@@ -51,6 +53,14 @@ impl Inventory {
         if self.active.is_none() && devices.len() == 1 {
             self.active = Some(devices[0].id.clone());
         }
+        if let Some(selected) = devices.iter().find(|d| Some(&d.id) == self.active.as_ref()) {
+            self.active_parent = selected.parent.clone();
+        } else if let Some(parent) = &self.active_parent {
+            let mut matches = devices.iter().filter(|d| d.parent.as_ref() == Some(parent));
+            if let (Some(device), None) = (matches.next(), matches.next()) {
+                self.active = Some(device.id.clone());
+            }
+        }
         self.devices = devices;
         true
     }
@@ -63,6 +73,7 @@ impl Inventory {
 static STATE: Mutex<Inventory> = Mutex::new(Inventory {
     devices: Vec::new(),
     active: None,
+    active_parent: None,
     busy: false,
     error: None,
 });
@@ -133,6 +144,7 @@ pub(crate) fn refresh(pads: &[(String, String)]) {
         let sc = vid == 0x28de && matches!(pid, 0x1102 | 0x1142);
         items.push(Device {
             id: id.clone(),
+            parent: hid::xinput_parent(id),
             name: if sc {
                 hid::gordon::NAME.into()
             } else {
@@ -169,6 +181,10 @@ pub(crate) fn gordon_source() -> bool {
     let s = state();
     !s.busy && s.selected().is_some_and(|d| d.family() == (0x28de, 0x1102))
         && s.devices.iter().filter(|d| d.family() == (0x28de, 0x1102)).count() == 1
+}
+
+pub(crate) fn selected_xinput_parent() -> Option<String> {
+    state().active_parent.clone()
 }
 
 pub(crate) fn selected_kind() -> Option<&'static str> {
@@ -275,6 +291,7 @@ pub(crate) fn choose(id: &str) -> Result<(), String> {
                     {
                         return Err("手柄列表已变化，请重新选择".into());
                     }
+                    s.active_parent = next.parent;
                     s.active = Some(next.id);
 
                     REV.fetch_add(1, SeqCst);
@@ -300,11 +317,25 @@ mod tests {
     fn pad(id: &str) -> Device {
         Device {
             id: id.into(),
+            parent: None,
             name: "PS".into(),
             vid: 0x054c,
             pid: 0x09cc,
             serial: String::new(),
         }
+    }
+    #[test]
+    fn xinput_renumbering_only_follows_one_matching_usb_parent() {
+        let mut s = Inventory::default();
+        let xbox = |id: &str, parent: &str| Device { parent: Some(parent.into()), ..pad(id) };
+        s.update(vec![xbox("IG_02", "port-a")]);
+        s.update(vec![]);
+        s.update(vec![xbox("IG_01", "port-b")]);
+        assert!(s.selected().is_none());
+        s.update(vec![xbox("IG_03", "port-a"), xbox("IG_04", "port-a")]);
+        assert!(s.selected().is_none());
+        s.update(vec![xbox("IG_03","port-a"), xbox("IG_01","port-b")]);
+        assert_eq!(s.selected().unwrap().id,"IG_03");
     }
     #[test]
     fn never_switch_on_reorder_or_unplug() {

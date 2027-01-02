@@ -108,6 +108,18 @@ fn gamepad(ids: &str) -> bool {
     }
     recognized
 }
+// Windows recreates both HID and USB IG_nn nodes when XUSB restarts.
+// Use only a verified physical ancestor of the same product, never the hub.
+pub(crate) fn xinput_parent(id: &str) -> Option<String> {
+    if !devices::xinput_collection(id) { return None; }
+    let product = devices::product_id(id)?;
+    inspect(id)?.into_iter().find(|parent| {
+        parent.starts_with("USB\\VID_")
+            && devices::product_id(parent) == Some(product)
+            && !parent.split('\\').nth(1).is_some_and(|hw| hw.contains("&IG_"))
+    })
+}
+
 fn inspect(id: &str) -> Option<Vec<String>> {
     let (parents, usbip) = ancestry(id)?;
     (!usbip && physical(&parents)).then_some(parents)

@@ -230,15 +230,20 @@ fn classify_pad(id: &str) -> (NativeKind, bool) {
     (kind, is_bt)
 }
 
-pub(super) fn relay_hint(id: &str) -> Option<crate::controller::Controller> {
-    use crate::controller::Controller;
+// Use the same reader codes as USB transport before WinUSB replaces the HID.
+// The XInput collection number is assigned by Windows and can change on restore.
+pub(super) fn relay_hint(id: &str) -> Option<u8> {
     Some(match classify_pad(id).0 {
-        NativeKind::Ds4 => Controller::Ds4,
-        NativeKind::DualSense => Controller::DualSense,
-        NativeKind::DualSenseEdge => Controller::Edge,
-        NativeKind::SwitchPro => Controller::Switch,
-        NativeKind::Switch2Pro => Controller::Switch2,
-        NativeKind::Xbox => Controller::Xbox,
+        NativeKind::Ds4 => 1,
+        NativeKind::DualSense => 6,
+        NativeKind::DualSenseEdge => 7,
+        NativeKind::SwitchPro => 2,
+        NativeKind::Switch2Pro => 8,
+        NativeKind::Xbox => match super::devices::product_id(&id.to_ascii_uppercase()) {
+            Some((0x045e, 0x02e3 | 0x0b00)) => 10,
+            Some((0x045e, 0x02d1 | 0x02dd | 0x02ea | 0x0b12)) => 4,
+            _ => 3,
+        },
         NativeKind::GenericHid => return None,
     })
 }

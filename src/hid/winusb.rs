@@ -118,6 +118,11 @@ pub(crate) fn stop_input(stop: bool) {
     super::nudge_scan();
 }
 
+pub(super) fn single_verified_interface() -> bool {
+    checked_paths(INTERFACE, std::ptr::null())
+        .is_some_and(|paths| matches!(paths.as_slice(), [path] if verified(path)))
+}
+
 pub(crate) fn attached() -> bool {
     checked_paths(INTERFACE, std::ptr::null()).is_none_or(|paths| !paths.is_empty())
 }

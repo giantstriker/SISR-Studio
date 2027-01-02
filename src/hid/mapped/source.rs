@@ -21,15 +21,17 @@ pub(crate) fn source_generation() -> u64 {
     GENERATION.load(SeqCst)
 }
 
-pub(in crate::hid) fn prime_source() {
+pub(in crate::hid) fn prime_source() -> bool {
     // The WinUSB transition needs to probe the HID identity before taking
     // the physical device. Never choose by enumeration order.
     if let Some(pads) = crate::hid::checked_pads()
         && let [(id, _)] = pads.as_slice()
-        && let Some(model) = crate::hid::native_hid::relay_hint(id)
+        && let Some(kind) = crate::hid::native_hid::relay_hint(id)
     {
-        PREFERRED.store(model as u8, SeqCst);
+        PREFERRED.store(reader_model(kind) as u8, SeqCst);
+        return matches!(kind, 3 | 4 | 10);
     }
+    false
 }
 
 pub(super) fn publish(model: Controller, id: String) {
@@ -186,6 +188,22 @@ mod tests {
             .is_err()
         );
         assert!(current.is_none() && !live.get());
+    }
+    #[test]
+    fn xbox_probe_and_standby_match_the_active_reader() {
+        for (id, kind) in [
+            (r"HID\VID_4131&PID_3519&IG_02\DEV", 3),
+            (r"hid\vid_4131&pid_3519&ig_01\dev", 3),
+            (r"HID\VID_045E&PID_028E&IG_00\DEV", 3),
+            (r"HID\VID_045E&PID_0B12&IG_04\DEV", 4),
+            (r"HID\VID_045E&PID_0B00&IG_00\DEV", 10),
+            (r"HID\VID_045E&PID_02E3&IG_01\DEV", 10),
+        ] {
+            assert_eq!(crate::hid::native_hid::relay_hint(id).map(reader_model), Some(reader_model(kind)));
+        }
+        assert_eq!(reader_model(3), Controller::Edge);
+        assert_eq!(reader_model(10), Controller::Xbox);
+        assert_eq!(crate::hid::native_hid::relay_hint(r"HID\VID_4131&PID_3519&MI_02\DEV"),None);
     }
     #[test]
     fn every_reader_selects_a_distinct_verified_interface_before_any_output() {
