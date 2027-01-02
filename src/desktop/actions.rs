@@ -517,6 +517,12 @@ impl Desk {
                 u.window().set_minimized(true);
             }
             "max" => u.window().set_maximized(!u.window().is_maximized()),
+            "quit" if crate::tray::enabled() => {
+                if !crate::tray::hide(u) {
+                    u.window().set_minimized(true);
+                    notify(u, -1, "无法创建托盘图标，已最小化到任务栏");
+                }
+            }
             "quit" => unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                     GetActiveWindow(),
@@ -1755,6 +1761,12 @@ impl Desk {
                 } else {
                     "已暂停长延迟保护，原有延迟保持不变。"
                 }.into());
+            }
+            "close_to_tray" if u.get_page() == 3 => {
+                let enabled = !crate::tray::enabled();
+                crate::tray::set(enabled);
+                remember(u, "CloseToTray", enabled);
+                self.last.clear();
             }
             "steam_polling" if u.get_page() == 3 => {
                 self.polling.toggle()?;

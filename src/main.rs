@@ -19,6 +19,7 @@ mod edit;
 mod editor_files;
 mod engine;
 mod exit_guard;
+mod tray;
 mod hid;
 mod i18n;
 mod isolation;
@@ -673,6 +674,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     desktop::theme::init(&w, &preferences, smoke);
     // UX tests run two isolated instances and check the same startup path.
     w.set_menu_hud(preferences["MenuHud"].as_bool().unwrap_or(true));
+    crate::tray::set(preferences["CloseToTray"].as_bool().unwrap_or(false));
     w.set_extended_sequences(desktop::extends_sequences(&preferences));
     if regular {
         motion_ms::init_idle_calibration(&preferences);

@@ -19,10 +19,18 @@ fn compact_mouse_label(label: String, badge: bool) -> String {
 
 // Anchor to the artwork, including when the mapping drawer changes its scale.
 fn draw_guide_button(f: &mut Frame, (x, y): (i32, i32), scale: f64, mode: i32,
-                     slot: u8, selected: bool, mapped: bool) {
+                     slot: u8, selected: bool, mapped: bool, ns_row: Option<(i32, i32, i32, i32)>) {
     let action = "source:PS / HOME";
     let size = 2 * ((19. * scale).round() as i32).clamp(14, 21);
-    let top = y + (16. * scale).ceil() as i32 + 6;
+    // Switch Home sits above the left edge of R3. Use the gap between the
+    // D-pad and stick, including their minimum hit sizes at narrow widths.
+    let (x, top, caption_y) = if let Some((left, right, row, bottom)) = ns_row {
+        let top = if right - left >= size + 8 { row - size / 2 } else { bottom + 4 };
+        ((left + right) / 2, top, (top + size + 2).max(bottom + 4))
+    } else {
+        let top = y + (16. * scale).ceil() as i32 + 6;
+        (x, top, top + size + 2)
+    };
     let title = if mode == 1 { "PS" } else { "主页" };
     let key = f.btn(x - size / 2, top, size, size, title, action, if selected { BLUE } else { KEY });
     key.radius = size / 2;
@@ -36,7 +44,7 @@ fn draw_guide_button(f: &mut Frame, (x, y): (i32, i32), scale: f64, mode: i32,
         _ if mapped => "等待分配 Fn",
         _ => "点击映射",
     };
-    let label = f.text(x - 51, top + size + 2, 102, 16, caption, 11, if mapped { CYAN } else { INK });
+    let label = f.text(x - 51, caption_y, 102, 16, caption, 11, if mapped { CYAN } else { INK });
     label.align = 1;
     label.action = action.into();
 }
@@ -47,7 +55,7 @@ fn guide_button_follows_the_artwork_and_opens_the_same_input() {
         for scale in [0.42, 0.8, 1.08] {
             for (slot, expected) in [(0, "点击映射"), (1, "独立映射 · 左 Fn"), (2, "独立映射 · 右 Fn")] {
                 let mut f = Frame { v: vec![], w: 960, h: 640 };
-                draw_guide_button(&mut f, (317, 208), scale, mode, slot, slot == 2, slot != 0);
+                draw_guide_button(&mut f, (317, 208), scale, mode, slot, slot == 2, slot != 0, None);
                 let key = &f.v[0];
                 assert_eq!(key.w, key.h);
                 assert_eq!(key.radius * 2, key.w);
@@ -58,6 +66,27 @@ fn guide_button_follows_the_artwork_and_opens_the_same_input() {
             }
         }
     }
+}
+
+#[test]
+fn switch_home_hit_boxes_clear_stick_and_dpad_at_all_scales() {
+    for step in 33..=108 {
+        let scale = step as f64 / 100.;
+        let mut f = Frame { v: vec![], w: 960, h: 640 };
+        let row = switch_home_row(150, 150 + (285. * 0.448 * scale).round() as i32,
+                                  210, (41. * scale).round().max(18.) as i32, scale);
+        draw_guide_button(&mut f, (250, 140), scale, 2, 1, false, true, Some(row));
+        for tile in &f.v {
+            assert!(tile.y >= row.3 + 4 || (tile.x >= row.0 + 4 && tile.x + tile.w <= row.1 - 4));
+            assert_eq!(tile.action, "source:PS / HOME");
+        }
+        assert!(f.v[1].y >= f.v[0].y + f.v[0].h);
+    }
+}
+
+fn switch_home_row(dpad: i32, stick: i32, y: i32, radius: i32, scale: f64) -> (i32, i32, i32, i32) {
+    let reach = (48. * 0.448 * scale).ceil() as i32 + (11. * scale).ceil().max(14.) as i32;
+    (dpad + reach, stick - radius, y, y + radius.max(reach))
 }
 
 impl Desk {
@@ -467,7 +496,8 @@ impl Desk {
             let slot = crate::guide_relay::route(crate::hid::mapped::source_generation());
             let mapped = u.get_rows().iter().any(|row| row.source == "PS / HOME");
             draw_guide_button(f, (sx(p[5].0), sy(p[5].1)), scale, mode, slot,
-                input == "PS / HOME", mapped);
+                input == "PS / HOME", mapped, (mode == 2 && !gordon).then(||
+                    switch_home_row(sx(p[9].0), sx(p[8].0), sy(p[8].1), radius, scale)));
         }
         if !extra.is_empty() {
             let span = 128.min((w - 24) / extra.len() as i32);

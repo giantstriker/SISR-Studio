@@ -288,6 +288,14 @@ pub(super) fn check(
     };
     act("nav:3");
     redraw();
+    assert!(tile("close_to_tray").x > tile("extended_sequences").x);
+    assert!(!crate::tray::enabled());
+    for expected in [true, false] {
+        tap("close_to_tray");
+        assert_eq!(crate::tray::enabled(), expected);
+        assert_eq!(desktop::prefs()["CloseToTray"].as_bool(), Some(expected));
+        redraw();
+    }
     let notice = w.get_notice();
     w.set_notice("".into());
     hover("steam_polling");

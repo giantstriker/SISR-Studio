@@ -411,22 +411,30 @@ impl Desk {
 
                 game_panel::settings(f, u, x, row(6), width);
 
-                // The three global options share all typography. Only the
+                // The global options share all typography. Only the
                 // switch and border indicate state, independent of theme.
                 let ms_on = crate::motion_ms::enabled();
                 let extended = u.get_extended_sequences();
                 let ms_hint = "直连、HidHide、GIH 均支持陀螺仪转鼠标。摇杆控制鼠标时暂停曲线，回中后平滑恢复。";
                 let delay_hint = if extended {
-                    "所有布局可设置最长 60 秒的延迟。实时同步时尝试恢复被缩短的延迟，Steam 可能限制实际时长。"
+                    "延迟最长 60 秒，实际时长可能受 Steam 限制。"
                 } else {
-                    "将所有宏的延迟上限从 1 秒提高到 60 秒。关闭后保留原有延迟，暂停自动恢复。"
+                    "将宏延迟上限从 1 秒提高到 60 秒。"
                 };
                 for (n, title, hint, action, enabled, confirmed, retry) in [
                     (7, "解锁 Steam 轮询率（实验性）", self.polling.hint(), "steam_polling",
                         self.polling.enabled, self.polling.confirmed(), self.polling.retry_label()),
                     (8, "MS 鼠标输出曲线（实验性）", ms_hint, "ms_gyro_toggle", ms_on, ms_on, None),
                     (9, "延长序列（不稳定）", delay_hint, "extended_sequences", extended, extended, None),
+                    (9, "关闭时最小化到托盘", if crate::tray::enabled() { "保留映射，右键托盘图标退出" } else { "点击关闭按钮退出 Studio" },
+                        "close_to_tray", crate::tray::enabled(), crate::tray::enabled(), None),
                 ] {
+                    let (x, width) = match action {
+                        "close_to_tray" => (right - 248, 248),
+                        "extended_sequences" => (x, width - 256),
+                        _ => (x, width),
+                    };
+                    let right = x + width;
                     let y = row(n);
                     let card = f.boxy(x, y, width, 46, SURF);
                     card.help_key = action.into();
