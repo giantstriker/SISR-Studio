@@ -7,6 +7,13 @@ impl Layout {
     pub(in crate::desktop) fn explain(&self, name: &str) -> Option<HelpCard> {
         let (key, part) = name.split_once(':').unwrap_or((name, ""));
         match key {
+            "fire" => return Some(hints::card("触发方式", match part {
+                "0" => "指向扇区，按下摇杆或触摸板时执行。",
+                "1" => "指向扇区，按下摇杆或触摸板，松开时执行。",
+                "2" => "模式切换时保持方向并松开激活键。触摸板上抬起手指确认。",
+                "4" => "恢复自动选择。普通摇杆和含手柄按键的切换摇杆立即触发，其他切换摇杆松开激活键触发，触摸板抬手触发。",
+                _ => "指向扇区立即执行，保持方向相当于持续按住。回中松开。",
+            }, "所有关联此菜单的输入共用设置。", "应用到 Steam 后生效。")),
             "shiftkey" => return hints::action_help("shift:key"),
             "shiftmode" => return hints::action_help("shift:mode"),
             "nav" => return hints::action_help("le:group"),

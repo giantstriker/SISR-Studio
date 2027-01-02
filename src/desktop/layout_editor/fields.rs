@@ -114,7 +114,10 @@ impl Context<'_> {
 
     fn field(&self, l: &mut List, n: &Node, f: &Field, mode: &str) {
         let raw = self.value(n);
-        let current = shown(f,raw);
+        let current = if f.key == "touchmenu_button_fire_type" && raw.is_none()
+            && mode == "radial_menu" && let Some(g) = self.get(&n.parent().parent()) {
+            format!("{} · {}", tr("自动"), shown(f, Some(menus::fire_default(self.root,g))))
+        } else { shown(f,raw) };
         let mut label = tr(f.label);
         if n.pos() != 0 {
             label.push_str(&format!("  #{}", n.pos() + 1));

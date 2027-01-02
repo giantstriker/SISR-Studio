@@ -13,7 +13,7 @@ pub use family_name::visible_for_mode;
 pub use output::save_family;
 mod output;
 pub(crate) fn physical_layout(text: &str, kind: &str) -> Result<String, String> {
-    output::typed(text, kind)
+    crate::advanced::menus::steam_menus(output::typed(text, kind)?)
 }
 pub use output::{for_output, for_selection};
 mod named;

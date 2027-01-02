@@ -351,10 +351,23 @@ impl Context<'_> {
         let zone = Zone::Menu(id.into());
         let entries = menus::slots(g);
         l.board = board::Board::new(idx,g,&entries);
+        if g.text("mode") == "radial_menu" {
+            let field = zone.node().child("settings").child("touchmenu_button_fire_type");
+            l.auto_fire = self.value(&field).is_none();
+            let current = self.value(&field).unwrap_or_else(|| menus::fire_default(self.root, g));
+            for (i, label) in ["按下确认", "松开确认", "抬手或松键", "始终激活"].iter().enumerate() {
+                let value = i.to_string();
+                let button = Button::new(tr(label), Op::Modify(Edit::Put(field.clone(),value.clone())));
+                l.fire.push(if value == current {button.highlight()} else {button});
+            }
+            if !l.auto_fire {
+                l.fire.push(Button::new(tr("自动"), Op::Modify(Edit::Delete(field))));
+            }
+        }
         l.header(
             menus::title(g),
             tr(match g.text("mode"){
-                "radial_menu"=>"点扇区设置按键，在「输入关联」选摇杆。推向对应方向选武器，在「菜单参数」选怎么确认。",
+                "radial_menu"=>"点扇区设置指令，在「输入关联」选摇杆或触摸板。手动选择触发方式后，所有关联共用。",
                 "touch_menu"=>"点格子设置按键，在「输入关联」选触摸板。手指滑到对应格，在「菜单参数」选按下或抬手触发。",
                 _=>"点图标设置按键，在「输入关联」选触摸板。沿快捷栏滑动选道具，需要按下确认时在「菜单参数」开启「需要点击」。",
             }),
@@ -402,7 +415,7 @@ impl Context<'_> {
             }
             controls.push(Button::delete("删除此菜单项及其指令？", edit("vmremove")));
             l.row(
-                input_label(self.u, "", &slot.name),
+                input_label(self.u, "", &format!("touch_menu_button_{}", entries[pos].0)),
                 summary(Some(slot)),
                 controls,
             );

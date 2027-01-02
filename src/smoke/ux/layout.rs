@@ -1116,6 +1116,13 @@ pub(super) fn verify(
     assert_eq!(state.borrow().profile.menus()[0].1.len(), 6);
     inspect();
     shot("layout-virtual-menu.png")?;
+    for i in 0..4 {
+        tap(&format!("le:fire:{i}"));
+        assert!(snapshot().contains(&format!(r#""touchmenu_button_fire_type" "{i}""#)));
+        assert!(has("le:board") && !w.get_modal());
+    }
+    tap("le:fire:4");
+    assert!(!snapshot().contains("touchmenu_button_fire_type"));
     let before_slot = snapshot();
     tap("le:0:0");
     assert!(has("le:board") && has("picktab:1") && has("shiftpress:2") && !w.get_modal());

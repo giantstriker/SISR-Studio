@@ -48,6 +48,25 @@ pub(crate) fn resolve<'a>(root: &'a Entry, g: &'a Entry) -> Option<&'a Entry> {
     layout::by_id(root, id).ok().filter(|m| menu(m))
 }
 
+fn native_ring(g: &Entry) -> bool {
+    if g.text("mode") != "radial_menu" { return false; }
+    let Some(inputs) = g.get("inputs") else { return true; };
+    if inputs.get("touch_menu_button_0").is_none() { return true; }
+    let Some(settings) = g.get("settings") else { return true; };
+    let Ok(n) = settings.text("touch_menu_button_count").parse::<usize>() else { return true; };
+    // Old Studio generated 0..count-1, optionally followed by 20.
+    !((1..=20).contains(&n) && settings.text("touch_menu_scale") == "55"
+        && settings.text("touch_menu_opacity") == "85"
+        && (0..n).all(|i|inputs.get(&format!("touch_menu_button_{i}")).is_some())
+        && inputs.get(&format!("touch_menu_button_{n}")).is_none()
+        && (settings.text("virtualmenu_center_bound") != "1" ||
+            (n < 20 && inputs.get("touch_menu_button_20").is_some())))
+}
+
+fn wire_index(native: bool, slot: usize) -> usize {
+    if native { (slot+1)%21 } else { slot }
+}
+
 pub(crate) fn slots(g: &Entry) -> Vec<(usize, &Entry)> {
     let mut slots: Vec<_> = g
         .get("inputs")
@@ -63,6 +82,13 @@ pub(crate) fn slots(g: &Entry) -> Vec<(usize, &Entry)> {
             ))
         })
         .collect();
+    // Steam reserves radial slot zero for the centre. The editor keeps
+    // zero-based outer rows and a trailing centre row for all row operations.
+    if native_ring(g) {
+        for (i, _) in &mut slots {
+            *i = match *i { 0 => 20, 1..=20 => *i-1, other => other };
+        }
+    }
     slots.sort_by_key(|(i, _)| *i);
     slots
 }
@@ -192,7 +218,7 @@ impl Profile {
                 .get(idx)
                 .ok_or("未知菜单类型")?;
             let id = next(&root, "group")?;
-            let buttons = (0..4)
+            let buttons = (0..4).map(|i| wire_index(idx==0,i))
                 .map(|i| format!("\"touch_menu_button_{i}\" {{ \"activators\" {{}} }} "))
                 .collect::<String>();
             let raw = format!(
@@ -308,7 +334,7 @@ impl Profile {
                         "最多可添加 20 个菜单项"
                     })?
             };
-            let slot = slot_text(n);
+            let slot = slot_text(wire_index(native_ring(g),n));
             edits.push(match g.get("inputs") {
                 Some(inputs) if inputs.value.is_none() => append(inputs, slot),
                 Some(_) => return Err("菜单输入组不存在".into()),
@@ -336,7 +362,7 @@ impl Profile {
                         if k > slot && k < 20 {
                             edits.push((
                                 b.key_start..b.span.start,
-                                format!("\"touch_menu_button_{}\" ", k - 1),
+                                format!("\"touch_menu_button_{}\" ", wire_index(native_ring(g), k - 1)),
                             ));
                         }
                     }
@@ -390,6 +416,9 @@ impl Profile {
         change(self, edits)
     }
 }
+
+mod radial;
+pub(crate) use radial::{fire_default, steam_menus};
 
 // Steam resolves references as it reads groups. A forward reference can
 // invalidate the entire layout. Move only those wrappers, keeping all menu

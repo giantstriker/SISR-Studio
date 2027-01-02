@@ -477,7 +477,9 @@ impl Layout {
                     self.home(u, &state.borrow().profile, next)?;
                     self.active = index.into();
                 } else {
-                    let buttons = if row == "tab" {
+                    let buttons = if row == "fire" {
+                        Some(&self.list.fire)
+                    } else if row == "tab" {
                         Some(&self.list.tabs)
                     } else {
                         row.parse::<usize>()

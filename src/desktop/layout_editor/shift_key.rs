@@ -171,7 +171,7 @@ impl Layout {
         self.pick = Some(fire);
         self.alternate = Some(Alternate {
             source: "menu".into(), part, press, populated,
-            title: format!("{} · {}", bindings::caption(n,u), bindings::trigger_label(layout::ACTS[press].0)),
+            title: format!("{} · {}", self.list.rows[part].title, bindings::trigger_label(layout::ACTS[press].0)),
         });
         Ok(true)
     }

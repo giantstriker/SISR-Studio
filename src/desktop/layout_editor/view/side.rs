@@ -86,6 +86,11 @@ impl Layout {
             f.text(x, 212, w, 26, &self.list.note, 12, DIM).verbatim = true;
         }
         let mut y = 240;
+        if !self.list.fire.is_empty() {
+            f.text(x, y, 72, 30, if self.list.auto_fire { "自动触发" } else { "触发方式" }, 13, INK).bold = true;
+            draw_buttons(f, x+72, y, w-72, "fire", &self.list.fire, false);
+            y += 36;
+        }
         let (left, rw) = if let Some(board) = &self.list.board {
             let split = (w * 56 / 100).min(w - 220).min(550);
             board.draw(f, &self.list.rows, x, y, split - 8, bottom - y);

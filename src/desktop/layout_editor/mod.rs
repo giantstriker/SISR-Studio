@@ -146,6 +146,8 @@ struct Row {
 #[derive(Default)]
 struct List {
     board: Option<board::Board>,
+    fire: Vec<Button>,
+    auto_fire: bool,
     title: String,
     note: String,
     rows: Vec<Row>,
