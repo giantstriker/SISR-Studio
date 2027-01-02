@@ -188,6 +188,31 @@ pub(super) fn run(
                 button: PointerEventButton::Left,
             });
         };
+        if std::env::var_os("SISR_QA_DELETE_MENU").is_some() {
+            use slint::Model;
+            let mut p = state.borrow().profile.clone();
+            let base = p.menus().len();
+            for kind in 0..3 {
+                p = p.virtual_edit(0, kind, 0, "newmenu", &format!("QA {kind}"))?;
+            }
+            state.borrow_mut().profile = p;
+            state.borrow().draw(&w, 0);
+            let act = |id: &str| { w.invoke_operate(id.into(), 0); redraw(); };
+            act("layoutedit:menus");
+            for i in (base..base+3).rev() {
+                let id = format!("le:{i}:1");
+                assert!(w.get_tiles().iter().any(|t| t.action == id.as_str()));
+                let old = state.borrow().profile.text.clone();
+                act(&id);
+                act("le:0:0");
+                assert_eq!(state.borrow().profile.text, old);
+                act(&id);
+                act("le:0:1");
+                assert_eq!(state.borrow().profile.menus().len(), i);
+            }
+            w.hide()?;
+            return Ok(());
+        }
         if std::env::var_os("SISR_QA_PICK_LABEL").is_some() {
             use slint::Model;
             let act = |id: &str| w.invoke_operate(id.into(), 0);

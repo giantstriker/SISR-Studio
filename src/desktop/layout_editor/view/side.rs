@@ -52,11 +52,17 @@ impl Layout {
                 let row = &self.list.rows[id];
                 let y = 240 + line as i32 * ROW_H;
                 f.boxy(left, y, width, ROW_H - 4, SURF).help_key = format!("le:hint:{id}").into();
-                let end = draw_buttons(f, left + width - 60, y + 10, 54, &id.to_string(), &row.controls, true);
-                let title = f.text(left + 8, y + 2, end - left - 12, 24, &row.title, 14, WHITE);
+                let compact = width < 210;
+                let controls = if compact { 92 } else { 112 };
+                let end = draw_buttons(f, left + width - controls - 5, y + if compact { 19 } else { 10 },
+                    controls, &id.to_string(), &row.controls, true);
+                let title_width = if compact { width - 14 } else { end - left - 12 };
+                let title = f.text(left + 8, y, title_width, if compact { 19 } else { 24 }, &row.title, 14, WHITE);
                 title.verbatim = true;
                 title.bold = true;
-                f.text(left + 8, y + 25, end - left - 12, 21, &row.note, 12, DIM).verbatim = true;
+                if end - left >= 76 {
+                    f.text(left + 8, y + 24, end - left - 12, 21, &row.note, 12, DIM).verbatim = true;
+                }
             }
         }
     }

@@ -349,6 +349,11 @@ impl<'a> Context<'a> {
             Page::Global => self.global(list),
             Page::Cursor(idx) => self.cursor(list, *idx),
             Page::Other => self.other(list),
+            Page::Confirm(_, op) if matches!(op.as_ref(), Op::Modify(Edit::Menu(_, _, "vmdel", _))) => {
+                if let Op::Modify(Edit::Menu(idx, _, _, _)) = op.as_ref() {
+                    self.confirm_menu_delete(list, *idx, *op.clone())?;
+                }
+            }
             Page::Confirm(reason, op) => {
                 list.header(tr("确认更改"), tr("完成后可使用 Ctrl+Z 撤销。"));
                 list.row(

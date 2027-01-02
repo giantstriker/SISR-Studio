@@ -287,6 +287,37 @@ impl Context<'_> {
             .ok()??;
         menus::resolve(self.root, group).map(|m| m.text("id"))
     }
+    pub(super) fn confirm_menu_delete(&self, l: &mut List, idx: usize, op: Op) -> Result<()> {
+        let g = self.root.all("group").filter(|g| advanced::menu(g)).nth(idx).ok_or("请选择虚拟菜单")?;
+        let name = menus::title(g);
+        // Run the same immutable validation again on confirmation via Edit::Menu.
+        if let Err(reason) = self.p.virtual_edit(self.set, idx, 0, "vmdel", "") {
+            l.header(format!("无法删除「{name}」"), reason);
+            l.row("请先解除关联", "普通映射请查看输入关联，模式切换请查看激活键。", vec![Button::new(tr("返回"), Op::Back)]);
+            for (index, set) in self.p.sets.iter().enumerate() {
+                let Ok(pre) = layout::preset(self.root, self.p, index) else { continue };
+                for &(source, label) in layout::SOURCES {
+                    for shifted in [false, true] {
+                        if self.link_id(pre, source, shifted) != Some(g.text("id")) { continue; }
+                        let mut detail = if shifted { tr("模式切换") } else { tr("普通映射") };
+                        if shifted && let Some(link) = set.shifts.iter().find(|s| s.source == source) {
+                            for key in &link.modifiers {
+                                detail.push_str(&format!(" · {} {}", tr("激活键"), shift_view::modifier(input_mode(self.u), key)));
+                            }
+                        }
+                        l.row(format!("{} · {}", set.title, tr(label)), detail, vec![]);
+                    }
+                }
+            }
+        } else {
+            l.header(tr("删除菜单"), tr("完成后可使用 Ctrl+Z 撤销。"));
+            l.row(format!("删除「{name}」及其所有菜单项？"),
+                format!("{} · {} {}", tr(MENUS[match g.text("mode") { "radial_menu" => 0, "touch_menu" => 1, _ => 2 }]), menus::slots(g).len(), tr("菜单项")),
+                vec![Button::new(tr("取消"), Op::Back), Button::new(tr("确认删除"), op).remove()]);
+        }
+        Ok(())
+    }
+
     pub(super) fn menus(&self, l: &mut List, source: Option<&str>) {
         l.header(
             tr("虚拟菜单"),
@@ -339,6 +370,10 @@ impl Context<'_> {
                     "touch_menu" => 1,
                     _ => 2,
                 };
+                buttons.push(Button::to("删除", Page::Confirm(
+                    format!("{}「{}」？", tr("删除菜单"), menus::title(g)),
+                    Box::new(Op::Modify(Edit::Menu(idx, 0, "vmdel", String::new()))),
+                )).remove());
                 l.menu_columns[column].push(l.rows.len());
                 l.row(menus::title(g), format!("{} {}", menus::slots(g).len(), tr("菜单项")), buttons);
                 continue;
