@@ -1,7 +1,27 @@
 //! Compact source selector and Steam behavior controls for the simple layout.
 use super::*;
 
-const VIRTUAL: [&str; 3] = ["径向菜单", "触摸菜单", "热键栏菜单"];
+use crate::advanced::layout;
+
+pub(super) fn menu_input(input: &str) -> Option<&'static str> {
+    source(input).or(match input {
+        "方向上" | "方向下" | "方向左" | "方向右" => Some("dpad"),
+        "下方键" | "上方键" | "左方键" | "右方键" => Some("button_diamond"),
+        "陀螺仪" => Some("gyro"),
+        "左侧陀螺仪" => Some("left_gyro"),
+        _ => None,
+    })
+}
+
+// Keep VDF indices intact when incompatible groups are skipped.
+pub(super) fn compatible(p: &Profile, source: &str) -> Vec<(usize,String)> {
+    let Ok(root) = crate::vdf::read(&p.text) else {return vec![]};
+    root.all("group").filter(|g|advanced::menu(g)).enumerate()
+        .filter(|(_,g)|layout::menu_source(source,g.text("mode")))
+        .map(|(i,g)| (i,advanced::menus::title(g).to_owned())).collect()
+}
+
+const VIRTUAL: [&str; 3] = ["径向菜单", "触摸菜单", "快捷栏"];
 // Steam source 11 covers the entire PS touchpad. Keep source 2's historical
 // click name so existing saved selections and the physical pad index still match.
 const PADS: [(&str, &str); 3] = [
@@ -28,7 +48,8 @@ pub(super) fn source(input: &str) -> Option<&'static str> {
     }
 }
 fn title(g: &str) -> &str {
-    if g == "触控板" { "右触控板" } else { g }
+    if g == "触控板" { return "右触控板"; }
+    layout::SOURCES.iter().find(|(key,_)| *key == g).map(|(_,label)| *label).unwrap_or(g)
 }
 fn inputs(g: &str, mode: &str) -> Vec<(&'static str, String)> {
     let prefix = title(g);
@@ -354,8 +375,8 @@ pub(super) fn options(
             }
         }
         "qlink" => {
-            for (n, (name, _)) in p.menus().iter().enumerate() {
-                list.push((name.clone(), format!("qlinkto:{n}")));
+            for (n, name) in compatible(p,g) {
+                list.push((name, format!("qlinkto:{n}")));
             }
         }
         _ => {
@@ -366,10 +387,15 @@ pub(super) fn options(
                     format!("qvalue:{n}"),
                 ));
             }
+            if advanced::quick_modes(g).is_empty() && p.linked_menu(i,g).is_some() {
+                list.push(("编辑菜单".into(),"layoutedit:linked".into()));
+                list.push(("解除关联".into(),"qunlink".into()));
+            }
             for (n, t) in VIRTUAL.iter().enumerate() {
+                if !layout::menu_source(g,layout::MENU_TYPES[n]) {continue;}
                 list.push((format!("创建{t}…"), format!("qnew:{n}")));
             }
-            if !p.menus().is_empty() {
+            if !compatible(p,g).is_empty() {
                 list.push(("使用现有虚拟菜单  ›".into(), "qlink".into()));
             }
         }
@@ -387,6 +413,12 @@ impl Desk {
         edit: impl FnOnce(&Profile) -> Result<Profile, String>,
     ) -> Result<(), String> {
         let input = u.get_input_name();
+        if advanced::quick_modes(g).is_empty() {
+            let selection = layout_editor::Selection::read(u);
+            apply_change(u, state, i, edit)?;
+            selection.restore(u);
+            return Ok(());
+        }
         apply_change(u, state, i, edit)?;
         let mode = state.borrow().profile.quick_mode(i, g).unwrap_or_default();
         let target = selection(g, &mode, &input);
@@ -406,7 +438,7 @@ impl Desk {
     ) -> Result<(), String> {
         let input = u.get_input_name();
         let i = u.get_set_index() as usize;
-        let g = source(&input).ok_or("请先选择摇杆或触控板")?;
+        let g = menu_input(&input).ok_or("此输入不支持虚拟菜单")?;
         let linked = || {
             state
                 .borrow()
@@ -458,6 +490,10 @@ impl Desk {
                     &format!("创建{name}"),
                     &format!("{} · {name}", title(g)),
                 );
+            }
+            "qunlink" => {
+                let idx = linked()?;
+                self.change_behavior(u,state,i,g,|p|p.virtual_edit(i,idx,0,"vmunlink",g))?;
             }
             "qlinkto" => self.change_behavior(u, state, i, g, |p| p.link_menu(i, g, j))?,
             "qslot" => {

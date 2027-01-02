@@ -193,6 +193,7 @@ impl Board {
         );
         hint.align = 1;
         hint.kind = 25;
+        hint.seq = if self.center { self.n as i32 + 1 } else { 0 };
         let bar = self.shape == Shape::Bar;
         let size = (w - 24).min(h - 58);
         let (bw, bh) = if bar { (w - 20, 84) } else { (size, size) };

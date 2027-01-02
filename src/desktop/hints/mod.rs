@@ -6,6 +6,7 @@ use slint::{Timer, TimerMode};
 use std::{cell::RefCell, rc::Rc, time::Duration};
 mod actions;
 mod fields;
+mod individual;
 
 const DWELL: Duration = Duration::from_millis(700);
 
@@ -24,7 +25,9 @@ pub(super) fn wire(u: &Studio, desk: &Rc<RefCell<Desk>>) {
             return;
         };
         let id = action(&item);
-        if plain(id) {
+        // The board has a live per-slot hint above the drawing. A floating
+        // card would obscure the other drop targets.
+        if plain(id) || id == "le:board" {
             return;
         }
         let weak = weak.clone();
@@ -72,18 +75,6 @@ fn plain(id: &str) -> bool {
             | "block"
             | "dismiss"
             | "closequick"
-            | "pad"
-            | "key"
-            | "source"
-            | "bind"
-            | "qbind"
-            | "keys"
-            | "hot"
-            | "picktab"
-            | "qinput"
-            | "gyrodir"
-            | "qpad"
-            | "qcenter"
     )
 }
 
@@ -100,6 +91,7 @@ fn explain(d: &Desk, u: &Studio, t: &Tile) -> Option<HelpCard> {
     let id = action(t);
     let (op, value) = id.split_once(':').unwrap_or((id, ""));
     let part = value.split(':').next().unwrap_or("");
+    if let Some(h) = individual::explain(u, t, op, value) { return Some(h); }
     match op {
         "le" => actions::explain(id)
             .or_else(|| {
@@ -120,7 +112,7 @@ fn explain(d: &Desk, u: &Studio, t: &Tile) -> Option<HelpCard> {
         "shift" if part == "choose" => {
             let index = value.split_once(':')?.1.parse().ok()?;
             let Some(mode) = d.shifts.behavior(index) else {
-                return actions::explain("shift:choose");
+                return d.shifts.menu_help(index).or_else(|| actions::explain("shift:choose"));
             };
             let mut card = behavior(mode)?;
             card.duration = tr("按住激活键时换用第二种映射，松开恢复。").into();
@@ -163,13 +155,13 @@ pub(super) fn binding(cmd: &str) -> Option<HelpCard> {
 
 impl Desk {
     // Record only public control names from the portable smoke fixtures.
-    // Ordinary bindings are intentionally excluded from teaching cards.
+
     pub(crate) fn check_hints(&self, u: &Studio, file: &str) -> Vec<(String, String, bool)> {
         u.get_tiles()
             .iter()
             .filter_map(|t| {
                 let id = action(&t);
-                if plain(id) {
+                if plain(id) || id == "le:board" {
                     return None;
                 }
                 let resolved = explain(self, u, &t);

@@ -936,7 +936,7 @@ impl Desk {
             "qpad" => u.invoke_hot("左触控板".into()),
             "qbind" | "qdevice" | "qbehavior" | "qinput"
             | "qvalue" | "qnew" | "qlink"
-            | "qlinkto" | "qslot" | "qadd" | "qremove" => {
+            | "qunlink" | "qlinkto" | "qslot" | "qadd" | "qremove" => {
                 self.behavior_action(u, state, k, v, j, &mut menu)?
             }
             "pad" => {

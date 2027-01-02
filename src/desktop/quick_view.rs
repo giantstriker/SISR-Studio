@@ -42,10 +42,14 @@ impl Desk {
                 .get_sets()
                 .row_data(u.get_set_index() as usize)
                 .unwrap_or_default();
+            let menus = u.get_layout_loaded() && behavior::menu_input(&input).is_some();
+            if menus {
+                f.btn(x + 279, 135, 124, 24, "虚拟菜单  ▼", "qbehavior", KEY).font = 12;
+            }
             f.text(
                 x,
                 134,
-                401,
+                if menus { 270 } else { 401 },
                 20,
                 if u.get_layout_loaded() {
                     format!("{}  ·  {}", crate::i18n::set_title(set.as_str()),crate::i18n::tr(group_label(&input)))

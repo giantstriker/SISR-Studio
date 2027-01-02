@@ -315,11 +315,12 @@ pub(super) fn check(
     redraw();
     hover("pad:0");
     dwell();
-    assert_eq!(
-        w.get_help_slot(),
-        -1,
-        "a basic button should stay uncluttered"
-    );
+    assert!(w.get_help_slot() >= 0);
+    let first_tip=w.get_help_card().what;
+    hover("pad:1");
+    dwell();
+    assert!(w.get_help_slot() >= 0 && first_tip != w.get_help_card().what);
+    shot("layout-button-help.png")?;
     hover("overview");
     dwell();
     assert!(w.get_help_slot() >= 0);

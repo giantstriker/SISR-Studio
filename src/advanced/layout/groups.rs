@@ -38,26 +38,16 @@ pub(crate) fn shiftable(source: &str) -> bool {
     )
 }
 
-pub(crate) fn menu_source(source: &str, kind: &str) -> bool {
-    match src(source) {
-        "left_trackpad" | "center_trackpad" | "right_trackpad" => true,
-        "joystick" | "right_joystick" => true,
-        // A shared menu is a reference. The picker only filters the main
-        // gyro to touch menus. Creation has a narrower list (see below).
-        "button_diamond" | "dpad" | "left_gyro" => matches!(
-            kind,
-            "radial_menu" | "hotbar" | "hotbar_menu" | "touch_menu"
-        ),
-        "gyro" => kind == "touch_menu",
-        _ => false,
-    }
-}
+pub(crate) const MENU_TYPES: [&str; 3] = ["radial_menu", "touch_menu", "hotbar"];
 
-pub(crate) fn can_create_menu(source: &str, kind: &str) -> bool {
+pub(crate) fn menu_source(source: &str, kind: &str) -> bool {
+    let kind = if kind == "hotbar_menu" { "hotbar" } else { kind };
     match src(source) {
-        "button_diamond" | "dpad" => matches!(kind, "radial_menu" | "hotbar" | "hotbar_menu"),
-        "left_gyro" => kind == "touch_menu",
-        _ => menu_source(source, kind),
+        "left_trackpad" | "center_trackpad" | "right_trackpad" | "joystick" | "right_joystick" =>
+            MENU_TYPES.contains(&kind),
+        "button_diamond" | "dpad" => matches!(kind, "radial_menu" | "hotbar"),
+        "gyro" | "left_gyro" => kind == "touch_menu",
+        _ => false,
     }
 }
 

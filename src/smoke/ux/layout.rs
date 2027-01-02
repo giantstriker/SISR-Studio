@@ -1241,6 +1241,15 @@ pub(super) fn verify(
     tap("le:back");
     tap("le:done");
     assert!(!w.get_modal());
+    tap("pad:0");
+    tap("qbehavior");
+    assert!(has("qnew:0") && !has("qnew:1") && has("qnew:2"));
+    tap("qlink");
+    assert!(has("qlinkto:0") && !has("qlinkto:1") && has("qlinkto:2"));
+    shot("layout-abxy-menus.png")?;
+    tap("qlinkto:2");
+    assert_eq!(state.borrow().profile.linked_menu(0,"button_diamond"),Some(2));
+    act("undo");
     // A change arriving between drawing a row and clicking it must not
     // target the new profile at the old row index.
     tap("pad:15");

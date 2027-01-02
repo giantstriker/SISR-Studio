@@ -395,7 +395,7 @@ fn controls_for(
             } else {
                 WHITE
             });
-            t.help_key = "shift:input".into();
+            t.help_key = format!("shift:input:{source}:{}",i+1).into();
         }
     } else if source.ends_with("_trackpad") {
         let width = w.min(84);

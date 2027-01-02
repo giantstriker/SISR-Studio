@@ -10,7 +10,7 @@ mod commands;
 mod groups;
 pub(crate) use commands::{ACTS, Fire, GameAction, component, game_actions, modifier_mask};
 pub(crate) use groups::{
-    MODIFIERS, SOURCES, can_create_menu, inputs, menu_source, modes, shiftable, source_key,
+    MODIFIERS, SOURCES, MENU_TYPES, inputs, menu_source, modes, shiftable, source_key,
 };
 
 type Result<T> = std::result::Result<T, String>;

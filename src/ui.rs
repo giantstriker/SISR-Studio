@@ -728,7 +728,7 @@ export component Studio inherits Window {
             if t.label!="" || t.kind==18:Text {
                 x:t.clock ? 18px : 0px; width:parent.width - self.x; height:100%;
                 text:t.kind==25 && root.board-from>0 ? (root.board-hover==0 ? root.display-label("移到菜单外取消") : root.board-center>0 && (root.board-center==root.board-from || root.board-center==root.board-hover) ? root.display-label("中心按钮不可交换") : root.board-hover==root.board-from ? root.display-label("拖动交换位置") + "  ·  " + root.board-from : root.display-label("松开交换") + "  " + root.board-from + " ↔ " + root.board-hover) :
-                    t.kind==25 && root.board-hover>0 ? "" + root.board-hover + "  ·  " + root.display-label("单击编辑 · 拖动交换位置") :
+                    t.kind==25 && root.board-hover>0 ? (root.board-hover==t.seq ? root.display-label("单击编辑中心按钮 · 中心按钮不可交换") : root.display-label("菜单项") + " " + root.board-hover + "  ·  " + root.display-label("单击编辑 · 拖动交换位置")) :
                     t.kind==18 ? root.scope-text[t.seq] : t.icon || t.verbatim ? t.label : root.display-label(t.label);
                 wrap:t.kind==21 || (root.language-revision!=0 && !t.verbatim && t.h>=t.font*3) ? word-wrap : no-wrap;
                 color:parent.held?#fff:t.ink; overflow:elide;

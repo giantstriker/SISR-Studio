@@ -348,6 +348,11 @@ impl Desk {
                         ] {
                             add(s, &format!("vmto:{g}"));
                         }
+                        for (s,g) in [("十字键","dpad"),("面键","button_diamond"),("陀螺仪","gyro"),("左侧陀螺仪","left_gyro")] {
+                            if behavior::compatible(p,g).iter().any(|(i,_)| *i==self.selected_menu) {
+                                add(s,&format!("vmto:{g}"));
+                            }
+                        }
                     }
                     _ => {}
                 }

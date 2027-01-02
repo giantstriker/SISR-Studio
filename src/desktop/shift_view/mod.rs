@@ -81,7 +81,9 @@ fn options(root: &crate::vdf::Entry, source: &str) -> Vec<Choice> {
     if matches!(source,"joystick"|"right_joystick") {
         let common=advanced::quick_modes(source).iter().filter(|m|m.0!="disabled").count();
         extra=items.split_off(common);
-        for (i, label) in ["径向菜单","触摸菜单","快捷栏"].iter().enumerate() {
+    }
+    for (i, label) in ["径向菜单","触摸菜单","快捷栏"].iter().enumerate() {
+        if layout::menu_source(source,layout::MENU_TYPES[i]) {
             items.push(Choice::Create(i,tr(&format!("创建{label}"))));
         }
     }
@@ -171,6 +173,13 @@ impl Draft {
 }
 
 impl Panel {
+    pub(super) fn menu_help(&self, index: usize) -> Option<crate::ui::HelpCard> {
+        match self.pending.as_ref()?.options.get(index)? {
+            Choice::Create(kind, _) => hints::action_help(["le:ring-guide","le:grid-guide","le:bar-guide"][*kind]),
+            Choice::Menu(_, title) => Some(hints::card(title,"按住激活键时使用这份菜单，松开恢复原映射。","修改菜单项会同步影响引用它的其他输入。","应用到 Steam 后生效。")),
+            _ => None,
+        }
+    }
     pub(super) fn behavior(&self, index: usize) -> Option<&'static str> {
         match self.pending.as_ref()?.options.get(index)? {
             Choice::Mode(mode, _) => Some(mode),
@@ -629,5 +638,30 @@ fn create_menu_on_shift_and_retarget_without_changing_primary() {
         let moved=bound.virtual_edit(0,kind,0,"vmswap","3").unwrap();
         assert_ne!(bound.text,moved.text);
         assert_eq!(moved.virtual_edit(0,kind,3,"vmswap","0").unwrap().text,bound.text);
+    }
+}
+
+#[test]
+fn menu_compatibility_in_primary_and_shift() {
+    let mut p=Profile::parse(r#""controller_mappings" {
+        "group" { "id" "0" "mode" "switches" "inputs" {} }
+        "preset" { "id" "0" "group_source_bindings" { "0" "switch active" } }
+    }"#.into()).unwrap();
+    for i in 0..3 { p=p.virtual_edit(0,i,0,"newmenu",&format!("M{i}")).unwrap(); }
+    let root=crate::vdf::read(&p.text).unwrap();
+    for (source,mask) in [("joystick",7),("right_joystick",7),("left_trackpad",7),("right_trackpad",7),("center_trackpad",7),("gyro",2),("left_gyro",2),("button_diamond",5),("dpad",5),("left_trigger",0)] {
+        let choices=options(&root,source);
+        let quick=super::behavior::compatible(&p,source);
+        for (i,g) in root.all("group").filter(|g|advanced::menu(g)).enumerate() {
+            let id=g.text("id");
+            let yes=mask & (1<<i)!=0;
+            assert_eq!(quick.iter().any(|(j,_)|*j==i),yes,"{source} {i}");
+            assert_eq!(choices.iter().any(|c|matches!(c,Choice::Create(j,_) if *j==i)),yes);
+            assert_eq!(choices.iter().any(|c|matches!(c,Choice::Menu(j,_) if j==id)),yes);
+            let regular=p.link_menu(0,source,i);
+            assert_eq!(regular.is_ok(),yes,"{source} {i} {:?}",regular.err());
+            let shifted=p.shift_to_menu(0,source,"左肩键",id);
+            assert_eq!(shifted.is_ok(),yes,"{source} {i} {:?}",shifted.err());
+        }
     }
 }

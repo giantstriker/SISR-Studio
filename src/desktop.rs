@@ -1765,7 +1765,7 @@ pub fn wire(
                             * 30
                     }
                     "qlink" => {
-                        (st.borrow().profile.menus().len() as i32 - (u.get_frame_h() - 140) / 30)
+                        (behavior::compatible(&st.borrow().profile,&d.group).len() as i32 - (u.get_frame_h() - 140) / 30)
                             .max(0)
                             * 30
                     }

@@ -45,6 +45,7 @@ impl Layout {
     }
 
     fn op_help(&self, op: &Op) -> Option<HelpCard> {
+        let menu_tip = |title:&str, tip:&str| Some(hints::card(title, tip, "所有关联此菜单的输入共用这份设置。","应用到 Steam 后生效。"));
         let key = match op {
             Op::Shift(_) => "shift:toggle",
             Op::To(page) => match page {
@@ -63,7 +64,9 @@ impl Layout {
                 Page::Analog(_) => "le:analog",
                 Page::Mask(_) => "gyrokey",
                 Page::Modifier(_) => "chord",
-                Page::Menus(_) | Page::Menu(_) | Page::GridSize(_) => "le:menu",
+                Page::GridSize(_) => return menu_tip("格数","选择菜单可用的位置数量。缩小前先检查末尾是否有已绑定的指令。"),
+                Page::Menus(_) => return menu_tip("选择菜单","查看可以关联的虚拟菜单，选择已有菜单或新建一份。"),
+                Page::Menu(_) => return menu_tip("编辑菜单","打开这份菜单，单击项目修改按键，拖到另一项交换位置。"),
                 Page::Links(_) => "le:menu-links",
                 Page::Global => "layoutedit:global",
                 Page::Cursor(_) => "le:cursor",
@@ -76,7 +79,7 @@ impl Layout {
             Op::Prompt(Ask::NewMenu(kind,_), ..) => match kind{
                 0=>"le:ring-guide",1=>"le:grid-guide",_=>"le:bar-guide",
             },
-            Op::Prompt(Ask::Name(_), ..) => "le:menu",
+            Op::Prompt(Ask::Name(_), ..) => return menu_tip("重命名","更改列表中显示的菜单名称，保留每一项的按键和现有关联。"),
             Op::Prompt(Ask::Value(n), ..) => {
                 return hints::field(n.key()).or_else(|| hints::action_help("le:setting"));
             }
@@ -104,8 +107,16 @@ impl Layout {
                 Edit::Mode(_, mode) => return hints::behavior(mode),
                 Edit::Route(..) => "le:game",
                 Edit::Cursor(..) => "le:cursor",
-                Edit::Menu(_, _, cmd, _) => match *cmd {
-                    "vmto" | "vmunlink" => "le:menu-links",
+                Edit::Menu(_, index, cmd, arg) => match *cmd {
+                    "vmto" | "vmunlink" => {
+                        let area = crate::advanced::layout::SOURCES.iter().find(|(k,_)| *k==arg.as_str()).map(|(_,s)|*s).unwrap_or("当前输入");
+                        let text=if *cmd=="vmto"{format!("用{area}操作此菜单，替换该区域的普通行为。")}else{format!("解除{area}与此菜单的关联。菜单本身仍可使用。")};
+                        return Some(hints::card(area,&text,"不改变其他输入的关联。","应用到 Steam 后生效。"));
+                    }
+                    "vmgrid" => return menu_tip("调整格数",&format!("把这份菜单调整为 {index} 格。先检查要保留的项目。")),
+                    "vmcenter" => return menu_tip("添加中心按钮","为轮盘中心单独设置指令，不占用外围方向。"),
+                    "vmup" => return menu_tip("向前移动",&format!("将第 {} 项与前一项交换位置。",index+1)),
+                    "vmdown" => return menu_tip("向后移动",&format!("将第 {} 项与后一项交换位置。",index+1)),
                     "vmadd" => "vmadd",
                     "vmremove" => "vmremove",
                     _ => "le:menu",

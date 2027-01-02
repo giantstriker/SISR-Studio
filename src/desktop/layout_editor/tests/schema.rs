@@ -666,10 +666,10 @@ fn new_input_paths_apply_and_unlink_without_removing_neighboring_bindings() {
     for (source, kind) in [
         ("dpad", 2),
         ("button_diamond", 2),
-        ("button_diamond", 1),
-        ("dpad", 1),
-        ("left_gyro", 0),
-        ("left_gyro", 2),
+        ("button_diamond", 0),
+        ("dpad", 0),
+        ("left_gyro", 1),
+        ("gyro", 1),
     ] {
         let initial = stub("switch", "switches");
         let menu = initial
@@ -682,9 +682,9 @@ fn new_input_paths_apply_and_unlink_without_removing_neighboring_bindings() {
         assert!(unlinked.text.contains("F, 三, icon.png, extra"));
     }
     assert!(!layout::menu_source("gyro", "hotbar"));
-    assert!(!layout::can_create_menu("left_gyro", "radial_menu"));
-    assert!(!layout::can_create_menu("button_diamond", "touch_menu"));
+    assert!(!layout::menu_source("left_gyro", "radial_menu"));
+    assert!(!layout::menu_source("button_diamond", "touch_menu"));
     for src in ["button_diamond", "dpad"] {
-        assert!(layout::can_create_menu(src, "hotbar"));
+        assert!(layout::menu_source(src, "hotbar"));
     }
 }

@@ -294,7 +294,7 @@ impl Context<'_> {
         );
         for (kind, label) in MENUS.iter().enumerate() {
             if source.is_some_and(|s| {
-                !layout::can_create_menu(s, ["radial_menu", "touch_menu", "hotbar"][kind])
+                !layout::menu_source(s, layout::MENU_TYPES[kind])
             }) {
                 continue;
             }
