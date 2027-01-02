@@ -33,20 +33,83 @@ fn bitmap_info(w: i32, h: i32) -> BITMAPINFO {
     b.bmiHeader.biBitCount = 32;
     b
 }
-fn icon(dc: HDC, art: &super::Art, x: i32, y: i32, size: i32, bg: u32) {
+// Fit an upright label and artwork inside the actual wedge. Rectangles
+// on diagonals have less usable height than the four cardinal positions.
+fn sector_box(angle: f32, n: usize, cx: i32, cy: i32) -> RECT {
+    let (dx, dy) = (angle.sin(), -angle.cos());
+    let half = (TAU / (2. * n as f32) - 0.011).min(TAU / 4.);
+    let (sn, cs) = half.sin_cos();
+    let mut best = 0;
+    let mut out = rect(cx, cy, 0, 0);
+    for radius in (104..=164).step_by(2) {
+        let x = (dx * radius as f32).round() as i32;
+        let y = (dy * radius as f32).round() as i32;
+        for size in ((best + 2)..=120).step_by(2) {
+            let hw = size / 2 + 5;
+            let hh = hw + if n >= 12 { 0 } else { 12 };
+            let far = (x.abs() + hw).pow(2) + (y.abs() + hh).pow(2);
+            let near = (x.abs() - hw).max(0).pow(2) + (y.abs() - hh).max(0).pow(2);
+            if far > (cx - 4).pow(2) || near < 49 * 49 {
+                break;
+            }
+            if ![-hw, hw].into_iter().all(|u| {
+                [-hh, hh].into_iter().all(|v| {
+                    let (a, b) = ((x + u) as f32, (y + v) as f32);
+                    (a * dx + b * dy) * sn - (a * dy - b * dx).abs() * cs >= 2.
+                })
+            }) {
+                break;
+            }
+            best = size;
+            out = rect(cx + x - hw, cy + y - hh, hw * 2, hh * 2);
+        }
+    }
+    out
+}
+fn fit(w: i32, h: i32, bw: i32, bh: i32) -> (i32, i32) {
+    let scale = (bw as f32 / w as f32).min(bh as f32 / h as f32);
+    (
+        ((w as f32 * scale).round() as i32).clamp(1, bw),
+        ((h as f32 * scale).round() as i32).clamp(1, bh),
+    )
+}
+fn icon(dc: HDC, art: &super::Art, area: RECT, bg: u32) {
     let Some(pic) = &art.image else { return };
+    let stride = pic.width() as usize;
+    let (mut left, mut right, mut top, mut bottom) = (stride, 0, pic.height() as usize, 0);
+    for (i, px) in pic.as_slice().iter().enumerate() {
+        if px.a != 0 {
+            left = left.min(i % stride);
+            right = right.max(i % stride + 1);
+            top = top.min(i / stride);
+            bottom = bottom.max(i / stride + 1);
+        }
+    }
+    if left >= right || top >= bottom {
+        return;
+    }
+    let (w, h) = ((right - left) as i32, (bottom - top) as i32);
+    let (dw, dh) = fit(w, h, area.right - area.left, area.bottom - area.top);
+    let x = (area.left + area.right - dw) / 2;
+    let y = (area.top + area.bottom - dh) / 2;
     let back = art.colors.map_or(rgb(bg), |c| c[0]);
     let front = art.colors.map(|c| c[1]);
     let mut pixels = Vec::with_capacity(pic.as_slice().len());
-    for px in pic.as_slice() {
+    for px in pic
+        .as_slice()
+        .chunks_exact(stride)
+        .take(bottom)
+        .skip(top)
+        .flat_map(|row| &row[left..right])
+    {
         let a = px.a as u32;
         let fg = front.unwrap_or(u32::from_be_bytes([0, px.r, px.g, px.b]));
         let channel =
             |n: u32| (((fg >> n & 255) * a + (back >> n & 255) * (255 - a) + 127) / 255) << n;
         pixels.push(channel(16) | channel(8) | channel(0));
     }
-    let (w, h) = (pic.width() as i32, pic.height() as i32);
-    round(dc, rect(x - 3, y - 3, size + 6, size + 6), 6, rgb(back));
+
+    round(dc, rect(x - 3, y - 3, dw + 6, dh + 6), 6, rgb(back));
     unsafe {
         SetStretchBltMode(dc, HALFTONE);
         SetBrushOrgEx(dc, 0, 0, null_mut());
@@ -54,8 +117,8 @@ fn icon(dc: HDC, art: &super::Art, x: i32, y: i32, size: i32, bg: u32) {
             dc,
             x,
             y,
-            size,
-            size,
+            dw,
+            dh,
             0,
             0,
             w,
@@ -160,7 +223,7 @@ fn paint(dc: HDC, m: &Menu, slot: usize, w: i32, h: i32, theme: i32) {
                 unsafe {
                     Ellipse(dc, cx - 42, cy - 42, cx + 42, cy + 42);
                 }
-                rect(cx - 35, cy - 30, 70, 60)
+                rect(cx - 28, cy - 34, 56, 68)
             } else {
                 let arc = |j: i32| a + (j as f32 / 64. - 0.5) * (TAU / g.n as f32 - 0.022);
                 let pts: Vec<_> = (0..=64)
@@ -172,7 +235,11 @@ fn paint(dc: HDC, m: &Menu, slot: usize, w: i32, h: i32, theme: i32) {
                 }
                 let p = point(a, cx as f32 * 0.69);
                 let size = (790 / g.n as i32).min(99);
-                rect(p.x - size / 2, p.y - 30, size, 60)
+                if has_icon {
+                    sector_box(a, g.n, cx, cy)
+                } else {
+                    rect(p.x - size / 2, p.y - 30, size, 60)
+                }
             }
         } else {
             let row = i / cols;
@@ -215,11 +282,17 @@ fn paint(dc: HDC, m: &Menu, slot: usize, w: i32, h: i32, theme: i32) {
             text.clone()
         };
         let mut text_rect = r;
-        let size = (r.right - r.left - 12).min(r.bottom - r.top - 34).min(30);
-        if has_icon && size >= 14 {
-            let y = (r.bottom + r.top - size - 22) / 2;
-            icon(dc, art, (r.left + r.right - size) / 2, y, size, color);
-            text_rect.top = y + size + 3;
+        let bw = r.right - r.left - 10;
+        // Dense rings show the selected name in the caption instead of squeezing it under the art.
+        if has_icon && g.shape == Shape::Ring && g.n >= 12 && i < g.n && bw >= 12 {
+            icon(dc, art, rect(r.left + 5, r.top + 5, bw, bw), color);
+            continue;
+        }
+        let bh = r.bottom - r.top - 34;
+        if has_icon && bw >= 12 && bh >= 12 {
+            let top = r.top + 5;
+            icon(dc, art, rect(r.left + 5, top, bw, bh), color);
+            text_rect.top = top + bh + 4;
             text_rect.bottom = text_rect.top + 22;
         }
         label(
@@ -421,10 +494,11 @@ fn steam_art_offscreen() {
     };
     let pic =
         crate::desktop::layout_editor::icons::pixels(&root, "ghost_010_wpn_0410.png").unwrap();
-    for (shape, theme, w, h) in [
-        (Shape::Ring, 0, 384, 424),
-        (Shape::Grid, 1, 360, 340),
-        (Shape::Bar, 2, 360, 112),
+    for (shape, theme, w, h, scale) in [
+        (Shape::Ring, 0, 384, 424, 100),
+        (Shape::Ring, 3, 384, 424, 55),
+        (Shape::Grid, 1, 360, 340, 100),
+        (Shape::Bar, 2, 360, 112, 100),
     ] {
         let mut m = super::tests::menu(shape, "joystick", false);
         m.title = "快捷指令".into();
@@ -444,6 +518,8 @@ fn steam_art_offscreen() {
                 colors: super::colors("#232323 #00AD3D"),
             })
             .collect();
+        let (lw, lh) = (w, h);
+        let (w, h) = (w * scale / 100, h * scale / 100);
         let mut buf = Vec::new();
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
@@ -460,9 +536,9 @@ fn steam_art_offscreen() {
             assert!(!bitmap.is_null() && !data.is_null());
             let old = SelectObject(dc, bitmap);
             SetMapMode(dc, MM_ANISOTROPIC);
-            SetWindowExtEx(dc, w, h, null_mut());
+            SetWindowExtEx(dc, lw, lh, null_mut());
             SetViewportExtEx(dc, w * 2, h * 2, null_mut());
-            paint(dc, &m, 0, w, h, theme);
+            paint(dc, &m, 0, lw, lh, theme);
             GdiFlush();
             let px = std::slice::from_raw_parts_mut(data.cast::<u32>(), (4 * w * h) as usize);
             downsample(px, w as usize, h as usize);
@@ -487,5 +563,20 @@ fn steam_art_offscreen() {
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header().unwrap().write_image_data(&buf).unwrap();
+    }
+}
+
+#[test]
+fn proportional_art_in_wedges() {
+    assert_eq!(fit(240, 80, 90, 90), (90, 30));
+    assert_eq!(fit(80, 240, 90, 90), (30, 90));
+    for n in 1..=20 {
+        for i in 0..n {
+            let r = sector_box(TAU * i as f32 / n as f32, n, 192, 232);
+            assert!(
+                r.bottom - r.top - (if n >= 12 { 10 } else { 34 }) >= if n == 4 { 84 } else { 12 },
+                "{n}/{i}"
+            );
+        }
     }
 }
