@@ -596,7 +596,7 @@ impl Desk {
         u.set_choosing_command(self.commands_open());
         u.set_modal(self.physical_prompt.is_some() || self.ms_calib_open || self.ms_reset.is_some() || (!self.popup.is_empty() && !self.commands_open() && self.popup!="shift" && !self.shift_docked()) || !self.edit.is_empty());
         u.set_block_sync(self.physical_prompt.is_some() || self.ms_calib_open || self.ms_reset.is_some()
-            || (self.key_mode == 4 && !self.layout.as_ref().is_some_and(|e| e.is_shift()))
+            || (self.key_mode == 4 && !self.layout.as_ref().is_some_and(|e| e.is_shift() || e.menu_picker()))
             || (self.commands_open() && ((self.sub == 5 && self.key_mode != 4) || self.key_mode == 3))
             || popup_blocks_live_sync(&self.popup, &self.edit));
         u.set_vscroll_top(0);
@@ -1727,6 +1727,9 @@ pub fn wire(
             }
             if d.popup == "overview" {
                 if let Some(view) = &mut d.summary { view.scroll(&u,dy); }
+            } else if d.commands_open() && d.layout.as_ref().is_some_and(|e| e.menu_picker())
+                && (189..u.get_frame_w()-435).contains(&x) && (141..u.get_frame_h()-167).contains(&y) {
+                if let Some(panel) = &mut d.layout { panel.scroll(&u,dy); }
             } else if d.popup.is_empty() && d.menu_panel.is_some() && x >= 189
                 && (u.get_input_name().is_empty() || x < u.get_frame_w()-435)
                 && (141..u.get_frame_h()-167).contains(&y) {

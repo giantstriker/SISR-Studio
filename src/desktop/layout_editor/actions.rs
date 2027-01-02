@@ -246,6 +246,20 @@ impl Layout {
                 self.check(u, state)?;
                 d.open_shift_panel(u, state, &source, false)?;
             }
+            Op::To(Page::Input(n)) if self.side_page() && self.list.board.is_some() => {
+                let part = self.list.rows.iter().position(|row| {
+                    matches!(row.controls.first().map(|b| &b.op), Some(Op::To(Page::Input(node))) if node.key()==n.key())
+                }).ok_or("请选择菜单项")?;
+                if self.menu_key(u, &state.borrow().profile, part, 0)? {
+                    d.key_mode = 4;
+                    d.popup = "picker".into();
+                    d.sub = 0;
+                    d.command_page = 0;
+                    d.filter.clear();
+                    d.listen = false;
+                    u.set_entry(self.pick_label.as_str().into());
+                }
+            }
             Op::To(page) => self.visit(u, &state.borrow().profile, page)?,
             Op::Camera(value) => {
                 let Page::Camera(_, draft) = &mut self.page else {
@@ -648,6 +662,26 @@ impl Desk {
             if self.listen && matches!(k, "dismiss" | "escape") {
                 self.listen = false;
                 return Ok(true);
+            }
+            if editor.menu_picker() && self.edit.is_empty()
+                && (matches!(k,"dismiss"|"escape"|"closequick"|"pageup"|"pagedown"|"undo"|"redo")
+                    || (k=="le" && v!="more")) {
+                let editor = self.layout.as_mut().ok_or("请选择菜单项")?;
+                let part = editor.alternate.take().ok_or("请选择菜单项")?.part;
+                editor.pick = None;
+                self.popup = "layoutedit".into();
+                self.filter.clear();
+                self.key_mode = 0;
+                self.listen = false;
+                u.set_entry("".into());
+                if k=="le" && v=="advanced" {
+                    if let Op::To(page) = editor.list.rows[part].controls[0].op.clone() {
+                        editor.visit(u, &state.borrow().profile, page)?;
+                    }
+                    return Ok(true);
+                }
+                if matches!(k,"dismiss"|"escape"|"closequick") { return Ok(true); }
+                return self.layout_event(u,state,k,v);
             }
             if let Some(a) = editor.alternate.as_ref() {
                 match k {

@@ -434,7 +434,7 @@ impl Desk {
                 }
             }
         }
-        if let Some(panel) = &self.menu_panel {
+        if let Some(panel) = self.menu_panel.as_ref().or_else(|| self.layout.as_ref().filter(|e| e.menu_picker())) {
             f.v.truncate(diagram_start);
             panel.draw_side(f, w);
         }

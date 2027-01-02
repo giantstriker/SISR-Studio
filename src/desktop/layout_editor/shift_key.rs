@@ -150,6 +150,32 @@ impl Layout {
             }
         }
     }
+    pub(in crate::desktop) fn menu_picker(&self) -> bool {
+        self.side_page() && self.alternate.is_some()
+    }
+
+    pub(super) fn menu_key(&mut self, u: &Studio, p: &Profile, part: usize, press: usize) -> Result<bool> {
+        let Some(Op::To(Page::Input(n))) = self.list.rows.get(part)
+            .and_then(|row| row.controls.first()).map(|b| &b.op) else {
+            return Err("请选择菜单项".into());
+        };
+        let tree = crate::vdf::read(&p.text)?;
+        let pre = layout::preset(&tree, p, self.set)?;
+        let Some((fire, populated)) = target(n, n.get(&tree, pre), press) else {
+            self.visit(u, p, Page::Input(n.clone()))?;
+            return Ok(false);
+        };
+        let raw = fire.original(&tree, pre).unwrap_or("");
+        self.pick_text = raw.to_owned();
+        self.pick_label = raw.split(',').nth(1).unwrap_or("").trim().to_owned();
+        self.pick = Some(fire);
+        self.alternate = Some(Alternate {
+            source: "menu".into(), part, press, populated,
+            title: format!("{} · {}", bindings::caption(n,u), bindings::trigger_label(layout::ACTS[press].0)),
+        });
+        Ok(true)
+    }
+
     fn resolve_shift_key(
         &mut self,
         u: &Studio,
@@ -275,7 +301,14 @@ impl Desk {
     ) -> Result<()> {
         let e = self.layout.as_mut().ok_or("目标已变化，请重新选择")?;
         let fresh = e.alternate.is_none();
-        if e.resolve_shift_key(u, &state.borrow().profile, part, press)? {
+        let resolved = if e.menu_picker() {
+            let p = &state.borrow().profile;
+            e.rebuild(u, p)?;
+            e.menu_key(u, p, part, press)?
+        } else {
+            e.resolve_shift_key(u, &state.borrow().profile, part, press)?
+        };
+        if resolved {
             if fresh {
                 self.sub = 1;
             }
@@ -295,7 +328,7 @@ impl Desk {
         self.filter.clear();
         self.command_page = 0;
         self.listen = false;
-        u.set_entry("".into());
+        u.set_entry(e.pick_label.as_str().into());
         Ok(())
     }
 }

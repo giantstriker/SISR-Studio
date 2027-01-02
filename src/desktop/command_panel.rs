@@ -139,6 +139,10 @@ impl Desk {
         let h = end - top - 44;
         self.command_choices(f, u, p, (x, top, 403, h), &current);
         if self.key_mode == 4 {
+            let menu = alternate.is_some_and(|l| l.menu_picker());
+            if menu {
+                f.btn(x + 86, end - 32, 68, 31, "高级", "le:advanced", KEY).font = 12;
+            }
             let clear = alternate.is_some() && !current.is_empty();
             if clear {
                 f.btn(x + 160, end - 32, 89, 31, "清除", "shiftclear", KEY)
@@ -147,9 +151,9 @@ impl Desk {
             f.btn(
                 x,
                 end - 32,
-                if clear { 154 } else { 240 },
+                if menu { 80 } else if clear { 154 } else { 240 },
                 31,
-                "游戏动作与更多指令",
+                if menu { "更多指令" } else { "游戏动作与更多指令" },
                 "le:more",
                 KEY,
             )

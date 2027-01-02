@@ -31,7 +31,7 @@ impl Desk {
 }
 
 impl Layout {
-    pub(super) fn side_page(&self) -> bool {
+    pub(in crate::desktop::layout_editor) fn side_page(&self) -> bool {
         self.active == "menus" && matches!(self.page, Page::Menus(None) | Page::Menu(_))
     }
 
@@ -97,7 +97,8 @@ impl Layout {
         let count = self.list.rows.len();
         let first = self.first.min(count.saturating_sub(cap));
         for (id, row) in self.list.rows.iter().enumerate().skip(first).take(cap) {
-            f.boxy(left, y, rw, ROW_H - 4, SURF).help_key = format!("le:hint:{id}").into();
+            let selected = self.alternate.as_ref().is_some_and(|a| a.part == id);
+            f.boxy(left, y, rw, ROW_H - 4, if selected { KEY } else { SURF }).help_key = format!("le:hint:{id}").into();
             if self.list.board.is_some() {
                 let t = f.text(
                     left + 6,
